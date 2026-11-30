@@ -1,6 +1,6 @@
 /* ---------- Модалки и диалоги ---------- */
-body:has(.modal-overlay.open),
-body:has(.app-drawer-overlay) {
+body:has(.app-drawer-overlay),
+body:has(.modal-overlay.open) {
   overflow: hidden;
 }
 

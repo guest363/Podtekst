@@ -162,9 +162,6 @@
   flex-wrap: wrap;
   align-items: center;
 }
-.row-start .input-field {
-  flex: 1 1 200px;
-}
 .row-end {
   display: flex;
   justify-content: flex-end;
@@ -297,12 +294,6 @@
     color 140ms ease,
     background 140ms ease;
 }
-.chip:hover .chip-edit,
-.chip:hover .chip-del,
-.chip:focus-within .chip-edit,
-.chip:focus-within .chip-del {
-  opacity: 1;
-}
 .chip-del {
   font-size: 14px;
   font-weight: 800;
@@ -314,6 +305,12 @@
 .chip-del:hover {
   color: var(--accent-rec);
   background: var(--bg-inset);
+}
+.chip:hover .chip-edit,
+.chip:hover .chip-del,
+.chip:focus-within .chip-edit,
+.chip:focus-within .chip-del {
+  opacity: 1;
 }
 
 /* ---------- Кнопки ---------- */
@@ -510,6 +507,9 @@
 .input-field:focus {
   border-color: var(--accent-blue);
   box-shadow: 0 0 0 3px rgba(36, 86, 198, 0.12);
+}
+.row-start .input-field {
+  flex: 1 1 200px;
 }
 
 /* ---------- Футер ---------- */

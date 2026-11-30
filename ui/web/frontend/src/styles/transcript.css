@@ -301,6 +301,11 @@ body:has(.transcript-page) {
   box-sizing: border-box;
 }
 
+.transcript-metrics-wrap:focus {
+  outline: 2px solid var(--accent-blue);
+  outline-offset: -2px;
+}
+
 .transcript-grid.metrics-open .transcript-metrics-wrap {
   opacity: 1;
   pointer-events: auto;
@@ -351,9 +356,6 @@ body:has(.transcript-page) {
 .speakers-drawer-top .card-title,
 .summary-drawer-top .card-title {
   margin: 0;
-}
-.transcript-speakers-wrap .transcript-speakers .pane-title {
-  display: none;
 }
 
 .btn-speakers-toggle,
@@ -417,6 +419,9 @@ body:has(.transcript-page) {
   font-weight: 700;
   letter-spacing: -0.01em;
   color: var(--text-primary);
+}
+.transcript-speakers-wrap .transcript-speakers .pane-title {
+  display: none;
 }
 
 .transcript-doc-header {
@@ -660,13 +665,13 @@ body:has(.transcript-page) {
     color 120ms ease,
     border-color 120ms ease;
 }
-.sample-row:hover .sample-detach-btn,
-.sample-detach-btn:focus-visible {
-  display: inline-flex;
-}
 .sample-detach-btn:hover {
   color: var(--text-primary);
   border-color: rgba(15, 30, 51, 0.28);
+}
+.sample-detach-btn:focus-visible,
+.sample-row:hover .sample-detach-btn {
+  display: inline-flex;
 }
 .candidates {
   display: flex;
@@ -1059,10 +1064,6 @@ body:has(.transcript-page) {
   align-items: center;
   gap: 6px;
 }
-.speaker-rename-row .speaker-rename-input {
-  flex: 1;
-  min-width: 0;
-}
 .speaker-rename-label {
   display: flex;
   flex-direction: column;
@@ -1082,6 +1083,10 @@ body:has(.transcript-page) {
 }
 .speaker-rename-input:focus {
   border-color: var(--accent-blue);
+}
+.speaker-rename-row .speaker-rename-input {
+  flex: 1;
+  min-width: 0;
 }
 
 @media (min-width: 721px) and (max-width: 1400px) {
@@ -1384,11 +1389,6 @@ body:has(.transcript-page) {
   .utt-text {
     color: #111;
   }
-}
-
-.transcript-metrics-wrap:focus {
-  outline: 2px solid var(--accent-blue);
-  outline-offset: -2px;
 }
 
 @media (prefers-reduced-motion: reduce) {
