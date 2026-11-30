@@ -118,6 +118,7 @@ pub(super) fn run(
                 // Штраф включаем только для коротких фрагментов с речевой
                 // громкостью: на длинном шуме и почти-тишине он заставляет
                 // декодер выдумывать повторяющийся текст.
+                let _perf_rnnt = perf::stage("asr_rnnt");
                 models
                     .gigaam
                     .as_mut()
@@ -232,6 +233,7 @@ pub(super) fn run(
             if !final_text.is_empty() && !looped {
                 if use_gigaam && opts.ctc_enabled {
                     if let Some(ctc) = models.ctc.as_mut() {
+                        let _perf_ctc = perf::stage("asr_ctc");
                         let ctc_mel_buf;
                         let ctc_mel = if gigaam_is_v4 == ctc.is_v4() {
                             mel.as_deref().unwrap_or(&[])
@@ -524,8 +526,8 @@ fn decode_whisper_segment(
     seg_index: usize,
     mel_frames: usize,
 ) -> Result<String, String> {
-    whisper
-        .ok_or("нет Whisper-модели")?
+    let whisper = whisper.ok_or("нет Whisper-модели")?;
+    let text = whisper
         .transcribe_segment_with_prompt(chunk, language, prompt)
         .map_err(|error| {
             log::error!(
@@ -537,7 +539,12 @@ fn decode_whisper_segment(
                 "ev=asr.infer_error"
             );
             format!("Whisper: {error}")
-        })
+        })?;
+    let stats = whisper.last_stats();
+    perf::add_ms("asr_whisper_enc", stats.enc_ms);
+    perf::add_ms("asr_whisper_dec", stats.dec_ms);
+    perf::add_whisper_steps(stats.steps);
+    Ok(text)
 }
 
 fn whisper_hotword_prompt(hotwords: &[String]) -> Option<String> {

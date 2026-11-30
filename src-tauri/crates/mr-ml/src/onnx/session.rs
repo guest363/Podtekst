@@ -40,6 +40,32 @@ pub(crate) fn outputs_are_finite(outputs: &NamedTensors) -> bool {
             .all(|(_, data)| !data.is_empty() && data.iter().all(|x| x.is_finite()))
 }
 
+/// Только для замеров (`MR_DIAR_BENCH=1`): `MR_ORT_THREADS=eres2netv2_emb=8,*=6`.
+/// Имя — файл модели без `.onnx`; `*` меняет только авто-выбор (`intra_threads == 0`).
+fn bench_threads_override(file: &str, intra_threads: usize) -> usize {
+    if std::env::var("MR_DIAR_BENCH").as_deref() != Ok("1") {
+        return intra_threads;
+    }
+    std::env::var("MR_ORT_THREADS")
+        .ok()
+        .and_then(|spec| parse_threads_override(&spec, file, intra_threads))
+        .unwrap_or(intra_threads)
+}
+
+fn parse_threads_override(spec: &str, file: &str, intra_threads: usize) -> Option<usize> {
+    let stem = file.strip_suffix(".onnx").unwrap_or(file);
+    let mut fallback = None;
+    for (key, value) in spec.split(',').filter_map(|part| part.split_once('=')) {
+        let threads = value.trim().parse().ok().filter(|&n: &usize| n > 0);
+        match key.trim() {
+            key if key == stem => return threads,
+            "*" if intra_threads == 0 => fallback = threads,
+            _ => {}
+        }
+    }
+    fallback
+}
+
 impl OrtSession {
     pub fn load(path: &Path, intra_threads: usize) -> Result<Self, String> {
         Self::load_with_profile(path, intra_threads, SessionProfile::CpuOnly)
@@ -70,6 +96,7 @@ impl OrtSession {
             .file_name()
             .map(|n| n.to_string_lossy().to_string())
             .unwrap_or_default();
+        let intra_threads = bench_threads_override(&file_label, intra_threads);
 
         let mut loaded: Option<Self> = None;
         for provider in candidates {
@@ -455,5 +482,26 @@ impl OrtSession {
         Tensor::from_array((shape, data))
             .map(|t| t.upcast())
             .map_err(|e| e.to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_threads_override;
+
+    #[test]
+    fn threads_override_prefers_exact_model_and_keeps_explicit_threads() {
+        let spec = "eres2netv2_emb=8, *=4,bad";
+        assert_eq!(
+            parse_threads_override(spec, "eres2netv2_emb.onnx", 0),
+            Some(8)
+        );
+        assert_eq!(
+            parse_threads_override(spec, "rnnt_encoder.onnx", 0),
+            Some(4)
+        );
+        // Явный выбор кода (VAD = 1 поток) звёздочкой не перекрывается.
+        assert_eq!(parse_threads_override(spec, "silero_vad.onnx", 1), None);
+        assert_eq!(parse_threads_override("x=0", "x.onnx", 0), None);
     }
 }

@@ -27,6 +27,15 @@ pub struct Whisper {
     sot: i64,
     eot: i64,
     no_timestamps: i64,
+    last_stats: WhisperStats,
+}
+
+/// Время последнего `transcribe_segment*`: энкодер (с мел) и цикл декодера.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct WhisperStats {
+    pub enc_ms: f64,
+    pub dec_ms: f64,
+    pub steps: usize,
 }
 
 impl Whisper {
@@ -134,7 +143,12 @@ impl Whisper {
             sot,
             eot,
             no_timestamps,
+            last_stats: WhisperStats::default(),
         })
+    }
+
+    pub fn last_stats(&self) -> WhisperStats {
+        self.last_stats
     }
 
     pub fn provider(&self) -> ExecutionProviderKind {
@@ -155,6 +169,8 @@ impl Whisper {
         language: &str,
         prompt: Option<&str>,
     ) -> Result<String, String> {
+        self.last_stats = WhisperStats::default();
+        let enc_started = std::time::Instant::now();
         if samples.len() < 1600 {
             return Ok(String::new());
         }
@@ -191,6 +207,8 @@ impl Whisper {
         if t_enc <= 0 || enc_states.is_empty() {
             return Err("пустые состояния whisper-encoder".to_string());
         }
+        self.last_stats.enc_ms = enc_started.elapsed().as_secs_f64() * 1000.0;
+        let dec_started = std::time::Instant::now();
 
         // «auto»/пустой язык — без токена языка: модель сама эмитит его
         // первым сгенерированным токеном (спецтокены decode() пропускает).
@@ -223,6 +241,7 @@ impl Whisper {
         let max_steps = MAX_TOKENS.saturating_sub(prompt_len);
 
         for step in 0..max_steps {
+            self.last_stats.steps = step + 1;
             let first = step == 0;
             let ids: Vec<i64> = if first {
                 tokens.clone()
@@ -247,6 +266,7 @@ impl Whisper {
             }
             tokens.push(next);
         }
+        self.last_stats.dec_ms = dec_started.elapsed().as_secs_f64() * 1000.0;
         let body = if tokens.len() > prompt_len {
             &tokens[prompt_len..]
         } else {

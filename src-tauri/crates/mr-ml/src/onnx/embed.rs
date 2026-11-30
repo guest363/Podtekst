@@ -23,7 +23,12 @@ const LENGTH_BUCKET: usize = 1_600;
 
 pub struct EmbeddingExtractor {
     session: OrtSession,
+    /// Доп. CPU-сессии: батчи независимы, поэтому делятся между сессиями по кругу.
+    workers: Vec<OrtSession>,
     input_name: String,
+    /// Прогоны сессии и окна в них с момента последнего `take_counts` (без прогрева).
+    runs: usize,
+    windows: usize,
 }
 
 fn pick_embed_input(session: &OrtSession) -> Result<String, String> {
@@ -64,14 +69,33 @@ impl EmbeddingExtractor {
                 Ok(())
             })?;
         let input_name = pick_embed_input(&session)?;
+        let workers = bench_workers()
+            .filter(|_| session.provider() == ExecutionProviderKind::Cpu)
+            .map(|n| {
+                (1..n)
+                    .map(|_| OrtSession::load_with_profile(path, 0, SessionProfile::CpuOnly))
+                    .collect::<Result<Vec<_>, _>>()
+            })
+            .transpose()?
+            .unwrap_or_default();
         let mut model = Self {
             session,
+            workers,
             input_name,
+            runs: 0,
+            windows: 0,
         };
         if model.session.provider() == ExecutionProviderKind::Cpu {
             // Первый прогон выделяет арены ORT; на GPU этот прогон уже сделал probe.
             let started = std::time::Instant::now();
-            if let Err(error) = model.embed(&vec![0.0; 16_000]) {
+            let warm = vec![0.0; 16_000];
+            let warmup = model.embed(&warm).and_then(|_| {
+                for worker in &mut model.workers {
+                    run_group(worker, &model.input_name, &[&warm], warm.len(), &[0])?;
+                }
+                Ok(())
+            });
+            if let Err(error) = warmup {
                 log::debug!(
                     target: "model",
                     error = error;
@@ -85,7 +109,16 @@ impl EmbeddingExtractor {
                 );
             }
         }
+        model.take_counts();
         Ok(model)
+    }
+
+    /// `(прогоны, окна)` и сброс: `окна / прогоны` — реальное заполнение батча.
+    pub fn take_counts(&mut self) -> (usize, usize) {
+        (
+            std::mem::take(&mut self.runs),
+            std::mem::take(&mut self.windows),
+        )
     }
 
     pub fn provider(&self) -> ExecutionProviderKind {
@@ -113,72 +146,144 @@ impl EmbeddingExtractor {
                 groups.entry(length).or_default().push(index);
             }
         }
-        for (length, indices) in groups {
-            for batch in indices.chunks(EMBED_BATCH) {
-                self.run_group(chunks, length, batch, &mut results)?;
+        let batches: Vec<(usize, &[usize])> = groups
+            .iter()
+            .flat_map(|(&length, indices)| indices.chunks(EMBED_BATCH).map(move |b| (length, b)))
+            .collect();
+        let Self {
+            session,
+            workers,
+            input_name,
+            ..
+        } = self;
+        let input_name = input_name.as_str();
+        let outputs: Vec<GroupOutput> = if workers.is_empty() || batches.len() < 2 {
+            batches
+                .iter()
+                .map(|&(length, batch)| run_group(session, input_name, chunks, length, batch))
+                .collect::<Result<_, _>>()?
+        } else {
+            let sessions: Vec<&mut OrtSession> =
+                std::iter::once(session).chain(workers.iter_mut()).collect();
+            let stride = sessions.len();
+            let batches = &batches;
+            std::thread::scope(|scope| {
+                let handles: Vec<_> = sessions
+                    .into_iter()
+                    .enumerate()
+                    .map(|(worker, session)| {
+                        scope.spawn(move || {
+                            batches
+                                .iter()
+                                .skip(worker)
+                                .step_by(stride)
+                                .map(|&(length, batch)| {
+                                    run_group(session, input_name, chunks, length, batch)
+                                })
+                                .collect::<Result<Vec<_>, _>>()
+                        })
+                    })
+                    .collect();
+                handles
+                    .into_iter()
+                    .map(|handle| {
+                        handle
+                            .join()
+                            .unwrap_or_else(|_| Err("embed-воркер упал".to_string()))
+                    })
+                    .collect::<Result<Vec<_>, _>>()
+            })?
+            .into_iter()
+            .flatten()
+            .collect()
+        };
+        for (batch, vectors) in outputs {
+            if batch > 0 {
+                self.runs += 1;
+                self.windows += batch;
+            }
+            for (index, vector) in vectors {
+                results[index] = Some(vector);
             }
         }
         Ok(results)
     }
+}
 
-    fn run_group(
-        &mut self,
-        chunks: &[&[f32]],
-        length: usize,
-        indices: &[usize],
-        results: &mut [Option<Vec<f64>>],
-    ) -> Result<(), String> {
-        // Одно плохое окно не должно обнулять всю пачку: строки тензора
-        // привязаны к индексам, поэтому отбрасываем только его.
-        let mut features = Vec::with_capacity(indices.len());
-        let mut rows: Vec<usize> = Vec::with_capacity(indices.len());
-        let mut frames = 0usize;
-        for &index in indices {
-            let samples = &chunks[index][..length.min(chunks[index].len())];
-            let fbank = eres2netv2_fbank(samples);
-            if fbank.is_empty() || (frames != 0 && fbank.len() != frames) {
-                continue;
-            }
-            frames = fbank.len();
-            features.push(fbank);
-            rows.push(index);
-        }
-        if features.is_empty() {
-            return Ok(());
-        }
-
-        let batch = features.len();
-        let mut flat = Vec::with_capacity(batch * frames * 80);
-        for fbank in &features {
-            for values in fbank {
-                flat.extend_from_slice(values);
-            }
-        }
-        let shape = vec![batch as i64, frames as i64, 80];
-        let mut inputs = HashMap::new();
-        inputs.insert(self.input_name.clone(), (shape, flat));
-        let out = self.session.run_f32(inputs)?;
-        let dim = [EMBEDDING_DIM, LEGACY_EMBEDDING_DIM]
-            .into_iter()
-            .find(|&dim| out.values().any(|(_, data)| data.len() == batch * dim))
-            .ok_or_else(|| "embedding-модель вернула неожиданную размерность".to_string())?;
-        let data = out
-            .values()
-            .find(|(_, data)| data.len() == batch * dim)
-            .map(|(_, data)| data.as_slice())
-            .ok_or_else(|| "embedding-модель не вернула вектор".to_string())?;
-        for (row, &index) in rows.iter().enumerate() {
-            let vector: Vec<f64> = data[row * dim..(row + 1) * dim]
-                .iter()
-                .map(|&x| x as f64)
-                .collect();
-            let norm = vector.iter().map(|x| x * x).sum::<f64>().sqrt();
-            // Нулевой вектор модель отдаёт на тишине: он не несёт голоса и,
-            // попав в прототипы, одинаково «близок» ко всем дикторам.
-            if norm.is_finite() && norm >= 1e-6 {
-                results[index] = Some(l2_normalize(&vector));
-            }
-        }
-        Ok(())
+/// Только для замеров (`MR_DIAR_BENCH=1`): `MR_EMBED_WORKERS=2` — число CPU-сессий.
+fn bench_workers() -> Option<usize> {
+    if std::env::var("MR_DIAR_BENCH").as_deref() != Ok("1") {
+        return None;
     }
+    std::env::var("MR_EMBED_WORKERS")
+        .ok()?
+        .trim()
+        .parse()
+        .ok()
+        .filter(|&n: &usize| n > 1)
+}
+
+/// Размер прогона (0 — ничего не считали) и валидные векторы по индексам окон.
+type GroupOutput = (usize, Vec<(usize, Vec<f64>)>);
+
+fn run_group(
+    session: &mut OrtSession,
+    input_name: &str,
+    chunks: &[&[f32]],
+    length: usize,
+    indices: &[usize],
+) -> Result<GroupOutput, String> {
+    // Одно плохое окно не должно обнулять всю пачку: строки тензора
+    // привязаны к индексам, поэтому отбрасываем только его.
+    let mut features = Vec::with_capacity(indices.len());
+    let mut rows: Vec<usize> = Vec::with_capacity(indices.len());
+    let mut frames = 0usize;
+    for &index in indices {
+        let samples = &chunks[index][..length.min(chunks[index].len())];
+        let fbank = eres2netv2_fbank(samples);
+        if fbank.is_empty() || (frames != 0 && fbank.len() != frames) {
+            continue;
+        }
+        frames = fbank.len();
+        features.push(fbank);
+        rows.push(index);
+    }
+    if features.is_empty() {
+        return Ok((0, Vec::new()));
+    }
+
+    let batch = features.len();
+    let mut flat = Vec::with_capacity(batch * frames * 80);
+    for fbank in &features {
+        for values in fbank {
+            flat.extend_from_slice(values);
+        }
+    }
+    let shape = vec![batch as i64, frames as i64, 80];
+    let mut inputs = HashMap::new();
+    inputs.insert(input_name.to_string(), (shape, flat));
+    let out = session.run_f32(inputs)?;
+    let dim = [EMBEDDING_DIM, LEGACY_EMBEDDING_DIM]
+        .into_iter()
+        .find(|&dim| out.values().any(|(_, data)| data.len() == batch * dim))
+        .ok_or_else(|| "embedding-модель вернула неожиданную размерность".to_string())?;
+    let data = out
+        .values()
+        .find(|(_, data)| data.len() == batch * dim)
+        .map(|(_, data)| data.as_slice())
+        .ok_or_else(|| "embedding-модель не вернула вектор".to_string())?;
+    let mut vectors = Vec::with_capacity(batch);
+    for (row, &index) in rows.iter().enumerate() {
+        let vector: Vec<f64> = data[row * dim..(row + 1) * dim]
+            .iter()
+            .map(|&x| x as f64)
+            .collect();
+        let norm = vector.iter().map(|x| x * x).sum::<f64>().sqrt();
+        // Нулевой вектор модель отдаёт на тишине: он не несёт голоса и,
+        // попав в прототипы, одинаково «близок» ко всем дикторам.
+        if norm.is_finite() && norm >= 1e-6 {
+            vectors.push((index, l2_normalize(&vector)));
+        }
+    }
+    Ok((batch, vectors))
 }

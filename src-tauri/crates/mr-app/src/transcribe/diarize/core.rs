@@ -236,8 +236,10 @@ pub(crate) fn diarize_channel(
     let mut embs: Vec<Option<Vec<f64>>> = vec![None; n];
     let mut durs = vec![0.0; n];
     let mut quals = vec![1.0f64; n];
-    let acoustic_units =
-        acoustic_units::build(samples, utterances, extractor, support, echo, on_event);
+    let acoustic_units = {
+        let _perf = crate::transcribe::perf::stage("diar_units");
+        acoustic_units::build(samples, utterances, extractor, support, echo, on_event)
+    };
     let anchors = acoustic_units.anchors;
     let mut units = acoustic_units.items;
     if units.is_empty() {

@@ -24,7 +24,12 @@ DEFAULT_BASELINE = HERE / "perf-baseline.json"
 BOOTSTRAP_SEED = 20261119
 BOOTSTRAP_REPS = 1000
 
-STAGE_NAMES = ("decode", "models", "vad_model", "vad", "asr", "diar", "diar_models", "json")
+STAGE_NAMES = (
+    "decode", "models", "vad_model", "vad", "asr", "diar", "diar_models", "json",
+    # Вложенные подстадии asr/diar: нет в старых sidecar, сравниваются только при наличии.
+    "asr_rnnt", "asr_ctc", "asr_whisper_enc", "asr_whisper_dec",
+    "diar_seg", "diar_split", "diar_units",
+)
 STAGE_COLUMNS = tuple(f"{name}_ms" for name in STAGE_NAMES)
 METRIC_COLUMNS = (
     "perf_ms",

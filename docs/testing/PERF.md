@@ -59,6 +59,11 @@ sidecar не ломает расшифровку.
 | `asr` | распознавание всех каналов |
 | `diar` | диаризация и привязка слов; включает ленивую загрузку моделей |
 | `diar_models` | загрузка diar-моделей; вложена в `diar` и не вычитается |
+| `asr_rnnt`, `asr_ctc` | GigaAM RNNT и второй проход CTC (мел, инференс, выравнивание); вложены в `asr` |
+| `asr_whisper_enc`, `asr_whisper_dec` | Whisper: мел + энкодер и цикл декодера; вложены в `asr` |
+| `diar_seg`, `diar_split`, `diar_units` | PyAnnote; нарезка по паузам и смене голоса; эмбеддинги акустических юнитов; вложены в `diar` |
+| `counters.embed_runs`, `embed_windows` | прогоны ERes2NetV2 и окна в них; `windows / runs` — заполнение батча |
+| `counters.whisper_dec_steps` | шаги декодера Whisper по всем сегментам |
 | `json` | сериализация и запись `.transcript.json` |
 | `other_ms` | `max(0, total - decode - models - vad_model - vad - asr - diar - json)` |
 | `audio_sec` | длительность декодированного аудио |

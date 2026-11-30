@@ -75,6 +75,7 @@ pub(super) fn run(input: Input<'_>) -> (Vec<SpeakerInfo>, Vec<Utterance>, Vec<St
         let source_utts = channel_utts.remove(ch).unwrap_or_default();
         super::geometry::write("asr", *ch, &source_utts);
         let segmentation_started = Instant::now();
+        let perf_seg = perf::stage("diar_seg");
         let segmentation = if models.embed.is_some() && !source_utts.is_empty() {
             on_event(80, "Ищу одновременную речь…");
             models.segmentation.as_mut().and_then(|model| {
@@ -116,6 +117,8 @@ pub(super) fn run(input: Input<'_>) -> (Vec<SpeakerInfo>, Vec<Utterance>, Vec<St
         } else {
             None
         };
+        drop(perf_seg);
+        let perf_split = perf::stage("diar_split");
         let paused_utts = diarize::split_by_word_pauses(&source_utts, 0.8);
         // Микрофон (ch=0) не делим по паузам, чтобы не дробить остаточное эхо;
         // системный канал (ch=1) и моно несут несколько удалённых голосов.
@@ -136,6 +139,7 @@ pub(super) fn run(input: Input<'_>) -> (Vec<SpeakerInfo>, Vec<Utterance>, Vec<St
             ch_echo,
             &|pct, msg| on_event(pct, msg),
         );
+        drop(perf_split);
         let (prefix, ch_idx) = if is_stereo {
             (
                 if *ch == 0 {
@@ -254,6 +258,10 @@ pub(super) fn run(input: Input<'_>) -> (Vec<SpeakerInfo>, Vec<Utterance>, Vec<St
             channel_samples,
             echo.as_ref(),
         );
+    }
+    if let Some(extractor) = models.embed.as_mut() {
+        let (runs, windows) = extractor.take_counts();
+        perf::add_embed(runs, windows);
     }
     stage_end("diar", diar_stage);
     diarize::refresh_speaker_stats(&mut speakers_info, &merged);

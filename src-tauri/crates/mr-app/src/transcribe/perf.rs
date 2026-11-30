@@ -54,6 +54,13 @@ struct Stages {
     diar: f64,
     diar_models: f64,
     json: f64,
+    asr_rnnt: f64,
+    asr_ctc: f64,
+    asr_whisper_enc: f64,
+    asr_whisper_dec: f64,
+    diar_seg: f64,
+    diar_split: f64,
+    diar_units: f64,
 }
 
 impl Stages {
@@ -67,11 +74,19 @@ impl Stages {
             "diar" => self.diar += ms,
             "diar_models" => self.diar_models += ms,
             "json" => self.json += ms,
+            "asr_rnnt" => self.asr_rnnt += ms,
+            "asr_ctc" => self.asr_ctc += ms,
+            "asr_whisper_enc" => self.asr_whisper_enc += ms,
+            "asr_whisper_dec" => self.asr_whisper_dec += ms,
+            "diar_seg" => self.diar_seg += ms,
+            "diar_split" => self.diar_split += ms,
+            "diar_units" => self.diar_units += ms,
             _ => {}
         }
     }
 
-    /// `diar_models` вложена в `diar`, поэтому в сумму верхнего уровня не входит.
+    /// Подстадии (`diar_models`, `asr_*`, `diar_*`) вложены в `asr`/`diar`,
+    /// поэтому в сумму верхнего уровня не входят.
     fn upper_sum(self) -> f64 {
         self.decode + self.models + self.vad_model + self.vad + self.asr + self.diar + self.json
     }
@@ -83,6 +98,10 @@ struct Counters {
     words: usize,
     speakers: usize,
     speech_sec: f64,
+    /// Прогоны ERes2NetV2 и окна в них: `embed_windows / embed_runs` — заполнение батча.
+    embed_runs: usize,
+    embed_windows: usize,
+    whisper_dec_steps: usize,
 }
 
 #[derive(Debug, Default)]
@@ -275,7 +294,19 @@ pub(super) fn stage(name: &'static str) -> Option<Stage> {
     debug_assert!(
         matches!(
             name,
-            "decode" | "models" | "vad_model" | "vad" | "asr" | "diar" | "diar_models" | "json"
+            "decode"
+                | "models"
+                | "vad_model"
+                | "vad"
+                | "asr"
+                | "diar"
+                | "diar_models"
+                | "json"
+                | "asr_rnnt"
+                | "asr_ctc"
+                | "diar_seg"
+                | "diar_split"
+                | "diar_units"
         ),
         "неизвестная стадия: {name}"
     );
@@ -306,6 +337,22 @@ pub(super) fn set_processed_channels(processed_channels: usize) {
     update_sheet(|sheet| sheet.processed_channels = processed_channels);
 }
 
+/// Время, замеренное внутри `mr-ml` (энкодер/декодер Whisper), где RAII-таймер недоступен.
+pub(super) fn add_ms(name: &'static str, ms: f64) {
+    update_sheet(|sheet| sheet.stages.add(name, ms));
+}
+
+pub(super) fn add_embed(runs: usize, windows: usize) {
+    update_sheet(|sheet| {
+        sheet.counters.embed_runs += runs;
+        sheet.counters.embed_windows += windows;
+    });
+}
+
+pub(super) fn add_whisper_steps(steps: usize) {
+    update_sheet(|sheet| sheet.counters.whisper_dec_steps += steps);
+}
+
 /// Счётчики фиксируются до записи sidecar: текст и имена сюда не попадают (P12).
 pub(super) fn set_results(
     utterances: usize,
@@ -316,12 +363,10 @@ pub(super) fn set_results(
     ctc: bool,
 ) {
     update_sheet(|sheet| {
-        sheet.counters = Counters {
-            utterances,
-            words,
-            speakers,
-            speech_sec,
-        };
+        sheet.counters.utterances = utterances;
+        sheet.counters.words = words;
+        sheet.counters.speakers = speakers;
+        sheet.counters.speech_sec = speech_sec;
         sheet.engine = engine.to_string();
         sheet.ctc = ctc;
     });
@@ -415,8 +460,11 @@ mod tests {
         stages.add("asr", 5.5);
         stages.add("diar", 40.0);
         stages.add("diar_models", 3.0);
+        stages.add("asr_ctc", 7.0);
+        stages.add("diar_units", 20.0);
         assert!((stages.asr - 15.5).abs() < 1e-9);
         assert!((stages.diar_models - 3.0).abs() < 1e-9);
+        assert!((stages.diar_units - 20.0).abs() < 1e-9);
         assert!((stages.upper_sum() - 55.5).abs() < 1e-9);
     }
 

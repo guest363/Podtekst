@@ -9,7 +9,7 @@
 - **Потокобезопасность:** вызовы инференса `ort::Session` запускаются в пуле блокирующих задач (`tokio::task::spawn_blocking`), чтобы не блокировать асинхронный планировщик Tokio.
 - **Память и аллокации:** на горячем пути VAD и извлечения признаков используются предварительно выделенные буферы (`ndarray`).
 - **Размерность отпечатков:** голосовые эмбеддинги ERes2NetV2 строго **192-мерные**, с обязательной L2-нормализацией (длина вектора равна 1.0).
-- **Профили ускорения (`SessionProfile`):** единый порядок EP `CUDA` → `DirectML` → `CoreML` → `NNAPI` → `CPU` с `OnceLock`-детектом GPU/DLL (`MIN_VRAM_BYTES = 1.5 GiB`, исключение software/CPU-устройств) и синтетическим `probe` до отката на CPU. Калибровка: `GpuPreferred` — `ERes2NetV2`; `CudaPreferred` — `PyAnnote`, `GigaAM enc`, `GigaCTC`, `Whisper enc` (на DirectML медленнее CPU или без замера); `CpuOnly` — `Silero VAD`, `GigaAM dec/joint`, `Whisper dec`.
+- **Профили ускорения (`SessionProfile`):** единый порядок EP `CUDA` → `DirectML` → `CoreML` → `NNAPI` → `CPU` с `OnceLock`-детектом GPU/DLL (`MIN_VRAM_BYTES = 1.5 GiB`, исключение software/CPU-устройств) и синтетическим `probe` до отката на CPU. Калибровка: `GpuPreferred` — `ERes2NetV2`; `CudaPreferred` — `PyAnnote`, `Whisper enc` (на DirectML медленнее CPU или без замера); `CpuOnly` — `Silero VAD`, `GigaAM enc/dec/joint`, `GigaCTC` (INT8 с динамической длиной на GPU медленнее CPU и дрейфует), `Whisper dec`.
 
 ## 2. Ключевые файлы
 
