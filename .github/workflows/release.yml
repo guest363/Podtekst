@@ -152,7 +152,7 @@ jobs:
           mkdir -p bundle-pkg
           # Пакет для платформы + артефакты апдейтера: .app.tar.gz и подписи .sig.
           find "$GITHUB_WORKSPACE/src-tauri/target" -type f -path '*/bundle/*' \
-            \( -name '*.AppImage' -o -name '*.dmg' -o -name '*-setup.exe' \
+            \( -name 'Podtekst*.AppImage' -o -name '*.dmg' -o -name '*-setup.exe' \
                -o -name '*.app.tar.gz' -o -name '*.sig' \) \
             -print0 | while IFS= read -r -d '' f; do
               cp "$f" "bundle-pkg/$(basename "$f")"
@@ -544,7 +544,7 @@ jobs:
       - name: Check bundled runtime in AppImage
         shell: bash
         run: |
-          appimage="$(find pkg -name '*.AppImage' -print -quit)"
+          appimage="$(find pkg -name 'Podtekst*.AppImage' -print -quit)"
           if [ -z "$appimage" ]; then
             echo "::error::AppImage не найден"
             exit 1
@@ -618,7 +618,7 @@ jobs:
         env:
           VERSION: ${{ needs.meta.outputs.version }}
         run: |
-          appimage="$(find pkg -name '*.AppImage' -print -quit)"
+          appimage="$(find pkg -name 'Podtekst*.AppImage' -print -quit)"
           if [ -z "$appimage" ]; then
             echo "::error::AppImage не найден"
             exit 1
