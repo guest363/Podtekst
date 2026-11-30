@@ -86,6 +86,15 @@ static MODELS_CACHE: OnceLock<Mutex<Option<(ModelSet, LoadPlan)>>> = OnceLock::n
 /// Сброс кэша бесполезен без поколения: активная расшифровка вернула бы старые веса.
 static MODELS_GEN: AtomicU64 = AtomicU64::new(0);
 
+pub(super) fn is_cached(asr: Option<AsrEngine>, ctc_enabled: bool) -> bool {
+    let plan = LoadPlan::new(asr, ctc_enabled);
+    let cache = MODELS_CACHE.get_or_init(|| Mutex::new(None));
+    let guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+    guard
+        .as_ref()
+        .is_some_and(|(_, cached)| cached.covers(plan))
+}
+
 fn take_cached_models(plan: LoadPlan) -> Result<(ModelSet, u64), String> {
     let cache = MODELS_CACHE.get_or_init(|| Mutex::new(None));
     let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
@@ -249,6 +258,82 @@ pub(crate) fn extract_utterance_embedding(
     Ok((emb, clean_dur, quality))
 }
 
+pub(super) fn load_vad() -> Result<SileroVad, String> {
+    let vad_path = find_model_file("vad-silero-v6", ".onnx").ok_or_else(|| {
+        "Модель Silero VAD не скачана. Откройте «Настройки» → «Модели ИИ» и нажмите «Скачать»."
+            .to_string()
+    })?;
+    SileroVad::load(&vad_path).map_err(|error| {
+        log::error!(
+            target: "model",
+            id = "vad-silero-v6",
+            file = vad_path.display().to_string(),
+            error = error;
+            "ev=model.load_failed"
+        );
+        error
+    })
+}
+
+fn load_embed_model() -> Option<EmbeddingExtractor> {
+    let emb_path = find_model_file("diar-eres2netv2-emb", ".onnx")
+        .or_else(|| find_model_file("diar-pyannote-emb", ".onnx"))
+        .or_else(|| find_model_file("diar-wespeaker-resnet34", ".onnx"));
+    emb_path.and_then(|path| match EmbeddingExtractor::load(&path) {
+        Ok(model) => Some(model),
+        Err(error) => {
+            log::warn!(
+                target: "model",
+                id = "diar-embed",
+                file = path.display().to_string(),
+                error = error;
+                "ev=model.load_failed"
+            );
+            None
+        }
+    })
+}
+
+fn load_segmentation_model() -> Option<SegmentationModel> {
+    find_model_file("diar-pyannote-segmentation-3", ".onnx").and_then(|path| {
+        match SegmentationModel::load(&path) {
+            Ok(model) => Some(model),
+            Err(error) => {
+                log::warn!(
+                    target: "model",
+                    id = "diar-pyannote-segmentation-3",
+                    file = path.display().to_string(),
+                    error = error;
+                    "ev=model.load_failed"
+                );
+                None
+            }
+        }
+    })
+}
+
+pub(super) fn ensure_diar_fields(
+    diar_loaded: &mut bool,
+    embed: &mut Option<EmbeddingExtractor>,
+    segmentation: &mut Option<SegmentationModel>,
+) {
+    if *diar_loaded {
+        return;
+    }
+    *diar_loaded = true;
+    // Независимые ONNX-сессии (эмбеддинги и сегментация) читаются параллельно.
+    let (loaded_embed, loaded_seg) = std::thread::scope(|scope| {
+        let embed_handle = scope.spawn(load_embed_model);
+        let seg_handle = scope.spawn(load_segmentation_model);
+        (
+            embed_handle.join().ok().flatten(),
+            seg_handle.join().ok().flatten(),
+        )
+    });
+    *embed = loaded_embed;
+    *segmentation = loaded_seg;
+}
+
 impl ModelSet {
     fn load(plan: LoadPlan) -> Result<Self, String> {
         let gigaam_dir = models_root().join(GIGAAM_DIR);
@@ -331,60 +416,17 @@ impl ModelSet {
 
     pub(super) fn ensure_vad(&mut self) -> Result<&mut SileroVad, String> {
         if self.vad.is_none() {
-            let vad_path = find_model_file("vad-silero-v6", ".onnx")
-                .ok_or_else(|| "Модель Silero VAD не скачана. Откройте «Настройки» → «Модели ИИ» и нажмите «Скачать».".to_string())?;
-            let vad = SileroVad::load(&vad_path).map_err(|error| {
-                log::error!(
-                    target: "model",
-                    id = "vad-silero-v6",
-                    file = vad_path.display().to_string(),
-                    error = error;
-                    "ev=model.load_failed"
-                );
-                error
-            })?;
-            self.vad = Some(vad);
+            self.vad = Some(load_vad()?);
         }
         Ok(self.vad.as_mut().expect("только что загрузили"))
     }
 
     pub(super) fn ensure_diar(&mut self) {
-        if self.diar_loaded {
-            return;
-        }
-        self.diar_loaded = true;
-        let emb_path = find_model_file("diar-eres2netv2-emb", ".onnx")
-            .or_else(|| find_model_file("diar-pyannote-emb", ".onnx"))
-            .or_else(|| find_model_file("diar-wespeaker-resnet34", ".onnx"));
-        self.embed = emb_path.and_then(|path| match EmbeddingExtractor::load(&path) {
-            Ok(model) => Some(model),
-            Err(error) => {
-                log::warn!(
-                    target: "model",
-                    id = "diar-embed",
-                    file = path.display().to_string(),
-                    error = error;
-                    "ev=model.load_failed"
-                );
-                None
-            }
-        });
-        self.segmentation =
-            find_model_file("diar-pyannote-segmentation-3", ".onnx").and_then(|path| {
-                match SegmentationModel::load(&path) {
-                    Ok(model) => Some(model),
-                    Err(error) => {
-                        log::warn!(
-                            target: "model",
-                            id = "diar-pyannote-segmentation-3",
-                            file = path.display().to_string(),
-                            error = error;
-                            "ev=model.load_failed"
-                        );
-                        None
-                    }
-                }
-            });
+        ensure_diar_fields(
+            &mut self.diar_loaded,
+            &mut self.embed,
+            &mut self.segmentation,
+        );
     }
 }
 

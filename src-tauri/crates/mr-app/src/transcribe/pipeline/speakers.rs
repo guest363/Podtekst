@@ -2,6 +2,8 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 use std::time::Instant;
 
+use mr_ml::onnx::segmentation::{Segmentation, SegmentationModel};
+
 use super::super::diag::{stage_begin, stage_end};
 use super::super::diarize;
 use super::super::echo::EchoEvidence;
@@ -11,6 +13,8 @@ use super::super::perf;
 use super::super::word_dedupe;
 use super::super::word_speakers;
 use super::super::{SpeakerInfo, TranscribeOptions, Utterance};
+
+pub(super) type EventCallback<'a> = &'a dyn Fn(u8, &str);
 
 pub(super) struct Input<'a> {
     pub(super) channel_samples: &'a HashMap<usize, Vec<f32>>,
@@ -22,7 +26,58 @@ pub(super) struct Input<'a> {
     pub(super) models: &'a mut ModelSet,
     pub(super) opts: &'a TranscribeOptions,
     pub(super) is_stereo: bool,
-    pub(super) on_event: &'a dyn Fn(u8, &str),
+    pub(super) on_event: EventCallback<'a>,
+    pub(super) precomputed_segs: Option<HashMap<usize, Option<Segmentation>>>,
+}
+
+pub(super) fn run_channel_segmentation(
+    ch: usize,
+    samples: &[f32],
+    vad_probs: Option<&[f32]>,
+    model: Option<&mut SegmentationModel>,
+    on_event: Option<EventCallback<'_>>,
+) -> Option<Segmentation> {
+    let segmentation_started = Instant::now();
+    let _perf_seg = perf::stage("diar_seg");
+    if let Some(on_event) = on_event {
+        on_event(80, "Ищу одновременную речь…");
+    }
+    model.and_then(|model| {
+        let result = match vad_probs {
+            Some(probs) => model.segment_with_vad(samples, probs),
+            None => model.segment(samples),
+        };
+        match result {
+            Ok(result) => {
+                let overlap_frames = result
+                    .frames
+                    .iter()
+                    .filter(|&&class| class >= super::super::OVERLAP_CLASS)
+                    .count();
+                log::debug!(
+                    target: "diar",
+                    ch = ch as i64,
+                    windows = result.windows.len(),
+                    frames = result.frames.len(),
+                    overlap_frames = overlap_frames,
+                    elapsed_ms = segmentation_started.elapsed().as_millis() as u64;
+                    "ev=diar.segmentation"
+                );
+                Some(result)
+            }
+            Err(error) => {
+                log::warn!(
+                    target: "diar",
+                    ch = ch as i64,
+                    reason = "segmentation_failed",
+                    error = error.to_string();
+                    "ev=diar.profile.load"
+                );
+                crate::note!("PyAnnote segmentation недоступна: {error}");
+                None
+            }
+        }
+    })
 }
 
 pub(super) fn run(input: Input<'_>) -> (Vec<SpeakerInfo>, Vec<Utterance>, Vec<String>) {
@@ -37,11 +92,12 @@ pub(super) fn run(input: Input<'_>) -> (Vec<SpeakerInfo>, Vec<Utterance>, Vec<St
         opts,
         is_stereo,
         on_event,
+        mut precomputed_segs,
     } = input;
     let diar_stage = Instant::now();
     let _perf = perf::stage("diar");
     stage_begin("diar");
-    {
+    if !models.diar_loaded {
         let _perf_models = perf::stage("diar_models");
         models.ensure_diar();
     }
@@ -74,50 +130,21 @@ pub(super) fn run(input: Input<'_>) -> (Vec<SpeakerInfo>, Vec<Utterance>, Vec<St
         );
         let source_utts = channel_utts.remove(ch).unwrap_or_default();
         super::geometry::write("asr", *ch, &source_utts);
-        let segmentation_started = Instant::now();
-        let perf_seg = perf::stage("diar_seg");
-        let segmentation = if models.embed.is_some() && !source_utts.is_empty() {
-            on_event(80, "Ищу одновременную речь…");
-            models.segmentation.as_mut().and_then(|model| {
-                let result = match channel_vad.get(ch) {
-                    Some(probs) => model.segment_with_vad(&frontend_samples[ch], probs),
-                    None => model.segment(&frontend_samples[ch]),
-                };
-                match result {
-                    Ok(result) => {
-                        let overlap_frames = result
-                            .frames
-                            .iter()
-                            .filter(|&&class| class >= super::super::OVERLAP_CLASS)
-                            .count();
-                        log::debug!(
-                            target: "diar",
-                            ch = *ch as i64,
-                            windows = result.windows.len(),
-                            frames = result.frames.len(),
-                            overlap_frames = overlap_frames,
-                            elapsed_ms = segmentation_started.elapsed().as_millis() as u64;
-                            "ev=diar.segmentation"
-                        );
-                        Some(result)
-                    }
-                    Err(error) => {
-                        log::warn!(
-                            target: "diar",
-                            ch = *ch as i64,
-                            reason = "segmentation_failed",
-                            error = error.to_string();
-                            "ev=diar.profile.load"
-                        );
-                        crate::note!("PyAnnote segmentation недоступна: {error}");
-                        None
-                    }
-                }
-            })
+        let segmentation = if source_utts.is_empty() {
+            None
+        } else if let Some(seg_opt) = precomputed_segs.as_mut().and_then(|map| map.remove(ch)) {
+            seg_opt
+        } else if models.embed.is_some() {
+            run_channel_segmentation(
+                *ch,
+                &frontend_samples[ch],
+                channel_vad.get(ch).map(Vec::as_slice),
+                models.segmentation.as_mut(),
+                Some(on_event),
+            )
         } else {
             None
         };
-        drop(perf_seg);
         let perf_split = perf::stage("diar_split");
         let paused_utts = diarize::split_by_word_pauses(&source_utts, 0.8);
         // Микрофон (ch=0) не делим по паузам, чтобы не дробить остаточное эхо;

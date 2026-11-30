@@ -8,7 +8,7 @@ use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 #[cfg(test)]
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::OnceLock;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
 use serde::Serialize;
@@ -28,7 +28,7 @@ static CALIB: OnceLock<Calibration> = OnceLock::new();
 
 struct State {
     depth: usize,
-    sheet: Option<Sheet>,
+    sheet: Option<Arc<Mutex<Sheet>>>,
 }
 
 thread_local! {
@@ -104,8 +104,8 @@ struct Counters {
     whisper_dec_steps: usize,
 }
 
-#[derive(Debug, Default)]
-struct Sheet {
+#[derive(Debug, Default, Clone)]
+pub(super) struct Sheet {
     stages: Stages,
     counters: Counters,
     audio_sec: f64,
@@ -172,7 +172,7 @@ impl Run {
         }
         self.armed = false;
         let owner = self.owner;
-        STATE
+        let arc = STATE
             .try_with(|cell| {
                 let mut state = cell.try_borrow_mut().ok()?;
                 let sheet = if owner { state.sheet.take() } else { None };
@@ -180,7 +180,12 @@ impl Run {
                 sheet
             })
             .ok()
-            .flatten()
+            .flatten()?;
+        Some(
+            Arc::try_unwrap(arc)
+                .map(|m| m.into_inner().unwrap_or_else(|e| e.into_inner()))
+                .unwrap_or_else(|arc| arc.lock().unwrap_or_else(|e| e.into_inner()).clone()),
+        )
     }
 
     /// Пишет sidecar рядом с `.transcript.json`; ошибка записи не ломает расшифровку.
@@ -235,10 +240,10 @@ pub(super) fn begin() -> Option<Run> {
             let mut state = cell.try_borrow_mut().ok()?;
             state.depth += 1;
             if state.depth == 1 {
-                state.sheet = Some(Sheet {
+                state.sheet = Some(Arc::new(Mutex::new(Sheet {
                     calib,
                     ..Sheet::default()
-                });
+                })));
                 Some(true)
             } else {
                 Some(false)
@@ -253,19 +258,75 @@ pub(super) fn begin() -> Option<Run> {
     })
 }
 
+fn active_sheet() -> Option<Arc<Mutex<Sheet>>> {
+    STATE
+        .try_with(|cell| {
+            cell.try_borrow()
+                .ok()
+                .filter(|state| state.depth == 1)
+                .and_then(|state| state.sheet.clone())
+        })
+        .ok()
+        .flatten()
+}
+
+pub(super) type Context = Option<Arc<Mutex<Sheet>>>;
+
+pub(super) fn context() -> Context {
+    if !enabled() {
+        return None;
+    }
+    active_sheet()
+}
+
+pub(super) struct ContextGuard {
+    active: bool,
+}
+
+impl Drop for ContextGuard {
+    fn drop(&mut self) {
+        if !self.active {
+            return;
+        }
+        // Паника в Drop недопустима: при уничтожении TLS состояние уже недоступно.
+        let _ = STATE.try_with(|cell| {
+            if let Ok(mut state) = cell.try_borrow_mut() {
+                state.depth = 0;
+                state.sheet = None;
+            }
+        });
+    }
+}
+
+pub(super) fn enter(ctx: Context) -> ContextGuard {
+    let Some(sheet) = ctx else {
+        return ContextGuard { active: false };
+    };
+    let active = STATE
+        .try_with(|cell| {
+            let Ok(mut state) = cell.try_borrow_mut() else {
+                return false;
+            };
+            if state.depth == 0 && state.sheet.is_none() {
+                state.depth = 1;
+                state.sheet = Some(sheet);
+                true
+            } else {
+                false
+            }
+        })
+        .unwrap_or(false);
+    ContextGuard { active }
+}
+
 fn update_sheet(update: impl FnOnce(&mut Sheet)) {
     if !enabled() {
         return;
     }
-    let _ = STATE.try_with(|cell| {
-        if let Ok(mut state) = cell.try_borrow_mut() {
-            if state.depth == 1 {
-                if let Some(sheet) = state.sheet.as_mut() {
-                    update(sheet);
-                }
-            }
-        }
-    });
+    if let Some(arc) = active_sheet() {
+        let mut sheet = arc.lock().unwrap_or_else(|e| e.into_inner());
+        update(&mut sheet);
+    }
 }
 
 pub(super) struct Stage {
@@ -277,15 +338,10 @@ impl Drop for Stage {
     fn drop(&mut self) {
         // Паника в Drop недопустима: при уничтожении TLS лист может быть уже недоступен.
         let ms = self.started.elapsed().as_secs_f64() * 1000.0;
-        let _ = STATE.try_with(|cell| {
-            if let Ok(mut state) = cell.try_borrow_mut() {
-                if state.depth == 1 {
-                    if let Some(sheet) = state.sheet.as_mut() {
-                        sheet.stages.add(self.name, ms);
-                    }
-                }
-            }
-        });
+        if let Some(arc) = active_sheet() {
+            let mut sheet = arc.lock().unwrap_or_else(|e| e.into_inner());
+            sheet.stages.add(self.name, ms);
+        }
     }
 }
 
@@ -490,15 +546,13 @@ mod tests {
     }
 
     fn sheet_parts() -> Option<(f64, usize, String)> {
-        STATE.with(|cell| {
-            cell.borrow().sheet.as_ref().map(|sheet| {
-                (
-                    sheet.stages.asr,
-                    sheet.counters.utterances,
-                    sheet.engine.clone(),
-                )
-            })
-        })
+        let arc = STATE.with(|cell| cell.borrow().sheet.clone())?;
+        let sheet = arc.lock().unwrap_or_else(|e| e.into_inner());
+        Some((
+            sheet.stages.asr,
+            sheet.counters.utterances,
+            sheet.engine.clone(),
+        ))
     }
 
     #[test]
@@ -559,6 +613,38 @@ mod tests {
         let next = begin().expect("MR_PERF включён");
         assert!(next.owner);
         drop(next);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stage_from_scoped_thread_is_recorded_in_sidecar() {
+        enable();
+        let dir = temp_dir("scoped");
+        let run = begin().expect("MR_PERF включён");
+        let ctx = context();
+        assert!(ctx.is_some());
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let guard = enter(ctx);
+                {
+                    let _s = stage("diar_seg").expect("стадия в scope-потоке");
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                drop(guard);
+                assert!(stage("diar_seg").is_none());
+                assert!(sheet_parts().is_none());
+            });
+        });
+        set_audio(1.0, 1);
+        set_results(1, 1, 1, 1.0, "gigaam", false);
+        let path = dir.join("scoped.transcript.json");
+        run.finish(&path);
+        let doc: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(dir.join("scoped.perf.json")).unwrap()).unwrap();
+        assert!(
+            doc["stages_ms"]["diar_seg"].as_f64().unwrap() > 0.0,
+            "Stage::drop из scope-потока не записал стадию"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

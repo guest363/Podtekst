@@ -4,16 +4,62 @@ use std::time::Instant;
 
 use mr_ml::dictionary::Dictionary;
 use mr_ml::hotwords::confidence_threshold;
-use mr_ml::onnx::ctc::align_to_reference_timed;
+use mr_ml::onnx::ctc::{align_to_reference_timed, GigaCTC, TimedCtcHypothesis};
+use mr_ml::onnx::rnnt::GigaAM;
+use mr_ml::onnx::whisper::Whisper;
 
 use super::super::diag::{
     asr_loop_metrics, mel_stats, metrics_look_like_loop, percentile, stage_begin, stage_end,
 };
 use super::super::diarize;
-use super::super::models::ModelSet;
 use super::super::perf;
 use super::super::{TranscribeOptions, Utterance, WordConf};
 use super::quiet_blank_penalty;
+
+pub(super) struct AsrModels<'a> {
+    pub(super) gigaam: &'a mut Option<GigaAM>,
+    pub(super) ctc: &'a mut Option<GigaCTC>,
+    pub(super) whisper: &'a mut Option<Whisper>,
+}
+
+fn parse_bool_flag(spec: &str) -> Option<bool> {
+    let trimmed = spec.trim();
+    if trimmed == "1" || trimmed.eq_ignore_ascii_case("true") || trimmed.eq_ignore_ascii_case("on")
+    {
+        Some(true)
+    } else if trimmed == "0"
+        || trimmed.eq_ignore_ascii_case("false")
+        || trimmed.eq_ignore_ascii_case("off")
+    {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+fn default_asr_parallel(logical_cpus: usize) -> bool {
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    {
+        let _ = logical_cpus;
+        false
+    }
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    {
+        logical_cpus >= 6
+    }
+}
+
+fn asr_parallel_enabled() -> bool {
+    if std::env::var("MR_DIAR_BENCH").as_deref() == Ok("1") {
+        if let Ok(spec) = std::env::var("MR_ASR_PARALLEL") {
+            if let Some(flag) = parse_bool_flag(&spec) {
+                return flag;
+            }
+        }
+    }
+    let cpus = std::thread::available_parallelism().map_or(1, |n| n.get());
+    default_asr_parallel(cpus)
+}
 
 pub(super) fn run(
     channel_grouped: &HashMap<usize, Vec<(f64, f64)>>,
@@ -21,9 +67,10 @@ pub(super) fn run(
     chan_list: &[(usize, String)],
     opts: &TranscribeOptions,
     use_gigaam: bool,
-    models: &mut ModelSet,
+    models: AsrModels<'_>,
     on_event: &dyn Fn(u8, &str),
 ) -> Result<(HashMap<usize, Vec<Utterance>>, bool), String> {
+    let asr_parallel = asr_parallel_enabled();
     let total_segs: usize = channel_grouped.values().map(|v| v.len()).sum();
     let mut done_segs = 0usize;
     let mut seg_index = 0usize;
@@ -112,58 +159,80 @@ pub(super) fn run(
                     "ev=asr.seg.start"
                 );
             }
-            let infer_started = Instant::now();
-            let text = if use_gigaam {
-                // Тихая речь: жадный RNNT предпочитает blank и теряет слова.
-                // Штраф включаем только для коротких фрагментов с речевой
-                // громкостью: на длинном шуме и почти-тишине он заставляет
-                // декодер выдумывать повторяющийся текст.
-                let _perf_rnnt = perf::stage("asr_rnnt");
-                models
-                    .gigaam
-                    .as_mut()
-                    .ok_or("нет GigaAM-модели")?
-                    .transcribe_mel_penalized(mel.as_deref().unwrap_or(&[]), blank_penalty)
-                    .map_err(|error| {
-                        log::error!(
-                            target: "asr",
-                            i = seg_index,
-                            model = "gigaam-v4-rnnt-int8",
-                            mel_frames = mel_frames,
-                            error = error;
-                            "ev=asr.infer_error"
-                        );
-                        format!("GigaAM: {error}")
-                    })?
+            let parallel_ctc = asr_parallel
+                && use_gigaam
+                && opts.ctc_enabled
+                && models.ctc.is_some()
+                && models.gigaam.is_some();
+            let (text, infer_ms, precomputed_ctc) = if parallel_ctc {
+                let perf_ctx = perf::context();
+                let mel_slice = mel.as_deref().unwrap_or(&[]);
+                let (rnnt_res, infer_ms, ctc_joined) = std::thread::scope(|scope| {
+                    let ctc_ref = models.ctc.as_mut().expect("ctc_is_some");
+                    let gigaam_ref = models.gigaam.as_mut().expect("gigaam_is_some");
+                    let ctc_handle = scope.spawn(move || {
+                        let _perf_guard = perf::enter(perf_ctx);
+                        let _perf_ctc = perf::stage("asr_ctc");
+                        run_ctc_mel(ctc_ref, mel_slice, chunk, gigaam_is_v4, &opts.hotwords)
+                    });
+                    let infer_started = Instant::now();
+                    let rnnt_res = {
+                        let _perf_rnnt = perf::stage("asr_rnnt");
+                        gigaam_ref.transcribe_mel_penalized(mel_slice, blank_penalty)
+                    };
+                    let infer_ms = infer_started.elapsed().as_millis() as u64;
+                    let ctc_joined = ctc_handle
+                        .join()
+                        .map_err(|_| "CTC: поток распознавания упал".to_string());
+                    (rnnt_res, infer_ms, ctc_joined)
+                });
+                let text =
+                    rnnt_res.map_err(|error| rnnt_infer_error(seg_index, mel_frames, &error))?;
+                (text, infer_ms, Some(ctc_joined?))
             } else {
-                let first = decode_whisper_segment(
-                    models.whisper.as_mut(),
-                    chunk,
-                    &opts.language,
-                    whisper_prompt.as_deref(),
-                    seg_index,
-                    mel_frames,
-                )?;
-                let norm = first.split_whitespace().collect::<Vec<_>>().join(" ");
-                if whisper_prompt.is_some() && metrics_look_like_loop(asr_loop_metrics(&norm)) {
-                    log::warn!(
-                        target: "asr",
-                        i = seg_index;
-                        "ev=asr.whisper_prompt_loop_retry"
-                    );
-                    decode_whisper_segment(
+                let infer_started = Instant::now();
+                let text = if use_gigaam {
+                    // Тихая речь: жадный RNNT предпочитает blank и теряет слова.
+                    // Штраф включаем только для коротких фрагментов с речевой
+                    // громкостью: на длинном шуме и почти-тишине он заставляет
+                    // декодер выдумывать повторяющийся текст.
+                    let _perf_rnnt = perf::stage("asr_rnnt");
+                    models
+                        .gigaam
+                        .as_mut()
+                        .ok_or("нет GigaAM-модели")?
+                        .transcribe_mel_penalized(mel.as_deref().unwrap_or(&[]), blank_penalty)
+                        .map_err(|error| rnnt_infer_error(seg_index, mel_frames, &error))?
+                } else {
+                    let first = decode_whisper_segment(
                         models.whisper.as_mut(),
                         chunk,
                         &opts.language,
-                        None,
+                        whisper_prompt.as_deref(),
                         seg_index,
                         mel_frames,
-                    )?
-                } else {
-                    first
-                }
+                    )?;
+                    let norm = first.split_whitespace().collect::<Vec<_>>().join(" ");
+                    if whisper_prompt.is_some() && metrics_look_like_loop(asr_loop_metrics(&norm)) {
+                        log::warn!(
+                            target: "asr",
+                            i = seg_index;
+                            "ev=asr.whisper_prompt_loop_retry"
+                        );
+                        decode_whisper_segment(
+                            models.whisper.as_mut(),
+                            chunk,
+                            &opts.language,
+                            None,
+                            seg_index,
+                            mel_frames,
+                        )?
+                    } else {
+                        first
+                    }
+                };
+                (text, infer_started.elapsed().as_millis() as u64, None)
             };
-            let infer_ms = infer_started.elapsed().as_millis() as u64;
             let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
             let metrics = asr_loop_metrics(&text);
             let looped = metrics_look_like_loop(metrics);
@@ -219,124 +288,33 @@ pub(super) fn run(
                 pct.min(80),
                 &format!("Реплик распознано: {done_segs} из {total_segs}"),
             );
-            let mut ctc_applied = 0usize;
-            let mut ctc_skipped = 0usize;
-            let mut ctc_changed = 0usize;
-            let mut ctc_needs_review = 0usize;
-            let mut ctc_hyp_chars = 0usize;
-            let mut ctc_conf_p50 = 0.0f32;
-            let mut ctc_conf_min = 0.0f32;
-            let mut words: Vec<WordConf> = Vec::new();
-            let mut ctc_used = false;
+            let mut ctc = CtcOutcome::default();
             let mut final_text = text;
             // Зацикленный вывод жадного декодера на шуме — не речь.
             if !final_text.is_empty() && !looped {
                 if use_gigaam && opts.ctc_enabled {
-                    if let Some(ctc) = models.ctc.as_mut() {
-                        let _perf_ctc = perf::stage("asr_ctc");
-                        let ctc_mel_buf;
-                        let ctc_mel = if gigaam_is_v4 == ctc.is_v4() {
-                            mel.as_deref().unwrap_or(&[])
-                        } else {
-                            // P9: если локально осталась CTC v3 (preemphasis 0.97) при RNNT v4.
-                            ctc_mel_buf = ctc.compute_mel(chunk);
-                            &ctc_mel_buf
-                        };
-                        match ctc.transcribe_mel_timed(ctc_mel, &opts.hotwords) {
-                            Ok((hyp, times)) => {
-                                ctc_hyp_chars = hyp.text.chars().count();
-                                if hyp.words.is_empty() {
-                                    ctc_skipped += 1;
-                                    log::debug!(
-                                        target: "asr",
-                                        i = seg_index,
-                                        reason = "empty_hypothesis";
-                                        "ev=asr.ctc.skip"
-                                    );
-                                } else {
-                                    let original: Vec<&str> =
-                                        final_text.split_whitespace().collect();
-                                    let aligned = align_to_reference_timed(
-                                        &final_text,
-                                        &hyp,
-                                        &times,
-                                        &opts.hotwords,
-                                        confidence_threshold(),
-                                    );
-                                    ctc_changed = aligned
-                                        .iter()
-                                        .zip(original.iter())
-                                        .filter(|(word, original)| word.text != **original)
-                                        .count()
-                                        + aligned.len().saturating_sub(original.len());
-                                    ctc_needs_review =
-                                        aligned.iter().filter(|word| word.needs_review).count();
-                                    let mut confs: Vec<f32> =
-                                        aligned.iter().map(|w| w.confidence as f32).collect();
-                                    confs.sort_by(f32::total_cmp);
-                                    ctc_conf_p50 = percentile(&confs, 0.5);
-                                    ctc_conf_min = percentile(&confs, 0.0);
-                                    final_text = aligned
-                                        .iter()
-                                        .map(|w| w.text.clone())
-                                        .collect::<Vec<_>>()
-                                        .join(" ");
-                                    words = aligned
-                                        .into_iter()
-                                        .map(|w| WordConf {
-                                            w: w.text,
-                                            conf: (w.confidence * 1000.0).round() / 1000.0,
-                                            needs_review: w.needs_review,
-                                            start_sec: if w.end_sec > w.start_sec {
-                                                a + w.start_sec
-                                            } else {
-                                                0.0
-                                            },
-                                            end_sec: if w.end_sec > w.start_sec {
-                                                a + w.end_sec
-                                            } else {
-                                                0.0
-                                            },
-                                        })
-                                        .collect();
-                                    ctc_applied = 1;
-                                    ctc_used = true;
-                                    ctc_used_any = true;
-                                }
-                            }
-                            Err(error) => {
-                                ctc_skipped += 1;
-                                log::warn!(
-                                    target: "asr",
-                                    i = seg_index,
-                                    reason = "infer_error",
-                                    error = error;
-                                    "ev=asr.ctc.skip"
-                                );
-                            }
-                        }
-                    }
-                }
-                if use_gigaam && opts.ctc_enabled {
-                    log::debug!(
-                        target: "asr",
-                        i = seg_index,
-                        hotwords_n = opts.hotwords.len(),
-                        applied = ctc_applied,
-                        skipped = ctc_skipped,
-                        hyp_chars = ctc_hyp_chars,
-                        changed_words = ctc_changed,
-                        needs_review = ctc_needs_review,
-                        conf_p50 = ctc_conf_p50,
-                        conf_min = ctc_conf_min;
-                        "ev=asr.ctc"
-                    );
+                    let ctc_result = match precomputed_ctc {
+                        Some(res) => Some(res),
+                        None => models.ctc.as_mut().map(|ctc_model| {
+                            let _perf_ctc = perf::stage("asr_ctc");
+                            run_ctc_mel(
+                                ctc_model,
+                                mel.as_deref().unwrap_or(&[]),
+                                chunk,
+                                gigaam_is_v4,
+                                &opts.hotwords,
+                            )
+                        }),
+                    };
+                    ctc =
+                        apply_ctc_result(ctc_result, &mut final_text, a, seg_index, &opts.hotwords);
+                    ctc_used_any |= ctc.used;
                 }
                 if is_gigaam_quiet_latin_hallucination(
                     gigaam_is_v4,
                     rms_raw,
-                    ctc_used,
-                    ctc_conf_min,
+                    ctc.used,
+                    ctc.conf_min,
                     &final_text,
                 ) {
                     log::debug!(
@@ -346,15 +324,17 @@ pub(super) fn run(
                         "ev=asr.empty"
                     );
                     final_text.clear();
-                    words.clear();
+                    ctc.words.clear();
                 }
                 if !final_text.is_empty() {
-                    let replaced = apply_dictionary(&dictionary, ctc_used, &mut final_text);
+                    let replaced = apply_dictionary(&dictionary, ctc.used, &mut final_text);
                     if replaced > 0 {
                         dictionary_utts += 1;
                         dictionary_words += replaced;
                     }
                 }
+            } else {
+                drop(precomputed_ctc);
             }
             // Калибровка диаризации: эмбеддинги шума без текста создают ложные кластеры дикторов.
             let words_count = final_text.split_whitespace().count();
@@ -367,8 +347,8 @@ pub(super) fn run(
                     text: final_text,
                     diarized: false,
                     silhouette: 0.0,
-                    words,
-                    ctc_used,
+                    words: ctc.words,
+                    ctc_used: ctc.used,
                 });
                 log::debug!(
                     target: "asr",
@@ -404,9 +384,9 @@ pub(super) fn run(
                                 "words": utterance.text.split_whitespace().count(),
                                 "text": crate::logging::text_preview(&utterance.text),
                                 "ctc_used": utterance.ctc_used,
-                                "ctc_applied": ctc_applied,
-                                "ctc_skipped": ctc_skipped,
-                                "ctc_changed_words": ctc_changed,
+                                "ctc_applied": ctc.applied,
+                                "ctc_skipped": ctc.skipped,
+                                "ctc_changed_words": ctc.changed,
                                 "infer_ms": infer_ms,
                             }),
                         );
@@ -451,6 +431,144 @@ pub(super) fn run(
     }
 
     Ok((channel_utts, ctc_used_any))
+}
+
+#[derive(Default)]
+struct CtcOutcome {
+    applied: usize,
+    skipped: usize,
+    changed: usize,
+    hyp_chars: usize,
+    conf_min: f32,
+    words: Vec<WordConf>,
+    used: bool,
+}
+
+fn rnnt_infer_error(seg_index: usize, mel_frames: usize, error: &str) -> String {
+    log::error!(
+        target: "asr",
+        i = seg_index,
+        model = "gigaam-v4-rnnt-int8",
+        mel_frames = mel_frames,
+        error = error;
+        "ev=asr.infer_error"
+    );
+    format!("GigaAM: {error}")
+}
+
+fn run_ctc_mel(
+    ctc: &mut GigaCTC,
+    rnnt_mel: &[Vec<f32>],
+    chunk: &[f32],
+    gigaam_is_v4: bool,
+    hotwords: &[String],
+) -> Result<TimedCtcHypothesis, String> {
+    let ctc_mel_buf;
+    let ctc_mel = if gigaam_is_v4 == ctc.is_v4() {
+        rnnt_mel
+    } else {
+        // P9: если локально осталась CTC v3 (preemphasis 0.97) при RNNT v4.
+        ctc_mel_buf = ctc.compute_mel(chunk);
+        &ctc_mel_buf
+    };
+    ctc.transcribe_mel_timed(ctc_mel, hotwords)
+}
+
+fn apply_ctc_result(
+    ctc_result: Option<Result<TimedCtcHypothesis, String>>,
+    final_text: &mut String,
+    seg_start: f64,
+    seg_index: usize,
+    hotwords: &[String],
+) -> CtcOutcome {
+    let mut out = CtcOutcome::default();
+    let mut needs_review = 0usize;
+    let mut conf_p50 = 0.0f32;
+    if let Some(res) = ctc_result {
+        match res {
+            Ok((hyp, times)) => {
+                out.hyp_chars = hyp.text.chars().count();
+                if hyp.words.is_empty() {
+                    out.skipped += 1;
+                    log::debug!(
+                        target: "asr",
+                        i = seg_index,
+                        reason = "empty_hypothesis";
+                        "ev=asr.ctc.skip"
+                    );
+                } else {
+                    let original: Vec<&str> = final_text.split_whitespace().collect();
+                    let aligned = align_to_reference_timed(
+                        final_text,
+                        &hyp,
+                        &times,
+                        hotwords,
+                        confidence_threshold(),
+                    );
+                    out.changed = aligned
+                        .iter()
+                        .zip(original.iter())
+                        .filter(|(word, orig)| word.text != **orig)
+                        .count()
+                        + aligned.len().saturating_sub(original.len());
+                    needs_review = aligned.iter().filter(|word| word.needs_review).count();
+                    let mut confs: Vec<f32> = aligned.iter().map(|w| w.confidence as f32).collect();
+                    confs.sort_by(f32::total_cmp);
+                    conf_p50 = percentile(&confs, 0.5);
+                    out.conf_min = percentile(&confs, 0.0);
+                    *final_text = aligned
+                        .iter()
+                        .map(|w| w.text.clone())
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    out.words = aligned
+                        .into_iter()
+                        .map(|w| WordConf {
+                            w: w.text,
+                            conf: (w.confidence * 1000.0).round() / 1000.0,
+                            needs_review: w.needs_review,
+                            start_sec: if w.end_sec > w.start_sec {
+                                seg_start + w.start_sec
+                            } else {
+                                0.0
+                            },
+                            end_sec: if w.end_sec > w.start_sec {
+                                seg_start + w.end_sec
+                            } else {
+                                0.0
+                            },
+                        })
+                        .collect();
+                    out.applied = 1;
+                    out.used = true;
+                }
+            }
+            Err(error) => {
+                out.skipped += 1;
+                log::warn!(
+                    target: "asr",
+                    i = seg_index,
+                    reason = "infer_error",
+                    error = error;
+                    "ev=asr.ctc.skip"
+                );
+            }
+        }
+    }
+    log::debug!(
+        target: "asr",
+        i = seg_index,
+        hotwords_n = hotwords.len(),
+        applied = out.applied,
+        skipped = out.skipped,
+        hyp_chars = out.hyp_chars,
+        changed_words = out.changed,
+        needs_review = needs_review,
+        conf_p50 = conf_p50,
+        conf_min = out.conf_min;
+        "ev=asr.ctc"
+    );
+    out
 }
 
 fn normalize_asr_chunk(raw_chunk: &[f32]) -> (Cow<'_, [f32]>, f32) {
@@ -676,5 +794,28 @@ mod tests {
         let (chunk, rms) = normalize_asr_chunk(&noise);
         assert!(matches!(chunk, Cow::Borrowed(_)));
         assert!((rms - 5e-5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn bool_flag_parses_valid_tokens_and_rejects_unknown() {
+        for raw in ["1", "true", "TRUE", " on ", "On"] {
+            assert_eq!(parse_bool_flag(raw), Some(true), "{raw}");
+        }
+        for raw in ["0", "false", "FALSE", " off ", "Off"] {
+            assert_eq!(parse_bool_flag(raw), Some(false), "{raw}");
+        }
+        for raw in ["", "  ", "yes", "no", "2", "maybe"] {
+            assert_eq!(parse_bool_flag(raw), None, "{raw}");
+        }
+    }
+
+    #[test]
+    fn default_asr_parallel_matches_platform_and_cpu_threshold() {
+        let expected_6 = !cfg!(any(target_os = "android", target_os = "ios"));
+        assert!(!default_asr_parallel(1));
+        assert!(!default_asr_parallel(4));
+        assert!(!default_asr_parallel(5));
+        assert_eq!(default_asr_parallel(6), expected_6);
+        assert_eq!(default_asr_parallel(16), expected_6);
     }
 }

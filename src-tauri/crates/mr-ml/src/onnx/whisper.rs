@@ -38,14 +38,24 @@ pub struct WhisperStats {
     pub steps: usize,
 }
 
+// Энкодер Whisper (GEMM 128x3000) масштабируется до 12 потоков: −13.5% по замерам на 20-поточном CPU.
+fn encoder_threads(logical_cpus: usize) -> usize {
+    ((logical_cpus * 3) / 5).clamp(2, 12)
+}
+
 impl Whisper {
     pub fn load(dir: &Path) -> Result<Self, String> {
+        let enc_threads = encoder_threads(
+            std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(4),
+        );
         let (enc, dec) = std::thread::scope(|scope| {
             let enc = scope.spawn(|| {
                 // shortcut: DirectML для quantized Whisper не замерялся, перевести на GpuPreferred после замера
                 OrtSession::load_with_probe(
                     &dir.join("whisper_enc_q.onnx"),
-                    0,
+                    enc_threads,
                     SessionProfile::CudaPreferred,
                     |session| {
                         let input_name = pick(
@@ -692,5 +702,13 @@ mod tests {
             gpt2_pretokenize("don't  test!"),
             vec!["don", "'t", " ", " test", "!"]
         );
+    }
+
+    #[test]
+    fn encoder_threads_scales_by_core_count() {
+        let cases = [(1, 2), (4, 2), (8, 4), (12, 7), (16, 9), (20, 12), (32, 12)];
+        for (cpus, expected) in cases {
+            assert_eq!(encoder_threads(cpus), expected, "cpus={cpus}");
+        }
     }
 }

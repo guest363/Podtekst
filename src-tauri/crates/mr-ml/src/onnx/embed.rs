@@ -25,6 +25,9 @@ pub struct EmbeddingExtractor {
     session: OrtSession,
     /// Доп. CPU-сессии: батчи независимы, поэтому делятся между сессиями по кругу.
     workers: Vec<OrtSession>,
+    model_path: std::path::PathBuf,
+    target_workers: usize,
+    workers_initialized: bool,
     input_name: String,
     /// Прогоны сессии и окна в них с момента последнего `take_counts` (без прогрева).
     runs: usize,
@@ -69,18 +72,17 @@ impl EmbeddingExtractor {
                 Ok(())
             })?;
         let input_name = pick_embed_input(&session)?;
-        let workers = bench_workers()
-            .filter(|_| session.provider() == ExecutionProviderKind::Cpu)
-            .map(|n| {
-                (1..n)
-                    .map(|_| OrtSession::load_with_profile(path, 0, SessionProfile::CpuOnly))
-                    .collect::<Result<Vec<_>, _>>()
-            })
-            .transpose()?
-            .unwrap_or_default();
+        let target_workers = if session.provider() == ExecutionProviderKind::Cpu {
+            bench_workers().unwrap_or_else(default_cpu_workers)
+        } else {
+            1
+        };
         let mut model = Self {
             session,
-            workers,
+            workers: Vec::new(),
+            model_path: path.to_path_buf(),
+            target_workers,
+            workers_initialized: target_workers <= 1,
             input_name,
             runs: 0,
             windows: 0,
@@ -89,13 +91,7 @@ impl EmbeddingExtractor {
             // Первый прогон выделяет арены ORT; на GPU этот прогон уже сделал probe.
             let started = std::time::Instant::now();
             let warm = vec![0.0; 16_000];
-            let warmup = model.embed(&warm).and_then(|_| {
-                for worker in &mut model.workers {
-                    run_group(worker, &model.input_name, &[&warm], warm.len(), &[0])?;
-                }
-                Ok(())
-            });
-            if let Err(error) = warmup {
+            if let Err(error) = model.embed(&warm) {
                 log::debug!(
                     target: "model",
                     error = error;
@@ -111,6 +107,43 @@ impl EmbeddingExtractor {
         }
         model.take_counts();
         Ok(model)
+    }
+
+    fn ensure_workers(&mut self, batch_count: usize, total_windows: usize) {
+        if self.workers_initialized
+            || !should_spawn_workers(self.target_workers, batch_count, total_windows)
+        {
+            return;
+        }
+        // Доп. сессии открываем однократно: при ошибке повторные попытки тормозили бы каждый вызов.
+        self.workers_initialized = true;
+        let model_path = &self.model_path;
+        let extra = self.target_workers - 1;
+        let loaded: Vec<Result<OrtSession, String>> = std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..extra)
+                .map(|_| {
+                    scope.spawn(|| {
+                        OrtSession::load_with_profile(model_path, 0, SessionProfile::CpuOnly)
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|handle| {
+                    handle
+                        .join()
+                        .unwrap_or_else(|_| Err("поток загрузки embed-воркера упал".to_string()))
+                })
+                .collect()
+        });
+        for item in loaded {
+            match item {
+                Ok(session) => self.workers.push(session),
+                Err(error) => {
+                    log::warn!(target: "model", error = error; "ev=model.worker_load_failed");
+                }
+            }
+        }
     }
 
     /// `(прогоны, окна)` и сброс: `окна / прогоны` — реальное заполнение батча.
@@ -150,6 +183,8 @@ impl EmbeddingExtractor {
             .iter()
             .flat_map(|(&length, indices)| indices.chunks(EMBED_BATCH).map(move |b| (length, b)))
             .collect();
+        let total_windows: usize = batches.iter().map(|(_, b)| b.len()).sum();
+        self.ensure_workers(batches.len(), total_windows);
         let Self {
             session,
             workers,
@@ -210,6 +245,35 @@ impl EmbeddingExtractor {
     }
 }
 
+fn should_spawn_workers(target_workers: usize, batch_count: usize, total_windows: usize) -> bool {
+    target_workers > 1 && batch_count >= target_workers && total_windows >= target_workers * 2
+}
+
+#[cfg_attr(any(target_os = "android", target_os = "ios"), allow(dead_code))]
+fn default_workers(logical_cpus: usize) -> usize {
+    match logical_cpus {
+        0..=7 => 1,
+        8..=15 => 2,
+        _ => 3,
+    }
+}
+
+fn default_cpu_workers() -> usize {
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    {
+        // Экономия RAM на мобильных [P5].
+        1
+    }
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    {
+        default_workers(
+            std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(1),
+        )
+    }
+}
+
 /// Только для замеров (`MR_DIAR_BENCH=1`): `MR_EMBED_WORKERS=2` — число CPU-сессий.
 fn bench_workers() -> Option<usize> {
     if std::env::var("MR_DIAR_BENCH").as_deref() != Ok("1") {
@@ -220,7 +284,7 @@ fn bench_workers() -> Option<usize> {
         .trim()
         .parse()
         .ok()
-        .filter(|&n: &usize| n > 1)
+        .filter(|&n: &usize| n >= 1)
 }
 
 /// Размер прогона (0 — ничего не считали) и валидные векторы по индексам окон.
@@ -286,4 +350,34 @@ fn run_group(
         }
     }
     Ok((batch, vectors))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{default_workers, should_spawn_workers};
+
+    #[test]
+    fn should_spawn_workers_thresholds() {
+        assert!(!should_spawn_workers(0, 10, 20));
+        assert!(!should_spawn_workers(1, 10, 20));
+        assert!(!should_spawn_workers(3, 1, 1));
+        assert!(!should_spawn_workers(3, 2, 4));
+        assert!(!should_spawn_workers(3, 3, 5));
+        assert!(should_spawn_workers(3, 3, 6));
+        assert!(should_spawn_workers(3, 3, 20));
+        assert!(should_spawn_workers(3, 10, 15));
+    }
+
+    #[test]
+    fn default_workers_scales_by_logical_cpus() {
+        for cpus in [0, 1, 4, 7] {
+            assert_eq!(default_workers(cpus), 1);
+        }
+        for cpus in [8, 12, 15] {
+            assert_eq!(default_workers(cpus), 2);
+        }
+        for cpus in [16, 20, 32] {
+            assert_eq!(default_workers(cpus), 3);
+        }
+    }
 }

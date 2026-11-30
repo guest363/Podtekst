@@ -334,6 +334,233 @@ fn sentence_boundary_cuts(
     cuts
 }
 
+const SPLIT_EMBED_PENDING: usize = 64;
+
+struct PendingSplit {
+    index: usize,
+    utterance: Utterance,
+    window_starts: Vec<f64>,
+}
+
+trait SplitEmbedder {
+    fn embed_windows(&mut self, chunks: &[Vec<f32>]) -> Vec<Option<Vec<f64>>>;
+    fn sentence_cuts(
+        &mut self,
+        samples: &[f32],
+        u: &Utterance,
+        segmentation: Option<&Segmentation>,
+        echo: Option<&EchoEvidence>,
+    ) -> Vec<f64>;
+}
+
+impl SplitEmbedder for EmbeddingExtractor {
+    fn embed_windows(&mut self, chunks: &[Vec<f32>]) -> Vec<Option<Vec<f64>>> {
+        let refs: Vec<&[f32]> = chunks.iter().map(Vec::as_slice).collect();
+        match self.embed_batch(&refs) {
+            Ok(embeddings) => embeddings,
+            Err(error) => {
+                log::warn!(
+                    target: "diar",
+                    windows = chunks.len(),
+                    error = error.to_string();
+                    "ev=diar.embed_error"
+                );
+                chunks
+                    .iter()
+                    .map(|chunk| self.embed(chunk).ok().flatten())
+                    .collect()
+            }
+        }
+    }
+
+    fn sentence_cuts(
+        &mut self,
+        samples: &[f32],
+        u: &Utterance,
+        segmentation: Option<&Segmentation>,
+        echo: Option<&EchoEvidence>,
+    ) -> Vec<f64> {
+        sentence_boundary_cuts(samples, u, self, segmentation, echo)
+    }
+}
+
+fn collect_sliding_windows(
+    samples: &[f32],
+    utterance: &Utterance,
+    segmentation: Option<&Segmentation>,
+    echo: Option<&EchoEvidence>,
+) -> Vec<(f64, Vec<f32>)> {
+    let dur = utterance.end - utterance.start;
+    if dur < SPLIT_MIN_DUR {
+        return Vec::new();
+    }
+    let step = split_step(dur);
+    let mut chunks = Vec::new();
+    let mut t = utterance.start;
+    while t + SPLIT_WINDOW_SEC <= utterance.end + 1e-6 {
+        let window_end = (t + SPLIT_WINDOW_SEC).min(utterance.end);
+        if let Some(chunk) = extract_clean_slice(samples, t, window_end, segmentation, echo) {
+            chunks.push((t, chunk));
+        }
+        t += step;
+    }
+    chunks
+}
+
+/// Скользящие окна соседних реплик уходят в один `embed_batch`, чтобы 100 мс
+/// квантование длин объединяло одинаковые окна между репликами в общие тензоры.
+fn flush_split_batch(
+    samples: &[f32],
+    embedder: &mut impl SplitEmbedder,
+    segmentation: Option<&Segmentation>,
+    echo: Option<&EchoEvidence>,
+    pending_utts: &mut Vec<PendingSplit>,
+    pending_chunks: &mut Vec<Vec<f32>>,
+    out: &mut Vec<Utterance>,
+) {
+    if pending_utts.is_empty() {
+        return;
+    }
+    let embeddings = if pending_chunks.is_empty() {
+        Vec::new()
+    } else {
+        embedder.embed_windows(pending_chunks)
+    };
+    pending_chunks.clear();
+
+    let mut emb_iter = embeddings.into_iter();
+    for item in pending_utts.drain(..) {
+        let dur = item.utterance.end - item.utterance.start;
+        if dur < 2.0 * MIN_SENTENCE_SPLIT_SIDE_SEC {
+            out.push(item.utterance);
+            continue;
+        }
+        let wins: Vec<(f64, Vec<f64>)> = item
+            .window_starts
+            .into_iter()
+            .zip(&mut emb_iter)
+            .filter_map(|(start, embedding)| embedding.map(|emb| (start, emb)))
+            .collect();
+        let mut cuts = if wins.len() >= 3 {
+            speaker_change_cuts(
+                samples,
+                item.utterance.start,
+                item.utterance.end,
+                &wins,
+                &item.utterance.words,
+            )
+        } else {
+            Vec::new()
+        };
+        if cuts.is_empty() {
+            cuts = embedder.sentence_cuts(samples, &item.utterance, segmentation, echo);
+        }
+        if dur >= SPLIT_MIN_DUR || !cuts.is_empty() {
+            let reason = if !cuts.is_empty() {
+                "split"
+            } else if wins.len() < 3 {
+                "too_few_windows"
+            } else {
+                "no_change"
+            };
+            log::debug!(
+                target: "diar",
+                i = item.index,
+                dur_sec = dur,
+                windows = wins.len(),
+                cuts = cuts.len(),
+                reason = reason;
+                "ev=diar.split"
+            );
+        }
+        if cuts.is_empty() {
+            out.push(item.utterance);
+            continue;
+        }
+        let mut bounds = vec![item.utterance.start];
+        bounds.extend(cuts);
+        bounds.push(item.utterance.end);
+        let parts = split_utterance_by_bounds(&item.utterance, &bounds);
+        if parts.is_empty() {
+            out.push(item.utterance);
+        } else {
+            out.extend(parts);
+        }
+    }
+}
+
+fn split_long_with(
+    samples: &[f32],
+    utterances: Vec<Utterance>,
+    embedder: &mut impl SplitEmbedder,
+    segmentation: Option<&Segmentation>,
+    echo: Option<&EchoEvidence>,
+    on_event: &dyn Fn(u8, &str),
+) -> Vec<Utterance> {
+    let mut out = Vec::new();
+    let total = utterances.len();
+    let mut pending_utts: Vec<PendingSplit> = Vec::new();
+    let mut pending_chunks: Vec<Vec<f32>> = Vec::new();
+    for (index, u) in utterances.into_iter().enumerate() {
+        if index % 5 == 0 || index + 1 == total {
+            on_event(
+                80,
+                &format!("Ищу смену голоса: реплика {} из {total}", index + 1),
+            );
+        }
+        let dur = u.end - u.start;
+        if dur < 2.0 * MIN_SENTENCE_SPLIT_SIDE_SEC {
+            if pending_utts.is_empty() {
+                out.push(u);
+            } else {
+                pending_utts.push(PendingSplit {
+                    index,
+                    utterance: u,
+                    window_starts: Vec::new(),
+                });
+            }
+            continue;
+        }
+        let chunks = collect_sliding_windows(samples, &u, segmentation, echo);
+        // < 3 окон не могут дать срез по смене голоса; отсев здесь убирает лишний
+        // инференс и гарантирует батчу > 1 окна для 100 мс квантования длин.
+        let mut window_starts = Vec::new();
+        if chunks.len() >= 3 {
+            window_starts.reserve(chunks.len());
+            for (start, chunk) in chunks {
+                window_starts.push(start);
+                pending_chunks.push(chunk);
+            }
+        }
+        pending_utts.push(PendingSplit {
+            index,
+            utterance: u,
+            window_starts,
+        });
+        if pending_chunks.len() >= SPLIT_EMBED_PENDING {
+            flush_split_batch(
+                samples,
+                embedder,
+                segmentation,
+                echo,
+                &mut pending_utts,
+                &mut pending_chunks,
+                &mut out,
+            );
+        }
+    }
+    flush_split_batch(
+        samples,
+        embedder,
+        segmentation,
+        echo,
+        &mut pending_utts,
+        &mut pending_chunks,
+        &mut out,
+    );
+    out
+}
+
 /// Один голос даёт ~0.5+, смена диктора ≤ 0.22 — замеры ERes2NetV2
 /// (`onnx_real::eres2netv2_parity_with_official_reference`).
 /// Перекрытия вырезаются до эмбеддинга: иначе оба голоса дают «средний» вектор.
@@ -348,101 +575,7 @@ pub(crate) fn split_long_by_speaker_change(
     let Some(ext) = extractor else {
         return utterances;
     };
-    let mut out = Vec::new();
-    let total = utterances.len();
-    for (index, u) in utterances.into_iter().enumerate() {
-        if index % 5 == 0 || index + 1 == total {
-            on_event(
-                80,
-                &format!("Ищу смену голоса: реплика {} из {total}", index + 1),
-            );
-        }
-        let dur = u.end - u.start;
-        if dur < 2.0 * MIN_SENTENCE_SPLIT_SIDE_SEC {
-            out.push(u);
-            continue;
-        }
-        let mut wins: Vec<(f64, Vec<f64>)> = Vec::new();
-        let mut cuts: Vec<f64> = Vec::new();
-        if dur >= SPLIT_MIN_DUR {
-            let step = split_step(dur);
-            let mut chunks: Vec<(f64, Vec<f32>)> = Vec::new();
-            let mut t = u.start;
-            while t + SPLIT_WINDOW_SEC <= u.end + 1e-6 {
-                let window_end = (t + SPLIT_WINDOW_SEC).min(u.end);
-                if let Some(chunk) = extract_clean_slice(samples, t, window_end, segmentation, echo)
-                {
-                    chunks.push((t, chunk));
-                }
-                t += step;
-            }
-            let refs: Vec<&[f32]> = chunks.iter().map(|(_, chunk)| chunk.as_slice()).collect();
-            wins = match ext.embed_batch(&refs) {
-                Ok(embeddings) => chunks
-                    .into_iter()
-                    .zip(embeddings)
-                    .filter_map(|((start, _), embedding)| {
-                        embedding.map(|embedding| (start, embedding))
-                    })
-                    .collect(),
-                Err(error) => {
-                    log::warn!(
-                        target: "diar",
-                        i = index,
-                        error = error.to_string();
-                        "ev=diar.embed_error"
-                    );
-                    chunks
-                        .iter()
-                        .filter_map(|(start, chunk)| {
-                            ext.embed(chunk)
-                                .ok()
-                                .flatten()
-                                .map(|embedding| (*start, embedding))
-                        })
-                        .collect()
-                }
-            };
-            if wins.len() >= 3 {
-                cuts = speaker_change_cuts(samples, u.start, u.end, &wins, &u.words);
-            }
-        }
-        if cuts.is_empty() {
-            cuts = sentence_boundary_cuts(samples, &u, ext, segmentation, echo);
-        }
-        if dur >= SPLIT_MIN_DUR || !cuts.is_empty() {
-            let reason = if !cuts.is_empty() {
-                "split"
-            } else if wins.len() < 3 {
-                "too_few_windows"
-            } else {
-                "no_change"
-            };
-            log::debug!(
-                target: "diar",
-                i = index,
-                dur_sec = dur,
-                windows = wins.len(),
-                cuts = cuts.len(),
-                reason = reason;
-                "ev=diar.split"
-            );
-        }
-        if cuts.is_empty() {
-            out.push(u);
-            continue;
-        }
-        let mut bounds = vec![u.start];
-        bounds.extend(cuts);
-        bounds.push(u.end);
-        let parts = split_utterance_by_bounds(&u, &bounds);
-        if parts.is_empty() {
-            out.push(u);
-        } else {
-            out.extend(parts);
-        }
-    }
-    out
+    split_long_with(samples, utterances, ext, segmentation, echo, on_event)
 }
 
 #[cfg(test)]
@@ -603,6 +736,178 @@ mod tests {
         assert_eq!(
             speaker_change_cuts(&samples, 0.0, 4.0, &cross_boundary, &[]).len(),
             1
+        );
+    }
+
+    fn utt(start: f64, end: f64, words: Vec<WordConf>) -> Utterance {
+        let text = if words.is_empty() {
+            format!("utt_{start:.1}_{end:.1}")
+        } else {
+            words
+                .iter()
+                .map(|w| w.w.as_str())
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        Utterance {
+            start,
+            end,
+            speaker: "X".to_string(),
+            channel: Some(0),
+            text,
+            diarized: false,
+            silhouette: 0.0,
+            words,
+            ctc_used: true,
+        }
+    }
+
+    struct MockSplitEmbedder {
+        batch_sizes: Vec<usize>,
+        sentence_cuts_for: Vec<f64>,
+    }
+
+    impl SplitEmbedder for MockSplitEmbedder {
+        fn embed_windows(&mut self, chunks: &[Vec<f32>]) -> Vec<Option<Vec<f64>>> {
+            self.batch_sizes.push(chunks.len());
+            chunks
+                .iter()
+                .map(|chunk| {
+                    if chunk.first().copied().unwrap_or(0.0) < 0.0 {
+                        Some(vec![1.0, 0.0])
+                    } else {
+                        Some(vec![0.0, 1.0])
+                    }
+                })
+                .collect()
+        }
+
+        fn sentence_cuts(
+            &mut self,
+            _samples: &[f32],
+            u: &Utterance,
+            _segmentation: Option<&Segmentation>,
+            _echo: Option<&EchoEvidence>,
+        ) -> Vec<f64> {
+            self.sentence_cuts_for
+                .iter()
+                .copied()
+                .filter(|&cut| cut > u.start && cut < u.end)
+                .collect()
+        }
+    }
+
+    #[test]
+    fn collect_sliding_windows_respects_min_dur_and_overlap() {
+        let samples = vec![0.05f32; 16000 * 6];
+        let short = utt(0.0, SPLIT_MIN_DUR - 0.1, vec![]);
+        assert!(collect_sliding_windows(&samples, &short, None, None).is_empty());
+
+        let long = utt(0.0, 4.0, vec![]);
+        let wins = collect_sliding_windows(&samples, &long, None, None);
+        assert_eq!(wins.len(), 5);
+        assert_eq!(wins[0].0, 0.0);
+        assert_eq!(wins[4].0, 2.0);
+        assert!(wins
+            .iter()
+            .all(|(_, chunk)| chunk.len() == (SPLIT_WINDOW_SEC * 16000.0) as usize));
+
+        let frames_6s = (6 * 16000) / mr_ml::onnx::segmentation::FRAME_SAMPLES + 1;
+        let mut frames = vec![1u8; frames_6s];
+        let ov_start = (13 * 1600) / mr_ml::onnx::segmentation::FRAME_SAMPLES;
+        for f in &mut frames[ov_start..] {
+            *f = 4;
+        }
+        let seg = Segmentation {
+            frames,
+            windows: vec![],
+        };
+        let filtered = collect_sliding_windows(&samples, &long, Some(&seg), None);
+        assert_eq!(filtered.len(), 2);
+    }
+
+    #[test]
+    fn split_long_batches_windows_skips_under_three_and_preserves_order() {
+        let mut samples = vec![0.05f32; 16000 * 90];
+        for x in &mut samples[16000 * 10..16000 * 125 / 10] {
+            *x = -0.05;
+        }
+
+        let frames_90s = (90 * 16000) / mr_ml::onnx::segmentation::FRAME_SAMPLES + 1;
+        let mut frames = vec![1u8; frames_90s];
+        let ov_lo = (63 * 1600) / mr_ml::onnx::segmentation::FRAME_SAMPLES;
+        let ov_hi = (90 * 1600) / mr_ml::onnx::segmentation::FRAME_SAMPLES;
+        for f in &mut frames[ov_lo..ov_hi] {
+            *f = 4;
+        }
+        let seg = Segmentation {
+            frames,
+            windows: vec![],
+        };
+
+        let mut utterances = vec![
+            utt(0.0, 1.5, vec![]),
+            utt(
+                2.0,
+                4.5,
+                vec![word("альфа.", 2.1, 3.1), word("бета.", 3.3, 4.4)],
+            ),
+            utt(5.0, 9.0, vec![]),
+            utt(
+                10.0,
+                15.0,
+                vec![word("раз", 10.2, 12.1), word("два", 12.4, 14.8)],
+            ),
+            utt(16.0, 17.5, vec![]),
+        ];
+        for k in 0..9 {
+            let s = 20.0 + (k as f64) * 7.0;
+            utterances.push(utt(s, s + 6.0, vec![]));
+        }
+        utterances.push(utt(84.0, 85.2, vec![]));
+
+        let mut embedder = MockSplitEmbedder {
+            batch_sizes: Vec::new(),
+            sentence_cuts_for: vec![3.2],
+        };
+        let events = std::cell::RefCell::new(Vec::new());
+        let out = split_long_with(
+            &samples,
+            utterances,
+            &mut embedder,
+            Some(&seg),
+            None,
+            &|pct, msg| events.borrow_mut().push((pct, msg.to_string())),
+        );
+
+        assert_eq!(embedder.batch_sizes, vec![71, 8]);
+        assert!(embedder.batch_sizes.iter().all(|&n| n >= 3));
+
+        let starts: Vec<f64> = out.iter().map(|u| u.start).collect();
+        assert!(starts.windows(2).all(|w| w[0] < w[1]), "{starts:?}");
+        assert_eq!(out[0].start, 0.0);
+        assert_eq!(out[1].start, 2.0);
+        assert_eq!(out[1].end, 3.2);
+        assert_eq!(out[2].start, 3.2);
+        assert_eq!(out[2].end, 4.5);
+        assert_eq!(out[3].start, 5.0);
+        assert_eq!(out[3].end, 9.0);
+        assert_eq!(out[4].start, 10.0);
+        assert_eq!(out[5].end, 15.0);
+        assert_eq!(out[6].start, 16.0);
+        assert_eq!(out.last().unwrap().start, 84.0);
+
+        let ev = events.into_inner();
+        assert_eq!(ev.len(), 4);
+        assert_eq!(ev[0], (80, "Ищу смену голоса: реплика 1 из 15".to_string()));
+        assert_eq!(ev[1], (80, "Ищу смену голоса: реплика 6 из 15".to_string()));
+        assert_eq!(
+            ev[2],
+            (80, "Ищу смену голоса: реплика 11 из 15".to_string())
+        );
+        assert_eq!(
+            ev[3],
+            (80, "Ищу смену голоса: реплика 15 из 15".to_string())
         );
     }
 }
