@@ -36,7 +36,7 @@ export const summaryRecommendation = (
   classification: SummaryClassification | null,
   presets: SummaryPreset[],
 ): string => {
-  if (!classification || !classification.preset_id) {
+  if (!classification?.preset_id) {
     return 'Тип разговора не определён. Выберите шаблон.'
   }
   const preset = summaryPreset(classification.preset_id, presets)

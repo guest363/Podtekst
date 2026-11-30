@@ -13,12 +13,12 @@
     "format": "biome format --write ."
   },
   "devDependencies": {
-    "@biomejs/biome": "2.6.8",
-    "@sveltejs/vite-plugin-svelte": "^7.3.1",
+    "@biomejs/biome": "2.6.9",
+    "@sveltejs/vite-plugin-svelte": "^7.3.2",
     "@tsconfig/svelte": "^5.0.9",
-    "@types/node": "^26.6.6",
+    "@types/node": "^26.6.11",
     "@typescript/native": "npm:typescript@^7.0.2",
-    "svelte": "^5.58.0",
+    "svelte": "^5.59.2",
     "svelte-check": "^4.7.8",
     "typescript": "~6.0.3",
     "vite": "^8.3.8"

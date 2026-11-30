@@ -30,8 +30,8 @@
   border-radius: 0;
   background: transparent;
 }
-.recordings-list .rec-item:first-child,
-.rec-sticky-header + .rec-item {
+.rec-sticky-header + .rec-item,
+.recordings-list .rec-item:first-child {
   border-top: none;
   padding-top: 4px;
 }
