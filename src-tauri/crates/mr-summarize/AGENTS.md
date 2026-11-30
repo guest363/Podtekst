@@ -70,7 +70,7 @@
 | `src/preset.rs` | 7 шаблонов, секции/роли, caution, `Detail`, версии |
 | `src/classify.rs` + `classify/{spec,signals}.rs` | Эвристика, скоринг, сигналы |
 | `src/text.rs` | Транскрипт, нормализация, токены, язык, стиль, окно |
-| `src/chunk.rs` | Map-reduce chunking, overlap, coverage, `MAX_CHUNKS` |
+| `src/chunk.rs` | Границы частей по числу символов, overlap, coverage, `MAX_CHUNKS`; токены запроса считает `mr-app` |
 | `src/prompt.rs` | Prompt contract, nonce, компактный DATA |
 | `src/parse.rs` + `parse/aliases.rs` | Толерантный парсер и alias-таблица |
 | `src/grounding.rs` + `grounding/rules.rs` | Evidence, hard facts, soft claims, tasks |

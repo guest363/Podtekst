@@ -11,7 +11,9 @@
 - **Тип модели:** `kind:"asr"` (по умолчанию, старые манифесты без поля) или `kind:"summary"`.
   Summary-модель не входит в core/onboarding/readiness; её `model-done` не
   инвалидирует ASR-кэш, только summary-кэш. Поля `ram_mb/required_free_mb/
-  context_tokens/min_system_ram_mb/license_url/source_url` — additive с serde-defaults.
+  context_tokens/min_system_ram_mb/license_url/source_url/quant` — additive с serde-defaults.
+  Единственную запись `kind: summary` используют приложение и релизные проверки.
+  Для новых весов нужен новый ID, чтобы версии могли храниться отдельно.
 
 ## 2. Ключевые файлы
 

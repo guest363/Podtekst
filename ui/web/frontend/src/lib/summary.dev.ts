@@ -80,20 +80,20 @@ const PRESETS: SummaryPreset[] = [
 ]
 
 const MODEL: SummaryModelInfo = {
-  id: 'sum-qwen3-4b-instruct-2507-q4km',
+  id: 'sum-ruadapt-qwen3-4b-instruct-q5km',
   kind: 'summary',
-  title: 'Qwen3-4B Instruct 2507 (итоги, Q4_K_M)',
-  version: '2507-q4km-1',
-  installed_version: '2507-q4km-1',
+  title: 'RuadaptQwen3-4B Instruct (итоги, Q5_K_M)',
+  version: '2507-q5km-1',
+  installed_version: '2507-q5km-1',
   is_installed: true,
-  total_size_bytes: 2497281120,
-  on_disk_bytes: 2497281120,
+  total_size_bytes: 2878740608,
+  on_disk_bytes: 2878740608,
   license: 'Apache-2.0',
-  license_url: 'https://huggingface.co/Qwen/Qwen3-4B-Instruct-2507',
-  source_url: 'https://huggingface.co/unsloth/Qwen3-4B-Instruct-2507-GGUF',
+  license_url: 'https://huggingface.co/RefalMachine/RuadaptQwen3-4B-Instruct-GGUF',
+  source_url: 'https://huggingface.co/RefalMachine/RuadaptQwen3-4B-Instruct-GGUF',
   ram_mb: 5530,
   required_free_mb: 6656,
-  context_tokens: 8192,
+  context_tokens: 16384,
   min_system_ram_mb: 12288,
 }
 

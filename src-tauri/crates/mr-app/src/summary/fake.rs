@@ -36,6 +36,15 @@ impl SummaryBackend for FakeBackend {
         })
     }
 
+    fn count_input_tokens(
+        &mut self,
+        req: &GenerateRequest,
+        cancel: &CancelToken,
+    ) -> Result<u32, BackendError> {
+        cancel.check()?;
+        Ok((req.system.chars().count() + req.prompt.chars().count()).div_ceil(2) as u32)
+    }
+
     fn generate(
         &mut self,
         req: &GenerateRequest,
@@ -68,6 +77,10 @@ impl SummaryBackend for FakeBackend {
         }
         let reduce = req.prompt.contains("Сведи пункты");
         let repair = req.prompt.contains("Перепиши текст из DATA");
+        #[cfg(test)]
+        if self.mode == "reduce_compact" && reduce {
+            return self.finish(cancel, on_event, "## Кратко\n- Пункт 1.\n".into());
+        }
         if self.mode == "reduce_invalid" && (reduce || repair) {
             return self.finish(cancel, on_event, String::new());
         }

@@ -24,7 +24,8 @@ const HEALTH_WAIT: Duration = Duration::from_secs(30);
 /// Жёсткий потолок SSE: даже бесконечный поток не съест память.
 const STREAM_CEILING: usize = 4 * 1024 * 1024;
 /// Байт SSE на один токен с запасом на UTF-8 и служебный JSON.
-const STREAM_BYTES_PER_TOKEN: usize = 128;
+const STREAM_BYTES_PER_TOKEN: usize = 512;
+const STREAM_PREFILL_BYTES: usize = 64 * 1024;
 
 struct SidecarState {
     child: Child,
@@ -181,7 +182,6 @@ impl SidecarBackend {
                 self.gpu_layers = 0;
                 self.gpu_device = None;
                 self.gpu_backend = None;
-                self.load_ms = 0;
                 self.ensure_loaded_once(req, cancel)
             }
             Err(error) => Err(error),
@@ -210,7 +210,6 @@ impl SidecarBackend {
         };
         if reuse {
             drop(cell);
-            self.load_ms = 0;
             touch();
             return Ok(());
         }
@@ -261,7 +260,7 @@ impl SidecarBackend {
             let _ = std::fs::remove_file(&token_path);
             return Err(BackendError::Load("props mismatch".to_string()));
         }
-        self.load_ms = load_started.elapsed().as_millis() as u64;
+        self.load_ms += load_started.elapsed().as_millis() as u64;
         if let Err(error) = super::memory::check_peak(pid) {
             let _ = child.kill();
             let _ = child.wait();
@@ -296,32 +295,24 @@ impl SidecarBackend {
         Ok(())
     }
 
+    fn connection(
+        &mut self,
+        req: &GenerateRequest,
+        cancel: &CancelToken,
+    ) -> Result<(u16, String), BackendError> {
+        self.ensure_loaded(req, cancel)?;
+        let cell = sidecar_cell().lock().unwrap_or_else(|e| e.into_inner());
+        let state = cell.as_ref().ok_or(BackendError::Crashed)?;
+        Ok((state.port, state.token.clone()))
+    }
+
     fn run_generate(
         &mut self,
         req: &GenerateRequest,
         cancel: &CancelToken,
         on_event: &mut dyn FnMut(BackendEvent),
     ) -> Result<String, BackendError> {
-        self.ensure_loaded(req, cancel)?;
-        let (port, token) = {
-            let cell = sidecar_cell().lock().unwrap_or_else(|e| e.into_inner());
-            let state = cell.as_ref().ok_or(BackendError::Crashed)?;
-            (state.port, state.token.clone())
-        };
-        let body = serde_json::json!({
-            "model": config::model_id(),
-            "messages": [
-                {"role": "system", "content": req.system},
-                {"role": "user", "content": req.prompt},
-            ],
-            "max_tokens": req.max_tokens,
-            "temperature": req.temperature,
-            "top_p": req.top_p,
-            "repeat_penalty": req.repeat_penalty,
-            "seed": req.seed,
-            "stop": req.stop,
-            "stream": true,
-        });
+        let (port, token) = self.connection(req, cancel)?;
         let agent = ureq::AgentBuilder::new()
             .timeout_connect(Duration::from_secs(2))
             .timeout_read(Duration::from_secs(120))
@@ -330,20 +321,44 @@ impl SidecarBackend {
             .post(&format!("http://127.0.0.1:{port}/v1/chat/completions"))
             .set("Content-Type", "application/json")
             .set("Authorization", &auth(&token))
-            .send_string(&body.to_string())
+            .send_string(&completion_body(req).to_string())
             .map_err(map_ureq)?;
         on_event(BackendEvent {
             phase: Phase::Generate,
             tokens_done: 0,
             tokens_total: req.max_tokens,
         });
-        let cap = (req.max_tokens as usize)
-            .saturating_mul(STREAM_BYTES_PER_TOKEN)
-            .clamp(256 * 1024, STREAM_CEILING);
+        let cap = stream_cap(req.max_tokens);
         let reader = BufReader::new(response.into_reader().take(cap as u64 + 1));
         let text = read_stream(reader, req.max_tokens, cap, cancel, on_event)?;
         Ok(sanitize_output(&text))
     }
+}
+
+fn stream_cap(max_tokens: u32) -> usize {
+    (max_tokens as usize)
+        .saturating_mul(STREAM_BYTES_PER_TOKEN)
+        .saturating_add(STREAM_PREFILL_BYTES)
+        .clamp(256 * 1024, STREAM_CEILING)
+}
+
+fn completion_body(req: &GenerateRequest) -> serde_json::Value {
+    serde_json::json!({
+        "model": config::model_id(),
+        "messages": [
+            {"role": "system", "content": req.system},
+            {"role": "user", "content": req.prompt},
+        ],
+        "max_tokens": req.max_tokens,
+        "temperature": req.temperature,
+        "top_p": req.top_p,
+        "repeat_penalty": req.repeat_penalty,
+        "seed": req.seed,
+        "stop": req.stop,
+        "stream": true,
+        "return_progress": true,
+        "sse_ping_interval": 30,
+    })
 }
 
 fn read_stream<R: BufRead>(
@@ -356,6 +371,7 @@ fn read_stream<R: BufRead>(
     let mut text = String::new();
     let mut bytes = 0usize;
     let mut done = 0u32;
+    let mut prefilled = 0u64;
     let mut finished = false;
     for line in reader.lines() {
         cancel.check()?;
@@ -374,6 +390,18 @@ fn read_stream<R: BufRead>(
         let Ok(value) = serde_json::from_str::<serde_json::Value>(payload) else {
             continue;
         };
+        if let Some(processed) = value
+            .pointer("/prompt_progress/processed")
+            .and_then(|value| value.as_u64())
+            .filter(|processed| *processed > prefilled)
+        {
+            prefilled = processed;
+            on_event(BackendEvent {
+                phase: Phase::Generate,
+                tokens_done: done,
+                tokens_total: max_tokens,
+            });
+        }
         if let Some(delta) = value
             .pointer("/choices/0/delta/content")
             .and_then(|v| v.as_str())
@@ -420,6 +448,33 @@ impl SummaryBackend for SidecarBackend {
         })
     }
 
+    fn count_input_tokens(
+        &mut self,
+        req: &GenerateRequest,
+        cancel: &CancelToken,
+    ) -> Result<u32, BackendError> {
+        #[derive(serde::Deserialize)]
+        struct TokenCount {
+            input_tokens: u32,
+        }
+
+        let (port, token) = self.connection(req, cancel)?;
+        let response = ureq::AgentBuilder::new()
+            .timeout_connect(Duration::from_secs(2))
+            .timeout_read(Duration::from_secs(15))
+            .build()
+            .post(&format!(
+                "http://127.0.0.1:{port}/v1/chat/completions/input_tokens"
+            ))
+            .set("Content-Type", "application/json")
+            .set("Authorization", &auth(&token))
+            .send_string(&completion_body(req).to_string())
+            .map_err(map_ureq)?;
+        let count: TokenCount = serde_json::from_reader(response.into_reader().take(1024))
+            .map_err(|_| BackendError::Http("invalid input token count".to_string()))?;
+        Ok(count.input_tokens)
+    }
+
     fn generate(
         &mut self,
         req: &GenerateRequest,
@@ -435,7 +490,6 @@ impl SummaryBackend for SidecarBackend {
                 self.gpu_layers = 0;
                 self.gpu_device = None;
                 self.gpu_backend = None;
-                self.load_ms = 0;
                 self.run_generate(req, cancel, on_event)
             }
             Err(error) => Err(error),
@@ -586,17 +640,19 @@ mod tests {
 
     #[test]
     fn props_mismatch_is_rejected() {
-        let ok = concat!(
-            r#"{"model_alias":"sum-qwen3-4b-instruct-2507-q4km","#,
-            r#""model_path":"/models/q.gguf","total_slots":1,"#,
-            r#""default_generation_settings":{"n_ctx":8192}}"#
-        );
-        let (port, _) = serve("200 OK", ok);
+        let ok = serde_json::json!({
+            "model_alias": config::model_id(),
+            "model_path": "/models/q.gguf",
+            "total_slots": 1,
+            "default_generation_settings": {"n_ctx": 8192}
+        })
+        .to_string();
+        let (port, _) = serve("200 OK", Box::leak(ok.clone().into_boxed_str()));
         assert!(props_ok(port, "t", Path::new("/models/q.gguf"), 8192));
         let wrong_ctx = ok.replace("8192", "4096");
         let (port, _) = serve("200 OK", Box::leak(wrong_ctx.into_boxed_str()));
         assert!(!props_ok(port, "t", Path::new("/models/q.gguf"), 8192));
-        let wrong_model = ok.replace("sum-qwen3-4b-instruct-2507-q4km", "other");
+        let wrong_model = ok.replace(config::model_id(), "other");
         let (port, _) = serve("200 OK", Box::leak(wrong_model.into_boxed_str()));
         assert!(!props_ok(port, "t", Path::new("/models/q.gguf"), 8192));
     }
@@ -623,6 +679,52 @@ mod tests {
         };
         read_stream(std::io::Cursor::new(data), 16, 1024, &cancel, &mut events).unwrap();
         assert_eq!(last, 16);
+    }
+
+    #[test]
+    fn prefill_reports_progress_without_counting_it_as_output() {
+        let data = concat!(
+            "data: {\"prompt_progress\":{\"processed\":512}}\n\n",
+            ":\n\n",
+            "data: {\"prompt_progress\":{\"processed\":512}}\n\n",
+            "data: {\"prompt_progress\":{\"processed\":1024}}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\n",
+            "data: [DONE]\n\n",
+        );
+        let mut events = Vec::new();
+        let text = read_stream(
+            std::io::Cursor::new(data),
+            16,
+            1024,
+            &CancelToken::new(),
+            &mut |event| {
+                events.push(event.tokens_done);
+            },
+        )
+        .unwrap();
+        assert_eq!(text, "ok");
+        assert_eq!(events, [0, 0, 16]);
+    }
+
+    #[test]
+    fn long_completion_fits_the_stream_cap() {
+        let frame = concat!(
+            r#"data: {"choices":[{"finish_reason":null,"index":0,"delta":{"content":"x"}}],"created":1000000000,"id":"chatcmpl-00000000000000000000000000000000","model":"sum-qwen3-4b-instruct-2507-q4km","object":"chat.completion.chunk","system_fingerprint":"b12182-fd27b2034"}"#,
+            "\n\n",
+        );
+        let mut data = "data: {\"prompt_progress\":{\"processed\":512}}\n\n".repeat(32);
+        data.push_str(&frame.repeat(1024));
+        data.push_str("data: [DONE]\n\n");
+        assert!(data.len() > 256 * 1024);
+        let text = read_stream(
+            std::io::Cursor::new(data),
+            1024,
+            stream_cap(1024),
+            &CancelToken::new(),
+            &mut |_| {},
+        )
+        .unwrap();
+        assert_eq!(text.len(), 1024);
     }
 
     #[test]

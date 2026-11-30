@@ -2,9 +2,9 @@ use std::collections::BTreeSet;
 
 use crate::text::Transcript;
 
-pub const TARGET_CHARS: usize = 5_500;
-pub const MIN_CHARS: usize = 2_000;
-pub const MAX_CHARS: usize = 7_500;
+pub const TARGET_CHARS: usize = 18_000;
+pub const MIN_CHARS: usize = 6_000;
+pub const MAX_CHARS: usize = 24_000;
 pub const MAX_CHUNKS: usize = 24;
 pub const MAX_OVERLAP_CHARS: usize = 400;
 
@@ -67,6 +67,11 @@ fn greedy(chars: &[usize]) -> Vec<Chunk> {
     let mut start = 0usize;
     let mut current = 0usize;
     for (i, len) in chars.iter().enumerate() {
+        if current > 0 && current + len > MAX_CHARS {
+            chunks.push(Chunk { start, end: i });
+            start = i;
+            current = 0;
+        }
         current += *len;
         if current >= TARGET_CHARS {
             chunks.push(Chunk { start, end: i + 1 });
@@ -151,7 +156,9 @@ pub fn with_overlap(chunks: &[Chunk], chars: &[usize]) -> Vec<Chunk> {
         }
         let prev = chunks[i - 1];
         let last = prev.end - 1;
-        if chars.get(last).is_some_and(|len| *len <= MAX_OVERLAP_CHARS) {
+        if chars.get(last).is_some_and(|len| {
+            *len <= MAX_OVERLAP_CHARS && *len + chunk_chars(*chunk, chars) <= MAX_CHARS
+        }) {
             out.push(Chunk {
                 start: last,
                 end: chunk.end,
@@ -197,18 +204,18 @@ mod tests {
 
     #[test]
     fn greedy_respects_target_and_max() {
-        let plan = plan(&transcript(&[1_000; 20]), MAX_CHUNKS);
+        let lengths = [17_900, 8_000, 1_000, 11_000, 7_000];
+        let plan = plan(&transcript(&lengths), MAX_CHUNKS);
         assert!(plan.chunks.len() > 1);
         for chunk in &plan.chunks {
-            let size = chunk_chars(*chunk, &[1_000usize; 20]);
-            assert!(size <= MAX_CHARS || chunk.end - chunk.start == 1);
+            assert!(chunk_chars(*chunk, &lengths) <= MAX_CHARS);
         }
         assert_eq!(plan.coverage, 1.0);
     }
 
     #[test]
     fn more_than_limit_is_truncated_with_exact_coverage() {
-        let plan = plan(&transcript(&[6_000; 30]), MAX_CHUNKS);
+        let plan = plan(&transcript(&[TARGET_CHARS; 30]), MAX_CHUNKS);
         assert_eq!(plan.chunks.len(), MAX_CHUNKS);
         assert!(plan.truncated);
         assert!(plan.coverage > 0.0 && plan.coverage < 1.0);

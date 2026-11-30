@@ -193,34 +193,35 @@
       "description": "Биометрические отпечатки голосов (192-dim) для узнавания участников."
     },
     {
-      "id": "sum-qwen3-4b-instruct-2507-q4km",
+      "id": "sum-ruadapt-qwen3-4b-instruct-q5km",
       "kind": "summary",
       "tier": "",
-      "title": "Qwen3-4B Instruct 2507 (итоги, Q4_K_M)",
-      "title_en": "Qwen3-4B Instruct 2507 (summary, Q4_K_M)",
-      "version": "2507-q4km-1",
+      "title": "RuadaptQwen3-4B Instruct (итоги, Q5_K_M)",
+      "title_en": "RuadaptQwen3-4B Instruct (summary, Q5_K_M)",
+      "version": "2507-q5km-1",
       "order": 7,
+      "quant": "Q5_K_M",
       "upstream": {
         "kind": "hf",
-        "repo": "unsloth/Qwen3-4B-Instruct-2507-GGUF",
-        "revision": "a06e946bb6b655725eafa393f4a9745d460374c9",
+        "repo": "RefalMachine/RuadaptQwen3-4B-Instruct-GGUF",
+        "revision": "0cf4a934b379b3d070116164aaa6e5db1c7d4198",
         "version": "2507"
       },
       "files": [
         {
-          "filename": "Qwen3-4B-Instruct-2507-Q4_K_M.gguf",
-          "url_hf": "https://huggingface.co/unsloth/Qwen3-4B-Instruct-2507-GGUF/resolve/a06e946bb6b655725eafa393f4a9745d460374c9/Qwen3-4B-Instruct-2507-Q4_K_M.gguf",
+          "filename": "Q5_K_M.gguf",
+          "url_hf": "https://huggingface.co/RefalMachine/RuadaptQwen3-4B-Instruct-GGUF/resolve/0cf4a934b379b3d070116164aaa6e5db1c7d4198/Q5_K_M.gguf",
           "mirrors": [],
-          "size_bytes": 2497281120,
-          "sha256": "3605803b982cb64aead44f6c1b2ae36e3acdb41d8e46c8a94c6533bc4c67e597",
+          "size_bytes": 2878740608,
+          "sha256": "a2fe9351a264ee29234e5f09e949e57a3e7648984c3d503d83ee1c096c57c1b9",
           "optional": false
         }
       ],
       "embedding_space": null,
       "license": "Apache-2.0",
-      "license_url": "https://huggingface.co/Qwen/Qwen3-4B-Instruct-2507",
-      "source_url": "https://huggingface.co/unsloth/Qwen3-4B-Instruct-2507-GGUF",
-      "description": "Локальные итоги встреч. 2,33 ГБ; около 5,4 ГиБ памяти; нужно не меньше 6,5 ГиБ свободно.",
+      "license_url": "https://huggingface.co/RefalMachine/RuadaptQwen3-4B-Instruct-GGUF",
+      "source_url": "https://huggingface.co/RefalMachine/RuadaptQwen3-4B-Instruct-GGUF",
+      "description": "Локальные итоги встреч. 2,68 ГиБ на диске. Нужно не меньше 6,5 ГиБ свободной памяти.",
       "context_tokens": 16384,
       "ram_mb": 5530,
       "required_free_mb": 6656,

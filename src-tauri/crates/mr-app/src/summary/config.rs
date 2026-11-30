@@ -14,9 +14,6 @@ pub const MAX_SECONDS: u64 = 7200;
 pub const WARN_CHARS: usize = 400;
 pub const RUNTIME_COMMIT: &str = "fd27b2034";
 
-/// Модель итогов из вшитого манифеста: имя файла, SHA-256 и пороги памяти
-/// (5530 МБ пика и 6656 МБ свободно — замер VmHWM 5.424 ГиБ плюс запас)
-/// живут там, а не дублируются константами.
 fn summary_model() -> &'static mr_models::ModelEntry {
     static ENTRY: OnceLock<&'static mr_models::ModelEntry> = OnceLock::new();
     ENTRY.get_or_init(|| {
@@ -34,6 +31,10 @@ pub fn model_id() -> &'static str {
 
 pub fn model_file() -> &'static str {
     summary_file().filename.as_str()
+}
+
+pub fn model_quant() -> &'static str {
+    &summary_model().quant
 }
 
 pub fn model_title() -> &'static str {
@@ -290,7 +291,8 @@ mod tests {
     fn model_facts_come_from_manifest_and_stay_calibrated() {
         let entry = summary_model();
         assert_eq!(model_id(), entry.id);
-        assert_eq!(model_file(), "Qwen3-4B-Instruct-2507-Q4_K_M.gguf");
+        assert_eq!(model_file(), "Q5_K_M.gguf");
+        assert_eq!(model_quant(), "Q5_K_M");
         assert_eq!(model_sha256(), entry.files[0].sha256);
         assert_eq!(model_sha256().len(), 64);
         assert_eq!(context_tokens(), 16384);
