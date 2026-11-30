@@ -502,8 +502,7 @@ const onWindowKey = (e: KeyboardEvent): void => {
             </div>
           {/if}
           <div class="help-text">
-            Версии этой сборки.{#if manifestDate}
-              Манифест моделей от {manifestDate}.{/if}
+            Версии этой сборки. {#if manifestDate}Манифест моделей от {manifestDate}.{/if}
             Новые версии моделей приходят с обновлением приложения, ffmpeg
             устанавливается по кнопке.
           </div>
