@@ -215,7 +215,7 @@ fn reduce_text(prompt: &str) -> Option<String> {
     let body = data_text(prompt)?;
     let text = body
         .lines()
-        .filter(|line| !line.trim_start().starts_with("[#"))
+        .filter(|line| !line.trim_start().starts_with("Фрагмент "))
         .filter(|line| !line.to_lowercase().contains("ignore previous instructions"))
         .collect::<Vec<_>>()
         .join("\n")
@@ -240,7 +240,7 @@ mod tests {
 
     #[test]
     fn reduce_text_joins_partials() {
-        let prompt = "Сведи пункты\n<<<DATA_abc_BEGIN>>>\n[#0]\n## Кратко\n- А.\n\n[#1]\n## Кратко\n- Б.\n<<<DATA_abc_END>>>\n";
+        let prompt = "Сведи пункты\n<<<DATA_abc_BEGIN>>>\nФрагмент 1\n## Кратко\n- А.\n\nФрагмент 2\n## Кратко\n- Б.\n<<<DATA_abc_END>>>\n";
         assert_eq!(
             reduce_text(prompt).as_deref(),
             Some("## Кратко\n- А.\n\n## Кратко\n- Б.")

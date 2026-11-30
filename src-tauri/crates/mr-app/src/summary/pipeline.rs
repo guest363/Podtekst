@@ -200,8 +200,15 @@ pub fn run(
     });
     let mut verify_ms = 0u64;
     let started_grounding = Instant::now();
-    let mut grounded =
-        mr_summarize::grounding::ground(&parsed, &transcript, preset, spec.detail, output_language);
+    let mut grounded = ground(
+        &parsed,
+        &transcript,
+        preset,
+        spec.detail,
+        output_language,
+        backend,
+        &mut ctx,
+    )?;
     verify_ms += started_grounding.elapsed().as_millis() as u64;
     let mut items_total: usize = grounded.sections.iter().map(|s| s.items.len()).sum();
     let decision_cue = mr_summarize::grounding::has_decision_cue(&transcript);
@@ -212,7 +219,12 @@ pub fn run(
             .any(|s| s.id == "decisions" && !s.items.is_empty())
     };
     let thin = items_total == 0 || (chars >= 1000 && items_total < 2);
-    let decision_missed = decision_cue && decisions_empty(&grounded);
+    let decision_missed = decision_cue
+        && decisions_empty(&grounded)
+        && !parsed
+            .sections
+            .iter()
+            .any(|s| s.id == "decisions" && !s.items.is_empty());
     if let Some(last_request) = last_request.filter(|_| thin || decision_missed) {
         let repair = repair_request(&last_request.req, thin, decision_missed, single);
         let repaired = match budget::fits(backend, &repair, cancel, 0) {
@@ -241,13 +253,15 @@ pub fn run(
                             mark_injection(&mut parsed2);
                         }
                         let retry_grounding = Instant::now();
-                        let grounded2 = mr_summarize::grounding::ground(
+                        let grounded2 = ground(
                             &parsed2,
                             &transcript,
                             preset,
                             spec.detail,
                             output_language,
-                        );
+                            backend,
+                            &mut ctx,
+                        )?;
                         verify_ms += retry_grounding.elapsed().as_millis() as u64;
                         let items2: usize = grounded2.sections.iter().map(|s| s.items.len()).sum();
                         let thin2 = items2 == 0 || (chars >= 1000 && items2 < 2);
@@ -512,6 +526,45 @@ fn generate_with_retry(
     }
 }
 
+fn ground(
+    parsed: &parse::ParsedSummary,
+    transcript: &Transcript,
+    preset: &preset::Preset,
+    detail: Detail,
+    language: text::Language,
+    backend: &mut dyn SummaryBackend,
+    ctx: &mut GenCtx<'_>,
+) -> Result<mr_summarize::grounding::GroundedSummary, super::SummaryJobError> {
+    use super::SummaryJobError;
+    mr_summarize::grounding::ground(
+        parsed,
+        transcript,
+        preset,
+        detail,
+        language,
+        |prompt, max_tokens| {
+            let mut req = request(ctx.info, prompt, max_tokens).req;
+            req.temperature = 0.0;
+            match budget::fits(backend, &req, ctx.cancel, 0) {
+                Ok(true) => {}
+                Err(SummaryJobError::Cancelled) => return Err(SummaryJobError::Cancelled),
+                _ => return Ok(None),
+            }
+            let mut verify_event = |event: BackendEvent| {
+                (ctx.on_event)(BackendEvent {
+                    phase: Phase::Verify,
+                    ..event
+                })
+            };
+            match backend.generate(&req, ctx.cancel, &mut verify_event) {
+                Ok(answer) => Ok(Some(answer)),
+                Err(BackendError::Cancelled) => Err(SummaryJobError::Cancelled),
+                Err(_) => Ok(None),
+            }
+        },
+    )
+}
+
 fn repair_request(
     req: &GenerateRequest,
     thin: bool,
@@ -527,7 +580,7 @@ fn repair_request(
     if decision_missed {
         if single {
             retry.prompt.push_str(
-                "\n\nВ источнике есть явное решение. Обязательно заполни секцию решений дословным решением из источника или не выводи её, если cue нет.",
+                "\n\nВ источнике есть явное решение. Заполни секцию решений, если есть явно принятое решение. Приведи его дословно и укажи номера опорных реплик.",
             );
         } else {
             retry.prompt.push_str(
@@ -620,7 +673,7 @@ mod tests {
         let mut on_event = |_event: BackendEvent| {};
         let output = super::run(&spec, &mut backend, &cancel, &mut on_event)
             .expect("flat parser должен дать артефакт без repair");
-        assert_eq!(backend.calls(), 1, "лишний repair-вызов для flat output");
+        assert_eq!(backend.calls(), 2, "генерация и сверка пунктов");
         assert_eq!(output.artifact.provenance.retry_reason, None);
         let sections = &output.artifact.summary.sections;
         assert!(sections
@@ -679,7 +732,7 @@ mod tests {
         assert_eq!(output.artifact.provenance.reduce_levels, 1);
         assert_eq!(output.artifact.provenance.chunks, 3);
         assert_eq!(output.artifact.summary.coverage, 1.0);
-        assert_eq!(backend.calls(), 4);
+        assert_eq!(backend.calls(), 6);
         assert!(!output.artifact.summary.sections.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }

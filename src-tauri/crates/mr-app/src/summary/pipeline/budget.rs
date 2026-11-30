@@ -84,7 +84,7 @@ fn map_plan(
         }
         let candidate = request(
             ctx.info,
-            prompt::build(preset, utterances, ctx.language),
+            prompt::build_at(preset, utterances, ctx.language, chunk.start),
             ctx.max_tokens,
         );
         if fits(backend, &candidate.req, ctx.cancel, REPAIR_RESERVE)? {
@@ -105,7 +105,7 @@ fn map_plan(
             });
         } else {
             let turn = &utterances[0];
-            let consumed = split_turn(backend, preset, turn, ctx, &mut requests)?;
+            let consumed = split_turn(backend, preset, chunk.start, turn, ctx, &mut requests)?;
             let text = turn.text.trim();
             if consumed < text.len() {
                 partial_chars = text[..consumed].chars().count();
@@ -134,6 +134,7 @@ fn map_plan(
 fn split_turn(
     backend: &mut dyn SummaryBackend,
     preset: &preset::Preset,
+    index: usize,
     turn: &Utterance,
     ctx: &GenCtx<'_>,
     requests: &mut Vec<PromptRequest>,
@@ -156,7 +157,7 @@ fn split_turn(
         };
         let candidate = request(
             ctx.info,
-            prompt::build(preset, &[slice], ctx.language),
+            prompt::build_at(preset, &[slice], ctx.language, index),
             ctx.max_tokens,
         );
         if fits(backend, &candidate.req, ctx.cancel, REPAIR_RESERVE)? {

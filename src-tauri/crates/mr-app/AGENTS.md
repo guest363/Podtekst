@@ -47,8 +47,8 @@ MR_SUMMARY_RUNTIME=<dir> MR_SUMMARY_MODEL=<file>.gguf \
   MR_TEST_TRANSCRIPT=<file>.transcript.json SUMMARY_REQUIRE_REAL=1 \
   cargo test -p mr-app --test summary_real --locked -- --nocapture
 ```
-`generator` берёт модель и квант из манифеста. Кэш генерации совпадает только при
-совпадающем SHA-256 модели. Старые итоги открываются по версии схемы.
+`generator` берёт модель и квант из манифеста. Кэш генерации учитывает SHA-256 модели и версию промпта. Проверка пунктов
+использует тот же отменяемый sidecar, лимит токенов и фазу Verify. Старые итоги открываются по версии схемы.
 
 `MR_SUMMARY_FAKE_BACKEND` (только debug) — тестовый шов: `1|model_load|invalid|thin|slow`.
 Секреты итогов пишутся через `write_atomic_private` (0600/ACL); sidecar-токен — только в
