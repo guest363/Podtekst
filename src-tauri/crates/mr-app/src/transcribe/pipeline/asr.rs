@@ -86,11 +86,11 @@ pub(super) fn run(
                 blank_penalty = blank_penalty;
                 "ev=asr.blank_penalty"
             );
-            let mel = if use_gigaam {
+            let (mel, gigaam_is_v4) = if use_gigaam {
                 let g = models.gigaam.as_ref().ok_or("нет GigaAM-модели")?;
-                Some(g.compute_mel(chunk))
+                (Some(g.compute_mel(chunk)), g.is_v4())
             } else {
-                None
+                (None, false)
             };
             let mel_frames = mel.as_ref().map(|m| m.len()).unwrap_or(0);
             if log::log_enabled!(target: "asr", log::Level::Debug) {
@@ -232,9 +232,15 @@ pub(super) fn run(
             if !final_text.is_empty() && !looped {
                 if use_gigaam && opts.ctc_enabled {
                     if let Some(ctc) = models.ctc.as_mut() {
-                        match ctc
-                            .transcribe_mel_timed(mel.as_deref().unwrap_or(&[]), &opts.hotwords)
-                        {
+                        let ctc_mel_buf;
+                        let ctc_mel = if gigaam_is_v4 == ctc.is_v4() {
+                            mel.as_deref().unwrap_or(&[])
+                        } else {
+                            // P9: если локально осталась CTC v3 (preemphasis 0.97) при RNNT v4.
+                            ctc_mel_buf = ctc.compute_mel(chunk);
+                            &ctc_mel_buf
+                        };
+                        match ctc.transcribe_mel_timed(ctc_mel, &opts.hotwords) {
                             Ok((hyp, times)) => {
                                 ctc_hyp_chars = hyp.text.chars().count();
                                 if hyp.words.is_empty() {

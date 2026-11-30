@@ -1,5 +1,5 @@
 //! Бонус hotwords: внутрипоисковый префиксный trie на шагах бима и финальный рескоринг
-//! целых слов с проверкой границ токенов `▁`.
+//! целых слов с проверкой границ токенов (`" "` в GigaAM-v4, `▁` в GigaAM-v3).
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -59,6 +59,78 @@ pub struct AlignedWord {
     pub needs_review: bool,
     pub start_sec: f64,
     pub end_sec: f64,
+}
+
+fn unk_token_id(vocab: &[String]) -> Option<usize> {
+    vocab.iter().position(|p| p == "<unk>")
+}
+
+fn is_char_vocab(vocab: &[String]) -> bool {
+    !vocab.iter().any(|p| p.starts_with('▁')) && vocab.iter().any(|p| p == " ")
+}
+
+fn parse_vocab_line(line: &str) -> Option<(usize, String)> {
+    let line = line.strip_suffix('\r').unwrap_or(line);
+    // Контракт GigaAM-v4 CTC: пробел хранится строкой `"  0"`, split_whitespace его теряет.
+    let (piece, id_s) = line.rsplit_once([' ', '\t'])?;
+    if piece.is_empty() {
+        return None;
+    }
+    let id = id_s.trim().parse::<usize>().ok()?;
+    Some((id, piece.to_string()))
+}
+
+fn tokenize_char_variant(text: &str, vocab: &[String]) -> Option<Vec<i64>> {
+    let mut ids = Vec::new();
+    let collapsed = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    for ch in collapsed.chars() {
+        let s = ch.to_string();
+        ids.push(vocab.iter().position(|p| *p == s)? as i64);
+    }
+    (!ids.is_empty()).then_some(ids)
+}
+
+fn capitalize_first(text: &str) -> String {
+    let mut chars = text.chars();
+    let Some(first) = chars.next() else {
+        return String::new();
+    };
+    let mut out = first.to_uppercase().to_string();
+    out.push_str(chars.as_str());
+    out
+}
+
+fn tokenize_char_term(term: &str, vocab: &[String]) -> Vec<Vec<i64>> {
+    let mut candidates = Vec::new();
+    let norm = normalize_term(term);
+    if !norm.is_empty() {
+        candidates.push(norm.clone());
+        let cap = capitalize_first(&norm);
+        if cap != norm {
+            candidates.push(cap);
+        }
+    }
+    let raw = term.split_whitespace().collect::<Vec<_>>().join(" ");
+    if !raw.is_empty() && !candidates.contains(&raw) {
+        candidates.push(raw.clone());
+    }
+    let raw_lower = raw.to_lowercase();
+    if !raw_lower.is_empty() && !candidates.contains(&raw_lower) {
+        candidates.push(raw_lower.clone());
+        let cap = capitalize_first(&raw_lower);
+        if !candidates.contains(&cap) {
+            candidates.push(cap);
+        }
+    }
+    let mut out = Vec::new();
+    for cand in candidates {
+        if let Some(ids) = tokenize_char_variant(&cand, vocab) {
+            if !out.contains(&ids) {
+                out.push(ids);
+            }
+        }
+    }
+    out
 }
 
 fn tokenize_greedy(term: &str, vocab: &[String]) -> Option<Vec<i64>> {
@@ -127,6 +199,9 @@ fn tokenize_chars(term: &str, vocab: &[String]) -> Option<Vec<i64>> {
 }
 
 fn tokenize_term(term: &str, vocab: &[String]) -> Vec<Vec<i64>> {
+    if is_char_vocab(vocab) {
+        return tokenize_char_term(term, vocab);
+    }
     let mut out = Vec::new();
     for v in [tokenize_greedy(term, vocab), tokenize_chars(term, vocab)]
         .into_iter()
@@ -217,12 +292,13 @@ fn render_words_timed(
     let mut start = None;
     let mut end = None;
     let mut skipped = 0usize;
+    let unk_id = unk_token_id(vocab);
     for (k, &id) in ids.iter().enumerate() {
         if id as usize == blank {
             skipped += 1;
             continue;
         }
-        if id == 0 {
+        if Some(id as usize) == unk_id {
             skipped += 1;
             flush_word(
                 &mut cur, &mut acc, &mut n, &mut start, &mut end, &mut words, &mut spans,
@@ -233,6 +309,12 @@ fn render_words_timed(
             skipped += 1;
             continue;
         };
+        if piece == " " {
+            flush_word(
+                &mut cur, &mut acc, &mut n, &mut start, &mut end, &mut words, &mut spans,
+            );
+            continue;
+        }
         let frame = id_frames.get(k).copied();
         if piece.starts_with('▁') {
             flush_word(
@@ -279,6 +361,7 @@ fn decode_ctc_greedy_rows(
     let mut probs = Vec::new();
     let mut id_frames = Vec::new();
     let mut prev: i64 = -1;
+    let unk_id = unk_token_id(vocab);
     for (frame, lp) in rows.iter().enumerate() {
         let (mut best, mut bl) = (0usize, f32::NEG_INFINITY);
         for (i, &x) in lp.iter().enumerate() {
@@ -292,8 +375,8 @@ fn decode_ctc_greedy_rows(
             prev = id;
             continue;
         }
-        if best == 0 {
-            ids.push(0);
+        if Some(best) == unk_id {
+            ids.push(id);
             id_frames.push(frame);
             prev = id;
             continue;
@@ -320,19 +403,31 @@ fn decode_ctc_greedy_rows(
     )
 }
 
+fn is_punct_boundary(piece: &str) -> bool {
+    matches!(
+        piece,
+        "." | "," | "!" | "?" | ":" | ";" | "\"" | "—" | "«" | "»"
+    )
+}
+
 fn is_word_boundary(id: i64, vocab: &[String]) -> bool {
-    id == 0
-        || vocab
-            .get(id as usize)
-            .is_some_and(|piece| piece.starts_with('▁'))
+    let idx = id as usize;
+    if Some(idx) == unk_token_id(vocab) {
+        return true;
+    }
+    vocab
+        .get(idx)
+        .is_some_and(|piece| piece == " " || piece.starts_with('▁') || is_punct_boundary(piece))
 }
 
 fn contains_seq(hay: &[i64], needle: &[i64], vocab: &[String]) -> bool {
     if needle.is_empty() || needle.len() > hay.len() {
         return false;
     }
+    let check_left = is_char_vocab(vocab);
     hay.windows(needle.len()).enumerate().any(|(i, w)| {
         w == needle
+            && (!check_left || i == 0 || is_word_boundary(hay[i - 1], vocab))
             && hay
                 .get(i + needle.len())
                 .map(|&id| is_word_boundary(id, vocab))
@@ -398,7 +493,11 @@ impl HotwordTrie {
     ) -> f32 {
         let mut completed = 0usize;
         let mut best_lookahead = 0.0f32;
+        let char_mode = is_char_vocab(vocab);
         for start in 0..prefix.len() {
+            if char_mode && start > 0 && !is_word_boundary(prefix[start - 1], vocab) {
+                continue;
+            }
             let mut cur = 0usize;
             let mut step = 0usize;
             for &tok in &prefix[start..] {
@@ -903,11 +1002,8 @@ impl GigaCTC {
             std::fs::read_to_string(dir.join("gigaam_ctc_vocab.txt")).map_err(|e| e.to_string())?;
         let mut pairs: Vec<(usize, String)> = Vec::new();
         for line in vocab_text.lines() {
-            let mut it = line.split_whitespace();
-            if let (Some(piece), Some(id_s)) = (it.next(), it.next()) {
-                if let Ok(id) = id_s.parse::<usize>() {
-                    pairs.push((id, piece.to_string()));
-                }
+            if let Some(pair) = parse_vocab_line(line) {
+                pairs.push(pair);
             }
         }
         if pairs.is_empty() {
@@ -938,6 +1034,19 @@ impl GigaCTC {
         self.sess.provider()
     }
 
+    pub fn is_v4(&self) -> bool {
+        is_char_vocab(&self.vocab)
+    }
+
+    /// Мел-спектрограмма под загруженную версию CTC (`v4` без preemphasis, `v3` с 0.97).
+    pub fn compute_mel(&self, samples: &[f32]) -> Vec<Vec<f32>> {
+        if self.is_v4() {
+            super::features::nemo_mel_v4(samples)
+        } else {
+            super::features::nemo_mel(samples)
+        }
+    }
+
     pub fn transcribe_segment(
         &mut self,
         samples: &[f32],
@@ -961,7 +1070,7 @@ impl GigaCTC {
                 Vec::new(),
             ));
         }
-        let mel = super::features::nemo_mel(samples);
+        let mel = self.compute_mel(samples);
         self.transcribe_mel_timed(&mel, hotwords)
     }
 
@@ -1024,8 +1133,14 @@ impl GigaCTC {
         if hotwords != self.hw_cache_key.as_slice() {
             let mut hw_ids = Vec::new();
             let mut hw_skipped = Vec::new();
+            let char_mode = is_char_vocab(&self.vocab);
             for e in parse_hotwords(hotwords) {
-                let mut variants = tokenize_term(&e.boost, &self.vocab);
+                let term = if char_mode {
+                    e.to_display.as_str()
+                } else {
+                    e.boost.as_str()
+                };
+                let mut variants = tokenize_term(term, &self.vocab);
                 if variants.is_empty() {
                     hw_skipped.push(e.boost.clone());
                 } else {
@@ -1446,5 +1561,87 @@ mod tests {
             DEFAULT_CONFIDENCE_THRESHOLD,
         );
         assert_eq!(rejected[0].text, "на");
+    }
+
+    fn char_vocab() -> Vec<String> {
+        vec![
+            " ".to_string(),
+            ".".to_string(),
+            "А".to_string(),
+            "И".to_string(),
+            "С".to_string(),
+            "а".to_string(),
+            "б".to_string(),
+            "г".to_string(),
+            "и".to_string(),
+            "л".to_string(),
+            "м".to_string(),
+            "н".to_string(),
+            "о".to_string(),
+            "т".to_string(),
+            "у".to_string(),
+            "<blk>".to_string(),
+        ]
+    }
+
+    #[test]
+    fn parse_vocab_line_preserves_space_token_zero() {
+        assert_eq!(parse_vocab_line("  0"), Some((0, " ".to_string())));
+        assert_eq!(parse_vocab_line("  0\r"), Some((0, " ".to_string())));
+        assert_eq!(parse_vocab_line("а 110"), Some((110, "а".to_string())));
+        assert_eq!(
+            parse_vocab_line("<blk> 145"),
+            Some((145, "<blk>".to_string()))
+        );
+        assert_eq!(parse_vocab_line("▁ 1"), Some((1, "▁".to_string())));
+        assert_eq!(parse_vocab_line(""), None);
+    }
+
+    #[test]
+    fn char_vocab_greedy_decodes_words_spans_and_confidence() {
+        let v = char_vocab();
+        let blank = v.len() - 1;
+        let row = |idx: usize| -> Vec<f32> {
+            let mut r = vec![0.0; v.len()];
+            r[idx] = 6.0;
+            r
+        };
+        let frames = vec![row(2), row(0), row(0), row(5), row(blank), row(5)];
+        let (hyp, spans) = decode_ctc_greedy_timed(&frames, &v, blank);
+        assert_eq!(hyp.text, "А аа");
+        assert_eq!(hyp.words.len(), 2);
+        assert_eq!(spans, vec![Some((0, 0)), Some((3, 5))]);
+        assert!(hyp.words.iter().all(|w| w.confidence > 0.9));
+    }
+
+    #[test]
+    fn char_vocab_hotword_checks_both_word_boundaries() {
+        let v = char_vocab();
+        let hw = tokenize_term("ит", &v);
+        assert!(hw.contains(&vec![8, 13]));
+        assert!(hw.contains(&vec![3, 13]));
+        assert!(contains_seq(&[8, 13, 0, 5], &[8, 13], &v));
+        assert!(contains_seq(&[5, 0, 8, 13], &[8, 13], &v));
+        assert!(contains_seq(&[5, 0, 8, 13, 1], &[8, 13], &v));
+        assert!(!contains_seq(&[8, 13, 12, 7], &[8, 13], &v));
+        assert!(!contains_seq(&[10, 5, 7, 11, 8, 13], &[8, 13], &v));
+    }
+
+    #[test]
+    fn char_vocab_beam_bonus_prefers_hotword_with_casing() {
+        let v = char_vocab();
+        let blank = v.len() - 1;
+        let frame = |a: (usize, f32), b: (usize, f32)| -> Vec<f32> {
+            let mut r = vec![0.0; v.len()];
+            r[a.0] = a.1;
+            r[b.0] = b.1;
+            r
+        };
+        let frames = vec![frame((2, 3.6), (3, 3.0)), frame((13, 5.0), (blank, 0.0))];
+        let plain = decode_ctc_beam(&frames, &v, blank, 4, &[], 0.0);
+        assert_eq!(plain.text, "Ат");
+        let hw = tokenize_term("Ит", &v);
+        let boosted = decode_ctc_beam(&frames, &v, blank, 4, &hw, 3.0);
+        assert_eq!(boosted.text, "Ит");
     }
 }

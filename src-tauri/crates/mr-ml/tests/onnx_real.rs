@@ -334,6 +334,58 @@ fn gigaam_transcribes_real_russian_speech() {
     );
 }
 
+fn ctc_model_dir(dir: &std::path::Path) -> Option<PathBuf> {
+    ["", "asr-gigaam-v3-e2e-ctc-int8"]
+        .iter()
+        .map(|sub| dir.join(sub))
+        .find(|d| {
+            model_file(d, "gigaam_ctc_q.onnx").is_some() && d.join("gigaam_ctc_vocab.txt").is_file()
+        })
+}
+
+#[test]
+fn gigaam_ctc_transcribes_real_russian_speech() {
+    let Some(dir) = models_dir() else {
+        eprintln!("SKIP: нет моделей");
+        return;
+    };
+    let Some(ctc_dir) = ctc_model_dir(&dir) else {
+        eprintln!("SKIP: нет файлов GigaAM CTC");
+        return;
+    };
+    let Some(wav) = test_wav() else {
+        eprintln!("SKIP: нет wav");
+        return;
+    };
+    let chunk = &wav[..(16000 * 10).min(wav.len())];
+    let mut ctc = mr_ml::onnx::ctc::GigaCTC::load(&ctc_dir).expect("ctc load");
+    let (hyp, times) = ctc
+        .transcribe_segment_timed(chunk, &[])
+        .expect("ctc transcribe");
+    println!(
+        "gigaam-ctc (v4={}): «{}» ({} слов)",
+        ctc.is_v4(),
+        hyp.text,
+        hyp.words.len()
+    );
+    assert!(
+        !hyp.text.trim().is_empty(),
+        "GigaCTC вернул пустой текст на реальной речи"
+    );
+    assert!(
+        hyp.text
+            .chars()
+            .any(|c| ('а'..='я').contains(&c) || ('А'..='Я').contains(&c)),
+        "в тексте нет кириллицы: {}",
+        hyp.text
+    );
+    assert_eq!(hyp.words.len(), times.len());
+    assert!(hyp
+        .words
+        .iter()
+        .all(|w| w.confidence.is_finite() && (0.0..=1.0).contains(&w.confidence)));
+}
+
 #[test]
 fn whisper_transcribes_russian_fallback() {
     let Some(dir) = models_dir() else {
