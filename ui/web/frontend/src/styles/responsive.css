@@ -73,7 +73,6 @@
 
   /* Студия записи */
   .studio-deck {
-    border-radius: var(--radius-card);
     padding: 14px 14px;
   }
   .deck-shell {

@@ -369,7 +369,7 @@ const onWindowKey = (e: KeyboardEvent): void => {
           </div>
         </div>
       {:else if tab === 'models'}
-        <div class="settings-pane" role="tabpanel" tabindex="0" aria-label="Компоненты">
+        <div class="settings-pane models-pane" role="tabpanel" tabindex="0" aria-label="Компоненты">
           <div class="row-between">
             <div class="card-title">Модели и компоненты</div>
             {@html statusBadge(modelsBadgeKind, modelsBadgeLabel)}
@@ -377,7 +377,7 @@ const onWindowKey = (e: KeyboardEvent): void => {
           <div class="help-text">
             Нейросети работают полностью офлайн на вашем процессоре. Для первой расшифровки достаточно Silero VAD и GigaAM.
           </div>
-          <div class="recordings-list" id="modelsListSettings">
+          <div id="modelsListSettings">
             {#if !isMobile}
               <div class="rec-item">
                 <div class="rec-info">
@@ -595,31 +595,32 @@ const onWindowKey = (e: KeyboardEvent): void => {
   .support-link:hover { color: var(--text-muted); }
   .settings-tabs {
     display: flex;
-    gap: 6px;
+    gap: 18px;
     border-bottom: 1px solid var(--border-soft);
-    padding: 8px 16px;
-    background: var(--bg-inset);
+    padding-inline: 16px;
     flex-shrink: 0;
     overflow-x: auto;
     overflow-y: hidden;
     scrollbar-width: none;
     -ms-overflow-style: none;
   }
+  .settings-inline-wrap .settings-tabs {
+    padding-inline: 0;
+  }
   .settings-tabs::-webkit-scrollbar {
     display: none;
   }
   @media (max-width: 640px) {
     .settings-tabs {
-      padding: 6px 12px;
-      gap: 4px;
+      gap: 12px;
+      padding-inline: 12px;
     }
   }
   .settings-tab {
-    border: 1px solid transparent;
+    border: 0;
     background: transparent;
     cursor: pointer;
-    padding: 6px 12px;
-    border-radius: var(--radius-inner);
+    padding: 9px 2px 10px;
     font-family: inherit;
     font-size: 13px;
     font-weight: 600;
@@ -633,14 +634,57 @@ const onWindowKey = (e: KeyboardEvent): void => {
     background: rgba(15, 30, 51, 0.04);
   }
   .settings-tab.active {
-    color: var(--text-primary);
-    background: #fff;
-    border-color: var(--border-card);
-    box-shadow: 0 1px 2px rgba(15, 30, 51, 0.06);
+    color: var(--accent-blue);
+    box-shadow: inset 0 -2px var(--accent-blue);
+  }
+  .settings-tab:focus-visible {
+    outline: 2px solid var(--accent-blue);
+    outline-offset: -3px;
   }
   .settings-pane {
     display: flex; flex-direction: column; gap: 14px;
     padding-top: 2px;
+  }
+  .models-pane {
+    gap: 10px;
+  }
+  .models-pane :global(.status-badge) {
+    border: 0;
+    background: transparent;
+    padding-inline: 0;
+    white-space: normal;
+  }
+  #modelsListSettings .rec-item {
+    align-items: start;
+    padding-block: 7px;
+  }
+  #modelsListSettings .rec-item:first-child {
+    border-top: 0;
+    padding-top: 4px;
+  }
+  #modelsListSettings .rec-name {
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+  #modelsListSettings .rec-actions {
+    min-height: 22px;
+    flex-wrap: wrap;
+  }
+  #modelsListSettings .progress-track {
+    max-width: 33rem;
+  }
+  #modelsListSettings .rec-item:has(.progress-track) .rec-actions button:disabled {
+    display: none;
+  }
+  @media (min-width: 1240px) {
+    .settings-inline-wrap #modelsListSettings .system-facts {
+      grid-template-columns: repeat(3, max-content minmax(0, max-content));
+      column-gap: 8px;
+      padding-top: 2px;
+    }
+    .settings-inline-wrap #modelsListSettings .system-key:not(:first-child) {
+      margin-inline-start: 16px;
+    }
   }
   .link-meta-btn {
     border: none;

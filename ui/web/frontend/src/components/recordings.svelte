@@ -319,7 +319,6 @@ const saveRename = async (rec: RecordingItem): Promise<void> => {
             {#if dt.time}
                 <span class="rec-date-time">{dt.time}</span>
             {/if}
-            <span class="rec-date-day">{dt.day}</span>
         </div>
 
         <div class="rec-info">
@@ -859,6 +858,27 @@ const saveRename = async (rec: RecordingItem): Promise<void> => {
 {/if}
 
 <style>
+    #recordingsCard {
+        border-color: transparent;
+    }
+    @media (min-width: 641px) {
+        #recordingsList {
+            margin-inline-end: -8px;
+            padding-inline-end: 12px;
+        }
+    }
+    .rec-card .slim-play,
+    .rec-actions .btn-secondary {
+        border-color: transparent;
+        box-shadow: none;
+    }
+    .rec-actions .btn-secondary {
+        color: var(--accent-blue);
+    }
+    .rec-card button:focus-visible {
+        outline: 2px solid var(--accent-blue);
+        outline-offset: 2px;
+    }
     .card-search {
         width: 140px;
         padding: 6px 10px;

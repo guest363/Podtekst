@@ -60,12 +60,6 @@
   font-size: 13px;
   line-height: 1.25;
 }
-.rec-date-day {
-  font-weight: 500;
-  color: var(--text-muted);
-  font-size: 11.5px;
-  line-height: 1.25;
-}
 
 .rec-info {
   display: flex;
@@ -137,14 +131,6 @@
   gap: 8px;
   align-items: center;
   flex-shrink: 0;
-}
-#modelsListSettings .rec-item {
-  align-items: start;
-}
-#modelsListSettings .rec-actions {
-  flex-direction: column;
-  align-items: stretch;
-  gap: 6px;
 }
 .rec-delete-icon {
   flex-shrink: 0;
@@ -442,7 +428,7 @@ body:has(.bottom-player-bar) {
 .rec-group {
   display: flex;
   flex-direction: column;
-  margin-top: 24px;
+  margin-top: 12px;
 }
 .rec-group:first-child {
   margin-top: 4px;
@@ -451,19 +437,13 @@ body:has(.bottom-player-bar) {
   position: sticky;
   top: 0;
   z-index: 10;
-  background: var(--bg-inset);
-  border: 1px solid var(--border-card);
-  border-radius: var(--radius-inner);
-  padding: 7px 12px;
+  background: var(--bg-card);
+  border-bottom: 1px solid var(--border-soft);
+  padding: 7px 0;
   margin-bottom: 6px;
   display: flex;
   align-items: center;
   justify-content: space-between;
-  box-shadow: 0 1px 3px rgba(15, 30, 51, 0.04);
-}
-.rec-sticky-header.is-today {
-  background: #edf3fd;
-  border-color: rgba(37, 99, 235, 0.22);
 }
 .rec-sticky-left {
   display: flex;
@@ -490,11 +470,7 @@ body:has(.bottom-player-bar) {
   font-size: 11px;
   font-weight: 600;
   color: var(--text-muted);
-  background: #ffffff;
-  border: 1px solid var(--border-soft);
-  border-radius: 999px;
-  padding: 1px 8px;
-  font-feature-settings: 'tnum';
+  font-variant-numeric: tabular-nums;
 }
 
 .btn-link {

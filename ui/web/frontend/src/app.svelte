@@ -1068,13 +1068,11 @@ onMount(() => {
     color: var(--text-primary);
   }
   .sidebar-btn.active {
-    background: #fff;
-    color: var(--text-primary);
-    border-color: var(--border-card);
-    box-shadow: 0 1px 3px rgba(15, 30, 51, 0.05);
+    background: #edf3ff;
+    color: var(--accent-blue);
   }
   .sidebar-btn.active .nav-icon {
-    color: var(--text-primary);
+    color: inherit;
   }
   .sidebar-count {
     margin-left: auto;
@@ -1185,6 +1183,10 @@ onMount(() => {
       overflow-y: auto;
       padding: 18px 20px;
     }
+  }
+
+  .settings-page-card {
+    border-color: transparent;
   }
 
   /* На десктопе мобильная шапка и мобильный таббар СТРОГО скрыты */

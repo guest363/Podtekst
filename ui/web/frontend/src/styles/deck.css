@@ -1,10 +1,8 @@
 .studio-deck {
   background: var(--deck-bg);
-  border: 1px solid var(--deck-border);
-  border-radius: var(--radius-card);
+  border-bottom: 1px solid var(--border-soft);
   padding: 16px 20px;
   color: var(--text-primary);
-  box-shadow: var(--shadow-deck);
 }
 
 .deck-shell {
