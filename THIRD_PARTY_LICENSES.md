@@ -273,7 +273,7 @@ copyright-уведомления пакетов - в upstream-репозитор
 | `lock_api` | 0.4.14 | MIT OR Apache-2.0 | https://github.com/Amanieu/parking_lot |
 | `log` | 0.4.35 | MIT OR Apache-2.0 | https://github.com/rust-lang/log |
 | `lzma-rust2` | 0.15.8 | Apache-2.0 | https://github.com/hasenbanck/lzma-rust2/ |
-| `lzma-rust2` | 0.25.0 | Apache-2.0 | https://github.com/hasenbanck/lzma-rust2/ |
+| `lzma-rust2` | 0.26.0 | Apache-2.0 | https://github.com/hasenbanck/lzma-rust2/ |
 | `markup5ever` | 0.39.0 | MIT OR Apache-2.0 | https://github.com/servo/html5ever |
 | `matrixmultiply` | 0.3.11 | MIT/Apache-2.0 | https://github.com/bluss/matrixmultiply/ |
 | `memchr` | 2.8.3 | Unlicense OR MIT | https://github.com/BurntSushi/memchr |
