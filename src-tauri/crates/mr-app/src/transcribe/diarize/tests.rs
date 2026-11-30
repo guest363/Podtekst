@@ -617,6 +617,21 @@ fn merge_quiet_short_does_not_join_echo_tail_with_system_active() {
 }
 
 #[test]
+fn merge_quiet_short_keeps_short_subfloor_clicks_separate() {
+    let samples = vec![0.0005f32; 12 * 16000];
+    let short_pair = vec![(0.0, 0.8), (2.0, 2.8)];
+    assert_eq!(
+        merge_quiet_short(&samples, short_pair.clone(), 1),
+        short_pair
+    );
+    let long_plus_tail = vec![(0.0, 4.0), (5.5, 6.2)];
+    assert_eq!(
+        merge_quiet_short(&samples, long_plus_tail, 1),
+        vec![(0.0, 6.2)]
+    );
+}
+
+#[test]
 fn split_words_no_panic_on_late_bounds() {
     let words: Vec<&str> = (0..12).map(|_| "w").collect();
     let bounds = vec![0.0, 1.0, 2.0, 3.0, 20.0];

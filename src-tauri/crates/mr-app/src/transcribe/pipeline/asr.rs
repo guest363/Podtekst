@@ -330,10 +330,28 @@ pub(super) fn run(
                         "ev=asr.ctc"
                     );
                 }
-                let replaced = apply_dictionary(&dictionary, ctc_used, &mut final_text);
-                if replaced > 0 {
-                    dictionary_utts += 1;
-                    dictionary_words += replaced;
+                if is_gigaam_quiet_latin_hallucination(
+                    gigaam_is_v4,
+                    rms_raw,
+                    ctc_used,
+                    ctc_conf_min,
+                    &final_text,
+                ) {
+                    log::debug!(
+                        target: "asr",
+                        i = seg_index,
+                        reason = "quiet_latin_hallucination";
+                        "ev=asr.empty"
+                    );
+                    final_text.clear();
+                    words.clear();
+                }
+                if !final_text.is_empty() {
+                    let replaced = apply_dictionary(&dictionary, ctc_used, &mut final_text);
+                    if replaced > 0 {
+                        dictionary_utts += 1;
+                        dictionary_words += replaced;
+                    }
                 }
             }
             // Калибровка диаризации: эмбеддинги шума без текста создают ложные кластеры дикторов.
@@ -435,9 +453,9 @@ pub(super) fn run(
 
 fn normalize_asr_chunk(raw_chunk: &[f32]) -> (Cow<'_, [f32]>, f32) {
     const TARGET_PEAK: f32 = 0.9;
-    // Ниже 1e-5 — только шум квантования 16-бит (LSB/√12 ≈ 9e-6) и дизеринг;
-    // их растяжение даёт галлюцинации ASR на ложных VAD-сегментах.
-    const QUIET_RMS_FLOOR: f32 = 1e-5;
+    // Ниже 1e-4 (−80 dBFS) — фоновый шум и квантование; их растяжение до 0.9
+    // даёт галлюцинации ASR, тогда как реальная тихая дальняя речь >= 3e-4.
+    const QUIET_RMS_FLOOR: f32 = 1e-4;
     const ACTIVE_RMS_FLOOR: f32 = 1e-4;
 
     if raw_chunk.is_empty() {
@@ -549,6 +567,35 @@ fn apply_dictionary(dictionary: &Dictionary, ctc_used: bool, text: &mut String) 
     }
 }
 
+fn is_gigaam_quiet_latin_hallucination(
+    gigaam_is_v4: bool,
+    rms_raw: f32,
+    ctc_used: bool,
+    ctc_conf_min: f32,
+    text: &str,
+) -> bool {
+    const QUIET_HALLUCINATION_RMS: f32 = 0.004;
+    if !gigaam_is_v4 || rms_raw >= QUIET_HALLUCINATION_RMS {
+        return false;
+    }
+    if ctc_used && ctc_conf_min >= confidence_threshold() as f32 {
+        return false;
+    }
+    let trimmed = text.trim();
+    if trimmed.is_empty() || trimmed.split_whitespace().count() != 1 {
+        return false;
+    }
+    let mut has_ascii_alpha = false;
+    for ch in trimmed.chars() {
+        if ch.is_ascii_alphabetic() {
+            has_ascii_alpha = true;
+        } else if ch.is_alphabetic() {
+            return false;
+        }
+    }
+    has_ascii_alpha
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -585,5 +632,42 @@ mod tests {
         ]);
         assert_eq!(prompt.as_deref(), Some("ГПК РФ, СК РФ."));
         assert_eq!(whisper_hotword_prompt(&[]), None);
+    }
+
+    #[test]
+    fn gigaam_v4_quiet_latin_hallucination_guard_preserves_real_speech() {
+        assert!(is_gigaam_quiet_latin_hallucination(
+            true, 0.001, false, 0.0, "Okay."
+        ));
+        assert!(is_gigaam_quiet_latin_hallucination(
+            true, 0.002, true, 0.40, "Okay."
+        ));
+        assert!(!is_gigaam_quiet_latin_hallucination(
+            true, 0.002, true, 0.75, "Okay."
+        ));
+        assert!(!is_gigaam_quiet_latin_hallucination(
+            true, 0.01, false, 0.0, "Okay."
+        ));
+        assert!(!is_gigaam_quiet_latin_hallucination(
+            true, 0.001, false, 0.0, "Да."
+        ));
+        assert!(!is_gigaam_quiet_latin_hallucination(
+            false, 0.001, false, 0.0, "Okay."
+        ));
+        assert!(!is_gigaam_quiet_latin_hallucination(
+            true,
+            0.001,
+            false,
+            0.0,
+            "Okay тест"
+        ));
+    }
+
+    #[test]
+    fn normalize_keeps_quiet_noise_floor_unamplified() {
+        let noise = vec![5e-5f32; 16_000];
+        let (chunk, rms) = normalize_asr_chunk(&noise);
+        assert!(matches!(chunk, Cow::Borrowed(_)));
+        assert!((rms - 5e-5).abs() < 1e-6);
     }
 }

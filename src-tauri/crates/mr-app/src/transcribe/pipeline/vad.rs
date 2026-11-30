@@ -21,6 +21,15 @@ const ECHO_SEGMENT_DOUBLE_TALK: f32 = 0.05;
 const ECHO_SEGMENT_LOCAL_ONLY: f32 = 0.15;
 const MIN_LOCAL_KEEP_SEC: f64 = 0.3;
 
+// Порог VAD 0.20 / min_speech 0.03 с нужен, чтобы не резать тихие хвосты фраз,
+// но пропускает одиночные 32 мс щелчки и всплески шума после AGC, на которых
+// GigaAM-v4 галлюцинирует филлеры; тихую дальнюю речь хранит ветка ≥ 8 окон.
+const WEAK_SEGMENT_PEAK_PROB: f32 = 0.50;
+const WEAK_SEGMENT_MIN_ACTIVE: usize = 3;
+const SUSTAINED_WEAK_MIN_ACTIVE: usize = 8;
+const AGC_RESCUE_PEAK_PROB: f32 = 0.65;
+const AGC_RESCUE_MIN_RMS: f32 = 1e-3;
+
 pub(super) struct VadOutput {
     pub(super) channel_vad: HashMap<usize, Vec<f32>>,
     pub(super) channel_grouped: HashMap<usize, Vec<(f64, f64)>>,
@@ -84,6 +93,102 @@ fn filter_echo_segments(
     out
 }
 
+fn segment_prob_stats(probs: &[f32], start_sec: f32, end_sec: f32) -> (f32, usize) {
+    let win_sec = VAD_WINDOW as f32 / 16000.0;
+    let lo = (start_sec / win_sec).floor().max(0.0) as usize;
+    let hi = ((end_sec / win_sec).ceil().max(0.0) as usize).min(probs.len());
+    let Some(slice) = probs.get(lo..hi) else {
+        return (0.0, 0);
+    };
+    let mut max_prob = 0.0f32;
+    let mut active = 0usize;
+    for &p in slice {
+        if p.is_finite() {
+            max_prob = max_prob.max(p);
+            if p >= VAD_THRESHOLD {
+                active += 1;
+            }
+        }
+    }
+    (max_prob, active)
+}
+
+fn segment_rms(samples: &[f32], start_sec: f32, end_sec: f32) -> f32 {
+    let lo = (start_sec.max(0.0) * 16000.0) as usize;
+    let hi = ((end_sec.max(0.0) * 16000.0) as usize).min(samples.len());
+    if hi <= lo {
+        return 0.0;
+    }
+    let slice = &samples[lo..hi];
+    (slice.iter().map(|&x| x * x).sum::<f32>() / slice.len() as f32).sqrt()
+}
+
+fn has_speech_support(
+    probs: &[f32],
+    raw_probs: Option<&[f32]>,
+    samples: &[f32],
+    start_sec: f32,
+    end_sec: f32,
+) -> bool {
+    let (max_prob, active) = segment_prob_stats(probs, start_sec, end_sec);
+    let gated_ok = (max_prob >= WEAK_SEGMENT_PEAK_PROB && active >= WEAK_SEGMENT_MIN_ACTIVE)
+        || active >= SUSTAINED_WEAK_MIN_ACTIVE;
+    if !gated_ok {
+        return false;
+    }
+    let Some(raw) = raw_probs else {
+        return true;
+    };
+    let (raw_max, raw_active) = segment_prob_stats(raw, start_sec, end_sec);
+    if (raw_max >= WEAK_SEGMENT_PEAK_PROB && raw_active >= WEAK_SEGMENT_MIN_ACTIVE)
+        || raw_active >= SUSTAINED_WEAK_MIN_ACTIVE
+    {
+        return true;
+    }
+    max_prob >= AGC_RESCUE_PEAK_PROB
+        && active >= SUSTAINED_WEAK_MIN_ACTIVE
+        && segment_rms(samples, start_sec, end_sec) >= AGC_RESCUE_MIN_RMS
+}
+
+fn filter_weak_segments(
+    segments: Vec<(f32, f32)>,
+    probs: &[f32],
+    raw_probs: Option<&[f32]>,
+    samples: &[f32],
+    ch: i32,
+) -> Vec<(f32, f32)> {
+    let total = segments.len();
+    let out: Vec<(f32, f32)> = segments
+        .into_iter()
+        .filter(|&(start, end)| {
+            let keep = has_speech_support(probs, raw_probs, samples, start, end);
+            if !keep {
+                let (max_prob, active) = segment_prob_stats(probs, start, end);
+                log::debug!(
+                    target: "vad",
+                    ch = ch,
+                    at_sec = start,
+                    dur_sec = end - start,
+                    p_max = max_prob,
+                    active = active;
+                    "ev=vad.weak_drop"
+                );
+            }
+            keep
+        })
+        .collect();
+    if out.len() < total {
+        log::debug!(
+            target: "vad",
+            ch = ch,
+            dropped = total - out.len(),
+            total = total;
+            "ev=vad.weak_filter"
+        );
+    }
+    out
+}
+
 pub(super) fn run(
     channel_samples: &HashMap<usize, Cow<'_, [f32]>>,
     original_samples: &HashMap<usize, Vec<f32>>,
@@ -94,7 +199,7 @@ pub(super) fn run(
 ) -> Result<VadOutput, String> {
     let mut channel_grouped: HashMap<usize, Vec<(f64, f64)>> = HashMap::new();
     let mut channel_vad: HashMap<usize, Vec<f32>> = HashMap::new();
-    let mut raw_mic_probs: Option<Vec<f32>> = None;
+    let mut raw_channel_vad: HashMap<usize, Vec<f32>> = HashMap::new();
     let mut channel_vad_stats: HashMap<usize, VadRunStats> = HashMap::new();
     let channel_count = chan_list.len().max(1) as f64;
     let vad_stage = Instant::now();
@@ -153,9 +258,7 @@ pub(super) fn run(
             }
             // Классификация эха сравнивает исходную огибающую микрофона с её
             // шумовым полом: вероятности с AGC превращают тихий хвост реверберации в LocalOnly.
-            if *ch == 0 {
-                raw_mic_probs = Some(original_probs);
-            }
+            raw_channel_vad.insert(*ch, original_probs);
             (probs, stats, raw_rescued, new_norm_speech)
         } else {
             write_pass(*ch, "frontend", &original_probs, Some("raw"));
@@ -175,9 +278,10 @@ pub(super) fn run(
     let mut evidence: Option<EchoEvidence> = None;
     if is_stereo {
         if let (Some(mic), Some(system)) = (original_samples.get(&0), original_samples.get(&1)) {
-            let mic_probs = raw_mic_probs
-                .as_deref()
-                .or_else(|| channel_vad.get(&0).map(Vec::as_slice));
+            let mic_probs = raw_channel_vad
+                .get(&0)
+                .or_else(|| channel_vad.get(&0))
+                .map(Vec::as_slice);
             let detected = channel_mix::classify_echo(mic, system, mic_probs);
             if let Some(echo) = detected.filter(EchoEvidence::is_strong) {
                 let suppressed = channel_vad
@@ -244,6 +348,15 @@ pub(super) fn run(
             } else {
                 None
             },
+        );
+        // Отсеиваем одиночные слабые всплески после склейки хвостов, чтобы не терять
+        // тихие окончания реальных фраз, привязанные к длинной реплике.
+        let grouped = filter_weak_segments(
+            grouped,
+            probs,
+            raw_channel_vad.get(ch).map(Vec::as_slice),
+            samples,
+            *ch as i32,
         );
         if cfg!(debug_assertions) && crate::logging::dump_enabled() {
             let channel = format!("ch{ch}");
@@ -388,5 +501,55 @@ mod tests {
         let segs = vec![(0.0, 1.0), (2.0, 4.0)];
         let ev = evidence(&[], 4.0);
         assert_eq!(filter_echo_segments(segs.clone(), &ev, 0), segs);
+    }
+
+    #[test]
+    fn weak_single_frame_click_is_filtered_while_quiet_farfield_stays() {
+        let mut click_probs = vec![0.0f32; 32];
+        click_probs[4] = 0.31;
+        let samples = vec![0.002f32; 32 * VAD_WINDOW];
+        assert!(filter_weak_segments(vec![(0.0, 0.6)], &click_probs, None, &samples, 0).is_empty());
+
+        let mut farfield_probs = vec![0.0f32; 40];
+        for p in &mut farfield_probs[4..16] {
+            *p = 0.42;
+        }
+        assert_eq!(
+            filter_weak_segments(vec![(0.0, 0.8)], &farfield_probs, None, &samples, 0),
+            vec![(0.0, 0.8)]
+        );
+    }
+
+    #[test]
+    fn agc_false_positive_on_silent_raw_is_filtered() {
+        let raw_probs = vec![0.05f32; 32];
+        let mut combined_probs = vec![0.05f32; 32];
+        combined_probs[4] = 0.45;
+        combined_probs[5] = 0.30;
+        let quiet_samples = vec![5e-5f32; 32 * VAD_WINDOW];
+        assert!(filter_weak_segments(
+            vec![(0.0, 0.6)],
+            &combined_probs,
+            Some(&raw_probs),
+            &quiet_samples,
+            1,
+        )
+        .is_empty());
+
+        let mut strong_norm = vec![0.05f32; 32];
+        for p in &mut strong_norm[4..14] {
+            *p = 0.80;
+        }
+        let quiet_speech = vec![0.002f32; 32 * VAD_WINDOW];
+        assert_eq!(
+            filter_weak_segments(
+                vec![(0.0, 0.6)],
+                &strong_norm,
+                Some(&raw_probs),
+                &quiet_speech,
+                1,
+            ),
+            vec![(0.0, 0.6)]
+        );
     }
 }

@@ -102,6 +102,7 @@ pub(crate) fn merge_quiet_short_with_evidence(
     const SHORT_SEC: f32 = 2.0;
     const MAX_MERGED_SEC: f32 = 12.0;
     const QUIET_RMS: f32 = 0.02;
+    const MIN_SHORT_PAIR_RMS: f32 = 0.0015;
     const MAX_GAP_SEC: f32 = 3.0;
     let rms = |a: f32, b: f32| -> f32 {
         let lo = (a.max(0.0) * 16000.0) as usize;
@@ -160,6 +161,7 @@ pub(crate) fn merge_quiet_short_with_evidence(
                 && e - last.0 <= MAX_MERGED_SEC
                 && rms_a < QUIET_RMS
                 && rms_b < QUIET_RMS
+                && (last.1 - last.0 > SHORT_SEC || rms_a >= MIN_SHORT_PAIR_RMS)
                 && !blocked
             {
                 log::debug!(
