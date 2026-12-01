@@ -13,7 +13,7 @@ use crate::text::{self, Transcript, Utterance};
 use crate::{cues, deadline};
 
 use super::push_once;
-use super::rules::{reversal_signal, verbatim_decision};
+use super::rules::{confirmed_decision, decision_topic, reversal_signal, verbatim_decision};
 
 pub(super) fn needs_support(role: SectionRole) -> bool {
     matches!(role, SectionRole::Decision | SectionRole::Task)
@@ -34,12 +34,11 @@ impl<'a> Candidate<'a> {
         known: &[String],
     ) -> Self {
         let turns = &transcript.utterances;
-        let mut tokens = text::stem_set(&item.text);
-        if item.role == SectionRole::Decision {
-            for cue in cues::DECISION_CUES {
-                tokens.remove(&text::stem_token(cue));
-            }
-        }
+        let tokens = if item.role == SectionRole::Decision {
+            decision_topic(&item.text)
+        } else {
+            text::stem_set(&item.text)
+        };
         let object = (item.role == SectionRole::Task)
             .then(|| extract::task_object_key(&item.text))
             .flatten();
@@ -88,7 +87,12 @@ impl<'a> Candidate<'a> {
         context.extend(ranked.iter().take(2).map(|&(_, i)| i));
 
         let fallback = best
-            .filter(|_| correction.is_none() && later.is_none())
+            .filter(|&i| {
+                correction.is_none()
+                    && later.is_none()
+                    && (item.role != SectionRole::Decision
+                        || confirmed_decision(&context, &[i], &tokens, turns))
+            })
             .and_then(|i| direct(item, &turns[i], known));
         let review = best.is_none_or(|i| !citations.contains(&i))
             || fallback.as_ref().is_none_or(|checked| {
@@ -321,6 +325,16 @@ fn confirmed(
         || stems.is_disjoint(&text::stem_set(&item.text))
         || stems.is_disjoint(&text::stem_set(&source))
         || !numbers_supported(statement, &source)
+    {
+        return None;
+    }
+    if item.role == SectionRole::Decision
+        && !confirmed_decision(
+            &candidate.turns,
+            &verdict.refs,
+            &decision_topic(statement),
+            utterances,
+        )
     {
         return None;
     }

@@ -867,3 +867,19 @@ fn review_can_correct_a_number_and_preserve_the_decision() {
     );
     assert_eq!(summary.sections[0].items[0].text, "Купить 8 лицензий.");
 }
+
+#[test]
+fn approval_of_another_topic_does_not_confirm_a_proposal_or_its_duplicate() {
+    let summary = run_review(
+        "meeting",
+        "## Кратко\n- Запуск переносится на пятницу.\n- Предложили перенос.\n## Решения\n- Запуск переносится на пятницу. [#0,#1]",
+        vec![
+            u(0.0, "Спикер 1", "Предлагаю перенести запуск на пятницу."),
+            u(1.0, "Спикер 2", "Решили купить лицензии."),
+        ],
+        |_| Some(r#"[{"id":0,"refs":[0,1]}]"#),
+    );
+    assert_eq!(summary.sections.len(), 1);
+    assert_eq!(summary.sections[0].items.len(), 1);
+    assert_eq!(summary.sections[0].items[0].text, "Предложили перенос.");
+}

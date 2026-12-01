@@ -2,7 +2,9 @@ use std::sync::OnceLock;
 
 use regex::Regex;
 
+use crate::text::Utterance;
 use crate::{cues, text};
+use std::collections::{BTreeSet, HashSet};
 
 /// Факт из соседней реплики — не выдумка: сводка законно склеивает контекст.
 /// `support` уже нормализован вызывающим: нормализация всего транскрипта на
@@ -131,30 +133,125 @@ pub(super) fn reversal_signal(text: &str) -> bool {
         .any(|phrase| text::contains_phrase_normalized(&normalized, phrase))
 }
 
+pub(super) fn decision_rejected(text: &str) -> bool {
+    let normalized = text::normalize(text);
+    [
+        "отменили",
+        "отменяем",
+        "отменено",
+        "отменяется",
+        "не будем",
+        "не делаем",
+        "не приняли",
+        "не принято",
+        "не принимаем",
+        "не решили",
+        "не согласовали",
+        "not agreed",
+        "not approved",
+        "not decided",
+        "called off",
+        "cancelled",
+        "canceled",
+    ]
+    .iter()
+    .any(|phrase| text::contains_phrase_normalized(&normalized, phrase))
+}
+
+pub(super) fn explicit_decision(clause: &str) -> bool {
+    let normalized = text::normalize(clause);
+    cues::DECISION_CUES
+        .iter()
+        .filter(|&&cue| !matches!(cue, "решение" | "decision"))
+        .chain(
+            [
+                "подтверждаю",
+                "согласовано",
+                "утверждено",
+                "так и сделаем",
+                "go ahead",
+            ]
+            .iter(),
+        )
+        .any(|cue| text::contains_phrase_normalized(&normalized, cue))
+        && !decision_rejected(clause)
+        && !reversal_signal(clause)
+        && !cues::decision_recap(clause)
+        && !cues::question_line(clause)
+        && ![
+            "предлага",
+            "предлож",
+            "может быть",
+            "suggest",
+            "propos",
+            "could",
+        ]
+        .iter()
+        .any(|marker| normalized.contains(marker))
+}
+
 // shortcut: direct proof requires the same wording, use the local review for paraphrases or assent.
 pub(super) fn verbatim_decision(item: &str, source: &str) -> bool {
     let topic = text::normalize(item);
     source.split_inclusive(['.', '!', '?', ';']).any(|clause| {
-        let clause_normalized = text::normalize(clause);
-        let accepted = cues::DECISION_CUES
-            .iter()
-            .filter(|&&cue| !matches!(cue, "решение" | "decision"))
-            .any(|cue| text::contains_phrase_normalized(&clause_normalized, cue));
-        accepted
-            && cues::decision_cue(clause)
-            && !reversal_signal(clause)
-            && !cues::question_line(clause)
-            && ![
-                "предлага",
-                "предлож",
-                "suggest",
-                "propos",
-                "not agreed",
-                "not approved",
-                "not decided",
-            ]
-            .iter()
-            .any(|marker| clause_normalized.contains(marker))
-            && text::contains_phrase_normalized(&clause_normalized, &topic)
+        explicit_decision(clause)
+            && text::contains_phrase_normalized(&text::normalize(clause), &topic)
+    })
+}
+
+pub(super) fn decision_topic(item: &str) -> HashSet<String> {
+    let mut topic = text::stem_set(item);
+    for cue in cues::DECISION_CUES
+        .iter()
+        .chain(["подтвердили", "подтверждено", "согласовано"].iter())
+    {
+        topic.remove(&text::stem_token(cue));
+    }
+    topic
+}
+
+pub(super) fn confirmed_decision(
+    context: &BTreeSet<usize>,
+    cited: &[usize],
+    topic: &HashSet<String>,
+    utterances: &[Utterance],
+) -> bool {
+    let relates = |text| !topic.is_disjoint(&text::stem_set(text));
+    cited.iter().copied().any(|i| {
+        let reply = &utterances[i].text;
+        let topical_approval = reply
+            .split_inclusive(['.', '!', '?', ';'])
+            .any(|clause| explicit_decision(clause) && relates(clause));
+        let short_approval = matches!(
+            text::normalize(reply).as_str(),
+            "да" | "да согласовано"
+                | "да согласен"
+                | "согласовано"
+                | "так и сделаем"
+                | "yes"
+                | "agreed"
+                | "approved"
+                | "go ahead"
+        ) && i.checked_sub(1).is_some_and(|previous| {
+            cited.contains(&previous)
+                && relates(&utterances[previous].text)
+                && !decision_rejected(&utterances[previous].text)
+        });
+        (topical_approval || short_approval)
+            && !context.range(i + 1..).any(|&later| {
+                let update = &utterances[later].text;
+                decision_rejected(update)
+                    && (relates(update)
+                        || (later == i + 1
+                            && matches!(
+                                text::normalize(update).as_str(),
+                                "отменяем"
+                                    | "нет отменяем"
+                                    | "не принимаем"
+                                    | "не будем"
+                                    | "cancelled"
+                                    | "canceled"
+                            )))
+            })
     })
 }

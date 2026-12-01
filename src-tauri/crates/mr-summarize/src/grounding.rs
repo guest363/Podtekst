@@ -1,3 +1,5 @@
+use std::collections::HashSet;
+
 use crate::artifact::{SummaryItem, SummarySection, Warning};
 use crate::parse::ParsedSummary;
 use crate::preset::{self, Detail, Preset};
@@ -55,8 +57,17 @@ pub fn ground<E>(
         .collect::<Vec<_>>()
         .join(" ");
     let normalized_support = text::normalize(&support);
-    let mut checked =
-        evidence::check(parsed, transcript, &known, &mut warnings, review)?.into_iter();
+    let checked = evidence::check(parsed, transcript, &known, &mut warnings, review)?;
+    let rejected_claims: HashSet<_> = parsed
+        .sections
+        .iter()
+        .filter(|section| evidence::needs_support(section.role))
+        .flat_map(|section| &section.items)
+        .zip(&checked)
+        .filter(|(_, output)| output.is_none())
+        .map(|(item, _)| text::normalize(&item.text))
+        .collect();
+    let mut checked = checked.into_iter();
     let mut rejected = 0;
     for (section_index, section) in parsed.sections.iter().enumerate() {
         for item in &section.items {
@@ -67,6 +78,25 @@ pub fn ground<E>(
                 };
                 output
             } else {
+                let claim = text::normalize(&item.text);
+                if rejected_claims.contains(&claim)
+                    && !rules::reversal_signal(&claim)
+                    && ![
+                        "предложено",
+                        "предложили",
+                        "обсудили",
+                        "обсуждали",
+                        "пока не",
+                        "suggested",
+                        "proposed",
+                        "discussed",
+                    ]
+                    .iter()
+                    .any(|phrase| text::contains_phrase_normalized(&claim, phrase))
+                {
+                    rejected += 1;
+                    continue;
+                }
                 if !hard_facts_supported(&item.text, &known, &normalized_support) {
                     unverified += 1;
                 }
