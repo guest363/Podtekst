@@ -5,6 +5,7 @@ import { fmtClockShort, speakerColor, speakerTint } from '../lib/api'
 import { errText } from '../lib/guards.ts'
 import { escapeHtml, inline } from '../lib/markdown.ts'
 import { addHotword } from '../lib/settings.svelte.ts'
+import type { SelectedEvidence } from '../lib/summary-evidence.ts'
 import { toast } from '../lib/toast.svelte.ts'
 import { editTranscript } from '../lib/transcript.svelte.ts'
 
@@ -15,6 +16,10 @@ type Props = {
   speakers?: SpeakerInfo[]
   currentTime?: number
   inert?: boolean
+  selectedEvidence?: SelectedEvidence | null
+  playingTurn?: number
+  isPlayingEvidence?: boolean
+  showBackToSummary?: boolean
   meta?: {
     title: string
     source: string
@@ -22,6 +27,10 @@ type Props = {
     speakers?: string[]
   }
   onseek?: (sec: number) => void
+  onbacktosummary?: () => void
+  onevidencecursor?: (cursor: number) => void
+  ontoggleplayevidence?: () => void
+  onclearevidence?: () => void
 }
 let {
   utterances,
@@ -30,8 +39,16 @@ let {
   speakers = [],
   currentTime = 0,
   inert = false,
+  selectedEvidence = null,
+  playingTurn = -1,
+  isPlayingEvidence = false,
+  showBackToSummary = false,
   meta,
   onseek,
+  onbacktosummary,
+  onevidencecursor,
+  ontoggleplayevidence,
+  onclearevidence,
 }: Props = $props()
 
 let search = $state('')
@@ -433,6 +450,33 @@ let uttTotal = $derived(blocks.filter((b) => b.kind === 'utt').length)
 let hitCount = $derived(
   q ? blocks.filter((b) => b.kind === 'utt' && b.search.includes(q)).length : 0,
 )
+let evidenceTurnSet = $derived(new Set(selectedEvidence?.turns ?? []))
+let focusedEvidenceTurn = $derived(
+  selectedEvidence
+    ? (selectedEvidence.turns[selectedEvidence.cursor] ?? selectedEvidence.turns[0] ?? -1)
+    : -1,
+)
+let lastEvidenceScrollSeq = 0
+
+$effect(() => {
+  const ev = selectedEvidence
+  if (!ev || ev.scrollSeq === lastEvidenceScrollSeq) return
+  lastEvidenceScrollSeq = ev.scrollSeq
+  const targetTurn = ev.turns[ev.cursor] ?? ev.turns[0]
+  if (targetTurn === undefined) return
+  if (
+    q &&
+    !blocks.some((b) => b.kind === 'utt' && b.index === targetTurn && b.search.includes(q))
+  ) {
+    search = ''
+  }
+  follow = false
+  void tick().then(() => {
+    doc
+      ?.querySelector<HTMLElement>(`[data-utt="${targetTurn}"]`)
+      ?.scrollIntoView({ block: 'center', behavior: 'smooth' })
+  })
+})
 </script>
 
 <svelte:window onwheel={disableFollow} ontouchstart={disableFollow} onkeydown={disableFollow} />
@@ -469,6 +513,89 @@ let hitCount = $derived(
       {/if}
     </div>
   </div>
+  {#if selectedEvidence && selectedEvidence.turns.length > 0}
+    <div class="evidence-bar" role="region" aria-label="Выбранная опора из итогов">
+      {#if showBackToSummary}
+        <button
+          type="button"
+          class="evidence-back-btn"
+          onclick={() => onbacktosummary?.()}
+        >
+          <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <polyline points="15 18 9 12 15 6" />
+          </svg>
+          <span>К итогам</span>
+        </button>
+      {/if}
+      <span class="evidence-bar-text" title={selectedEvidence.text}>{selectedEvidence.text}</span>
+      <div class="evidence-bar-actions">
+        {#if selectedEvidence.turns.length > 1}
+          <div class="evidence-stepper" role="group" aria-label="Навигация по репликам">
+            <button
+              type="button"
+              class="evidence-step-btn"
+              aria-label="Предыдущая реплика"
+              title="Предыдущая реплика"
+              onclick={() => {
+                const len = selectedEvidence.turns.length
+                onevidencecursor?.((selectedEvidence.cursor - 1 + len) % len)
+              }}
+            >
+              <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <polyline points="15 18 9 12 15 6" />
+              </svg>
+            </button>
+            <span class="evidence-step-pos">
+              {selectedEvidence.cursor + 1} / {selectedEvidence.turns.length}
+            </span>
+            <button
+              type="button"
+              class="evidence-step-btn"
+              aria-label="Следующая реплика"
+              title="Следующая реплика"
+              onclick={() => {
+                const len = selectedEvidence.turns.length
+                onevidencecursor?.((selectedEvidence.cursor + 1) % len)
+              }}
+            >
+              <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <polyline points="9 18 15 12 9 6" />
+              </svg>
+            </button>
+          </div>
+        {/if}
+        <button
+          type="button"
+          class="evidence-play-btn {isPlayingEvidence ? 'is-playing' : ''}"
+          onclick={() => ontoggleplayevidence?.()}
+        >
+          {#if isPlayingEvidence}
+            <svg width="9" height="9" viewBox="0 0 10 10" fill="currentColor" aria-hidden="true">
+              <rect x="1.5" y="1.5" width="7" height="7" rx="1.2" />
+            </svg>
+            <span>Стоп</span>
+          {:else}
+            <svg width="9" height="9" viewBox="0 0 10 10" fill="currentColor" aria-hidden="true">
+              <polygon points="2,1 9,5 2,9" />
+            </svg>
+            <span>Склейка</span>
+          {/if}
+        </button>
+        <button
+          type="button"
+          class="evidence-clear-btn"
+          aria-label="Снять подсветку"
+          title="Снять подсветку"
+          onclick={() => onclearevidence?.()}
+        >
+          <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" aria-hidden="true">
+            <line x1="18" y1="6" x2="6" y2="18" />
+            <line x1="6" y1="6" x2="18" y2="18" />
+          </svg>
+        </button>
+      </div>
+    </div>
+  {/if}
   <div class="markdown-body">
     {#if meta && utterances && utterances.length > 0}
       <div class="print-meta-header">
@@ -487,7 +614,7 @@ let hitCount = $derived(
     {#each blocks as b, i (i)}
       {#if b.kind === 'utt' && (!q || b.search.includes(q))}
         <div
-          class="utt utterance {b.search.includes(q) && q ? 'highlight' : ''} {b.index === activeIndex ? 'active' : ''}"
+          class="utt utterance {b.search.includes(q) && q ? 'highlight' : ''} {b.index === activeIndex ? 'active' : ''} {evidenceTurnSet.has(b.index) ? 'evidence-linked' : ''} {b.index === focusedEvidenceTurn ? 'evidence-current' : ''} {b.index === playingTurn ? 'evidence-playing' : ''}"
           data-utt={b.index}
           style={`--spk: ${speakerColor(b.speaker)}; --spk-bg: ${speakerTint(b.speaker)}`}
         >
@@ -753,6 +880,150 @@ let hitCount = $derived(
     .utt-actions {
       opacity: 0.65;
       pointer-events: auto;
+    }
+  }
+  .evidence-bar {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 5px 6px 5px 12px;
+    min-height: 36px;
+    background: #f5f8ff;
+    border: 1px solid #d5e2fc;
+    border-radius: 9px;
+    flex-shrink: 0;
+    flex-wrap: nowrap;
+  }
+  .evidence-bar-text {
+    flex: 1 1 0%;
+    min-width: 0;
+    font-size: 12.5px;
+    font-weight: 500;
+    line-height: 1.35;
+    color: var(--text-primary);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .evidence-bar-actions {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    flex-shrink: 0;
+  }
+  .evidence-bar :global(svg) {
+    display: block;
+    flex-shrink: 0;
+  }
+  .evidence-back-btn,
+  .evidence-play-btn,
+  .evidence-clear-btn {
+    height: 26px;
+    box-sizing: border-box;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    border-radius: 6px;
+    font: inherit;
+    font-size: 12px;
+    font-weight: 600;
+    line-height: 1;
+    cursor: pointer;
+    white-space: nowrap;
+  }
+  .evidence-back-btn {
+    gap: 4px;
+    padding: 0 9px;
+    border: 1px solid #d5e2fc;
+    background: #ffffff;
+    color: var(--accent-blue);
+    flex-shrink: 0;
+  }
+  .evidence-stepper {
+    display: inline-flex;
+    align-items: center;
+    height: 26px;
+    box-sizing: border-box;
+    background: #ffffff;
+    border: 1px solid #d5e2fc;
+    border-radius: 6px;
+    overflow: hidden;
+  }
+  .evidence-step-btn {
+    width: 24px;
+    height: 100%;
+    padding: 0;
+    border: 0;
+    background: transparent;
+    color: var(--accent-blue);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+  }
+  .evidence-step-btn:hover {
+    background: #eef4ff;
+  }
+  .evidence-step-pos {
+    height: 100%;
+    padding: 0 7px;
+    display: inline-flex;
+    align-items: center;
+    font-size: 11.5px;
+    font-weight: 600;
+    line-height: 1;
+    font-variant-numeric: tabular-nums;
+    color: var(--text-muted);
+    border-left: 1px solid #e4ecfc;
+    border-right: 1px solid #e4ecfc;
+    white-space: nowrap;
+    user-select: none;
+  }
+  .evidence-play-btn {
+    gap: 6px;
+    padding: 0 10px;
+    border: 1px solid #cfdefc;
+    background: #e8effc;
+    color: var(--accent-blue);
+  }
+  .evidence-play-btn.is-playing {
+    background: var(--accent-blue);
+    border-color: var(--accent-blue);
+    color: #ffffff;
+  }
+  .evidence-clear-btn {
+    width: 26px;
+    padding: 0;
+    border: 1px solid #d5e2fc;
+    background: #ffffff;
+    color: var(--text-muted);
+  }
+  .evidence-clear-btn:hover {
+    color: var(--text-primary);
+    border-color: #b5caf8;
+  }
+  .evidence-back-btn:hover,
+  .evidence-play-btn:hover {
+    border-color: var(--accent-blue);
+  }
+  .evidence-back-btn:focus-visible,
+  .evidence-step-btn:focus-visible,
+  .evidence-play-btn:focus-visible,
+  .evidence-clear-btn:focus-visible {
+    outline: 2px solid var(--accent-blue);
+    outline-offset: 1px;
+  }
+  @media (max-width: 560px) {
+    .evidence-bar {
+      flex-wrap: wrap;
+      padding: 7px 8px;
+      gap: 6px;
+    }
+    .evidence-bar-text {
+      flex: 1 1 100%;
+    }
+    .evidence-bar-actions {
+      margin-left: auto;
     }
   }
 </style>

@@ -12,7 +12,7 @@ pub use dto::SummaryRecord;
 
 pub const SCHEMA: &str = "podtekst.summary/v1";
 pub const SCHEMA_MAJOR: u32 = 1;
-pub const SCHEMA_MINOR: u32 = 0;
+pub const SCHEMA_MINOR: u32 = 1;
 pub const MAX_JSON_BYTES: usize = 1024 * 1024;
 pub const MAX_MD_BYTES: usize = 2 * 1024 * 1024;
 
@@ -60,6 +60,8 @@ pub struct SummaryItem {
     pub role: SectionRole,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub task: Option<TaskMeta>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub source_turns: Vec<usize>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

@@ -226,6 +226,49 @@
       "ram_mb": 5530,
       "required_free_mb": 6656,
       "min_system_ram_mb": 12288
+    },
+    {
+      "id": "sum-bge-reranker-v2-m3-int8",
+      "kind": "reranker",
+      "tier": "",
+      "title": "BGE-reranker-v2-m3 INT8 (сверка итогов)",
+      "title_en": "BGE-reranker-v2-m3 INT8 (summary verification)",
+      "version": "1.0-int8",
+      "order": 8,
+      "quant": "INT8",
+      "upstream": {
+        "kind": "hf",
+        "repo": "onnx-community/bge-reranker-v2-m3-ONNX",
+        "revision": "6f5ff65298512715a1e669753bc754d2bc8f367b",
+        "version": "1.0"
+      },
+      "files": [
+        {
+          "filename": "model_int8.onnx",
+          "url_hf": "https://huggingface.co/onnx-community/bge-reranker-v2-m3-ONNX/resolve/6f5ff65298512715a1e669753bc754d2bc8f367b/onnx/model_int8.onnx",
+          "mirrors": [],
+          "size_bytes": 570727094,
+          "sha256": "912fc1215c2dbff6499700534bd8d31253af01573861abbfc43afd1fab6cce5d",
+          "optional": false
+        },
+        {
+          "filename": "tokenizer.json",
+          "url_hf": "https://huggingface.co/onnx-community/bge-reranker-v2-m3-ONNX/resolve/6f5ff65298512715a1e669753bc754d2bc8f367b/tokenizer.json",
+          "mirrors": [],
+          "size_bytes": 17082900,
+          "sha256": "8bf8afbfd11306bd872018c53bfdf2e160a56f8edbcf49933324404791c148d3",
+          "optional": false
+        }
+      ],
+      "embedding_space": null,
+      "license": "MIT",
+      "license_url": "https://huggingface.co/BAAI/bge-reranker-v2-m3",
+      "source_url": "https://huggingface.co/onnx-community/bge-reranker-v2-m3-ONNX",
+      "description": "Локальная модель отбора и проверки фактов для итогов. 561 МиБ на диске.",
+      "context_tokens": 8192,
+      "ram_mb": 900,
+      "required_free_mb": 1200,
+      "min_system_ram_mb": 4096
     }
   ]
 }

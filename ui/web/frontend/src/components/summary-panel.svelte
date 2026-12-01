@@ -1,5 +1,6 @@
 <script lang="ts">
 import { tick } from 'svelte'
+import type { SummaryItem, Utterance } from '../lib/api'
 import { isAndroid } from '../lib/api'
 import { settings } from '../lib/settings.svelte.ts'
 import {
@@ -28,8 +29,26 @@ import SummarySuggestion from './summary-suggestion.svelte'
 type Props = {
   file: string
   transcriptMarkdown: () => string
+  utterances?: Utterance[]
+  activeEvidenceKey?: string
+  playingEvidenceKey?: string
+  onselectevidence?: (
+    sectionId: string,
+    itemIndex: number,
+    item: SummaryItem,
+    turns: number[],
+  ) => void
+  ontoggleplay?: (sectionId: string, itemIndex: number, item: SummaryItem, turns: number[]) => void
 }
-let { file, transcriptMarkdown }: Props = $props()
+let {
+  file,
+  transcriptMarkdown,
+  utterances = [],
+  activeEvidenceKey = '',
+  playingEvidenceKey = '',
+  onselectevidence,
+  ontoggleplay,
+}: Props = $props()
 
 let panelEl = $state<HTMLElement | null>(null)
 let toggleBtn = $state<HTMLButtonElement | null>(null)
@@ -233,6 +252,9 @@ const onWindowKey = (e: KeyboardEvent): void => {
         {#if summaryState.phase === 'result' && summaryState.record}
           <SummaryResult
             record={summaryState.record}
+            {utterances}
+            {activeEvidenceKey}
+            {playingEvidenceKey}
             stale={summaryState.stale}
             sensitive={currentPreset?.sensitive ?? false}
             caution={currentPreset?.caution ?? ''}
@@ -242,6 +264,8 @@ const onWindowKey = (e: KeyboardEvent): void => {
             onchange={openPicker}
             oncopy={() => void copySummary()}
             onexport={() => void exportSummary(transcriptMarkdown())}
+            {onselectevidence}
+            {ontoggleplay}
           />
         {:else if summaryState.phase === 'suggest' && !hardBlock}
           <SummarySuggestion

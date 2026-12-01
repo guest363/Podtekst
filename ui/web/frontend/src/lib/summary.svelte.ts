@@ -6,6 +6,7 @@ export {
   confirmSensitive,
   copySummary,
   downloadSummaryModel,
+  downloadSummaryReranker,
   exportSummary,
   generateSummary,
   installSummaryGpu,
@@ -18,6 +19,7 @@ export {
   saveSummarySettings,
   showPreviousResult,
   summaryModelPct,
+  summaryRerankerPct,
   toggleSummary,
   updateStaleSummary,
 } from './summary-actions.ts'

@@ -63,7 +63,7 @@ pub(crate) fn candidates(transcript: &Transcript, preset: &Preset) -> Vec<Candid
     let mut task_items: Vec<(Candidate, u8)> = Vec::new();
     let mut question_items = Vec::new();
 
-    for utterance in transcript.utterances.iter() {
+    for (utterance_index, utterance) in transcript.utterances.iter().enumerate() {
         let source = utterance.text.trim();
         if source.is_empty() || crate::parse::contains_injection(source) {
             continue;
@@ -73,7 +73,7 @@ pub(crate) fn candidates(transcript: &Transcript, preset: &Preset) -> Vec<Candid
             if cues::question_line(source) {
                 question_items.push(Candidate {
                     section_id: section,
-                    item: plain_item(source, SectionRole::Plain),
+                    item: plain_item(source, SectionRole::Plain, utterance_index),
                 });
                 continue;
             }
@@ -82,7 +82,7 @@ pub(crate) fn candidates(transcript: &Transcript, preset: &Preset) -> Vec<Candid
             if cues::decision_cue(source) {
                 decision_items.push(Candidate {
                     section_id: section,
-                    item: plain_item(source, SectionRole::Decision),
+                    item: plain_item(source, SectionRole::Decision, utterance_index),
                 });
                 continue;
             }
@@ -103,6 +103,7 @@ pub(crate) fn candidates(transcript: &Transcript, preset: &Preset) -> Vec<Candid
                             text,
                             role: SectionRole::Task,
                             task: Some(task),
+                            source_turns: vec![utterance_index],
                         },
                     },
                     score,
@@ -151,11 +152,12 @@ fn section_id(preset: &Preset, ids: &[&str]) -> Option<&'static str> {
         .map(|s| s.id)
 }
 
-fn plain_item(source: &str, role: SectionRole) -> SummaryItem {
+fn plain_item(source: &str, role: SectionRole, utterance_index: usize) -> SummaryItem {
     SummaryItem {
         text: source.to_owned(),
         role,
         task: None,
+        source_turns: vec![utterance_index],
     }
 }
 

@@ -70,6 +70,29 @@ pub fn required_free_mb() -> u64 {
     summary_model().required_free_mb
 }
 
+fn reranker_model() -> Option<&'static mr_models::ModelEntry> {
+    static ENTRY: OnceLock<Option<&'static mr_models::ModelEntry>> = OnceLock::new();
+    *ENTRY.get_or_init(|| {
+        mr_models::bundled()
+            .models
+            .iter()
+            .find(|m| m.kind == "reranker")
+    })
+}
+
+pub fn reranker_id() -> &'static str {
+    reranker_model()
+        .map(|m| m.id.as_str())
+        .unwrap_or("sum-bge-reranker-v2-m3-int8")
+}
+
+pub fn reranker_required_free_mb() -> u64 {
+    reranker_model()
+        .map(|m| m.required_free_mb)
+        .filter(|&v| v > 0)
+        .unwrap_or(1200)
+}
+
 fn summary_file() -> &'static mr_models::ModelFile {
     summary_model()
         .files

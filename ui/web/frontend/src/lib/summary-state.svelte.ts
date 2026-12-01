@@ -9,6 +9,7 @@ import type {
   SummaryPhase,
   SummaryPreset,
   SummaryRecord,
+  SummaryRerankerInfo,
   SummarySettings,
   SummaryStateName,
 } from './api'
@@ -37,6 +38,7 @@ type SummaryState = {
   notice: string
   error: { code: string; message: string; scope: 'load' | 'generate' } | null
   model: SummaryModelInfo | null
+  reranker: SummaryRerankerInfo | null
   gpu: SummaryGpuStatus | null
   settings: SummarySettings | null
   busy: SummaryBusy | null
@@ -70,6 +72,7 @@ export const summaryState: SummaryState = $state({
   notice: '',
   error: null,
   model: null,
+  reranker: null,
   gpu: null,
   settings: null,
   busy: null,

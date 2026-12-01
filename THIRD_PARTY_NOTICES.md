@@ -18,6 +18,7 @@
 | Whisper large-v3-turbo (int8, ONNX) | MIT (базовая модель OpenAI) | https://github.com/openai/whisper , конвертация https://huggingface.co/onnx-community/whisper-large-v3-turbo |
 | ERes2NetV2 192-dim (speech_eres2netv2_sv_zh-cn_16k-common) | Apache-2.0 | https://github.com/modelscope/3D-Speaker , конвертация https://huggingface.co/protocolvoice/asr-models |
 | RuadaptQwen3-4B Instruct Q5_K_M (локальные итоги) | Apache-2.0 | https://huggingface.co/RefalMachine/RuadaptQwen3-4B-Instruct-GGUF |
+| BGE-reranker-v2-m3 INT8 (ONNX, сверка итогов) | MIT | https://huggingface.co/BAAI/bge-reranker-v2-m3 , конвертация https://huggingface.co/onnx-community/bge-reranker-v2-m3-ONNX |
 
 Модели не входят в репозиторий и не распространяются вместе с бинарником:
 приложение скачивает их с указанных источников по HTTPS и проверяет SHA-256.

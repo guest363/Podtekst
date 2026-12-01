@@ -1,5 +1,6 @@
 <script lang="ts">
 import { tick } from 'svelte'
+import type { SummaryItem } from '../lib/api'
 import {
   baseName,
   fmtClock,
@@ -15,6 +16,7 @@ import { isQueued } from '../lib/queue.svelte.ts'
 import { extractMp3 } from '../lib/recordings.svelte.ts'
 import { settings } from '../lib/settings.svelte.ts'
 import { cancelSummary, summaryState } from '../lib/summary.svelte.ts'
+import { createSnippetQueue, type SelectedEvidence } from '../lib/summary-evidence.ts'
 import { copyText, toast, toastConfirm } from '../lib/toast.svelte.ts'
 import {
   emptyHint,
@@ -145,7 +147,7 @@ const toggleSummaryPanel = (): void => {
 
 const closeSummaryPanel = (): void => {
   summaryOpen = false
-  void tick().then(() => summaryBtn?.focus())
+  void tick().then(() => summaryBtn?.focus({ preventScroll: true }))
 }
 
 const toggleMetricsPanel = (): void => {
@@ -163,6 +165,106 @@ const closeMetricsPanel = (): void => {
 
 let videoExpanded = $state(false)
 let playbackTime = $state(0)
+let playerWrapEl = $state<HTMLElement | null>(null)
+let selectedEvidence = $state<SelectedEvidence | null>(null)
+let playingEvidenceKey = $state('')
+let playingTurn = $state(-1)
+let evidenceScrollSeq = 0
+
+const pauseMainMedia = (): void => {
+  const media = document.querySelector<HTMLMediaElement>('#transcriptFullMedia')
+  if (media && !media.paused) media.pause()
+}
+
+const snippetQueue = createSnippetQueue({
+  getFile: () => ui.currentTranscriptPath,
+  getUtterances: () => transcript.utterances,
+  onChange: ({ playingKey, activeTurn }) => {
+    playingEvidenceKey = playingKey
+    playingTurn = activeTurn
+    if (selectedEvidence && selectedEvidence.key === playingKey && activeTurn >= 0) {
+      const idx = selectedEvidence.turns.indexOf(activeTurn)
+      if (idx >= 0 && idx !== selectedEvidence.cursor) {
+        evidenceScrollSeq += 1
+        selectedEvidence = {
+          ...selectedEvidence,
+          cursor: idx,
+          scrollSeq: evidenceScrollSeq,
+        }
+      }
+    }
+  },
+})
+
+const selectEvidence = (
+  sectionId: string,
+  itemIndex: number,
+  item: SummaryItem,
+  turns: number[],
+): void => {
+  const key = `${sectionId}:${itemIndex}`
+  evidenceScrollSeq += 1
+  selectedEvidence = {
+    key,
+    sectionId,
+    itemIndex,
+    text: item.text,
+    turns,
+    cursor: 0,
+    scrollSeq: evidenceScrollSeq,
+  }
+  if (panelDrawer && summaryOpen) {
+    summaryOpen = false
+  }
+}
+
+const togglePlayEvidence = (
+  sectionId: string,
+  itemIndex: number,
+  item: SummaryItem,
+  turns: number[],
+): void => {
+  const key = `${sectionId}:${itemIndex}`
+  if (!selectedEvidence || selectedEvidence.key !== key) {
+    evidenceScrollSeq += 1
+    selectedEvidence = {
+      key,
+      sectionId,
+      itemIndex,
+      text: item.text,
+      turns,
+      cursor: 0,
+      scrollSeq: evidenceScrollSeq,
+    }
+  }
+  snippetQueue.toggle(key, turns, pauseMainMedia)
+}
+
+const stepEvidenceCursor = (cursor: number): void => {
+  if (!selectedEvidence) return
+  evidenceScrollSeq += 1
+  selectedEvidence = {
+    ...selectedEvidence,
+    cursor,
+    scrollSeq: evidenceScrollSeq,
+  }
+}
+
+const toggleBarPlayEvidence = (): void => {
+  if (!selectedEvidence) return
+  snippetQueue.toggle(selectedEvidence.key, selectedEvidence.turns, pauseMainMedia)
+}
+
+const clearEvidence = (): void => {
+  selectedEvidence = null
+  snippetQueue.stop()
+}
+
+const backToSummaryFromEvidence = (): void => {
+  summaryOpen = true
+  summaryState.expanded = true
+  metricsOpen = false
+}
 
 let thisRunning = $derived(engine.running && engine.file === ui.currentTranscriptPath)
 let otherRunning = $derived(engine.running && engine.file !== ui.currentTranscriptPath)
@@ -172,7 +274,31 @@ $effect(() => {
     videoExpanded = false
     playbackTime = 0
     metricsOpen = false
+    selectedEvidence = null
+    snippetQueue.stop()
     void openTranscriptFile(ui.currentTranscriptPath)
+  }
+})
+
+$effect(() => {
+  if (!ui.transcriptOpen) {
+    selectedEvidence = null
+    snippetQueue.stop()
+  }
+  return () => {
+    snippetQueue.stop()
+  }
+})
+
+$effect(() => {
+  const wrap = playerWrapEl
+  if (!wrap) return
+  const onMainPlay = (): void => {
+    snippetQueue.stop()
+  }
+  wrap.addEventListener('play', onMainPlay, true)
+  return () => {
+    wrap.removeEventListener('play', onMainPlay, true)
   }
 })
 
@@ -291,6 +417,7 @@ const copyAll = async (): Promise<void> => {
 let cancelPendingSeek: (() => void) | null = null
 
 const seekTo = (sec: number): void => {
+  snippetQueue.stop()
   cancelPendingSeek?.()
   cancelPendingSeek = null
   const media = document.querySelector<HTMLMediaElement>('#transcriptFullMedia')
@@ -339,6 +466,8 @@ const requestTranscription = (): void => {
 }
 
 const goBack = (): void => {
+  selectedEvidence = null
+  snippetQueue.stop()
   cancelPendingSeek?.()
   cancelPendingSeek = null
   document
@@ -633,7 +762,7 @@ const onWindowKey = (e: KeyboardEvent): void => {
       </div>
     </div>
 
-    <div class="transcript-sub-player {videoExpanded ? 'is-expanded' : ''}">
+    <div class="transcript-sub-player {videoExpanded ? 'is-expanded' : ''}" bind:this={playerWrapEl}>
       {#if ui.currentTranscriptIsVideo}
         <div class="video-player-container">
           <!-- svelte-ignore a11y_media_has_caption -->
@@ -795,8 +924,16 @@ const onWindowKey = (e: KeyboardEvent): void => {
         speakers={transcript.speakers}
         currentTime={playbackTime}
         inert={drawerOpen}
+        {selectedEvidence}
+        {playingTurn}
+        isPlayingEvidence={Boolean(selectedEvidence && playingEvidenceKey === selectedEvidence.key)}
+        showBackToSummary={panelDrawer && !summaryOpen}
         meta={transcriptMeta}
         onseek={seekTo}
+        onbacktosummary={backToSummaryFromEvidence}
+        onevidencecursor={stepEvidenceCursor}
+        ontoggleplayevidence={toggleBarPlayEvidence}
+        onclearevidence={clearEvidence}
       />
 
       {#if summaryAvailable}
@@ -824,6 +961,11 @@ const onWindowKey = (e: KeyboardEvent): void => {
           <SummaryPanel
             file={ui.currentTranscriptPath}
             transcriptMarkdown={buildFullTranscriptMarkdown}
+            utterances={transcript.utterances}
+            activeEvidenceKey={selectedEvidence?.key ?? ''}
+            {playingEvidenceKey}
+            onselectevidence={selectEvidence}
+            ontoggleplay={togglePlayEvidence}
           />
         </div>
       {/if}

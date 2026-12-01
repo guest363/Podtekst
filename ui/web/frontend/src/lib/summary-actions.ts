@@ -370,12 +370,30 @@ export const exportSummary = async (transcriptMarkdown: string): Promise<void> =
   )
 }
 
+export const downloadSummaryReranker = (): void => {
+  const reranker = summaryState.reranker
+  if (!reranker || engine.downloading[reranker.id] !== undefined) return
+  void downloadModel(reranker).then((ok) => {
+    if (ok && summaryState.file) void loadSummary(summaryState.file, { silent: true })
+  })
+}
+
+export const summaryRerankerPct = (): number | null => {
+  const id = summaryState.reranker?.id
+  if (!id) return null
+  const pct = engine.downloading[id]
+  return pct === undefined ? null : pct
+}
+
 export const downloadSummaryModel = (): void => {
   const model = summaryState.model
   if (!model) return
   void downloadModel(model).then((ok) => {
-    if (ok && summaryState.file)
-      void loadSummary(summaryState.file, { silent: true, openResult: true })
+    if (!ok) return
+    if (summaryState.reranker && !summaryState.reranker.is_installed) {
+      downloadSummaryReranker()
+    }
+    if (summaryState.file) void loadSummary(summaryState.file, { silent: true, openResult: true })
   })
 }
 

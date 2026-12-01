@@ -6,7 +6,7 @@
 
 ## Инварианты
 
-- **Один канон артефакта:** `podtekst.summary/v1`, `schema_minor=0`. Неизвестные поля
+- **Один канон артефакта:** `podtekst.summary/v1`, `schema_minor=1` (additive `source_turns`). Неизвестные поля
   читатель игнорирует; чужая major-версия — `SchemaUnsupported`.
 - **Digest `source_rev`:** `schema=1\n` + для каждой реплики `f64.to_bits()` (LE),
   `u32_le` длины UTF-8 `speaker`, байты, `u32_le` длины UTF-8 `text`, байты. Поля
@@ -48,7 +48,7 @@
   `speaker_primary`/`speaker_secondary`. Данные — компактный текст
   `[#i | спикер]: реплика` внутри nonce-маркеров
   `<<<DATA_<32hex>_BEGIN>>>`; chat-template маркеры в DATA нейтрализуются.
-  `prompt_version=<id>-vN` закреплён в `preset.rs`, вариант — `hybrid-v5`.
+  `prompt_version=<id>-vN` закреплён в `preset.rs`, вариант — `hybrid-v6`.
   Для map-reduce есть `build_reduce`: те же инварианты, частичные ответы —
   недоверенные DATA, без транскрипта. Номера реплик сквозные для всех частей.
 - **Размеры:** JSON <=1 МиБ, MD <=2 МиБ; optional-секции удаляются в фиксированном
@@ -65,7 +65,8 @@
 | `src/chunk.rs` | Границы частей по числу символов, overlap, coverage, `MAX_CHUNKS`; токены запроса считает `mr-app` |
 | `src/prompt.rs` | Prompt contract, nonce, компактный DATA |
 | `src/parse.rs` + `parse/aliases.rs` | Толерантный парсер и alias-таблица |
-| `src/grounding.rs` + `grounding/` | Опора, факты, сверка решений и задач |
+| `src/noise.rs` | Детерминированный фильтр шума созвона |
+| `src/grounding.rs` + `grounding/` | Однопроходная опора (`PairScorer`), `source_turns` и сверка |
 | `src/deadline.rs` | Детерминированное извлечение сроков |
 | `src/artifact.rs` + `artifact/{dto,markdown}.rs` | Схема, digest, DTO, `.md`, caps |
 

@@ -57,6 +57,7 @@ fn optional_sections_drop_before_required() {
                 text: "я".repeat(MAX_JSON_BYTES + 1024),
                 role: mr_summarize::SectionRole::Plain,
                 task: None,
+                source_turns: Vec::new(),
             }],
         });
     artifact.summary.items_total = 4;

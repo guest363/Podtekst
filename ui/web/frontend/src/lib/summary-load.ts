@@ -88,6 +88,7 @@ const applyResponse = (
   const wasGenerating = summaryState.generating
   summaryState.settings = d.settings
   summaryState.model = d.model
+  summaryState.reranker = d.reranker ?? summaryState.reranker
   summaryState.capabilities = d.capabilities
   summaryState.limits = d.limits
   summaryState.busy = d.busy
@@ -223,6 +224,7 @@ export const loadSummarySettings = async (): Promise<void> => {
   summaryState.presets = Array.isArray(d.presets) ? d.presets : summaryState.presets
   if (d.system_prompt_base) summaryState.systemPromptBase = d.system_prompt_base
   summaryState.model = d.model
+  summaryState.reranker = d.reranker ?? null
   summaryState.capabilities = d.capabilities
   summaryState.gpu = d.gpu
 }
@@ -334,7 +336,11 @@ on('summary-event', handleSummaryEvent)
 on('transcript-edited', markStaleFromTranscript)
 on('models-changed', () => {
   if (!summaryState.file) return
-  if (summaryState.blockReason === 'model_missing' || summaryState.model?.is_installed === false) {
+  if (
+    summaryState.blockReason === 'model_missing' ||
+    summaryState.model?.is_installed === false ||
+    summaryState.reranker?.is_installed === false
+  ) {
     void loadSummary(summaryState.file, { silent: true })
   }
 })

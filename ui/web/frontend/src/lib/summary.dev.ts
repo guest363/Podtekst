@@ -7,6 +7,7 @@ import type {
   SummaryModelInfo,
   SummaryPreset,
   SummaryRecord,
+  SummaryRerankerInfo,
   SummarySettings,
 } from './api'
 import { isRecord } from './guards.ts'
@@ -26,7 +27,7 @@ const PRESETS: SummaryPreset[] = [
     label: 'Скрам',
     short: 'Короткая командная встреча: статус, блокеры, план.',
     caution: 'Сверьте статусы и блокеры.',
-    sections: ['brief', 'done', 'in_progress', 'blockers', 'decisions', 'tasks'],
+    sections: ['done', 'in_progress', 'blockers', 'decisions', 'tasks'],
     sensitive: false,
   },
   {
@@ -95,6 +96,24 @@ const MODEL: SummaryModelInfo = {
   required_free_mb: 6656,
   context_tokens: 16384,
   min_system_ram_mb: 12288,
+}
+
+const RERANKER: SummaryRerankerInfo = {
+  id: 'sum-bge-reranker-v2-m3-int8',
+  kind: 'reranker',
+  title: 'BGE-reranker-v2-m3 INT8 (сверка итогов)',
+  version: '1.0-int8',
+  installed_version: '1.0-int8',
+  is_installed: true,
+  total_size_bytes: 587809994,
+  on_disk_bytes: 587809994,
+  license: 'MIT',
+  license_url: 'https://huggingface.co/BAAI/bge-reranker-v2-m3',
+  source_url: 'https://huggingface.co/onnx-community/bge-reranker-v2-m3-ONNX',
+  ram_mb: 900,
+  required_free_mb: 1200,
+  context_tokens: 8192,
+  min_system_ram_mb: 4096,
 }
 
 const settings: SummarySettings = {
@@ -211,6 +230,7 @@ const buildRecord = (presetId: string, file: string): SummaryRecord => {
           {
             text: 'Запуск переносится на следующую неделю.',
             role: 'decision',
+            source_turns: [0, 1],
           },
         ],
       },
@@ -222,6 +242,7 @@ const buildRecord = (presetId: string, file: string): SummaryRecord => {
           {
             text: 'Подготовить отчёт.',
             role: 'task',
+            source_turns: [2],
             task: {
               assignee: null,
               deadline: 'до среды',
@@ -235,7 +256,7 @@ const buildRecord = (presetId: string, file: string): SummaryRecord => {
     truncated: false,
     warnings: [],
     schema: 'podtekst.summary/v1',
-    schema_minor: 0,
+    schema_minor: 1,
   }
 }
 
@@ -299,6 +320,7 @@ const summaryResponse = (_file: string): unknown => {
     classification: settings.auto_suggest ? classification() : null,
     settings,
     model: MODEL,
+    reranker: RERANKER,
     busy: null,
     active,
     capabilities: { summary_supported: true, runtime: 'sidecar', classifier: 'heuristic' },
@@ -347,6 +369,7 @@ export const request = async (path: string, init?: RequestInit): Promise<unknown
       settings,
       presets: PRESETS,
       model: MODEL,
+      reranker: RERANKER,
       capabilities: { summary_supported: true, runtime: 'sidecar', classifier: 'heuristic' },
       gpu: mocks.gpu,
     }

@@ -60,7 +60,7 @@ export const remainingMb = (m: ModelInfo): number => {
 /** Whisper и CTC — дополнения: без них распознавание и спикеры работают.
  *  Модель итогов не входит в базовый набор и не влияет на его готовность. */
 export const isCoreModel = (m: ModelInfo): boolean => {
-  if (m.kind === 'summary') return false
+  if (m.kind === 'summary' || m.kind === 'reranker') return false
   const id = m.id.toLowerCase()
   return !id.includes('whisper') && !id.includes('ctc')
 }
@@ -91,6 +91,7 @@ export type SummaryItem = {
   text: string
   role: SummaryRole
   task?: TaskMeta
+  source_turns?: number[]
 }
 
 export type SummarySection = {
@@ -122,6 +123,10 @@ export type SummaryPreset = {
 
 export type SummaryModelInfo = ModelInfo & {
   kind: 'summary'
+}
+
+export type SummaryRerankerInfo = ModelInfo & {
+  kind: 'reranker'
 }
 
 export type SummaryClassification = {
@@ -323,6 +328,7 @@ export type SummaryResponse = {
   classification: SummaryClassification | null
   settings: SummarySettings
   model: SummaryModelInfo | null
+  reranker?: SummaryRerankerInfo | null
   busy: SummaryBusy | null
   active: SummaryActive | null
   capabilities: SummaryCapabilities
@@ -343,6 +349,7 @@ export type SummarySettingsResponse = {
   presets: SummaryPreset[]
   system_prompt_base?: string
   model: SummaryModelInfo | null
+  reranker?: SummaryRerankerInfo | null
   capabilities: SummaryCapabilities
   gpu: SummaryGpuStatus
 }

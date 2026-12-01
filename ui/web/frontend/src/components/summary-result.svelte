@@ -1,10 +1,15 @@
 <script lang="ts">
-import type { SummaryRecord } from '../lib/api'
+import type { SummaryItem, SummaryRecord, Utterance } from '../lib/api'
+import { fmtClockShort } from '../lib/api'
 import { renderInline } from '../lib/markdown'
+import { resolveItemTurns } from '../lib/summary-evidence.ts'
 import { summaryDate, summaryDuration, summaryWarnings } from '../lib/summary-ui.ts'
 
 type Props = {
   record: SummaryRecord
+  utterances?: Utterance[]
+  activeEvidenceKey?: string
+  playingEvidenceKey?: string
   stale: boolean
   sensitive?: boolean
   caution?: string
@@ -14,9 +19,19 @@ type Props = {
   onchange: (e: MouseEvent) => void
   oncopy: () => void
   onexport: () => void
+  onselectevidence?: (
+    sectionId: string,
+    itemIndex: number,
+    item: SummaryItem,
+    turns: number[],
+  ) => void
+  ontoggleplay?: (sectionId: string, itemIndex: number, item: SummaryItem, turns: number[]) => void
 }
 let {
   record,
+  utterances = [],
+  activeEvidenceKey = '',
+  playingEvidenceKey = '',
   stale,
   sensitive = false,
   caution = '',
@@ -26,6 +41,8 @@ let {
   onchange,
   oncopy,
   onexport,
+  onselectevidence,
+  ontoggleplay,
 }: Props = $props()
 
 let warnings = $derived(summaryWarnings(record))
@@ -80,21 +97,78 @@ const noDeadline = $derived(english ? 'deadline not stated' : 'срок не н�
         <h3 class="summary-heading" tabindex="-1">{section.title}</h3>
         <ul class="summary-items">
           {#each section.items as item, i (i)}
-            <li class="summary-item">
-              <span class="summary-text">
-                {#each renderInline(item.text) as seg}
-                  {#if seg.kind === 'bold'}
-                    <strong>{seg.value}</strong>
-                  {:else if seg.kind === 'code'}
-                    <code>{seg.value}</code>
-                  {:else}{seg.value}{/if}
-                {/each}
-                {#if item.role === 'task'}
-                  <span class="summary-task">
-                    — {item.task?.assignee || noAssignee}, {item.task?.deadline || noDeadline}
+            {@const turns = resolveItemTurns(item, utterances)}
+            {@const itemKey = `${section.id}:${i}`}
+            {@const isActive = activeEvidenceKey === itemKey}
+            {@const isPlaying = playingEvidenceKey === itemKey}
+            <li
+              class="summary-item {turns.length > 0 ? 'has-evidence' : ''} {isActive ? 'is-active' : ''} {isPlaying ? 'is-playing' : ''}"
+            >
+              {#if turns.length > 0}
+                <button
+                  type="button"
+                  class="summary-claim"
+                  title="Подсветить реплики в расшифровке"
+                  onclick={() => onselectevidence?.(section.id, i, item, turns)}
+                >
+                  <span class="summary-bullet" aria-hidden="true">•</span>
+                  <span class="summary-text">
+                    {#each renderInline(item.text) as seg}
+                      {#if seg.kind === 'bold'}
+                        <strong>{seg.value}</strong>
+                      {:else if seg.kind === 'code'}
+                        <code>{seg.value}</code>
+                      {:else}{seg.value}{/if}
+                    {/each}
+                    {#if item.role === 'task'}
+                      <span class="summary-task">
+                        — {item.task?.assignee || noAssignee}, {item.task?.deadline || noDeadline}
+                      </span>
+                    {/if}
+                    <span class="summary-timecode">
+                      {fmtClockShort(utterances[turns[0]]?.start ?? 0)}{turns.length > 1
+                        ? ` · ${turns.length} репл.`
+                        : ''}
+                    </span>
                   </span>
-                {/if}
-              </span>
+                </button>
+                <button
+                  type="button"
+                  class="summary-play-btn {isPlaying ? 'is-playing' : ''}"
+                  aria-label={isPlaying ? 'Остановить озвучку реплик' : 'Прослушать опорные реплики'}
+                  title={isPlaying ? 'Остановить' : 'Прослушать опорные реплики'}
+                  onclick={(e) => {
+                    e.stopPropagation()
+                    ontoggleplay?.(section.id, i, item, turns)
+                  }}
+                >
+                  {#if isPlaying}
+                    <svg width="9" height="9" viewBox="0 0 10 10" fill="currentColor" aria-hidden="true">
+                      <rect x="1.5" y="1.5" width="7" height="7" rx="1" />
+                    </svg>
+                  {:else}
+                    <svg width="9" height="10" viewBox="0 0 10 10" fill="currentColor" aria-hidden="true">
+                      <polygon points="2.5,1 9,5 2.5,9" />
+                    </svg>
+                  {/if}
+                </button>
+              {:else}
+                <span class="summary-bullet" aria-hidden="true">•</span>
+                <span class="summary-text">
+                  {#each renderInline(item.text) as seg}
+                    {#if seg.kind === 'bold'}
+                      <strong>{seg.value}</strong>
+                    {:else if seg.kind === 'code'}
+                      <code>{seg.value}</code>
+                    {:else}{seg.value}{/if}
+                  {/each}
+                  {#if item.role === 'task'}
+                    <span class="summary-task">
+                      — {item.task?.assignee || noAssignee}, {item.task?.deadline || noDeadline}
+                    </span>
+                  {/if}
+                </span>
+              {/if}
             </li>
           {/each}
         </ul>
@@ -297,15 +371,96 @@ const noDeadline = $derived(english ? 'deadline not stated' : 'срок не н�
     color: var(--text-primary);
     min-width: 0;
   }
-  .summary-item::before {
-    content: '•';
+  .summary-item.has-evidence {
+    gap: 6px;
+    padding: 2px 4px 2px 2px;
+    border-left: 2px solid transparent;
+    border-radius: 0 6px 6px 0;
+    transition: background 140ms ease, border-color 140ms ease;
+  }
+  .summary-item.has-evidence:hover {
+    background: rgba(36, 86, 198, 0.045);
+  }
+  .summary-item.is-active {
+    background: #f4f7fe;
+    border-left-color: var(--accent-blue);
+  }
+  .summary-item.is-playing {
+    background: #eef4ff;
+    border-left-color: var(--accent-blue);
+  }
+  .summary-bullet {
     color: var(--text-faint);
     flex-shrink: 0;
+    line-height: 1.55;
+  }
+  .summary-claim {
+    display: flex;
+    align-items: flex-start;
+    gap: 7px;
+    flex: 1 1 0%;
+    min-width: 0;
+    margin: 0;
+    padding: 2px 4px;
+    border: 0;
+    border-radius: 5px;
+    background: transparent;
+    font: inherit;
+    line-height: inherit;
+    color: inherit;
+    text-align: left;
+    cursor: pointer;
+  }
+  .summary-claim:focus-visible {
+    outline: 2px solid var(--accent-blue);
+    outline-offset: 1px;
   }
   .summary-text {
     flex: 1 1 auto;
     min-width: 0;
     overflow-wrap: anywhere;
+  }
+  .summary-timecode {
+    display: inline-block;
+    margin-left: 6px;
+    font-family: var(--font-mono);
+    font-size: 11px;
+    color: var(--accent-blue);
+    opacity: 0.78;
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+  }
+  .summary-item.has-evidence:hover .summary-timecode,
+  .summary-item.is-active .summary-timecode,
+  .summary-item.is-playing .summary-timecode {
+    opacity: 1;
+  }
+  .summary-play-btn {
+    flex: 0 0 auto;
+    width: 24px;
+    height: 24px;
+    margin-top: 1px;
+    padding: 0;
+    border: 0;
+    border-radius: 50%;
+    background: #e8effc;
+    color: var(--accent-blue);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+    transition: background 140ms ease, color 140ms ease;
+  }
+  .summary-play-btn:hover {
+    background: #d8e5fc;
+  }
+  .summary-play-btn.is-playing {
+    background: var(--accent-blue);
+    color: #ffffff;
+  }
+  .summary-play-btn:focus-visible {
+    outline: 2px solid var(--accent-blue);
+    outline-offset: 2px;
   }
   .summary-task {
     color: var(--text-muted);
@@ -354,6 +509,9 @@ const noDeadline = $derived(english ? 'deadline not stated' : 'срок не н�
     }
     .summary-item {
       flex-wrap: wrap;
+    }
+    .summary-item.has-evidence {
+      flex-wrap: nowrap;
     }
   }
 </style>

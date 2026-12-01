@@ -19,9 +19,17 @@ pub fn model_status() -> Option<mr_models::ModelStatus> {
     .find(|m| m.kind == "summary")
 }
 
-pub(super) fn model_status_json() -> Option<Value> {
-    let status = model_status()?;
-    Some(json!({
+pub fn reranker_status() -> Option<mr_models::ModelStatus> {
+    mr_models::get_models_status(
+        &crate::config::app_data_dir(),
+        &mr_models::load_bundled_manifest(),
+    )
+    .into_iter()
+    .find(|m| m.kind == "reranker")
+}
+
+fn status_value(status: mr_models::ModelStatus) -> Value {
+    json!({
         "id": status.id,
         "title": status.title,
         "kind": status.kind,
@@ -34,7 +42,15 @@ pub(super) fn model_status_json() -> Option<Value> {
         "license": status.license,
         "license_url": status.license_url,
         "source_url": status.source_url,
-    }))
+    })
+}
+
+pub(super) fn model_status_json() -> Option<Value> {
+    Some(status_value(model_status()?))
+}
+
+pub(super) fn reranker_status_json() -> Option<Value> {
+    Some(status_value(reranker_status()?))
 }
 
 pub fn model_ready() -> bool {
@@ -179,6 +195,23 @@ pub fn model_path() -> Option<std::path::PathBuf> {
     path.is_file().then_some(path)
 }
 
+pub fn reranker_dir() -> Option<(std::path::PathBuf, bool)> {
+    for key in ["MR_SUMMARY_RERANKER_DIR", "PODTEKST_SUMMARY_RERANKER_DIR"] {
+        if let Ok(value) = std::env::var(key) {
+            let dir = std::path::PathBuf::from(value);
+            if has_reranker_files(&dir) {
+                return Some((dir, true));
+            }
+        }
+    }
+    let dir = mr_models::models_dir(&crate::config::app_data_dir()).join(config::reranker_id());
+    has_reranker_files(&dir).then_some((dir, false))
+}
+
+fn has_reranker_files(dir: &std::path::Path) -> bool {
+    dir.join("model_int8.onnx").is_file() && dir.join("tokenizer.json").is_file()
+}
+
 pub fn capabilities() -> Value {
     json!({
         "summary_supported": super::supported(),
@@ -237,6 +270,7 @@ pub fn settings_view() -> Value {
         "presets": pj["presets"],
         "system_prompt_base": pj["system_prompt_base"],
         "model": model_status_json(),
+        "reranker": reranker_status_json(),
         "capabilities": capabilities(),
         "gpu": super::gpu::status_json(),
     })

@@ -4,7 +4,9 @@ use mr_summarize::artifact::{
     ArtifactClassification, Generator, PresetInfo, Provenance, SourceInfo, SummaryArtifact,
     SummaryBody, Timings, Warning,
 };
-use mr_summarize::{classify, parse, preset, prompt, text, Detail, SummaryError, Transcript};
+use mr_summarize::{
+    classify, parse, preset, prompt, text, Detail, NoReranker, PairScorer, SummaryError, Transcript,
+};
 
 use super::backend::{
     BackendError, BackendEvent, BackendInfo, CancelToken, GenerateRequest, Phase, SummaryBackend,
@@ -200,15 +202,15 @@ pub fn run(
     });
     let mut verify_ms = 0u64;
     let started_grounding = Instant::now();
-    let mut grounded = ground(
+    let mut scorer = build_pair_scorer();
+    let mut grounded = mr_summarize::grounding::ground(
         &parsed,
         &transcript,
         preset,
         spec.detail,
         output_language,
-        backend,
-        &mut ctx,
-    )?;
+        scorer.as_mut(),
+    );
     verify_ms += started_grounding.elapsed().as_millis() as u64;
     let mut items_total: usize = grounded.sections.iter().map(|s| s.items.len()).sum();
     let decision_role = preset::SectionRole::Decision;
@@ -258,15 +260,14 @@ pub fn run(
                             mark_injection(&mut parsed2);
                         }
                         let retry_grounding = Instant::now();
-                        let grounded2 = ground(
+                        let grounded2 = mr_summarize::grounding::ground(
                             &parsed2,
                             &transcript,
                             preset,
                             spec.detail,
                             output_language,
-                            backend,
-                            &mut ctx,
-                        )?;
+                            scorer.as_mut(),
+                        );
                         verify_ms += retry_grounding.elapsed().as_millis() as u64;
                         let items2: usize = grounded2.sections.iter().map(|s| s.items.len()).sum();
                         let thin2 = items2 == 0 || (chars >= 1000 && items2 < 2);
@@ -531,37 +532,35 @@ fn generate_with_retry(
     }
 }
 
-fn ground(
-    parsed: &parse::ParsedSummary,
-    transcript: &Transcript,
-    preset: &preset::Preset,
-    detail: Detail,
-    language: text::Language,
-    backend: &mut dyn SummaryBackend,
-    ctx: &mut GenCtx<'_>,
-) -> Result<mr_summarize::grounding::GroundedSummary, super::SummaryJobError> {
-    use super::SummaryJobError;
-    mr_summarize::grounding::ground(
-        parsed,
-        transcript,
-        preset,
-        detail,
-        language,
-        |prompt, max_tokens| {
-            let mut req = request(ctx.info, prompt, max_tokens).req;
-            req.temperature = 0.0;
-            match budget::fits(backend, &req, ctx.cancel, 0) {
-                Ok(true) => {}
-                Err(SummaryJobError::Cancelled) => return Err(SummaryJobError::Cancelled),
-                _ => return Ok(None),
+#[cfg(feature = "onnx")]
+struct OrtPairScorer(mr_ml::onnx::BgeReranker);
+
+#[cfg(feature = "onnx")]
+impl PairScorer for OrtPairScorer {
+    fn score_pairs(&mut self, pairs: &[(&str, &str)]) -> Result<Vec<f32>, String> {
+        self.0.score_pairs(pairs)
+    }
+}
+
+fn build_pair_scorer() -> Box<dyn PairScorer> {
+    #[cfg(feature = "onnx")]
+    if let Some((dir, from_env)) = super::catalog::reranker_dir() {
+        let min_free = config::reranker_required_free_mb();
+        let enough_ram = from_env
+            || crate::sysmem::available_bytes()
+                .is_none_or(|bytes| bytes / (1024 * 1024) >= min_free);
+        if enough_ram {
+            match mr_ml::onnx::BgeReranker::load(&dir) {
+                Ok(reranker) => return Box::new(OrtPairScorer(reranker)),
+                Err(err) => {
+                    log::warn!("Реранкер итогов недоступен: {err}");
+                }
             }
-            match backend.generate(&req, ctx.cancel, &mut *ctx.on_event) {
-                Ok(answer) => Ok(Some(answer)),
-                Err(BackendError::Cancelled) => Err(SummaryJobError::Cancelled),
-                Err(_) => Ok(None),
-            }
-        },
-    )
+        } else {
+            log::info!("Реранкер итогов пропущен из-за нехватки свободной памяти");
+        }
+    }
+    Box::new(NoReranker)
 }
 
 fn repair_request(
@@ -672,7 +671,11 @@ mod tests {
         let mut on_event = |_event: BackendEvent| {};
         let output = super::run(&spec, &mut backend, &cancel, &mut on_event)
             .expect("flat parser должен дать артефакт без repair");
-        assert_eq!(backend.calls(), 2, "генерация и сверка пунктов");
+        assert_eq!(
+            backend.calls(),
+            1,
+            "однопроходная генерация без повторного вызова LLM"
+        );
         assert_eq!(output.artifact.provenance.retry_reason, None);
         let sections = &output.artifact.summary.sections;
         assert!(sections
@@ -731,7 +734,7 @@ mod tests {
         assert_eq!(output.artifact.provenance.reduce_levels, 1);
         assert_eq!(output.artifact.provenance.chunks, 3);
         assert_eq!(output.artifact.summary.coverage, 1.0);
-        assert_eq!(backend.calls(), 6);
+        assert_eq!(backend.calls(), 4);
         assert!(!output.artifact.summary.sections.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }

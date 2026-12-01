@@ -81,7 +81,6 @@ const MEETING_SECTIONS: &[SectionSpec] = &[
     ),
 ];
 const SCRUM_SECTIONS: &[SectionSpec] = &[
-    sec("brief", "Кратко", "Brief", SectionRole::Plain),
     sec("done", "Сделано", "Done", SectionRole::Status),
     sec(
         "in_progress",
@@ -247,7 +246,7 @@ pub static PRESETS: [Preset; 7] = [
         sections: MEETING_SECTIONS,
         speaker_primary: &[],
         speaker_secondary: &[],
-        prompt_version: "meeting-v5",
+        prompt_version: "meeting-v6",
     },
     Preset {
         id: "scrum",
@@ -258,12 +257,12 @@ pub static PRESETS: [Preset; 7] = [
         caution_ru: "Сверьте статусы и блокеры.",
         caution_en: "Verify statuses and blockers against the source utterances.",
         role: "Ты — составитель протокола стендапа.",
-        domain: "Сгруппируй прогресс по участникам и задачам, отдели закрытые задачи от текущих, особое внимание удели блокерам и зависимостям.",
+        domain: "Выдели выполненное, задачи в работе, реальные блокеры по проекту, принятые решения и новые задачи со сроками. Игнорируй проверку звука, ссылки на звонок и организационную болтовню.",
         sensitive: false,
         sections: SCRUM_SECTIONS,
         speaker_primary: &[],
         speaker_secondary: &[],
-        prompt_version: "scrum-v5",
+        prompt_version: "scrum-v6",
     },
     Preset {
         id: "legal",
@@ -279,7 +278,7 @@ pub static PRESETS: [Preset; 7] = [
         sections: LEGAL_SECTIONS,
         speaker_primary: &["судья", "юрист", "judge", "lawyer"],
         speaker_secondary: &[],
-        prompt_version: "legal-v5",
+        prompt_version: "legal-v6",
     },
     Preset {
         id: "lecture",
@@ -295,7 +294,7 @@ pub static PRESETS: [Preset; 7] = [
         sections: LECTURE_SECTIONS,
         speaker_primary: &["лектор", "преподаватель", "lecturer", "teacher"],
         speaker_secondary: &["студент", "student"],
-        prompt_version: "lecture-v5",
+        prompt_version: "lecture-v6",
     },
     Preset {
         id: "psychology",
@@ -311,7 +310,7 @@ pub static PRESETS: [Preset; 7] = [
         sections: PSYCHOLOGY_SECTIONS,
         speaker_primary: &["клиент", "client"],
         speaker_secondary: &["терапевт", "психолог", "therapist", "psychologist"],
-        prompt_version: "psychology-v5",
+        prompt_version: "psychology-v6",
     },
     Preset {
         id: "personal",
@@ -327,7 +326,7 @@ pub static PRESETS: [Preset; 7] = [
         sections: PERSONAL_SECTIONS,
         speaker_primary: &[],
         speaker_secondary: &[],
-        prompt_version: "personal-v5",
+        prompt_version: "personal-v6",
     },
     Preset {
         id: "universal",
@@ -343,7 +342,7 @@ pub static PRESETS: [Preset; 7] = [
         sections: UNIVERSAL_SECTIONS,
         speaker_primary: &[],
         speaker_secondary: &[],
-        prompt_version: "universal-v5",
+        prompt_version: "universal-v6",
     },
 ];
 
@@ -393,9 +392,9 @@ impl Detail {
 
     pub fn max_tokens(self) -> u32 {
         match self {
-            Self::Short => 512,
-            Self::Normal => 768,
-            Self::Long => 1024,
+            Self::Short => 768,
+            Self::Normal => 1280,
+            Self::Long => 1792,
         }
     }
 
@@ -455,9 +454,9 @@ mod tests {
             .iter()
             .all(|s| s.role == SectionRole::Plain));
         let scrum = get("scrum").unwrap();
-        assert_eq!(scrum.sections[1].role, SectionRole::Status);
-        assert_eq!(scrum.sections[4].role, SectionRole::Decision);
-        assert_eq!(scrum.sections[5].role, SectionRole::Task);
+        assert_eq!(scrum.sections[0].role, SectionRole::Status);
+        assert_eq!(scrum.sections[3].role, SectionRole::Decision);
+        assert_eq!(scrum.sections[4].role, SectionRole::Task);
     }
 
     #[test]
@@ -466,17 +465,17 @@ mod tests {
             assert!(p.prompt_version.starts_with(&format!("{}-v", p.id)));
             assert!(get(p.id).is_some());
         }
-        assert_eq!(get("meeting").unwrap().prompt_version, "meeting-v5");
-        assert_eq!(get("universal").unwrap().prompt_version, "universal-v5");
-        assert_eq!(get("legal").unwrap().prompt_version, "legal-v5");
+        assert_eq!(get("meeting").unwrap().prompt_version, "meeting-v6");
+        assert_eq!(get("universal").unwrap().prompt_version, "universal-v6");
+        assert_eq!(get("legal").unwrap().prompt_version, "legal-v6");
         assert!(require("other").is_err());
     }
 
     #[test]
     fn detail_overrides_duration() {
-        assert_eq!(Detail::Short.max_tokens(), 512);
-        assert_eq!(Detail::Normal.max_tokens(), 768);
-        assert_eq!(Detail::Long.max_tokens(), 1024);
+        assert_eq!(Detail::Short.max_tokens(), 768);
+        assert_eq!(Detail::Normal.max_tokens(), 1280);
+        assert_eq!(Detail::Long.max_tokens(), 1792);
         assert!(matches!(Detail::parse("long"), Ok(Detail::Long)));
     }
 }

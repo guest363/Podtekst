@@ -68,7 +68,7 @@ fn lecture_fixture_recovers_h4_and_continuation() {
 #[test]
 fn scrum_fixture_attaches_task_labels() {
     let parsed = parse_fixture("scrum", "scrum-labels.txt");
-    let task = &parsed.sections[5].items[0];
+    let task = &parsed.sections[4].items[0];
     let meta = task.task.as_ref().unwrap();
     assert_eq!(task.text, "Выдать доступ.");
     assert_eq!(meta.assignee.as_deref(), Some("Павел"));

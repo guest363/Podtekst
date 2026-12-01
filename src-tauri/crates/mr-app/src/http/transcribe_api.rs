@@ -483,9 +483,9 @@ pub(super) fn handle_models_update(request: tiny_http::Request, body: serde_json
             }));
         });
         if res.is_ok() {
-            // Модель итогов не должна вытеснять кэш ASR: иначе каждая расшифровка
-            // после сводки считается заново.
-            if kind == "summary" {
+            // Модели итогов и реранкера не вытесняют ASR-кэш: иначе расшифровка
+            // после их загрузки сбрасывала бы готовность диктовки.
+            if kind == "summary" || kind == "reranker" {
                 crate::summary::invalidate_model_cache();
             } else {
                 #[cfg(feature = "onnx")]

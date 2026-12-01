@@ -290,3 +290,35 @@ fn absence_sentinels_are_removed_but_negative_decisions_survive() {
         tasks.items
     );
 }
+
+#[test]
+fn strips_closed_range_inline_and_truncated_citations() {
+    let output = "\
+## Сделано
+- Собрали стенд [#1, #2].
+- Обновили конфигурацию модуля [#3-#6]
+- Перенесли релиз на пятницу [#3,#4,#5,#45
+## Задачи
+- Дописать автотесты [#7]; Кто: Анна; Срок: до пятницы [#8]
+";
+    let parsed = parse(output, p("scrum")).unwrap();
+    let done = parsed.sections.iter().find(|s| s.id == "done").unwrap();
+    assert_eq!(done.items[0].text, "Собрали стенд.");
+    assert_eq!(done.items[0].evidence, vec![1, 2]);
+    assert_eq!(done.items[1].text, "Обновили конфигурацию модуля");
+    assert_eq!(done.items[1].evidence, vec![3, 4, 5, 6]);
+    assert_eq!(done.items[2].text, "Перенесли релиз на пятницу");
+    assert_eq!(done.items[2].evidence, vec![3, 4, 5, 45]);
+
+    let tasks = parsed.sections.iter().find(|s| s.id == "tasks").unwrap();
+    assert_eq!(tasks.items[0].text, "Дописать автотесты");
+    assert_eq!(tasks.items[0].evidence, vec![7, 8]);
+    assert_eq!(
+        tasks.items[0].task.as_ref().unwrap().assignee.as_deref(),
+        Some("Анна")
+    );
+    assert_eq!(
+        tasks.items[0].task.as_ref().unwrap().deadline.as_deref(),
+        Some("до пятницы")
+    );
+}

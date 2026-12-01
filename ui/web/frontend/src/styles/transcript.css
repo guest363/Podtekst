@@ -927,6 +927,15 @@ body:has(.transcript-page) {
 .utterance.active {
   background: linear-gradient(90deg, rgba(36, 86, 198, 0.12), rgba(36, 86, 198, 0.025));
 }
+.utterance.evidence-linked {
+  background: #f5f8ff;
+  border-left-color: #9dbaf8;
+}
+.utterance.evidence-current,
+.utterance.evidence-playing {
+  background: #eaf1fe;
+  border-left-color: var(--accent-blue);
+}
 .follow-current {
   position: absolute;
   bottom: 12px;

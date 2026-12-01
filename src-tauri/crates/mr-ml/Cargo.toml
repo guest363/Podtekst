@@ -13,6 +13,7 @@ serde_json = { workspace = true }
 thiserror = { workspace = true }
 chrono = { workspace = true }
 log.workspace = true
+unicode-normalization.workspace = true
 
 [features]
 default = []

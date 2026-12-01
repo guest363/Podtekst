@@ -150,10 +150,10 @@ pub fn parse(output: &str, preset: &Preset) -> Result<ParsedSummary, SummaryErro
                     if role == SectionRole::Task =>
                 {
                     if let Some((section, item)) = last {
-                        let (value, evidence) = split_evidence(&value);
+                        let (value, evidence) = extract_citations(&value);
                         let item = &mut sections[section].items[item];
-                        item.evidence.extend(evidence);
-                        apply_task_field(item, &label, value);
+                        merge_evidence(&mut item.evidence, evidence);
+                        apply_task_field(item, &label, &value);
                     }
                 }
                 _ => {}
@@ -195,15 +195,15 @@ pub fn parse(output: &str, preset: &Preset) -> Result<ParsedSummary, SummaryErro
                 last_raw = trimmed.to_owned();
                 continue;
             }
-            let (text, evidence) = split_evidence(&text);
+            let (text, evidence) = extract_citations(&text);
             let is_task = sections[section].role == SectionRole::Task;
             let target = &mut sections[section].items[item];
-            target.evidence.extend(evidence);
+            merge_evidence(&mut target.evidence, evidence);
             if target.text.is_empty() {
-                target.text = text.to_owned();
-            } else {
+                target.text = text;
+            } else if !text.is_empty() {
                 target.text.push(' ');
-                target.text.push_str(text);
+                target.text.push_str(&text);
             }
             if is_task {
                 let (clean, task) = parse_task(&target.text);
@@ -405,9 +405,11 @@ fn looks_like_task(normalized: &str) -> bool {
     (normalized.contains("кто ") || normalized.contains("срок ")) && cues::action_verb(normalized)
 }
 
+const MAX_EVIDENCE_IDS: usize = 6;
+
 fn push_item(section: &mut ParsedSection, text: String, role: SectionRole) {
-    let (text, evidence) = split_evidence(&text);
-    let text = unquote(text);
+    let (text, evidence) = extract_citations(&text);
+    let text = unquote(&text);
     let (text, task) = if role.is_task() {
         parse_task(&text)
     } else {
@@ -423,31 +425,118 @@ fn push_item(section: &mut ParsedSection, text: String, role: SectionRole) {
     }
 }
 
-fn split_evidence(mut text: &str) -> (&str, Vec<usize>) {
-    let mut evidence = Vec::new();
-    loop {
-        let trimmed = text.trim().trim_end_matches('.').trim_end();
-        let Some((head, tail)) = trimmed.rsplit_once('[') else {
+fn merge_evidence(target: &mut Vec<usize>, extra: Vec<usize>) {
+    for id in extra {
+        if target.len() >= MAX_EVIDENCE_IDS {
             break;
+        }
+        if !target.contains(&id) {
+            target.push(id);
+        }
+    }
+}
+
+fn is_citation_body(body: &str) -> bool {
+    !body.is_empty()
+        && body.chars().all(|c| {
+            c.is_ascii_digit() || matches!(c, '#' | ',' | ';' | ' ' | '\t' | '-' | '–' | '—' | '.')
+        })
+}
+
+fn collect_citation_ids(body: &str, out: &mut Vec<usize>) {
+    for part in body.split([',', ';']) {
+        let part = part.trim().trim_end_matches('.');
+        if part.is_empty() || out.len() >= MAX_EVIDENCE_IDS {
+            continue;
+        }
+        let range_sep = if part.contains("..") {
+            Some("..")
+        } else if part.contains('–') {
+            Some("–")
+        } else if part.contains('—') {
+            Some("—")
+        } else if part.contains('-') {
+            Some("-")
+        } else {
+            None
         };
-        let Some(ids) = tail
-            .strip_suffix(']')
-            .map(str::trim)
-            .filter(|ids| ids.starts_with('#'))
-        else {
-            break;
-        };
-        for id in ids
-            .split(',')
-            .filter_map(|id| id.trim().trim_start_matches('#').parse().ok())
-        {
-            if evidence.len() < 3 && !evidence.contains(&id) {
-                evidence.push(id);
+        if let Some(sep) = range_sep {
+            if let Some((left, right)) = part.split_once(sep) {
+                if let (Ok(start), Ok(end)) = (
+                    left.trim().trim_start_matches('#').parse::<usize>(),
+                    right.trim().trim_start_matches('#').parse::<usize>(),
+                ) {
+                    if start <= end {
+                        for id in start..=end.min(start.saturating_add(MAX_EVIDENCE_IDS - 1)) {
+                            if out.len() >= MAX_EVIDENCE_IDS {
+                                break;
+                            }
+                            if !out.contains(&id) {
+                                out.push(id);
+                            }
+                        }
+                        continue;
+                    }
+                }
             }
         }
-        text = head.trim_end();
+        if let Ok(id) = part.trim_start_matches('#').trim().parse::<usize>() {
+            if !out.contains(&id) {
+                out.push(id);
+            }
+        }
     }
-    (text, evidence)
+}
+
+fn extract_citations(raw: &str) -> (String, Vec<usize>) {
+    let mut work = raw.trim().to_owned();
+    let mut evidence = Vec::new();
+
+    if let Some(pos) = work.rfind("[#") {
+        let tail = &work[pos + 2..];
+        if !tail.contains(']') && (tail.is_empty() || is_citation_body(tail)) {
+            collect_citation_ids(tail, &mut evidence);
+            work.truncate(pos);
+            work = work.trim_end().to_owned();
+        }
+    }
+
+    let mut cursor = 0usize;
+    while let Some(rel) = work[cursor..].find("[#") {
+        let start = cursor + rel;
+        let rest = &work[start + 2..];
+        let Some(close_rel) = rest.find(']') else {
+            break;
+        };
+        let body = &rest[..close_rel];
+        if is_citation_body(body) && body.bytes().any(|b| b.is_ascii_digit()) {
+            collect_citation_ids(body, &mut evidence);
+            let end = start + 2 + close_rel + 1;
+            work.replace_range(start..end, "");
+            cursor = start;
+        } else {
+            cursor = start + 2;
+        }
+    }
+
+    let mut collapsed = String::with_capacity(work.len());
+    let mut prev_space = false;
+    for ch in work.trim().chars() {
+        if ch == ' ' || ch == '\t' {
+            if !prev_space {
+                collapsed.push(' ');
+                prev_space = true;
+            }
+        } else {
+            if prev_space && matches!(ch, '.' | ',' | ';' | ':') && !collapsed.is_empty() {
+                collapsed.pop();
+            }
+            collapsed.push(ch);
+            prev_space = false;
+        }
+    }
+
+    (collapsed.trim().to_owned(), evidence)
 }
 
 fn apply_task_field(item: &mut ParsedItem, label: &str, value: &str) {

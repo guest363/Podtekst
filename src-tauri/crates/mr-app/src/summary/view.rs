@@ -91,6 +91,7 @@ pub fn get_view(file: &str, recording: bool) -> Result<Value, ApiError> {
         "classification": classification,
         "settings": settings.public_json(),
         "model": catalog::model_status_json(),
+        "reranker": catalog::reranker_status_json(),
         "busy": busy_json(recording),
         "active": active_json(),
         "capabilities": capabilities(),

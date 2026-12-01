@@ -11,10 +11,8 @@ fn ground(
     detail: Detail,
     language: Language,
 ) -> GroundedSummary {
-    super::ground(parsed, transcript, preset, detail, language, |_, _| {
-        Ok::<_, std::convert::Infallible>(None)
-    })
-    .unwrap()
+    let mut scorer = NoReranker;
+    super::ground(parsed, transcript, preset, detail, language, &mut scorer)
 }
 
 fn u(start: f64, speaker: &str, text: &str) -> Utterance {
@@ -27,14 +25,15 @@ fn u(start: f64, speaker: &str, text: &str) -> Utterance {
 }
 
 fn run(preset: &str, output: &str, utterances: Vec<Utterance>) -> GroundedSummary {
-    run_review(preset, output, utterances, |_| None)
+    let mut scorer = NoReranker;
+    run_with_scorer(preset, output, utterances, &mut scorer)
 }
 
-fn run_review(
+fn run_with_scorer(
     preset: &str,
     output: &str,
     utterances: Vec<Utterance>,
-    mut review: impl FnMut(&str) -> Option<&'static str>,
+    scorer: &mut dyn PairScorer,
 ) -> GroundedSummary {
     let transcript = Transcript { utterances };
     let preset = crate::preset::get(preset).unwrap();
@@ -45,9 +44,8 @@ fn run_review(
         preset,
         Detail::Normal,
         Language::Ru,
-        |prompt, _| Ok::<_, std::convert::Infallible>(review(&prompt.user).map(str::to_owned)),
+        scorer,
     )
-    .unwrap()
 }
 
 #[test]
@@ -356,7 +354,7 @@ fn model_text_is_not_replaced_by_fallback() {
 
 #[test]
 fn model_task_is_kept_without_fallback_replacement() {
-    let summary = run_review(
+    let summary = run(
         "meeting",
         "## Кратко\n- Обсудили запуск и сроки.\n## Задачи\n- Вере нужно позвонить клиенту. [#1]",
         vec![
@@ -364,7 +362,6 @@ fn model_task_is_kept_without_fallback_replacement() {
             u(1.0, "Вера", "Вере нужно позвонить клиенту."),
             u(2.0, "Анна", "Анна позвонит клиенту к пятнице."),
         ],
-        |_| Some(r#"[{"id":0,"refs":[1],"who":"Вере","due":null}]"#),
     );
     let tasks = summary
         .sections
@@ -711,7 +708,7 @@ fn sentence_start_common_noun_is_not_a_hard_fact() {
 
 #[test]
 fn task_survives_reject_words_elsewhere_in_source_utterance() {
-    let summary = run_review(
+    let summary = run(
         "meeting",
         "## Задачи\n- Проверить логи до среды.\n",
         vec![u(
@@ -719,7 +716,6 @@ fn task_survives_reject_words_elsewhere_in_source_utterance() {
             "Анна",
             "Коллеги, я считаю, что тут есть риск, поэтому я до среды проверю логи.",
         )],
-        |_| Some(r#"[{"id":0,"refs":[0],"who":null,"due":"до среды"}]"#),
     );
     let tasks = summary
         .sections
@@ -810,9 +806,8 @@ fn english_sections_and_deadline_are_preserved() {
 }
 
 #[test]
-fn review_is_scoped_and_rejects_proposals_and_unrelated_numbers() {
-    let mut calls = 0;
-    let summary = run_review(
+fn deterministic_verification_rejects_proposals_and_unrelated_numbers() {
+    let summary = run(
         "meeting",
         "## Решения\n- Перенести запуск. [#0,#1]\n- Купить 80 лицензий. [#2]\n## Задачи\n- Проверить журнал; Кто: Спикер 9; Срок: до среды [#3]",
         vec![
@@ -822,64 +817,156 @@ fn review_is_scoped_and_rejects_proposals_and_unrelated_numbers() {
             u(3.0, "Спикер 2", "Завтра проверю журнал."),
             u(4.0, "Спикер 2", "На складе 80 коробок."),
         ],
-        |prompt| {
-            calls += 1;
-            assert!(prompt.contains("[#0 | Спикер 1]"));
-            Some(r#"[{"id":0,"refs":[0,1]},{"id":1,"refs":[2,4]},{"id":2,"refs":[3],"who":"Спикер 9","due":"Завтра"}]"#)
-        },
     );
-    assert_eq!(calls, 1);
     let decisions = &summary.sections[0].items;
     assert_eq!(decisions.len(), 1);
     assert_eq!(decisions[0].text, "Перенести запуск.");
-    let task = summary.sections[1].items[0].task.as_ref().unwrap();
+    assert_eq!(decisions[0].source_turns, vec![0, 1]);
+    let task_item = &summary.sections[1].items[0];
+    assert_eq!(task_item.source_turns, vec![3]);
+    let task = task_item.task.as_ref().unwrap();
     assert_eq!(task.assignee, None);
     assert_eq!(task.deadline.as_deref(), Some("Завтра"));
 }
 
 #[test]
-fn cancelled_decision_does_not_survive_review() {
-    for answer in [Some("[]"), None] {
-        let summary = run_review(
-            "meeting",
-            "## Решения\n- Решили перенести запуск. [#0]",
-            vec![
-                u(0.0, "Спикер 1", "Решили перенести запуск."),
-                u(1.0, "Спикер 2", "Начинаем проверку документации."),
-                u(2.0, "Спикер 1", "Перенос запуска отменили."),
-            ],
-            |prompt| {
-                assert!(prompt.contains("[#2 | Спикер 1]"));
-                answer
-            },
-        );
-        assert!(summary.sections.is_empty());
-    }
+fn cancelled_decision_does_not_survive_grounding() {
+    let summary = run(
+        "meeting",
+        "## Решения\n- Решили перенести запуск. [#0]",
+        vec![
+            u(0.0, "Спикер 1", "Решили перенести запуск."),
+            u(1.0, "Спикер 2", "Начинаем проверку документации."),
+            u(2.0, "Спикер 1", "Перенос запуска отменили."),
+        ],
+    );
+    assert!(summary.sections.is_empty());
 }
 
 #[test]
-fn review_can_correct_a_number_and_preserve_the_decision() {
-    let summary = run_review(
+fn hallucinated_number_in_decision_is_rejected_without_second_llm() {
+    let summary = run(
         "meeting",
         "## Решения\n- Купить 80 лицензий. [#0]",
         vec![u(0.0, "Спикер 1", "Решили купить 8 лицензий.")],
-        |_| Some(r#"[{"id":0,"refs":[0],"text":"Купить 8 лицензий."}]"#),
     );
-    assert_eq!(summary.sections[0].items[0].text, "Купить 8 лицензий.");
+    assert!(summary.sections.is_empty());
+    assert!(summary.warnings.contains(&Warning::DecisionWithoutCue));
 }
 
 #[test]
 fn approval_of_another_topic_does_not_confirm_a_proposal_or_its_duplicate() {
-    let summary = run_review(
+    let summary = run(
         "meeting",
         "## Кратко\n- Запуск переносится на пятницу.\n- Предложили перенос.\n## Решения\n- Запуск переносится на пятницу. [#0,#1]",
         vec![
             u(0.0, "Спикер 1", "Предлагаю перенести запуск на пятницу."),
             u(1.0, "Спикер 2", "Решили купить лицензии."),
         ],
-        |_| Some(r#"[{"id":0,"refs":[0,1]}]"#),
     );
     assert_eq!(summary.sections.len(), 1);
     assert_eq!(summary.sections[0].items.len(), 1);
     assert_eq!(summary.sections[0].items[0].text, "Предложили перенос.");
+}
+
+#[test]
+fn housekeeping_items_are_dropped_across_all_sections() {
+    let summary = run(
+        "scrum",
+        "\
+## Сделано
+- Спикер 1 проверил микрофон и динамики, принял участие в обсуждении [#0]
+- Борис завершил проверку модуля отчётов [#2]
+## Блокеры и риски
+- Не работает подключение к звонку, требуется новая ссылка для участия в совещании [#1]
+- Уточнение доступа к стенду для Веры не требуется, доступ уже есть [#3]
+",
+        vec![
+            u(0.0, "Спикер 1", "Микрофон и динамики работают."),
+            u(1.0, "Спикер 2", "Не получается подключиться по ссылке."),
+            u(2.0, "Борис", "Я завершил проверку модуля отчётов."),
+            u(3.0, "Вера", "Доступ к стенду уже есть."),
+        ],
+    );
+    assert_eq!(summary.sections.len(), 1);
+    assert_eq!(summary.sections[0].id, "done");
+    assert_eq!(summary.sections[0].items.len(), 1);
+    assert_eq!(
+        summary.sections[0].items[0].text,
+        "Борис завершил проверку модуля отчётов"
+    );
+    assert_eq!(summary.sections[0].items[0].source_turns, vec![2]);
+    assert!(summary.items_dropped >= 3);
+}
+
+struct MockReranker;
+
+impl PairScorer for MockReranker {
+    fn score_pairs(&mut self, pairs: &[(&str, &str)]) -> Result<Vec<f32>, String> {
+        Ok(pairs
+            .iter()
+            .map(|(q, d)| {
+                if q.contains("незначительный") || q.contains("выдумка") {
+                    if d.contains("отчёт") {
+                        0.0
+                    } else {
+                        -6.0
+                    }
+                } else if q.contains("нагрузочные") && d.contains("нагрузочные")
+                {
+                    4.5
+                } else if q.contains("дизайн") && d.contains("дизайну") {
+                    1.0
+                } else if q.contains("автотесты") && d.contains("автотесты") {
+                    4.0
+                } else {
+                    -5.0
+                }
+            })
+            .collect())
+    }
+}
+
+#[test]
+fn neural_scorer_ranks_salience_drops_unsupported_and_attaches_source_turns() {
+    let mut scorer = MockReranker;
+    let summary = run_with_scorer(
+        "scrum",
+        "\
+## В работе
+- Анна ведёт правки по дизайну. [#0]
+- Полная выдумка без опоры в тексте. [#0]
+- Борис не успевает завершить нагрузочные тесты сервиса. [#1]
+## Задачи
+- Написать автотесты; Кто: Вера; Срок: до пятницы [#2]
+",
+        vec![
+            u(0.0, "Анна", "Я продолжаю правки по дизайну."),
+            u(
+                1.0,
+                "Борис",
+                "Задерживаю нагрузочные тесты из-за ошибки сервиса.",
+            ),
+            u(2.0, "Вера", "Я напишу автотесты до пятницы."),
+        ],
+        &mut scorer,
+    );
+
+    let in_progress = summary
+        .sections
+        .iter()
+        .find(|s| s.id == "in_progress")
+        .expect("in_progress");
+    assert_eq!(in_progress.items.len(), 2);
+    assert!(in_progress.items[0].text.contains("нагрузочные тесты"));
+    assert_eq!(in_progress.items[0].source_turns, vec![1]);
+    assert!(in_progress.items[1].text.contains("дизайну"));
+    assert_eq!(in_progress.items[1].source_turns, vec![0]);
+
+    let tasks = summary
+        .sections
+        .iter()
+        .find(|s| s.id == "tasks")
+        .expect("tasks");
+    assert_eq!(tasks.items[0].source_turns, vec![2]);
 }

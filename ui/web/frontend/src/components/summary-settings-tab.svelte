@@ -11,6 +11,7 @@ import {
   removeSummaryGpu,
   saveSummarySettings,
   summaryModelPct,
+  summaryRerankerPct,
   summaryState,
 } from '../lib/summary.svelte.ts'
 import { summaryErrorText } from '../lib/summary-ui.ts'
@@ -33,6 +34,8 @@ const settings = $derived(summaryState.settings)
 const manualOnly = $derived(summaryState.capabilities?.classifier === 'manual_only')
 const model = $derived(summaryState.model)
 const modelPct = $derived(summaryModelPct())
+const reranker = $derived(summaryState.reranker)
+const rerankerPct = $derived(summaryRerankerPct())
 const gpu = $derived(summaryState.gpu)
 const gpuEnabled = $derived(settings?.gpu !== 'off')
 const gpuBadge = $derived.by(() => {
@@ -62,7 +65,10 @@ const detail = $derived(settings?.detail ?? 'normal')
 const gb = (bytes?: number | null): string =>
   bytes ? (bytes / 1073741824).toFixed(1).replace('.', ',') : ''
 const gib = (mb?: number | null): string => (mb ? (mb / 1024).toFixed(1).replace('.', ',') : '…')
+const mbText = (bytes?: number | null): string =>
+  bytes ? `${Math.round(bytes / 1048576)} МиБ` : '…'
 const modelSizeGb = $derived(gb(model?.total_size_bytes) || '…')
+const rerankerSizeMb = $derived(mbText(reranker?.total_size_bytes))
 const ramGib = $derived(gib(model?.ram_mb))
 const requiredFreeGib = $derived(gib(model?.required_free_mb))
 const diskFree = $derived(fmtBytes(system.snapshot?.disk?.free_bytes) || '—')
@@ -232,6 +238,19 @@ const save = async (patch: Partial<SummarySettings>): Promise<void> => {
 const download = async (): Promise<void> => {
   if (!model || modelPct !== null) return
   const ok = await downloadModel(model)
+  if (ok) {
+    if (reranker && !reranker.is_installed && rerankerPct === null) {
+      void downloadModel(reranker).then((rerankOk) => {
+        if (rerankOk) void reload()
+      })
+    }
+    await reload()
+  }
+}
+
+const downloadReranker = async (): Promise<void> => {
+  if (!reranker || rerankerPct !== null) return
+  const ok = await downloadModel(reranker)
   if (ok) await reload()
 }
 
@@ -515,6 +534,71 @@ const onPresetFocusOut = (e: FocusEvent): void => {
           </div>
         {/if}
       </div>
+
+      {#if reranker}
+        <div class="summary-model-card">
+          <div class="summary-model-head">
+            <div class="summary-model-meta-col">
+              <span class="summary-model-title">{reranker.title || 'Реранкер итогов'}</span>
+              <span class="summary-model-sub">
+                {rerankerSizeMb} · отбор главного и привязка к репликам
+              </span>
+            </div>
+            {#if rerankerPct !== null}
+              <span class="summary-state info">Скачивание {rerankerPct}%</span>
+            {:else if reranker.needs_reinstall}
+              <span class="summary-state warn">Нужна переустановка</span>
+            {:else if reranker.has_update}
+              <span class="summary-state warn">Есть обновление</span>
+            {:else if reranker.is_installed}
+              <span class="summary-state ok">Скачана</span>
+            {:else}
+              <span class="summary-state warn">Не скачана</span>
+            {/if}
+          </div>
+
+          {#if rerankerPct !== null}
+            <div
+              class="vu-track progress-track"
+              role="progressbar"
+              aria-valuemin={0}
+              aria-valuemax={100}
+              aria-valuenow={rerankerPct}
+              aria-label="Скачивание модели реранкера итогов"
+            >
+              <div class="vu-bar" style={`width: ${rerankerPct}%`}></div>
+            </div>
+          {/if}
+
+          {#if rerankerPct === null}
+            <div class="summary-model-foot">
+              {#if !reranker.is_installed}
+                <button class="btn-primary btn-sm" onclick={() => void downloadReranker()}>
+                  Скачать
+                </button>
+              {:else if reranker.needs_reinstall}
+                <button class="btn-primary btn-sm" onclick={() => void downloadReranker()}>
+                  Переустановить
+                </button>
+              {:else if reranker.has_update}
+                <button class="btn-primary btn-sm" onclick={() => void downloadReranker()}>
+                  Обновить
+                </button>
+              {/if}
+              {#if reranker.license_url}
+                <a class="summary-link" href={reranker.license_url} target="_blank" rel="noreferrer">
+                  {reranker.license || 'Лицензия'}
+                </a>
+              {/if}
+              {#if reranker.source_url}
+                <a class="summary-link" href={reranker.source_url} target="_blank" rel="noreferrer">
+                  Источник весов
+                </a>
+              {/if}
+            </div>
+          {/if}
+        </div>
+      {/if}
 
       {#if !isMobile}
         <div class="row-start pt-1">
