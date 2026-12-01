@@ -6,7 +6,7 @@ use regex::Regex;
 use crate::artifact::{DeadlineSource, SummaryItem, TaskMeta, Warning};
 use crate::extract::{self, TaskKind};
 use crate::parse::{ParsedItem, ParsedSummary};
-use crate::preset::SectionRole;
+use crate::preset::{Preset, SectionRole};
 use crate::text::{self, Transcript, Utterance};
 use crate::{cues, deadline};
 
@@ -22,6 +22,7 @@ pub(super) fn check(
     parsed: &ParsedSummary,
     evals: &[Vec<ItemEval>],
     transcript: &Transcript,
+    preset: &Preset,
     known: &[String],
     warnings: &mut Vec<Warning>,
 ) -> Vec<Option<SummaryItem>> {
@@ -40,6 +41,17 @@ pub(super) fn check(
             let eval = &evals[sec_idx][item_idx];
             if eval.is_housekeeping {
                 output.push(None);
+                continue;
+            }
+            if !preset.hide_empty
+                && crate::parse::is_absence_item(&section.id, section.role, &item.text)
+            {
+                output.push(Some(SummaryItem {
+                    text: item.text.clone(),
+                    role: section.role,
+                    task: None,
+                    source_turns: Vec::new(),
+                }));
                 continue;
             }
             if eval.neural_applied && eval.max_prob < NEURAL_ACTION_MIN_PROB {

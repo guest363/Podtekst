@@ -220,7 +220,7 @@ pub fn generate(input: &GenerateInput, recording: bool) -> Result<StartOutcome, 
             "Устанавливается ускорение GPU. Дождитесь окончания.",
         ));
     }
-    let preset = mr_summarize::preset::get(&input.preset_id)
+    let preset = super::catalog::resolve_preset(&input.preset_id)
         .ok_or_else(|| ApiError::new(400, "invalid_preset", "Неизвестный шаблон."))?;
     let detail = Detail::parse(&input.detail)
         .map_err(|_| ApiError::new(400, "invalid_detail", "Неизвестная подробность."))?;
@@ -259,7 +259,10 @@ pub fn generate(input: &GenerateInput, recording: bool) -> Result<StartOutcome, 
         ));
     }
     if let Some(artifact) = loaded.artifact.as_ref() {
-        if loaded.state == store::State::Fresh && !input.force && cache_matches(artifact, input) {
+        if loaded.state == store::State::Fresh
+            && !input.force
+            && cache_matches(artifact, input, &preset)
+        {
             return Ok(StartOutcome::Cached {
                 summary_id: artifact.id.clone(),
             });
@@ -395,15 +398,16 @@ pub fn generate(input: &GenerateInput, recording: bool) -> Result<StartOutcome, 
     Ok(StartOutcome::Started { job_id })
 }
 
-fn cache_matches(artifact: &mr_summarize::SummaryArtifact, input: &GenerateInput) -> bool {
+fn cache_matches(
+    artifact: &mr_summarize::SummaryArtifact,
+    input: &GenerateInput,
+    preset: &mr_summarize::Preset,
+) -> bool {
     artifact.preset.id == input.preset_id
         && artifact.preset.version == mr_summarize::preset::PRESET_VERSION
         && artifact.detail.as_str() == input.detail
         && artifact.generator.model_sha256 == config::model_sha256()
-        && artifact.generator.prompt_version
-            == mr_summarize::preset::get(&input.preset_id)
-                .map(|p| p.prompt_version)
-                .unwrap_or_default()
+        && artifact.generator.prompt_version == preset.prompt_version.as_ref()
 }
 
 /// Watchdog: 15 минут без единого события прогресса или 4 часа абсолютного

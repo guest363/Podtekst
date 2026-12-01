@@ -81,13 +81,13 @@ pub fn ground(
         .map(|u| text::stem_set(&u.text))
         .collect();
 
-    let evals = rerank::evaluate(parsed, transcript, &stems, scorer);
+    let evals = rerank::evaluate(parsed, transcript, preset, &stems, scorer);
     let neural_active = evals
         .iter()
         .flat_map(|sec| sec.iter())
         .any(|eval| eval.neural_applied);
 
-    let checked = evidence::check(parsed, &evals, transcript, &known, &mut warnings);
+    let checked = evidence::check(parsed, &evals, transcript, preset, &known, &mut warnings);
     let rejected_claims: HashSet<_> = parsed
         .sections
         .iter()
@@ -119,40 +119,51 @@ pub fn ground(
                 };
                 output
             } else {
-                if eval.neural_applied
-                    && !transcript.utterances.is_empty()
-                    && eval.max_prob < NEURAL_PLAIN_MIN_PROB
+                if !preset.hide_empty
+                    && crate::parse::is_absence_item(&section.id, section.role, &item.text)
                 {
-                    rejected += 1;
-                    continue;
-                }
-                let claim = text::normalize(&item.text);
-                if rejected_claims.contains(&claim)
-                    && !rules::reversal_signal(&claim)
-                    && ![
-                        "предложено",
-                        "предложили",
-                        "обсудили",
-                        "обсуждали",
-                        "пока не",
-                        "suggested",
-                        "proposed",
-                        "discussed",
-                    ]
-                    .iter()
-                    .any(|phrase| text::contains_phrase_normalized(&claim, phrase))
-                {
-                    rejected += 1;
-                    continue;
-                }
-                if !hard_facts_supported(&item.text, &known, &normalized_support) {
-                    unverified += 1;
-                }
-                SummaryItem {
-                    text: item.text.clone(),
-                    role: section.role,
-                    task: None,
-                    source_turns: eval.source_turns.clone(),
+                    SummaryItem {
+                        text: item.text.clone(),
+                        role: section.role,
+                        task: None,
+                        source_turns: Vec::new(),
+                    }
+                } else {
+                    if eval.neural_applied
+                        && !transcript.utterances.is_empty()
+                        && eval.max_prob < NEURAL_PLAIN_MIN_PROB
+                    {
+                        rejected += 1;
+                        continue;
+                    }
+                    let claim = text::normalize(&item.text);
+                    if rejected_claims.contains(&claim)
+                        && !rules::reversal_signal(&claim)
+                        && ![
+                            "предложено",
+                            "предложили",
+                            "обсудили",
+                            "обсуждали",
+                            "пока не",
+                            "suggested",
+                            "proposed",
+                            "discussed",
+                        ]
+                        .iter()
+                        .any(|phrase| text::contains_phrase_normalized(&claim, phrase))
+                    {
+                        rejected += 1;
+                        continue;
+                    }
+                    if !hard_facts_supported(&item.text, &known, &normalized_support) {
+                        unverified += 1;
+                    }
+                    SummaryItem {
+                        text: item.text.clone(),
+                        role: section.role,
+                        task: None,
+                        source_turns: eval.source_turns.clone(),
+                    }
                 }
             };
 
@@ -198,13 +209,13 @@ pub fn ground(
                 return None;
             }
             Some(SummarySection {
-                id: spec.id.to_owned(),
-                title: preset::section(preset, spec.id)
+                id: spec.id.clone(),
+                title: preset::section(preset, &spec.id)
                     .map(|s| {
                         if language == Language::En {
-                            s.title_en
+                            s.title_en.as_ref()
                         } else {
-                            s.title_ru
+                            s.title_ru.as_ref()
                         }
                     })
                     .unwrap_or(spec.title.as_str())

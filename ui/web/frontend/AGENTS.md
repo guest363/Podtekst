@@ -34,7 +34,7 @@ Node.js ≥ 20.19 / ≥ 22.12 (минимум диктует Vite 8) и Yarn 4 �
 - `components/` - по одному компоненту на файл, имена kebab-case: `recording-deck.svelte`,
   `people.svelte`, `recordings.svelte`, `slim-player.svelte` (свой slim-плеер вместо нативных
   `<audio>`), `transcript-page.svelte`, `transcript-doc.svelte`, `speakers-pane.svelte`,
-  `settings-modal.svelte`, `system-settings-tab.svelte`, `update-modal.svelte`,
+  `settings-modal.svelte`, `system-settings-tab.svelte`, `templates.svelte` (инспектор шаблонов `#/templates`, методик SPIN/STAR/SOAP и предпросмотр в `<dialog>`), `update-modal.svelte`,
   `crash-banner.svelte`, `donate-modal.svelte`, `toasts.svelte`.
 - `styles/*.css` - глобальные слои `@layer tokens, base, components, responsive`
   (импорт порядком каскада в `app.css`). Компонентные `<style>` - без слоёв:

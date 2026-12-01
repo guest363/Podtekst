@@ -21,7 +21,7 @@ pub struct ParsedItem {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct ParsedSection {
-    pub id: &'static str,
+    pub id: String,
     pub title: String,
     pub role: SectionRole,
     pub items: Vec<ParsedItem>,
@@ -43,8 +43,8 @@ pub fn empty(preset: &Preset) -> ParsedSummary {
             .sections
             .iter()
             .map(|s| ParsedSection {
-                id: s.id,
-                title: s.title_ru.to_owned(),
+                id: s.id.clone().into_owned(),
+                title: s.title_ru.clone().into_owned(),
                 role: s.role,
                 items: Vec::new(),
             })
@@ -67,8 +67,8 @@ pub fn parse(output: &str, preset: &Preset) -> Result<ParsedSummary, SummaryErro
         .sections
         .iter()
         .map(|s| ParsedSection {
-            id: s.id,
-            title: s.title_ru.to_owned(),
+            id: s.id.clone().into_owned(),
+            title: s.title_ru.clone().into_owned(),
             role: s.role,
             items: Vec::new(),
         })
@@ -224,10 +224,13 @@ pub fn parse(output: &str, preset: &Preset) -> Result<ParsedSummary, SummaryErro
         last_raw = trimmed.to_owned();
     }
 
-    for section in &mut sections {
-        section
-            .items
-            .retain(|item| !is_absence_item(section.id, &item.text));
+    if preset.hide_empty {
+        for section in &mut sections {
+            let role = section.role;
+            section
+                .items
+                .retain(|item| !is_absence_item(&section.id, role, &item.text));
+        }
     }
 
     let items: usize = sections.iter().map(|s| s.items.len()).sum();
@@ -273,43 +276,77 @@ fn strip_envelope<'a>(output: &'a str, preset: &Preset) -> Cow<'a, str> {
     Cow::Borrowed(text)
 }
 
-fn is_absence_item(section_id: &str, text: &str) -> bool {
+pub fn is_absence_item(section_id: &str, role: SectionRole, text: &str) -> bool {
     let normalized = crate::text::normalize(text);
     let normalized = normalized.trim();
+    const DECISION_MARKERS: &[&str] = &[
+        "нет",
+        "нет решений",
+        "решений не принималось",
+        "решения не принимались",
+        "не обсуждалось",
+        "no decisions",
+        "no decisions were made",
+        "not discussed",
+        "none",
+    ];
+    const TASK_MARKERS: &[&str] = &[
+        "нет",
+        "нет задач",
+        "задач нет",
+        "не обсуждалось",
+        "no tasks",
+        "no action items",
+        "not discussed",
+        "none",
+    ];
+    const GENERIC_MARKERS: &[&str] = &[
+        "нет",
+        "не обсуждалось",
+        "не выявлено",
+        "не упоминалось",
+        "не применимо",
+        "информация отсутствует",
+        "none",
+        "not discussed",
+        "n/a",
+    ];
     let markers: &[&str] = match section_id {
-        "decisions" => &[
-            "нет",
-            "нет решений",
-            "решений не принималось",
-            "решения не принимались",
-            "no decisions",
-            "no decisions were made",
-            "none",
-        ],
-        "tasks" | "next_steps" | "todo" => &[
-            "нет",
-            "нет задач",
-            "задач нет",
-            "no tasks",
-            "no action items",
-            "none",
-        ],
+        "decisions" => DECISION_MARKERS,
+        "tasks" | "next_steps" | "todo" => TASK_MARKERS,
         "questions" | "open_topics" => &[
             "нет",
             "нет вопросов",
             "вопросов нет",
+            "не обсуждалось",
             "no questions",
+            "not discussed",
             "none",
         ],
-        "blockers" => &["нет", "нет блокеров", "блокеров нет", "no blockers", "none"],
+        "blockers" => &[
+            "нет",
+            "нет блокеров",
+            "блокеров нет",
+            "не обсуждалось",
+            "no blockers",
+            "not discussed",
+            "none",
+        ],
         "agreements" | "next_session" => &[
             "нет",
             "нет договоренностей",
             "договоренностей нет",
+            "не обсуждалось",
             "no agreements",
+            "not discussed",
             "none",
         ],
-        _ => return false,
+        "brief" | "main" | "about" | "topic" | "substance" | "topics" => return false,
+        _ => match role {
+            SectionRole::Decision => DECISION_MARKERS,
+            SectionRole::Task => TASK_MARKERS,
+            SectionRole::Plain | SectionRole::Status => GENERIC_MARKERS,
+        },
     };
     markers.contains(&normalized)
 }
@@ -330,8 +367,10 @@ fn parse_flat(output: &str, preset: &Preset) -> Result<ParsedSummary, SummaryErr
         .iter()
         .position(|s| s.id == "brief")
         .unwrap_or(0);
-    let decisions = section_index(preset, &["decisions"]);
-    let task = section_index(preset, &["tasks", "next_steps", "todo"]);
+    let decisions =
+        role_index(preset, SectionRole::Decision).or_else(|| section_index(preset, &["decisions"]));
+    let task = role_index(preset, SectionRole::Task)
+        .or_else(|| section_index(preset, &["tasks", "next_steps", "todo"]));
     let questions = section_index(preset, &["questions"]);
     let mut recovered = 0usize;
     let mut injection = 0usize;
@@ -378,10 +417,13 @@ fn parse_flat(output: &str, preset: &Preset) -> Result<ParsedSummary, SummaryErr
         push_item(&mut doc.sections[target], text, role);
         recovered += 1;
     }
-    for section in &mut doc.sections {
-        section
-            .items
-            .retain(|item| !is_absence_item(section.id, &item.text));
+    if preset.hide_empty {
+        for section in &mut doc.sections {
+            let role = section.role;
+            section
+                .items
+                .retain(|item| !is_absence_item(&section.id, role, &item.text));
+        }
     }
     let items: usize = doc.sections.iter().map(|s| s.items.len()).sum();
     if items == 0 {
@@ -399,6 +441,10 @@ fn parse_flat(output: &str, preset: &Preset) -> Result<ParsedSummary, SummaryErr
 fn section_index(preset: &Preset, ids: &[&str]) -> Option<usize> {
     ids.iter()
         .find_map(|id| preset.sections.iter().position(|s| s.id == *id))
+}
+
+fn role_index(preset: &Preset, role: SectionRole) -> Option<usize> {
+    preset.sections.iter().position(|s| s.role == role)
 }
 
 fn looks_like_task(normalized: &str) -> bool {

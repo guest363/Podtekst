@@ -6,52 +6,131 @@ import type {
   SummaryGpuStatus,
   SummaryModelInfo,
   SummaryPreset,
+  SummaryPresetSection,
   SummaryRecord,
   SummaryRerankerInfo,
+  SummaryRole,
   SummarySettings,
 } from './api'
 import { isRecord } from './guards.ts'
 import { emit } from './ui.svelte.ts'
 
+const dsec = (
+  id: string,
+  title: string,
+  role: SummaryRole = 'plain',
+  hint = '',
+): SummaryPresetSection => ({ id, title, role, hint })
+
 const PRESETS: SummaryPreset[] = [
   {
     id: 'meeting',
+    kind: 'builtin',
+    editable: false,
     label: 'Встреча',
     short: 'Рабочая встреча, планёрка, созвон команды.',
     caution: 'Проверьте имена, сроки и формулировки задач.',
+    domain: 'Сгруппируй обсуждение по темам, выдели решения, задачи и открытые вопросы.',
+    protocol_mode: 'balanced',
+    ignore_chatter: true,
+    hide_empty: true,
     sections: ['brief', 'decisions', 'tasks', 'questions'],
+    sections_detail: [
+      {
+        id: 'brief',
+        title: 'Кратко',
+        hint: '2–4 ключевых тезиса без повтора задач',
+        role: 'plain',
+      },
+      {
+        id: 'decisions',
+        title: 'Решения',
+        hint: 'Только явно согласованные договорённости',
+        role: 'decision',
+      },
+      { id: 'tasks', title: 'Задачи', hint: 'Поручение, ответственный и срок', role: 'task' },
+      {
+        id: 'questions',
+        title: 'Открытые вопросы',
+        hint: 'Нерешённые развилки и вопросы',
+        role: 'plain',
+      },
+    ],
     sensitive: false,
   },
   {
     id: 'scrum',
+    kind: 'builtin',
+    editable: false,
     label: 'Скрам',
     short: 'Короткая командная встреча: статус, блокеры, план.',
     caution: 'Сверьте статусы и блокеры.',
+    protocol_mode: 'balanced',
+    ignore_chatter: true,
+    hide_empty: true,
     sections: ['done', 'in_progress', 'blockers', 'decisions', 'tasks'],
+    sections_detail: [
+      dsec('done', 'Сделано', 'status'),
+      dsec('in_progress', 'В работе', 'status'),
+      dsec('blockers', 'Блокеры', 'status'),
+      dsec('decisions', 'Решения', 'decision'),
+      dsec('tasks', 'Задачи', 'task'),
+    ],
     sensitive: false,
   },
   {
     id: 'legal',
+    kind: 'builtin',
+    editable: false,
     label: 'Суд и юридическая консультация',
     short: 'Заседание, консультация или разбор дела.',
     caution: 'Это черновик, не юридическая консультация. Проверьте нормы, номера и формулировки.',
+    protocol_mode: 'strict',
+    ignore_chatter: true,
+    hide_empty: true,
     sections: ['substance', 'parties', 'facts', 'norms', 'questions', 'next_steps'],
+    sections_detail: [
+      dsec('substance', 'Суть'),
+      dsec('parties', 'Позиции сторон'),
+      dsec('facts', 'Факты и доводы'),
+      dsec('norms', 'Нормы и номера'),
+      dsec('questions', 'Вопросы'),
+      dsec('next_steps', 'Следующие шаги', 'task'),
+    ],
     sensitive: true,
   },
   {
     id: 'lecture',
+    kind: 'builtin',
+    editable: false,
     label: 'Лекция',
     short: 'Учебное выступление, лекция или объяснение темы.',
     caution: 'Определения и примеры приведены по словам лектора.',
+    protocol_mode: 'balanced',
+    ignore_chatter: true,
+    hide_empty: true,
     sections: ['topic', 'concepts', 'structure', 'examples', 'takeaways', 'questions'],
+    sections_detail: [
+      dsec('topic', 'Тема'),
+      dsec('concepts', 'Определения и термины'),
+      dsec('structure', 'Структура и аргументы'),
+      dsec('examples', 'Примеры'),
+      dsec('takeaways', 'Выводы'),
+      dsec('questions', 'Вопросы'),
+    ],
     sensitive: false,
   },
   {
     id: 'psychology',
+    kind: 'builtin',
+    editable: false,
     label: 'Психологическая сессия',
     short: 'Сессия или доверительный разговор.',
     caution:
       'Это заметки о разговоре, не медицинская консультация и не диагноз. Проверьте формулировки.',
+    protocol_mode: 'balanced',
+    ignore_chatter: true,
+    hide_empty: true,
     sections: [
       'topics',
       'client_words',
@@ -60,23 +139,133 @@ const PRESETS: SummaryPreset[] = [
       'next_session',
       'open_topics',
     ],
+    sections_detail: [
+      dsec('topics', 'Темы разговора'),
+      dsec('client_words', 'Слова и переживания'),
+      dsec('observations', 'Наблюдения'),
+      dsec('agreements', 'Договорённости'),
+      dsec('next_session', 'На следующую встречу'),
+      dsec('open_topics', 'Открытые вопросы'),
+    ],
     sensitive: true,
   },
   {
     id: 'personal',
+    kind: 'builtin',
+    editable: false,
     label: 'Личные заметки',
     short: 'Монолог или заметка для себя: мысли, выводы, планы.',
     caution: 'Личные заметки. Проверьте, что смысл не искажён.',
+    protocol_mode: 'balanced',
+    ignore_chatter: true,
+    hide_empty: true,
     sections: ['about', 'thoughts', 'decisions', 'todo', 'questions'],
+    sections_detail: [
+      dsec('about', 'О чём заметка'),
+      dsec('thoughts', 'Мысли и выводы'),
+      dsec('decisions', 'Решения', 'decision'),
+      dsec('todo', 'Сделать', 'task'),
+      dsec('questions', 'Открытые вопросы'),
+    ],
     sensitive: false,
   },
   {
     id: 'universal',
+    kind: 'builtin',
+    editable: false,
     label: 'Универсальный',
     short: 'Если тип разговора непонятен или смешанный.',
     caution: 'Проверьте итоги.',
+    protocol_mode: 'balanced',
+    ignore_chatter: true,
+    hide_empty: true,
     sections: ['brief', 'main', 'decisions', 'tasks', 'questions'],
+    sections_detail: [
+      dsec('brief', 'Кратко'),
+      dsec('main', 'Главное'),
+      dsec('decisions', 'Решения', 'decision'),
+      dsec('tasks', 'Задачи', 'task'),
+      dsec('questions', 'Открытые вопросы'),
+    ],
     sensitive: false,
+  },
+  {
+    id: 'spin',
+    kind: 'methodology',
+    editable: false,
+    label: 'SPIN-анализ продажи',
+    short: 'Разговор с клиентом: Ситуация, Проблема, Последствия, Выгода и шаги.',
+    caution: 'Проверьте формулировки со слов клиента.',
+    protocol_mode: 'qa',
+    ignore_chatter: true,
+    hide_empty: true,
+    sections: ['situation', 'problem', 'implication', 'need_payoff', 'next_steps'],
+    sections_detail: [
+      {
+        id: 'situation',
+        title: 'S · Ситуация у клиента',
+        hint: 'Текущий процесс и объёмы',
+        role: 'status',
+      },
+      {
+        id: 'problem',
+        title: 'P · Проблемы и трудности',
+        hint: 'Что тормозит работу',
+        role: 'plain',
+      },
+      {
+        id: 'implication',
+        title: 'I · Последствия и потери',
+        hint: 'Риски и потери времени',
+        role: 'plain',
+      },
+      {
+        id: 'need_payoff',
+        title: 'N · Ожидаемая выгода',
+        hint: 'Целевой результат клиента',
+        role: 'plain',
+      },
+      { id: 'next_steps', title: 'Следующие шаги', hint: 'Договорённости и сроки', role: 'task' },
+    ],
+    sensitive: false,
+  },
+  {
+    id: 'star',
+    kind: 'methodology',
+    editable: false,
+    label: 'STAR-разбор интервью',
+    short: 'Кейс собеседования: Контекст, Задача, Действия и Результат.',
+    caution: 'Проверьте личный вклад кандидата.',
+    protocol_mode: 'qa',
+    ignore_chatter: true,
+    hide_empty: true,
+    sections: ['star_s', 'star_t', 'star_a', 'star_r'],
+    sections_detail: [
+      dsec('star_s', 'S · Контекст и условия', 'plain', 'Проект, масштаб и ограничения'),
+      dsec('star_t', 'T · Поставленная задача', 'plain', 'Личная цель кандидата'),
+      dsec('star_a', 'A · Личные действия', 'plain', 'Личный вклад без командного «мы»'),
+      dsec('star_r', 'R · Результат и метрики', 'plain', 'Измеримый итог в цифрах'),
+    ],
+    sensitive: false,
+  },
+  {
+    id: 'soap',
+    kind: 'methodology',
+    editable: false,
+    label: 'SOAP-протокол приёма',
+    short: 'Черновик приёма: Жалобы, Наблюдения, Оценка и План.',
+    caution: 'Это черновик, не медицинское заключение.',
+    protocol_mode: 'strict',
+    ignore_chatter: true,
+    hide_empty: true,
+    sections: ['soap_s', 'soap_o', 'soap_a', 'soap_p'],
+    sections_detail: [
+      dsec('soap_s', 'S · Жалобы и самочувствие', 'plain', 'Со слов пациента'),
+      dsec('soap_o', 'O · Наблюдения и замеры', 'plain', 'Замеры и показатели дословно'),
+      dsec('soap_a', 'A · Оценка специалиста', 'plain', 'Озвученная гипотеза'),
+      dsec('soap_p', 'P · План и контроль', 'plain', 'Рекомендации и контроль'),
+    ],
+    sensitive: true,
   },
 ]
 
@@ -350,7 +539,51 @@ export const request = async (path: string, init?: RequestInit): Promise<unknown
     return summaryResponse(url.searchParams.get('file') || '')
   }
   if (url.pathname === '/api/summary/presets') {
-    return { ok: true, catalog_version: 1, presets: PRESETS }
+    return { ok: true, catalog_version: 2, presets: PRESETS }
+  }
+  if (url.pathname === '/api/summary/templates') {
+    if ((init?.method || 'GET') === 'DELETE') {
+      const id = url.searchParams.get('id') || String(parseBody(init).id || '')
+      const idx = PRESETS.findIndex((p) => p.id === id && p.editable)
+      if (idx >= 0) PRESETS.splice(idx, 1)
+      if (settings.default_preset === id) settings.default_preset = null
+      return { ok: true, presets: PRESETS }
+    }
+    const body = parseBody(init)
+    const id = typeof body.id === 'string' && body.id ? body.id : `custom-${Date.now()}`
+    const sectionsRaw = Array.isArray(body.sections) ? body.sections : []
+    const sections = sectionsRaw.filter(isRecord).map((s, i) => {
+      const role: SummaryRole =
+        s.role === 'decision' || s.role === 'task' || s.role === 'status' ? s.role : 'plain'
+      return {
+        id: typeof s.id === 'string' && s.id ? s.id : `sec_${i + 1}`,
+        title: String(s.title || `Раздел ${i + 1}`),
+        hint: String(s.hint || ''),
+        role,
+      }
+    })
+    const next: SummaryPreset = {
+      id,
+      kind: 'custom',
+      editable: true,
+      label: String(body.label || 'Новый шаблон'),
+      short: String(body.short || body.domain || 'Пользовательский шаблон'),
+      caution: String(body.caution || ''),
+      domain: String(body.domain || ''),
+      protocol_mode:
+        body.protocol_mode === 'qa' || body.protocol_mode === 'strict'
+          ? body.protocol_mode
+          : 'balanced',
+      ignore_chatter: body.ignore_chatter !== false,
+      hide_empty: body.hide_empty !== false,
+      sensitive: body.sensitive === true,
+      sections: sections.map((s) => s.id),
+      sections_detail: sections,
+    }
+    const pos = PRESETS.findIndex((p) => p.id === id)
+    if (pos >= 0) PRESETS[pos] = next
+    else PRESETS.push(next)
+    return { ok: true, preset: next, presets: PRESETS }
   }
   if (url.pathname === '/api/summary/settings') {
     if ((init?.method || 'GET') === 'POST') {

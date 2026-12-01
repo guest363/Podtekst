@@ -110,9 +110,15 @@ pub(super) fn cap(sections: &mut [Vec<Scored>], specs: &[ParsedSection], detail:
     }
     let mut selected: HashSet<(usize, usize)> = HashSet::new();
     let task_ids = &["tasks", "next_steps", "todo"][..];
+    let is_task = |spec: &ParsedSection| {
+        spec.role == crate::preset::SectionRole::Task || task_ids.contains(&spec.id.as_str())
+    };
+    let is_decision = |spec: &ParsedSection| {
+        spec.role == crate::preset::SectionRole::Decision || spec.id == "decisions"
+    };
     // Сначала задачи: при усечении они важнее решений.
     for (section_index, spec) in specs.iter().enumerate() {
-        if !task_ids.contains(&spec.id) {
+        if !is_task(spec) {
             continue;
         }
         for item_index in 0..sections[section_index].len() {
@@ -127,22 +133,20 @@ pub(super) fn cap(sections: &mut [Vec<Scored>], specs: &[ParsedSection], detail:
     }
     // Первое решение, первый вопрос, первый brief и первые пункты остальных
     // секций — чтобы ни одна непустая секция не исчезла.
-    for ids in [
-        &["decisions"][..],
-        &["questions"][..],
-        &["brief"][..],
-        &[][..],
-    ] {
-        let wildcard = ids.is_empty();
+    for step in 0..4 {
         for (section_index, spec) in specs.iter().enumerate() {
             if selected.len() >= max {
                 break;
             }
-            let target = if wildcard {
-                !task_ids.contains(&spec.id)
-                    && !matches!(spec.id, "decisions" | "questions" | "brief")
-            } else {
-                ids.contains(&spec.id)
+            let target = match step {
+                0 => is_decision(spec),
+                1 => spec.id == "questions",
+                2 => spec.id == "brief",
+                _ => {
+                    !is_task(spec)
+                        && !is_decision(spec)
+                        && !matches!(spec.id.as_str(), "questions" | "brief")
+                }
             };
             if target && !sections[section_index].is_empty() {
                 selected.insert((section_index, 0));
@@ -151,7 +155,7 @@ pub(super) fn cap(sections: &mut [Vec<Scored>], specs: &[ParsedSection], detail:
     }
     // Затем остальные решения: первое уже попало выше.
     for (section_index, spec) in specs.iter().enumerate() {
-        if spec.id != "decisions" {
+        if !is_decision(spec) {
             continue;
         }
         for item_index in 1..sections[section_index].len() {
@@ -164,7 +168,7 @@ pub(super) fn cap(sections: &mut [Vec<Scored>], specs: &[ParsedSection], detail:
     // Вопросы и brief — в последнюю очередь: место может кончиться.
     for ids in [&["questions"][..], &["brief"][..]] {
         for (section_index, spec) in specs.iter().enumerate() {
-            if !ids.contains(&spec.id) {
+            if !ids.contains(&spec.id.as_str()) {
                 continue;
             }
             for item_index in 1..sections[section_index].len() {

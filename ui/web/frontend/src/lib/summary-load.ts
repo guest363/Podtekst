@@ -207,8 +207,8 @@ export const loadSummary = async (
   }
 }
 
-export const loadSummaryPresets = async (): Promise<void> => {
-  if (summaryState.presets.length > 0 && summaryState.systemPromptBase) return
+export const loadSummaryPresets = async (force = false): Promise<void> => {
+  if (!force && summaryState.presets.length > 0 && summaryState.systemPromptBase) return
   try {
     const d = await apiJson<SummaryPresetsResponse>('/api/summary/presets')
     if (Array.isArray(d.presets)) summaryState.presets = d.presets

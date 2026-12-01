@@ -192,9 +192,12 @@ fn summary_contract_suite() {
 
     let (st, v) = json_call(port, "GET", "/api/summary/presets", json!({}));
     assert_eq!(st, 200);
+    assert_eq!(v["catalog_version"], 2);
     let presets = v["presets"].as_array().unwrap();
-    assert_eq!(presets.len(), 7);
+    assert_eq!(presets.len(), 10);
     assert_eq!(presets[6]["id"], "universal");
+    assert_eq!(presets[7]["id"], "spin");
+    assert_eq!(presets[7]["kind"], "methodology");
 
     let (st, v) = json_call(port, "GET", &format!("/api/summary?file={file}"), json!({}));
     assert_eq!(st, 200, "GET summary: {v}");
@@ -1132,6 +1135,142 @@ fn summary_contract_suite() {
         .iter()
         .any(|s| s["id"] == "decisions" && !s["items"].as_array().unwrap().is_empty()));
     std::env::set_var("MR_SUMMARY_FAKE_BACKEND", "1");
+
+    // Пользовательские шаблоны: неизменяемость встроенных, CRUD, инвалидация кэша и default_preset.
+    let (st, v) = json_call(
+        port,
+        "POST",
+        "/api/summary/templates",
+        json!({
+            "id": "meeting",
+            "label": "Попытка подмены",
+            "sections": [{"title": "Тезисы", "role": "plain"}]
+        }),
+    );
+    assert_eq!((st, v["code"].as_str()), (409, Some("builtin_immutable")));
+
+    let (st, v) = json_call(port, "DELETE", "/api/summary/templates?id=spin", json!({}));
+    assert_eq!((st, v["code"].as_str()), (409, Some("builtin_immutable")));
+
+    let (st, v) = json_call(
+        port,
+        "POST",
+        "/api/summary/templates",
+        json!({
+            "label": "Тестовый протокол",
+            "domain": "Проверка пользовательских шаблонов.",
+            "protocol_mode": "strict",
+            "ignore_chatter": true,
+            "hide_empty": true,
+            "sections": [
+                {"id": "facts", "title": "Позиции сторон", "hint": "отдельно по каждому", "role": "plain"},
+                {"id": "steps", "title": "Поручения суда", "hint": "с датами", "role": "task"}
+            ]
+        }),
+    );
+    assert_eq!(st, 200, "create template: {v}");
+    assert_eq!(v["preset"]["kind"], "custom");
+    assert_eq!(v["preset"]["editable"], true);
+    assert_eq!(v["preset"]["protocol_mode"], "strict");
+    assert_eq!(v["presets"].as_array().map(Vec::len), Some(11));
+    let custom_id = v["preset"]["id"].as_str().unwrap().to_string();
+    let pv1 = v["preset"]["prompt_version"].as_str().unwrap().to_string();
+
+    let (st, v) = json_call(
+        port,
+        "POST",
+        "/api/summary/generate",
+        json!({"file": "decision.wav", "preset_id": custom_id, "detail": "normal",
+               "source_rev": decision_rev}),
+    );
+    assert_eq!(
+        (st, v["started"].as_bool()),
+        (202, Some(true)),
+        "custom generate: {v}"
+    );
+    assert!(wait_idle(port, std::time::Duration::from_secs(20)));
+    wait_state(
+        port,
+        "decision.wav",
+        "fresh",
+        std::time::Duration::from_secs(10),
+    );
+    let (_, sum_view) = json_call(port, "GET", "/api/summary?file=decision.wav", json!({}));
+    assert_eq!(sum_view["summary"]["preset_id"], custom_id);
+    assert!(sum_view["summary"]["sections"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|s| s["id"] == "facts"));
+
+    // Повтор без правок шаблона попадает в кэш.
+    let (st, v) = json_call(
+        port,
+        "POST",
+        "/api/summary/generate",
+        json!({"file": "decision.wav", "preset_id": custom_id, "detail": "normal",
+               "source_rev": decision_rev}),
+    );
+    assert_eq!(
+        (st, v["cached"].as_bool()),
+        (200, Some(true)),
+        "custom cache hit: {v}"
+    );
+
+    // Правка раздела меняет prompt_version и сбрасывает кэш без force.
+    let (st, v) = json_call(
+        port,
+        "POST",
+        "/api/summary/templates",
+        json!({
+            "id": custom_id,
+            "label": "Тестовый протокол",
+            "domain": "Проверка пользовательских шаблонов.",
+            "protocol_mode": "strict",
+            "sections": [
+                {"id": "facts", "title": "Доводы и факты", "hint": "цифры дословно", "role": "plain"},
+                {"id": "steps", "title": "Поручения суда", "hint": "с датами", "role": "task"}
+            ]
+        }),
+    );
+    assert_eq!(st, 200, "update template: {v}");
+    let pv2 = v["preset"]["prompt_version"].as_str().unwrap().to_string();
+    assert_ne!(pv1, pv2);
+
+    let (st, v) = json_call(
+        port,
+        "POST",
+        "/api/summary/generate",
+        json!({"file": "decision.wav", "preset_id": custom_id, "detail": "normal",
+               "source_rev": decision_rev}),
+    );
+    assert_eq!(
+        (st, v["started"].as_bool()),
+        (202, Some(true)),
+        "custom cache invalidated: {v}"
+    );
+    assert!(wait_idle(port, std::time::Duration::from_secs(20)));
+
+    let (st, _) = json_call(
+        port,
+        "POST",
+        "/api/summary/settings",
+        json!({"default_preset": custom_id}),
+    );
+    assert_eq!(st, 200);
+    let (st, v) = json_call(port, "GET", "/api/summary/templates", json!({}));
+    assert_eq!((st, v["code"].as_str()), (405, Some("method_not_allowed")));
+    let (st, v) = json_call(
+        port,
+        "DELETE",
+        &format!("/api/summary/templates?id=%20{custom_id}%20"),
+        json!({}),
+    );
+    assert_eq!(st, 200, "delete template: {v}");
+    assert_eq!(v["presets"].as_array().map(Vec::len), Some(10));
+    let (st, v) = json_call(port, "GET", "/api/summary/settings", json!({}));
+    assert_eq!(st, 200);
+    assert!(v["settings"]["default_preset"].is_null());
 
     let _ = std::fs::remove_dir_all(&base);
 }

@@ -1,6 +1,7 @@
 <script lang="ts">
 import { tick } from 'svelte'
 import type { SummaryPreset } from '../lib/api'
+import { selectTab } from '../lib/ui.svelte.ts'
 
 type Props = {
   open: boolean
@@ -98,6 +99,11 @@ const onKey = (e: KeyboardEvent): void => {
           <div class="summary-picker-top">
             <span class="summary-picker-name">{p.label}</span>
             <span class="summary-picker-badges">
+              {#if p.kind === 'custom'}
+                <span class="summary-picker-badge custom">Свой</span>
+              {:else if p.kind === 'methodology'}
+                <span class="summary-picker-badge method">Методика</span>
+              {/if}
               {#if recommendedId === p.id}
                 <span class="summary-picker-badge rec">Рекомендуем</span>
               {/if}
@@ -117,6 +123,18 @@ const onKey = (e: KeyboardEvent): void => {
       {#if presets.length === 0}
         <div class="empty-note">Шаблоны недоступны.</div>
       {/if}
+    </div>
+    <div class="summary-picker-foot">
+      <button
+        type="button"
+        class="summary-picker-manage"
+        onclick={() => {
+          onclose()
+          selectTab('templates')
+        }}
+      >
+        Настроить шаблоны →
+      </button>
     </div>
   </div>
 {/if}
@@ -238,6 +256,36 @@ const onKey = (e: KeyboardEvent): void => {
     color: var(--accent-amber);
     background: rgba(138, 90, 0, 0.08);
     border-color: rgba(138, 90, 0, 0.25);
+  }
+  .summary-picker-badge.custom {
+    color: var(--accent-blue);
+    background: #edf3ff;
+    border-color: rgba(36, 86, 198, 0.28);
+  }
+  .summary-picker-badge.method {
+    color: var(--text-muted);
+    background: var(--bg-inset);
+    border-color: var(--border-card);
+  }
+  .summary-picker-foot {
+    border-top: 1px solid var(--border-soft);
+    padding-top: 8px;
+    display: flex;
+    justify-content: flex-end;
+  }
+  .summary-picker-manage {
+    border: 0;
+    background: transparent;
+    color: var(--accent-blue);
+    font: inherit;
+    font-size: 12.5px;
+    font-weight: 600;
+    cursor: pointer;
+    padding: 2px 4px;
+    border-radius: var(--radius-sm);
+  }
+  .summary-picker-manage:hover {
+    text-decoration: underline;
   }
   .summary-picker-short {
     font-size: 12px;
