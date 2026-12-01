@@ -440,10 +440,9 @@ fn extracted_deadline_is_attached() {
 fn unsupported_decision_is_removed() {
     let summary = run(
         "meeting",
-        "## Решения\n- Запуск переносится.\n",
-        vec![u(0.0, "Анна", "Запуск переносится.")],
+        "## Решения\n- Перенести запуск. [#0]\n",
+        vec![u(0.0, "Спикер 1", "Предлагаю решение: перенести запуск.")],
     );
-    assert!(summary.sections.iter().all(|s| s.id != "decisions"));
     assert!(summary.sections.is_empty());
     assert!(summary.warnings.contains(&Warning::DecisionWithoutCue));
 }
@@ -856,4 +855,15 @@ fn cancelled_decision_does_not_survive_review() {
         );
         assert!(summary.sections.is_empty());
     }
+}
+
+#[test]
+fn review_can_correct_a_number_and_preserve_the_decision() {
+    let summary = run_review(
+        "meeting",
+        "## Решения\n- Купить 80 лицензий. [#0]",
+        vec![u(0.0, "Спикер 1", "Решили купить 8 лицензий.")],
+        |_| Some(r#"[{"id":0,"refs":[0],"text":"Купить 8 лицензий."}]"#),
+    );
+    assert_eq!(summary.sections[0].items[0].text, "Купить 8 лицензий.");
 }

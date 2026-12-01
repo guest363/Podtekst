@@ -2,7 +2,7 @@ use std::sync::OnceLock;
 
 use regex::Regex;
 
-use crate::text;
+use crate::{cues, text};
 
 /// Факт из соседней реплики — не выдумка: сводка законно склеивает контекст.
 /// `support` уже нормализован вызывающим: нормализация всего транскрипта на
@@ -111,4 +111,50 @@ fn common_prefix(a: &str, b: &str) -> usize {
 
 pub(super) fn decision_cue(support: &str) -> bool {
     crate::cues::decision_cue(support)
+}
+
+pub(super) fn reversal_signal(text: &str) -> bool {
+    let normalized = text::normalize(text);
+    normalized.split_whitespace().any(|word| {
+        [
+            "отмен",
+            "отказал",
+            "передумал",
+            "cancel",
+            "revoke",
+            "withdraw",
+        ]
+        .iter()
+        .any(|prefix| word.starts_with(prefix))
+    }) || ["не будем", "не делаем", "не решили", "no longer"]
+        .iter()
+        .any(|phrase| text::contains_phrase_normalized(&normalized, phrase))
+}
+
+// shortcut: direct proof requires the same wording, use the local review for paraphrases or assent.
+pub(super) fn verbatim_decision(item: &str, source: &str) -> bool {
+    let topic = text::normalize(item);
+    source.split_inclusive(['.', '!', '?', ';']).any(|clause| {
+        let clause_normalized = text::normalize(clause);
+        let accepted = cues::DECISION_CUES
+            .iter()
+            .filter(|&&cue| !matches!(cue, "решение" | "decision"))
+            .any(|cue| text::contains_phrase_normalized(&clause_normalized, cue));
+        accepted
+            && cues::decision_cue(clause)
+            && !reversal_signal(clause)
+            && !cues::question_line(clause)
+            && ![
+                "предлага",
+                "предлож",
+                "suggest",
+                "propos",
+                "not agreed",
+                "not approved",
+                "not decided",
+            ]
+            .iter()
+            .any(|marker| clause_normalized.contains(marker))
+            && text::contains_phrase_normalized(&clause_normalized, &topic)
+    })
 }
