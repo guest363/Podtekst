@@ -317,6 +317,7 @@ fn confirmed(
     let stems = text::stem_set(statement);
     if statement.contains(['\n', '\r'])
         || statement.contains("[#")
+        || crate::parse::contains_injection(statement)
         || stems.is_disjoint(&text::stem_set(&item.text))
         || stems.is_disjoint(&text::stem_set(&source))
         || !numbers_supported(statement, &source)

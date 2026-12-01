@@ -211,12 +211,17 @@ pub fn run(
     )?;
     verify_ms += started_grounding.elapsed().as_millis() as u64;
     let mut items_total: usize = grounded.sections.iter().map(|s| s.items.len()).sum();
-    let decision_cue = mr_summarize::grounding::has_decision_cue(&transcript);
+    let decision_role = preset::SectionRole::Decision;
+    let decision_cue = preset
+        .sections
+        .iter()
+        .any(|section| section.role == decision_role)
+        && mr_summarize::grounding::has_decision_cue(&transcript);
     let decisions_empty = |grounded: &mr_summarize::grounding::GroundedSummary| {
         !grounded
             .sections
             .iter()
-            .any(|s| s.id == "decisions" && !s.items.is_empty())
+            .any(|section| section.role == decision_role && !section.items.is_empty())
     };
     let thin = items_total == 0 || (chars >= 1000 && items_total < 2);
     let decision_missed = decision_cue
@@ -224,7 +229,7 @@ pub fn run(
         && !parsed
             .sections
             .iter()
-            .any(|s| s.id == "decisions" && !s.items.is_empty());
+            .any(|s| s.role == decision_role && !s.items.is_empty());
     if let Some(last_request) = last_request.filter(|_| thin || decision_missed) {
         let repair = repair_request(&last_request.req, thin, decision_missed, single);
         let repaired = match budget::fits(backend, &repair, cancel, 0) {
@@ -550,13 +555,7 @@ fn ground(
                 Err(SummaryJobError::Cancelled) => return Err(SummaryJobError::Cancelled),
                 _ => return Ok(None),
             }
-            let mut verify_event = |event: BackendEvent| {
-                (ctx.on_event)(BackendEvent {
-                    phase: Phase::Verify,
-                    ..event
-                })
-            };
-            match backend.generate(&req, ctx.cancel, &mut verify_event) {
+            match backend.generate(&req, ctx.cancel, &mut *ctx.on_event) {
                 Ok(answer) => Ok(Some(answer)),
                 Err(BackendError::Cancelled) => Err(SummaryJobError::Cancelled),
                 Err(_) => Ok(None),
