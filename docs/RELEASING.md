@@ -173,6 +173,9 @@ gh workflow run release.yml
 `workflow_dispatch` отсутствие ссылки на `docs/UNSIGNED-INSTALL.md` в
 исторических заметках допускается; при push тега ссылка обязательна.
 
+Живой прогон итогов выполняется локально. Команда и параметры модели
+описаны в [инструкции mr-app](../src-tauri/crates/mr-app/AGENTS.md#3-локальная-верификация).
+
 ## 6. Проверка после релиза
 
 После `publish` job `verify-published` сам скачивает опубликованный

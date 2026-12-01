@@ -5,7 +5,7 @@
 транскрипты из fixture-файлов, гоняет генерацию и пишет JSON-отчёт с
 wall time, p50/p95, VmHWM sidecar, cancel и результатами проверок.
 
-Без `--full` выполняется только 10-минутный кейс — это релизный гейт.
+Без `--full` выполняется только локальный 10-минутный сценарий.
 Тяжёлые кейсы (30/60/120 мин, English, injection, legal/psychology) —
 только по явному `--full`. Не запущенные кейсы всегда перечислены в
 `not_run`, бюджеты не приписываются непроверенным кейсам.
@@ -34,8 +34,8 @@ import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
 
-# SPEC §15 — справочные бюджеты, снятые на конкретном железе. CI их не
-# применяет: для release используется профиль `ci-loaded`.
+# Профили сравнивают замер с прежними результатами.
+# Только --enforce-budget делает превышение бюджета ошибкой.
 # (healthy >=8 logical, minimum 4-7 logical) секунды.
 BUDGET_PROFILES = {
     "spec": {
