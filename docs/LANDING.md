@@ -32,8 +32,9 @@ Workflow `.github/workflows/pages.yml` публикует содержимое `
 - `site/assets/icon.svg`, `site/assets/icon.png` - векторный фавикон и apple-touch-icon.
 - `site/assets/screenshots/` - реальные экраны приложения в WebP.
 - `site/assets/demo-transcript.mp4` - демо реального UI (скринкаст CDP:
-  записи -> расшифровка -> панель метрик -> переход к перехвату, титры
-  внутри кадра), постер = demo-poster.webp.
+  расшифровка -> панель «Итоги» -> выбор пункта итога с подсветкой опорных
+  реплик -> переключение по репликам -> кнопка «Склейка»), постер =
+  demo-poster.webp.
 - `site/assets/screenshots/demo-poster.webp` - первый кадр демо-видео.
 - `site/assets/og-image.png` - соцпревью 1200 x 630.
 - `site/robots.txt`, `site/sitemap.xml` - индексация.

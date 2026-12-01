@@ -845,9 +845,16 @@
                   <input type="search" class="doc-search-input" placeholder="Поиск по тексту…" />
                 </div>
               </div>
+              <div style="display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 6px 10px; background: rgba(37, 99, 235, 0.08); border-bottom: 1px solid rgba(37, 99, 235, 0.2); font-size: 11.5px;">
+                <span style="color: var(--text-primary); font-weight: 500; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;">GigaAM RNNT int8 готов, второй проход CTC уточняет термины.</span>
+                <div style="display: flex; align-items: center; gap: 6px; flex-shrink: 0;">
+                  <span style="font-family: var(--mono); font-size: 11px; color: #1d4ed8; background: #fff; border: 1px solid rgba(37, 99, 235, 0.25); border-radius: 6px; padding: 1px 7px;">‹ 1 / 2 ›</span>
+                  <span style="font-size: 11px; font-weight: 600; color: #fff; background: #2563eb; border-radius: 6px; padding: 2px 8px;">▶ Склейка</span>
+                </div>
+              </div>
               <div class="markdown-body">
-                <div class="utt utterance" style="--spk: #2563eb; --spk-bg: rgba(37, 99, 235, 0.06);"><button class="utt-time-btn">00:02</button><div class="utt-body"><div class="utt-speaker">Алексей Смирнов (Team Lead)</div><div class="utt-text">Всем привет! Сверяемся по архитектуре локального распознавания и релизу версии 0.7.1.</div></div></div>
-                <div class="utt utterance" style="--spk: #0e7a55; --spk-bg: rgba(14, 122, 85, 0.06);"><button class="utt-time-btn">00:09</button><div class="utt-body"><div class="utt-speaker">Иван Петров (Backend Lead)</div><div class="utt-text">GigaAM RNNT в int8 готов. Второй проход CTC со словарём терминов даёт точные названия и уверенность каждого слова. Инференс полностью на CPU.</div></div></div>
+                <div class="utt utterance" style="--spk: #2563eb; --spk-bg: rgba(37, 99, 235, 0.06);"><button class="utt-time-btn">00:02</button><div class="utt-body"><div class="utt-speaker">Алексей Смирнов (Team Lead)</div><div class="utt-text">Всем привет! Сверяемся по архитектуре локального распознавания и релизу версии 1.6.</div></div></div>
+                <div class="utt utterance active" style="--spk: #0e7a55; --spk-bg: rgba(14, 122, 85, 0.08); box-shadow: inset 3px 0 0 #2563eb;"><button class="utt-time-btn">00:09</button><div class="utt-body"><div class="utt-speaker">Иван Петров (Backend Lead)</div><div class="utt-text">GigaAM RNNT в int8 готов. Второй проход CTC со словарём терминов даёт точные названия и уверенность каждого слова. Инференс полностью на CPU.</div></div></div>
                 <div class="utt utterance active" style="--spk: #d97706; --spk-bg: rgba(217, 119, 6, 0.06);"><button class="utt-time-btn">00:18</button><div class="utt-body"><div class="utt-speaker">Мария Сидорова (QA Lead)</div><div class="utt-text">Проверили диаризацию на стереозаписях: ERes2NetV2 разделяет спикеров без ошибок даже при наложении фраз.</div></div></div>
                 <div class="utt utterance" style="--spk: #0e7a55; --spk-bg: rgba(14, 122, 85, 0.06);"><button class="utt-time-btn">00:27</button><div class="utt-body"><div class="utt-speaker">Иван Петров (Backend Lead)</div><div class="utt-text">Мульти-прототипные отпечатки устойчивы. Голосовые пакеты можно подключать и переносить между машинами через Voice Packs.</div></div></div>
                 <div class="utt utterance" style="--spk: #2563eb; --spk-bg: rgba(37, 99, 235, 0.06);"><button class="utt-time-btn">00:36</button><div class="utt-body"><div class="utt-speaker">Алексей Смирнов (Team Lead)</div><div class="utt-text">Отлично. Главное - 100% приватность: ни один байт аудио или текста не уходит в облако. Экспорт в Markdown сохраняется прямо в папку встречи.</div></div></div>
@@ -875,26 +882,25 @@
               <section style="background: var(--bg-inset); border: 1px solid var(--border-soft); border-radius: var(--radius-inner); padding: 8px 10px;">
                 <h4 style="margin: 0 0 4px; font-size: 12px; font-weight: 700; color: var(--text-primary);">Кратко</h4>
                 <ul style="margin: 0; padding-left: 14px; color: var(--text-secondary);">
-                  <li>Релиз v0.7.1: локальные итоги встреч и диаризация v2.</li>
-                  <li>Все модели работают локально на CPU без сети.</li>
+                  <li style="color: #1d4ed8; font-weight: 500;">GigaAM RNNT + CTC со словарём терминов работают на CPU <span style="font-family: var(--mono); font-size: 10.5px; color: #2563eb;">00:09 · 2 репл. ▶</span></li>
+                  <li>Диаризация ERes2NetV2 разделяет спикеров при наложении <span style="font-family: var(--mono); font-size: 10.5px; color: #64748b;">00:18 ▶</span></li>
                 </ul>
               </section>
               <section style="background: var(--bg-inset); border: 1px solid var(--border-soft); border-radius: var(--radius-inner); padding: 8px 10px;">
                 <h4 style="margin: 0 0 4px; font-size: 12px; font-weight: 700; color: var(--text-primary);">Решения</h4>
                 <ul style="margin: 0; padding-left: 14px; color: var(--text-secondary);">
-                  <li>Модель итогов - RuadaptQwen3-4B Instruct (Q5_K_M).</li>
-                  <li>Стереоканалы сводятся без дублирования реплик.</li>
+                  <li>Сверка итогов через BGE-reranker-v2-m3 INT8 в один проход <span style="font-family: var(--mono); font-size: 10.5px; color: #64748b;">00:27 ▶</span></li>
+                  <li>Стереоканалы сводятся без дублирования реплик <span style="font-family: var(--mono); font-size: 10.5px; color: #64748b;">00:36 ▶</span></li>
                 </ul>
               </section>
               <section style="background: var(--bg-inset); border: 1px solid var(--border-soft); border-radius: var(--radius-inner); padding: 8px 10px;">
                 <h4 style="margin: 0 0 4px; font-size: 12px; font-weight: 700; color: var(--text-primary);">Задачи</h4>
                 <ul style="margin: 0; padding-left: 14px; color: var(--text-secondary); display: flex; flex-direction: column; gap: 3px;">
-                  <li><strong style="color: var(--text-primary);">Мария Сидорова:</strong> прогнать автотесты на Linux и macOS.</li>
-                  <li><strong style="color: var(--text-primary);">Иван Петров:</strong> подготовить бинарники v0.7.1.</li>
+                  <li><strong style="color: var(--text-primary);">Мария Сидорова:</strong> прогнать автотесты на Linux и macOS <span style="font-family: var(--mono); font-size: 10.5px; color: #64748b;">00:45 ▶</span></li>
                 </ul>
               </section>
               <div style="font-size: 10.5px; color: var(--text-faint); margin-top: 2px;">
-                Собрано моделью RuadaptQwen3-4B Instruct за 38 с
+                Собрано моделью RuadaptQwen3-4B Instruct за 14 с
               </div>
             </div>
           </aside>
