@@ -451,7 +451,7 @@ const onPresetFocusOut = (e: FocusEvent): void => {
       <div class="summary-model-card">
         <div class="summary-model-head">
           <div class="summary-model-meta-col">
-            <span class="summary-model-title">{model?.title || 'Qwen3-4B Instruct 2507 (Q4_K_M)'}</span>
+            <span class="summary-model-title">{model?.title || 'Модель итогов'}</span>
             <span class="summary-model-sub">{modelSizeGb} ГБ · локальный инференс без сети</span>
           </div>
           {#if modelPct !== null}

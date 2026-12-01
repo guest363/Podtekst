@@ -55,6 +55,11 @@ pub enum BackendError {
 
 pub trait SummaryBackend: Send {
     fn probe(&mut self) -> Result<BackendInfo, BackendError>;
+    fn count_input_tokens(
+        &mut self,
+        req: &GenerateRequest,
+        cancel: &CancelToken,
+    ) -> Result<u32, BackendError>;
     fn generate(
         &mut self,
         req: &GenerateRequest,

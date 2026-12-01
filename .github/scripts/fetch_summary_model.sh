@@ -5,7 +5,6 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" >/dev/null 2>&1 && pwd)"
 ROOT="$(cd "$SCRIPT_DIR/../.." >/dev/null 2>&1 && pwd)"
 MANIFEST="$ROOT/src-tauri/crates/mr-models/models-manifest.json"
-MODEL_ID="sum-qwen3-4b-instruct-2507-q4km"
 DEST="${RUNNER_TEMP:-${TMPDIR:-/tmp}}/summary-model"
 
 usage() {
@@ -39,17 +38,17 @@ fi
     exit 1
 }
 
-# shellcheck disable=SC2046
-eval "$("$PY" -c '
+MODEL_ENV="$("$PY" -c '
 import json, shlex, sys
 manifest = json.load(open(sys.argv[1], encoding="utf-8"))
-entry = next(m for m in manifest["models"] if m["id"] == sys.argv[2])
+entry, = (m for m in manifest["models"] if m.get("kind") == "summary")
 item = entry["files"][0]
 print("MODEL_FILE=" + shlex.quote(item["filename"]))
 print("MODEL_URL=" + shlex.quote(item["url_hf"]))
 print("MODEL_SHA256=" + shlex.quote(item["sha256"]))
 print("MODEL_BYTES=" + str(int(item["size_bytes"])))
-' "$MANIFEST" "$MODEL_ID")"
+' "$MANIFEST")"
+eval "$MODEL_ENV"
 
 sha256_file() {
     if command -v sha256sum >/dev/null 2>&1; then

@@ -279,7 +279,7 @@ jobs:
           if-no-files-found: error
           path: bundle-pkg/*
 
-  # Живой прогон на релизном теге: pinned runtime и Qwen3-4B должны отработать
+  # Живой прогон на релизном теге: закреплённый runtime и модель итогов должны отработать
   # вместе. Этот workflow запускается только тегом или workflow_dispatch; на PR
   # тяжёлая модель не скачивается. Без манифеста и живой генерации релиз
   # не публикуется.
@@ -305,7 +305,7 @@ jobs:
         run: |
           .github/scripts/fetch_summary_runtime.sh --target linux-x86_64
           test -x "$MC_RUNTIME/llama-server"
-      - name: Fetch Qwen3-4B model (SHA-256 from manifest)
+      - name: Fetch summary model (SHA-256 from manifest)
         shell: bash
         run: .github/scripts/fetch_summary_model.sh --dest "$RUNNER_TEMP/summary-model"
       - name: Real model smoke (SUMMARY_REQUIRE_REAL=1)
@@ -389,9 +389,7 @@ jobs:
           models = json.loads(
               (root / "src-tauri/crates/mr-models/models-manifest.json").read_text(encoding="utf-8")
           )
-          model_entry = next(
-              m for m in models["models"] if m["id"] == "sum-qwen3-4b-instruct-2507-q4km"
-          )
+          model_entry, = (m for m in models["models"] if m.get("kind") == "summary")
           model_file = Path(os.environ["MR_SUMMARY_MODEL"])
           model_sha = sha256(model_file)
           pinned_sha = model_entry["files"][0]["sha256"]
@@ -499,7 +497,7 @@ jobs:
         run: |
           .github/scripts/fetch_summary_runtime.sh --target linux-x86_64
           test -x "$MC_RUNTIME/llama-server"
-      - name: Fetch Qwen3-4B model (SHA-256 from manifest)
+      - name: Fetch summary model (SHA-256 from manifest)
         shell: bash
         run: .github/scripts/fetch_summary_model.sh --dest "$RUNNER_TEMP/summary-model"
       - name: Build headless binary for the matrix

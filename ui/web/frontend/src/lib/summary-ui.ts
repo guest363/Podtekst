@@ -106,7 +106,7 @@ const WARNING_TEXT: Record<string, string> = {
   deadline_not_stated: 'Срок не назван: в записи его нет.',
   deadline_recovered: 'Срок взят из расшифровки дословно.',
   assignee_not_stated: 'Исполнитель не назван.',
-  decision_without_cue: 'Решение записано без явной формулировки в записи.',
+  decision_without_cue: 'В части пунктов нет явного подтверждения решения.',
   decision_missed: 'Решение могло не попасть в итоги.',
   output_thin: 'Итоги получились короткими.',
   parser_recovered: 'Часть пунктов восстановлена из свободного текста.',

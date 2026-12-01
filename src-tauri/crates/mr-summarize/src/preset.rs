@@ -247,7 +247,7 @@ pub static PRESETS: [Preset; 7] = [
         sections: MEETING_SECTIONS,
         speaker_primary: &[],
         speaker_secondary: &[],
-        prompt_version: "meeting-v4",
+        prompt_version: "meeting-v5",
     },
     Preset {
         id: "scrum",
@@ -263,7 +263,7 @@ pub static PRESETS: [Preset; 7] = [
         sections: SCRUM_SECTIONS,
         speaker_primary: &[],
         speaker_secondary: &[],
-        prompt_version: "scrum-v4",
+        prompt_version: "scrum-v5",
     },
     Preset {
         id: "legal",
@@ -279,7 +279,7 @@ pub static PRESETS: [Preset; 7] = [
         sections: LEGAL_SECTIONS,
         speaker_primary: &["судья", "юрист", "judge", "lawyer"],
         speaker_secondary: &[],
-        prompt_version: "legal-v4",
+        prompt_version: "legal-v5",
     },
     Preset {
         id: "lecture",
@@ -295,7 +295,7 @@ pub static PRESETS: [Preset; 7] = [
         sections: LECTURE_SECTIONS,
         speaker_primary: &["лектор", "преподаватель", "lecturer", "teacher"],
         speaker_secondary: &["студент", "student"],
-        prompt_version: "lecture-v4",
+        prompt_version: "lecture-v5",
     },
     Preset {
         id: "psychology",
@@ -311,7 +311,7 @@ pub static PRESETS: [Preset; 7] = [
         sections: PSYCHOLOGY_SECTIONS,
         speaker_primary: &["клиент", "client"],
         speaker_secondary: &["терапевт", "психолог", "therapist", "psychologist"],
-        prompt_version: "psychology-v4",
+        prompt_version: "psychology-v5",
     },
     Preset {
         id: "personal",
@@ -327,7 +327,7 @@ pub static PRESETS: [Preset; 7] = [
         sections: PERSONAL_SECTIONS,
         speaker_primary: &[],
         speaker_secondary: &[],
-        prompt_version: "personal-v4",
+        prompt_version: "personal-v5",
     },
     Preset {
         id: "universal",
@@ -343,7 +343,7 @@ pub static PRESETS: [Preset; 7] = [
         sections: UNIVERSAL_SECTIONS,
         speaker_primary: &[],
         speaker_secondary: &[],
-        prompt_version: "universal-v4",
+        prompt_version: "universal-v5",
     },
 ];
 
@@ -466,9 +466,9 @@ mod tests {
             assert!(p.prompt_version.starts_with(&format!("{}-v", p.id)));
             assert!(get(p.id).is_some());
         }
-        assert_eq!(get("meeting").unwrap().prompt_version, "meeting-v4");
-        assert_eq!(get("universal").unwrap().prompt_version, "universal-v4");
-        assert_eq!(get("legal").unwrap().prompt_version, "legal-v4");
+        assert_eq!(get("meeting").unwrap().prompt_version, "meeting-v5");
+        assert_eq!(get("universal").unwrap().prompt_version, "universal-v5");
+        assert_eq!(get("legal").unwrap().prompt_version, "legal-v5");
         assert!(require("other").is_err());
     }
 

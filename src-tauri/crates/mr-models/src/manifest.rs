@@ -59,6 +59,8 @@ pub struct ModelEntry {
     pub kind: String,
     #[serde(default)]
     pub tier: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub quant: String,
     #[serde(default)]
     pub ram_mb: u64,
     #[serde(default)]
@@ -243,6 +245,7 @@ mod tests {
             title_en: String::new(),
             kind: "asr".to_string(),
             tier: String::new(),
+            quant: String::new(),
             ram_mb: 0,
             required_free_mb: 0,
             context_tokens: 0,

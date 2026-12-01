@@ -47,7 +47,7 @@
 | `asr-whisper-large-v3-turbo-q` | 1.0.0 | `onnx-community/whisper-large-v3-turbo` | `360ebcde2559d60bb474678be3c1de9ef347d01a` |
 | `diar-pyannote-segmentation-3` | 3.0.0 | `onnx-community/pyannote-segmentation-3.0` | `733a93b6473d019a773298e08cefa686894b1854` |
 | `diar-eres2netv2-emb` | 2.0.0 | `protocolvoice/asr-models` | `5c38f63a48b67384745d7abbe02a4e539ac47868` |
-| `sum-qwen3-4b-instruct-2507-q4km` | 2507-q4km-1 | `unsloth/Qwen3-4B-Instruct-2507-GGUF` | `a06e946bb6b655725eafa393f4a9745d460374c9` |
+| `sum-ruadapt-qwen3-4b-instruct-q5km` | 2507-q5km-1 | `RefalMachine/RuadaptQwen3-4B-Instruct-GGUF` | `0cf4a934b379b3d070116164aaa6e5db1c7d4198` |
 
 `order` растёт при каждой смене версии или файлов. Установленная копия с
 меньшим `order` считается устаревшей: в «Компонентах» появляется кнопка

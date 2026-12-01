@@ -12,6 +12,10 @@ use super::backend::{
 use super::config::{self, RUNTIME_COMMIT};
 use super::store::Paths;
 
+mod budget;
+
+const SHORT_SOURCE_CHARS: usize = 12_000;
+
 pub struct JobSpec {
     pub paths: Paths,
     pub preset_id: String,
@@ -35,13 +39,6 @@ fn map_backend(error: BackendError) -> super::SummaryJobError {
         BackendError::Crashed => super::SummaryJobError::BackendCrashed,
         BackendError::Http(message) => super::SummaryJobError::Internal(message),
     }
-}
-
-fn estimate_single_pass(chars: usize, max_tokens: u32) -> bool {
-    let prompt_tokens = chars as f64 / 2.5 + 600.0;
-    chars <= 12_000
-        && prompt_tokens <= 6_000.0
-        && prompt_tokens as u32 + max_tokens + 256 <= config::context_tokens()
 }
 
 pub fn run(
@@ -84,7 +81,6 @@ pub fn run(
     });
     let chars = transcript.total_chars();
     let max_tokens = spec.detail.max_tokens();
-    let single = estimate_single_pass(chars, max_tokens);
     let mut warnings: Vec<Warning> = Vec::new();
     if check.short {
         warnings.push(Warning::ShortSource);
@@ -95,12 +91,10 @@ pub fn run(
     if language == text::Language::Other {
         warnings.push(Warning::LanguageMixed);
     }
-    if spec.detail == Detail::Long && chars <= 12_000 {
+    if spec.detail == Detail::Long && chars <= SHORT_SOURCE_CHARS {
         warnings.push(Warning::DetailLongShortSource);
     }
 
-    let generate_started = Instant::now();
-    let prepare_ms = prepare_started.elapsed().as_millis() as u64;
     let mut retry = RetryState::default();
     let mut truncated = false;
     let mut coverage = 1.0f64;
@@ -116,92 +110,81 @@ pub fn run(
     };
     let mut map_warnings: Vec<Warning> = Vec::new();
     let mut map_injection = 0usize;
-    let (parsed, last_req, last_nonce) = if single {
-        let prompt = prompt::build(preset, &transcript.utterances, language);
-        let req = request(&info, &prompt, max_tokens);
-        let generated = generate_with_retry(backend, &req, preset, &mut ctx, &prompt.nonce)?;
-        (generated.parsed, generated.req, generated.nonce)
-    } else {
-        let plan = mr_summarize::chunk::plan(&transcript, mr_summarize::chunk::MAX_CHUNKS);
-        truncated = plan.truncated;
-        coverage = plan.coverage;
-        chunk_count = plan.chunks.len();
-        if plan.is_empty() {
-            return Err(super::SummaryJobError::InvalidOutput);
+    let plan = budget::plan(backend, preset, &transcript, chars, &ctx)?;
+    let prepare_load_ms = backend.last_load_ms();
+    let prepare_ms = (prepare_started.elapsed().as_millis() as u64).saturating_sub(prepare_load_ms);
+    let generate_started = Instant::now();
+    let single = matches!(&plan, budget::Plan::Single(_));
+    let (parsed, last_request) = match plan {
+        budget::Plan::Single(prompt) => {
+            let generated = generate_with_retry(backend, prompt, preset, &mut ctx)?;
+            (generated.parsed, Some(generated.prompt))
         }
-        let total = plan.chunks.len() as u32;
-        let mut merged = parse::empty(preset);
-        let mut partials: Vec<String> = Vec::new();
-        let mut empty_chunks = 0usize;
-        for (index, chunk) in plan.chunks.iter().enumerate() {
-            cancel.check().map_err(map_backend)?;
-            (ctx.on_event)(BackendEvent {
-                phase: Phase::Map,
-                tokens_done: index as u32,
-                tokens_total: total,
-            });
-            let slice = &transcript.utterances[chunk.start..chunk.end];
-            let prompt = prompt::build(preset, slice, language);
-            let req = request(&info, &prompt, max_tokens);
-            let generated = generate_with_retry(backend, &req, preset, &mut ctx, &prompt.nonce)?;
-            let items = generated
-                .parsed
-                .sections
-                .iter()
-                .map(|s| s.items.len())
-                .sum::<usize>();
-            if items == 0 {
-                empty_chunks += 1;
-            }
-            partials.push(generated.raw);
-            for warning in &generated.parsed.warnings {
-                if !map_warnings.contains(warning) {
-                    map_warnings.push(*warning);
+        budget::Plan::Map(plan) => {
+            coverage = plan.coverage;
+            truncated = coverage < 1.0;
+            chunk_count = plan.requests.len();
+            let mut merged = parse::empty(preset);
+            let mut partials: Vec<String> = Vec::new();
+            let mut empty_chunks = 0usize;
+            let mut last_map_request = None;
+            for (index, prompt) in plan.requests.into_iter().enumerate() {
+                cancel.check().map_err(map_backend)?;
+                (ctx.on_event)(BackendEvent {
+                    phase: Phase::Map,
+                    tokens_done: index as u32,
+                    tokens_total: chunk_count as u32,
+                });
+                let generated = generate_with_retry(backend, prompt, preset, &mut ctx)?;
+                last_map_request = Some(generated.prompt);
+                let items = generated
+                    .parsed
+                    .sections
+                    .iter()
+                    .map(|s| s.items.len())
+                    .sum::<usize>();
+                if items == 0 {
+                    empty_chunks += 1;
                 }
-            }
-            map_injection += generated.parsed.injection_flagged;
-            for (target, source) in merged.sections.iter_mut().zip(generated.parsed.sections) {
-                target.items.extend(source.items);
-            }
-            merged.parser_recovered += generated.parsed.parser_recovered;
-        }
-        if empty_chunks * 10 > plan.chunks.len() * 3 {
-            warnings.push(Warning::CoverageLow);
-        }
-        if merged.sections.iter().all(|s| s.items.is_empty()) {
-            return Err(super::SummaryJobError::InvalidOutput);
-        }
-        (ctx.on_event)(BackendEvent {
-            phase: Phase::Reduce,
-            tokens_done: 0,
-            tokens_total: 0,
-        });
-        let repair_prompt = prompt::build_reduce(preset, language, &partials);
-        let fallback_nonce = repair_prompt.nonce.clone();
-        let repair_req = request(&info, &repair_prompt, max_tokens);
-        let reduced = if partials.len() < 2 {
-            None
-        } else {
-            reduce_all(
-                backend,
-                preset,
-                language,
-                &partials,
-                &mut ctx,
-                &mut reduce_levels,
-            )?
-        };
-        match reduced {
-            Some((parsed, req, nonce)) => (parsed, req, nonce),
-            None => {
-                if partials.len() >= 2 {
-                    // Reduce не дал валидных секций: не теряем job, отдаём
-                    // заземлённый merge частичных ответов.
-                    merged.parser_recovered += 1;
-                    warnings.push(Warning::ParserRecovered);
-                    ctx.retry.reason = Some("reduce_invalid".to_string());
+                partials.push(generated.raw);
+                for warning in &generated.parsed.warnings {
+                    if !map_warnings.contains(warning) {
+                        map_warnings.push(*warning);
+                    }
                 }
-                (merged, repair_req, fallback_nonce)
+                map_injection += generated.parsed.injection_flagged;
+                for (target, source) in merged.sections.iter_mut().zip(generated.parsed.sections) {
+                    target.items.extend(source.items);
+                }
+                merged.parser_recovered += generated.parsed.parser_recovered;
+            }
+            if empty_chunks * 10 > chunk_count * 3 {
+                warnings.push(Warning::CoverageLow);
+            }
+            if merged.sections.iter().all(|s| s.items.is_empty()) {
+                return Err(super::SummaryJobError::InvalidOutput);
+            }
+            if chunk_count == 1 {
+                (merged, last_map_request)
+            } else {
+                (ctx.on_event)(BackendEvent {
+                    phase: Phase::Reduce,
+                    tokens_done: 0,
+                    tokens_total: 0,
+                });
+                match budget::reduce(backend, preset, &partials, &mut ctx, &mut reduce_levels)? {
+                    budget::Reduction::Generated(generated) => {
+                        (generated.parsed, Some(generated.prompt))
+                    }
+                    budget::Reduction::Merge(repair_request) => {
+                        // Reduce не дал валидных секций: не теряем job, отдаём
+                        // заземлённый merge частичных ответов.
+                        merged.parser_recovered += 1;
+                        warnings.push(Warning::ParserRecovered);
+                        ctx.retry.reason = Some("reduce_invalid".to_string());
+                        (merged, repair_request)
+                    }
+                }
             }
         }
     };
@@ -217,46 +200,73 @@ pub fn run(
     });
     let mut verify_ms = 0u64;
     let started_grounding = Instant::now();
-    let mut grounded =
-        mr_summarize::grounding::ground(&parsed, &transcript, preset, spec.detail, output_language);
+    let mut grounded = ground(
+        &parsed,
+        &transcript,
+        preset,
+        spec.detail,
+        output_language,
+        backend,
+        &mut ctx,
+    )?;
     verify_ms += started_grounding.elapsed().as_millis() as u64;
     let mut items_total: usize = grounded.sections.iter().map(|s| s.items.len()).sum();
-    let decision_cue = mr_summarize::grounding::has_decision_cue(&transcript);
+    let decision_role = preset::SectionRole::Decision;
+    let decision_cue = preset
+        .sections
+        .iter()
+        .any(|section| section.role == decision_role)
+        && mr_summarize::grounding::has_decision_cue(&transcript);
     let decisions_empty = |grounded: &mr_summarize::grounding::GroundedSummary| {
         !grounded
             .sections
             .iter()
-            .any(|s| s.id == "decisions" && !s.items.is_empty())
+            .any(|section| section.role == decision_role && !section.items.is_empty())
     };
     let thin = items_total == 0 || (chars >= 1000 && items_total < 2);
-    let decision_missed = decision_cue && decisions_empty(&grounded);
-    if thin || decision_missed {
-        let mut reasons: Vec<&str> = Vec::new();
-        if thin {
-            reasons.push("output_thin");
-        }
-        if decision_missed {
-            reasons.push("decision_missed");
-        }
-        ctx.retry.retries += 1;
-        ctx.retry.reason = Some(reasons.join(","));
-        let repair = repair_request(&last_req, thin, decision_missed, single);
-        match backend.generate(&repair, ctx.cancel, &mut *ctx.on_event) {
-            Ok(out) => {
-                let (out, injected) = screen_output(out, &last_nonce);
+    let decision_missed = decision_cue
+        && decisions_empty(&grounded)
+        && !parsed
+            .sections
+            .iter()
+            .any(|s| s.role == decision_role && !s.items.is_empty());
+    if let Some(last_request) = last_request.filter(|_| thin || decision_missed) {
+        let repair = repair_request(&last_request.req, thin, decision_missed, single);
+        let repaired = match budget::fits(backend, &repair, cancel, 0) {
+            Ok(true) => {
+                ctx.retry.retries += 1;
+                ctx.retry.reason = Some(
+                    match (thin, decision_missed) {
+                        (true, true) => "output_thin,decision_missed",
+                        (true, false) => "output_thin",
+                        _ => "decision_missed",
+                    }
+                    .to_string(),
+                );
+                Some(backend.generate(&repair, cancel, &mut *ctx.on_event))
+            }
+            Ok(false) => None,
+            Err(error) if thin || error == super::SummaryJobError::Cancelled => return Err(error),
+            Err(_) => None,
+        };
+        match repaired {
+            Some(Ok(out)) => {
+                let (out, injected) = screen_output(out, &last_request.nonce);
                 match parse::parse(&out, preset) {
                     Ok(mut parsed2) => {
                         if injected {
                             mark_injection(&mut parsed2);
                         }
                         let retry_grounding = Instant::now();
-                        let grounded2 = mr_summarize::grounding::ground(
+                        let grounded2 = ground(
                             &parsed2,
                             &transcript,
                             preset,
                             spec.detail,
                             output_language,
-                        );
+                            backend,
+                            &mut ctx,
+                        )?;
                         verify_ms += retry_grounding.elapsed().as_millis() as u64;
                         let items2: usize = grounded2.sections.iter().map(|s| s.items.len()).sum();
                         let thin2 = items2 == 0 || (chars >= 1000 && items2 < 2);
@@ -276,14 +286,11 @@ pub fn run(
                     }
                 }
             }
-            Err(BackendError::Cancelled) => {
+            Some(Err(BackendError::Cancelled)) => {
                 return Err(super::SummaryJobError::Cancelled);
             }
-            Err(error) => {
-                if thin {
-                    return Err(map_backend(error));
-                }
-            }
+            Some(Err(error)) if thin => return Err(map_backend(error)),
+            Some(Err(_)) | None => {}
         }
     }
     if items_total == 0 || (chars >= 1000 && items_total < 2) {
@@ -294,7 +301,8 @@ pub fn run(
     }
     let load_ms = backend.last_load_ms();
     let generation_elapsed = generate_started.elapsed().as_millis() as u64;
-    let generate_ms = generation_elapsed.saturating_sub(verify_ms.saturating_add(load_ms));
+    let generate_ms = generation_elapsed
+        .saturating_sub(verify_ms.saturating_add(load_ms.saturating_sub(prepare_load_ms)));
     warnings.extend(grounded.warnings.iter().cloned());
     if truncated {
         warnings.push(Warning::Truncated);
@@ -343,8 +351,8 @@ pub fn run(
                 config::model_title().to_string()
             },
             model_sha256: spec.model_sha.clone(),
-            quant: "Q4_K_M".to_string(),
-            context: config::context_tokens(),
+            quant: config::model_quant().to_string(),
+            context: info.n_ctx,
             threads: info.threads,
             temperature: 0.2,
             top_p: 0.9,
@@ -438,11 +446,16 @@ struct GenCtx<'a> {
     language: text::Language,
 }
 
+#[derive(Clone)]
+struct PromptRequest {
+    req: GenerateRequest,
+    nonce: String,
+}
+
 struct Generated {
     raw: String,
     parsed: mr_summarize::parse::ParsedSummary,
-    req: GenerateRequest,
-    nonce: String,
+    prompt: PromptRequest,
 }
 
 fn screen_output(mut out: String, nonce: &str) -> (String, bool) {
@@ -466,16 +479,15 @@ fn mark_injection(parsed: &mut mr_summarize::parse::ParsedSummary) {
 
 fn generate_with_retry(
     backend: &mut dyn SummaryBackend,
-    req: &GenerateRequest,
+    prompt_request: PromptRequest,
     preset: &preset::Preset,
     ctx: &mut GenCtx<'_>,
-    nonce: &str,
 ) -> Result<Generated, super::SummaryJobError> {
     let (out, injected) = screen_output(
         backend
-            .generate(req, ctx.cancel, ctx.on_event)
+            .generate(&prompt_request.req, ctx.cancel, ctx.on_event)
             .map_err(map_backend)?,
-        nonce,
+        &prompt_request.nonce,
     );
     // Плоский ответ с пунктами parser восстанавливает сам; repair нужен
     // только когда пунктов нет (иначе лишний вызов 60–140 с).
@@ -487,20 +499,23 @@ fn generate_with_retry(
             Ok(Generated {
                 raw: out,
                 parsed,
-                req: req.clone(),
-                nonce: nonce.to_string(),
+                prompt: prompt_request,
             })
         }
         Err(_) => {
+            let repair_prompt = prompt::build_repair(preset, ctx.language, &out);
+            let mut repair = request(ctx.info, repair_prompt, ctx.max_tokens);
+            repair.req.seed = 43;
+            if !budget::fits(backend, &repair.req, ctx.cancel, budget::REPAIR_RESERVE)? {
+                return Err(super::SummaryJobError::InvalidOutput);
+            }
             ctx.retry.retries += 1;
             ctx.retry.reason = Some("invalid_output".to_string());
-            let repair_prompt = prompt::build_repair(preset, ctx.language, &out);
-            let retry = request_seed(&request(ctx.info, &repair_prompt, ctx.max_tokens), 43);
             let (repaired, injected) = screen_output(
                 backend
-                    .generate(&retry, ctx.cancel, ctx.on_event)
+                    .generate(&repair.req, ctx.cancel, ctx.on_event)
                     .map_err(map_backend)?,
-                &repair_prompt.nonce,
+                &repair.nonce,
             );
             let mut parsed = parse::parse(&repaired, preset)
                 .map_err(|_| super::SummaryJobError::InvalidOutput)?;
@@ -510,66 +525,43 @@ fn generate_with_retry(
             Ok(Generated {
                 raw: repaired,
                 parsed,
-                req: retry,
-                nonce: repair_prompt.nonce,
+                prompt: repair,
             })
         }
     }
 }
 
-/// Один или два уровня reduce. `None` — reduce не дал валидных секций;
-/// вызывающий обязан отдать заземлённый merge частичных ответов.
-fn reduce_all(
-    backend: &mut dyn SummaryBackend,
+fn ground(
+    parsed: &parse::ParsedSummary,
+    transcript: &Transcript,
     preset: &preset::Preset,
+    detail: Detail,
     language: text::Language,
-    partials: &[String],
+    backend: &mut dyn SummaryBackend,
     ctx: &mut GenCtx<'_>,
-    reduce_levels: &mut usize,
-) -> Result<
-    Option<(mr_summarize::parse::ParsedSummary, GenerateRequest, String)>,
-    super::SummaryJobError,
-> {
-    if partials.len() < 2 {
-        return Ok(None);
-    }
-    let mut inputs = partials.to_vec();
-    loop {
-        let groups: Vec<Vec<String>> = if inputs.len() > 10 {
-            inputs.chunks(10).map(|chunk| chunk.to_vec()).collect()
-        } else {
-            vec![inputs.clone()]
-        };
-        let mut next: Vec<String> = Vec::new();
-        let mut final_gen: Option<Generated> = None;
-        for group in groups {
-            if group.len() == 1 {
-                next.push(group[0].clone());
-                continue;
+) -> Result<mr_summarize::grounding::GroundedSummary, super::SummaryJobError> {
+    use super::SummaryJobError;
+    mr_summarize::grounding::ground(
+        parsed,
+        transcript,
+        preset,
+        detail,
+        language,
+        |prompt, max_tokens| {
+            let mut req = request(ctx.info, prompt, max_tokens).req;
+            req.temperature = 0.0;
+            match budget::fits(backend, &req, ctx.cancel, 0) {
+                Ok(true) => {}
+                Err(SummaryJobError::Cancelled) => return Err(SummaryJobError::Cancelled),
+                _ => return Ok(None),
             }
-            let prompt = prompt::build_reduce(preset, language, &group);
-            let req = request(ctx.info, &prompt, ctx.max_tokens);
-            match generate_with_retry(backend, &req, preset, ctx, &prompt.nonce) {
-                Ok(generated) => {
-                    next.push(generated.raw.clone());
-                    final_gen = Some(generated);
-                }
-                Err(super::SummaryJobError::InvalidOutput) => return Ok(None),
-                Err(error) => return Err(error),
+            match backend.generate(&req, ctx.cancel, &mut *ctx.on_event) {
+                Ok(answer) => Ok(Some(answer)),
+                Err(BackendError::Cancelled) => Err(SummaryJobError::Cancelled),
+                Err(_) => Ok(None),
             }
-        }
-        *reduce_levels += 1;
-        if next.len() == 1 {
-            let generated = final_gen.ok_or_else(|| {
-                super::SummaryJobError::Internal("reduce without output".to_string())
-            })?;
-            return Ok(Some((generated.parsed, generated.req, generated.nonce)));
-        }
-        inputs = next;
-        if *reduce_levels >= 2 {
-            return Ok(None);
-        }
-    }
+        },
+    )
 }
 
 fn repair_request(
@@ -587,7 +579,7 @@ fn repair_request(
     if decision_missed {
         if single {
             retry.prompt.push_str(
-                "\n\nВ источнике есть явное решение. Обязательно заполни секцию решений дословным решением из источника или не выводи её, если cue нет.",
+                "\n\nВ источнике есть явное решение. Заполни секцию решений, если есть явно принятое решение. Приведи его дословно и укажи номера опорных реплик.",
             );
         } else {
             retry.prompt.push_str(
@@ -600,21 +592,24 @@ fn repair_request(
 
 fn request(
     info: &BackendInfo,
-    prompt: &mr_summarize::prompt::Prompt,
+    prompt: mr_summarize::prompt::Prompt,
     max_tokens: u32,
-) -> GenerateRequest {
-    GenerateRequest {
-        model_path: super::model_path().unwrap_or_default(),
-        system: prompt.system.clone(),
-        prompt: prompt.user.clone(),
-        max_tokens,
-        temperature: 0.2,
-        top_p: 0.9,
-        repeat_penalty: 1.05,
-        seed: 42,
-        n_ctx: config::context_tokens(),
-        threads: info.threads,
-        stop: vec!["<|im_end|>".to_string(), "<|endoftext|>".to_string()],
+) -> PromptRequest {
+    PromptRequest {
+        req: GenerateRequest {
+            model_path: super::model_path().unwrap_or_default(),
+            system: prompt.system,
+            prompt: prompt.user,
+            max_tokens,
+            temperature: 0.2,
+            top_p: 0.9,
+            repeat_penalty: 1.05,
+            seed: 42,
+            n_ctx: info.n_ctx,
+            threads: info.threads,
+            stop: vec!["<|im_end|>".to_string(), "<|endoftext|>".to_string()],
+        },
+        nonce: prompt.nonce,
     }
 }
 
@@ -640,16 +635,6 @@ fn duration(transcript: &Transcript) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn ten_minute_source_stays_single_pass() {
-        assert!(estimate_single_pass(9_500, 768));
-    }
-
-    #[test]
-    fn twelve_minute_source_goes_map_reduce() {
-        assert!(!estimate_single_pass(13_000, 768));
-    }
 
     #[test]
     fn fake_flat_output_is_recovered_without_repair() {
@@ -687,7 +672,7 @@ mod tests {
         let mut on_event = |_event: BackendEvent| {};
         let output = super::run(&spec, &mut backend, &cancel, &mut on_event)
             .expect("flat parser должен дать артефакт без repair");
-        assert_eq!(backend.calls(), 1, "лишний repair-вызов для flat output");
+        assert_eq!(backend.calls(), 2, "генерация и сверка пунктов");
         assert_eq!(output.artifact.provenance.retry_reason, None);
         let sections = &output.artifact.summary.sections;
         assert!(sections
@@ -702,11 +687,6 @@ mod tests {
         assert_eq!(task.assignee.as_deref(), Some("Борис"));
         assert_eq!(task.deadline.as_deref(), Some("до среды"));
         let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn long_source_goes_map_reduce() {
-        assert!(!estimate_single_pass(120_000, 768));
     }
 
     #[test]
@@ -749,6 +729,9 @@ mod tests {
             .expect("fake map-reduce должен завершиться");
         assert_eq!(output.artifact.provenance.mode, "map_reduce");
         assert_eq!(output.artifact.provenance.reduce_levels, 1);
+        assert_eq!(output.artifact.provenance.chunks, 3);
+        assert_eq!(output.artifact.summary.coverage, 1.0);
+        assert_eq!(backend.calls(), 6);
         assert!(!output.artifact.summary.sections.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -812,10 +795,7 @@ mod tests {
         assert_eq!(task.deadline.as_deref(), Some("by Friday"));
         assert_eq!(task.assignee.as_deref(), Some("Bob"));
         assert_eq!(artifact.preset.label, "Meeting");
-        assert_eq!(
-            artifact.generator.model_title,
-            "Qwen3-4B Instruct 2507 (summary, Q4_K_M)"
-        );
+        assert_eq!(artifact.generator.model_title, config::model_title_en());
         let markdown = artifact.to_markdown();
         assert!(markdown.contains("# Meeting summary"), "{markdown}");
         assert!(markdown.contains("## Tasks"), "{markdown}");

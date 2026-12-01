@@ -560,6 +560,9 @@ fn summary_contract_suite() {
     assert!(wait_idle(port, std::time::Duration::from_secs(5)));
 
     // Две одновременные заявки — ровно один 202 и один 409.
+    let concurrent_gate = base.join("gate-concurrent");
+    std::env::set_var("MR_SUMMARY_FAKE_GATE", &concurrent_gate);
+    std::env::set_var("MR_SUMMARY_FAKE_BACKEND", "gate");
     let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
     let rev_concurrent = v_rev(port, renamed);
     let file_concurrent = renamed.to_string();
@@ -587,7 +590,9 @@ fn summary_contract_suite() {
         .collect();
     statuses.sort_unstable();
     assert_eq!(statuses, vec![202, 409], "double-start: {statuses:?}");
+    std::fs::write(&concurrent_gate, b"1").unwrap();
     assert!(wait_idle(port, std::time::Duration::from_secs(20)));
+    std::env::remove_var("MR_SUMMARY_FAKE_GATE");
     std::env::set_var("MR_SUMMARY_FAKE_BACKEND", "1");
 
     mr_app_lib::set_transcribing_for_test(true);

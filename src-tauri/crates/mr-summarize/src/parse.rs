@@ -16,6 +16,7 @@ pub struct ParsedItem {
     pub text: String,
     pub role: SectionRole,
     pub task: Option<TaskMeta>,
+    pub evidence: Vec<usize>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -130,17 +131,13 @@ pub fn parse(output: &str, preset: &Preset) -> Result<ParsedSummary, SummaryErro
             match label.as_str() {
                 "задача" | "что" | "task" | "what" => {
                     let before = sections[current].items.len();
-                    if role == SectionRole::Task {
-                        let (text, task) = parse_task(&value);
-                        push_item(&mut sections[current], text, role, task);
-                    } else {
-                        push_item(&mut sections[current], value, role, None);
-                    }
+                    push_item(&mut sections[current], value, role);
                     last = (sections[current].items.len() > before).then_some((current, before));
                 }
                 "решение" | "decision" => {
-                    push_item(&mut sections[current], value, role, None);
-                    last = Some((current, sections[current].items.len() - 1));
+                    let before = sections[current].items.len();
+                    push_item(&mut sections[current], value, role);
+                    last = (sections[current].items.len() > before).then_some((current, before));
                 }
                 "срок"
                 | "deadline"
@@ -153,7 +150,10 @@ pub fn parse(output: &str, preset: &Preset) -> Result<ParsedSummary, SummaryErro
                     if role == SectionRole::Task =>
                 {
                     if let Some((section, item)) = last {
-                        apply_task_field(&mut sections[section].items[item], &label, &value);
+                        let (value, evidence) = split_evidence(&value);
+                        let item = &mut sections[section].items[item];
+                        item.evidence.extend(evidence);
+                        apply_task_field(item, &label, value);
                     }
                 }
                 _ => {}
@@ -171,13 +171,8 @@ pub fn parse(output: &str, preset: &Preset) -> Result<ParsedSummary, SummaryErro
                 continue;
             }
             let text = unquote(&cleaned);
-            let (text, task) = if role == SectionRole::Task {
-                parse_task(&text)
-            } else {
-                (text, None)
-            };
             let before = sections[current].items.len();
-            push_item(&mut sections[current], text, role, task);
+            push_item(&mut sections[current], text, role);
             last = (sections[current].items.len() > before).then_some((current, before));
             last_raw = trimmed.to_owned();
             continue;
@@ -200,13 +195,15 @@ pub fn parse(output: &str, preset: &Preset) -> Result<ParsedSummary, SummaryErro
                 last_raw = trimmed.to_owned();
                 continue;
             }
+            let (text, evidence) = split_evidence(&text);
             let is_task = sections[section].role == SectionRole::Task;
             let target = &mut sections[section].items[item];
+            target.evidence.extend(evidence);
             if target.text.is_empty() {
-                target.text = text;
+                target.text = text.to_owned();
             } else {
                 target.text.push(' ');
-                target.text.push_str(&text);
+                target.text.push_str(text);
             }
             if is_task {
                 let (clean, task) = parse_task(&target.text);
@@ -218,13 +215,8 @@ pub fn parse(output: &str, preset: &Preset) -> Result<ParsedSummary, SummaryErro
                 injection += 1;
             } else {
                 let text = unquote(&clean_text(trimmed));
-                let (text, task) = if role == SectionRole::Task {
-                    parse_task(&text)
-                } else {
-                    (text, None)
-                };
                 let before = sections[current].items.len();
-                push_item(&mut sections[current], text, role, task);
+                push_item(&mut sections[current], text, role);
                 last = (sections[current].items.len() > before).then_some((current, before));
                 recovered += 1;
             }
@@ -383,13 +375,7 @@ fn parse_flat(output: &str, preset: &Preset) -> Result<ParsedSummary, SummaryErr
             default_index
         };
         let role = doc.sections[target].role;
-        let (text, task_meta) = if role == SectionRole::Task {
-            let (text, task_meta) = parse_task(&text);
-            (text, Some(task_meta.unwrap_or_else(empty_task)))
-        } else {
-            (text, None)
-        };
-        push_item(&mut doc.sections[target], text, role, task_meta);
+        push_item(&mut doc.sections[target], text, role);
         recovered += 1;
     }
     for section in &mut doc.sections {
@@ -419,19 +405,49 @@ fn looks_like_task(normalized: &str) -> bool {
     (normalized.contains("кто ") || normalized.contains("срок ")) && cues::action_verb(normalized)
 }
 
-fn empty_task() -> TaskMeta {
-    TaskMeta {
-        assignee: None,
-        deadline: None,
-        deadline_source: DeadlineSource::Model,
+fn push_item(section: &mut ParsedSection, text: String, role: SectionRole) {
+    let (text, evidence) = split_evidence(&text);
+    let text = unquote(text);
+    let (text, task) = if role.is_task() {
+        parse_task(&text)
+    } else {
+        (text, None)
+    };
+    if !text.is_empty() {
+        section.items.push(ParsedItem {
+            text,
+            role,
+            task,
+            evidence,
+        });
     }
 }
 
-fn push_item(section: &mut ParsedSection, text: String, role: SectionRole, task: Option<TaskMeta>) {
-    if text.is_empty() {
-        return;
+fn split_evidence(mut text: &str) -> (&str, Vec<usize>) {
+    let mut evidence = Vec::new();
+    loop {
+        let trimmed = text.trim().trim_end_matches('.').trim_end();
+        let Some((head, tail)) = trimmed.rsplit_once('[') else {
+            break;
+        };
+        let Some(ids) = tail
+            .strip_suffix(']')
+            .map(str::trim)
+            .filter(|ids| ids.starts_with('#'))
+        else {
+            break;
+        };
+        for id in ids
+            .split(',')
+            .filter_map(|id| id.trim().trim_start_matches('#').parse().ok())
+        {
+            if evidence.len() < 3 && !evidence.contains(&id) {
+                evidence.push(id);
+            }
+        }
+        text = head.trim_end();
     }
-    section.items.push(ParsedItem { text, role, task });
+    (text, evidence)
 }
 
 fn apply_task_field(item: &mut ParsedItem, label: &str, value: &str) {
@@ -526,7 +542,7 @@ fn is_no_assignee(value: &str) -> bool {
 fn normalize_placeholder(value: &str) -> String {
     value
         .trim()
-        .trim_matches('*')
+        .trim_matches(['*', '.'])
         .to_lowercase()
         .split_whitespace()
         .collect::<Vec<_>>()

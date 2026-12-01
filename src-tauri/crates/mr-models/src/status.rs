@@ -154,6 +154,7 @@ mod tests {
             title_en: String::new(),
             kind: "asr".to_string(),
             tier: String::new(),
+            quant: String::new(),
             ram_mb: 0,
             required_free_mb: 0,
             context_tokens: 0,

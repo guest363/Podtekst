@@ -1,6 +1,21 @@
 use super::*;
 use crate::artifact::DeadlineSource;
 use crate::parse;
+use crate::preset::SectionRole;
+use crate::text::Utterance;
+
+fn ground(
+    parsed: &ParsedSummary,
+    transcript: &Transcript,
+    preset: &Preset,
+    detail: Detail,
+    language: Language,
+) -> GroundedSummary {
+    super::ground(parsed, transcript, preset, detail, language, |_, _| {
+        Ok::<_, std::convert::Infallible>(None)
+    })
+    .unwrap()
+}
 
 fn u(start: f64, speaker: &str, text: &str) -> Utterance {
     Utterance {
@@ -12,15 +27,27 @@ fn u(start: f64, speaker: &str, text: &str) -> Utterance {
 }
 
 fn run(preset: &str, output: &str, utterances: Vec<Utterance>) -> GroundedSummary {
+    run_review(preset, output, utterances, |_| None)
+}
+
+fn run_review(
+    preset: &str,
+    output: &str,
+    utterances: Vec<Utterance>,
+    mut review: impl FnMut(&str) -> Option<&'static str>,
+) -> GroundedSummary {
     let transcript = Transcript { utterances };
-    let parsed = parse::parse(output, crate::preset::get(preset).unwrap()).unwrap();
-    ground(
+    let preset = crate::preset::get(preset).unwrap();
+    let parsed = parse::parse(output, preset).unwrap();
+    super::ground(
         &parsed,
         &transcript,
-        crate::preset::get(preset).unwrap(),
+        preset,
         Detail::Normal,
         Language::Ru,
+        |prompt, _| Ok::<_, std::convert::Infallible>(review(&prompt.user).map(str::to_owned)),
     )
+    .unwrap()
 }
 
 #[test]
@@ -329,24 +356,22 @@ fn model_text_is_not_replaced_by_fallback() {
 
 #[test]
 fn model_task_is_kept_without_fallback_replacement() {
-    let transcript = Transcript {
-        utterances: vec![
+    let summary = run_review(
+        "meeting",
+        "## Кратко\n- Обсудили запуск и сроки.\n## Задачи\n- Вере нужно позвонить клиенту. [#1]",
+        vec![
             u(0.0, "Анна", "Обсудили запуск и сроки."),
             u(1.0, "Вера", "Вере нужно позвонить клиенту."),
             u(2.0, "Анна", "Анна позвонит клиенту к пятнице."),
         ],
-    };
-    let output =
-        "## Кратко\n- Обсудили запуск и сроки.\n## Задачи\n- Вере нужно позвонить клиенту.\n";
-    let preset = crate::preset::get("meeting").unwrap();
-    let parsed = parse::parse(output, preset).unwrap();
-    let summary = ground(&parsed, &transcript, preset, Detail::Normal, Language::Ru);
+        |_| Some(r#"[{"id":0,"refs":[1],"who":"Вере","due":null}]"#),
+    );
     let tasks = summary
         .sections
         .iter()
         .find(|s| s.id == "tasks")
         .expect("tasks");
-    assert_eq!(tasks.items.len(), 1, "{:?}", tasks.items);
+    assert_eq!(tasks.items.len(), 1);
     assert_eq!(tasks.items[0].text, "Вере нужно позвонить клиенту.");
     assert!(!summary.warnings.contains(&Warning::FallbackExtracted));
 }
@@ -412,34 +437,25 @@ fn extracted_deadline_is_attached() {
 }
 
 #[test]
-fn unsupported_decision_moves_to_brief() {
+fn unsupported_decision_is_removed() {
     let summary = run(
         "meeting",
-        "## Решения\n- Запуск переносится.\n",
-        vec![u(0.0, "Анна", "Запуск переносится.")],
+        "## Решения\n- Перенести запуск. [#0]\n",
+        vec![u(0.0, "Спикер 1", "Предлагаю решение: перенести запуск.")],
     );
-    assert!(summary.sections.iter().all(|s| s.id != "decisions"));
-    assert!(summary
-        .sections
-        .iter()
-        .any(|s| s.id == "brief" && !s.items.is_empty()));
+    assert!(summary.sections.is_empty());
     assert!(summary.warnings.contains(&Warning::DecisionWithoutCue));
 }
 
 #[test]
-fn decision_without_cue_stays_in_preset_without_brief() {
+fn decision_without_cue_is_removed_in_preset_without_brief() {
     let summary = run(
         "personal",
         "## Решения\n- Перейти на новый график.\n",
         vec![u(0.0, "Я", "Обсудил переход на новый график.")],
     );
-    let decisions = summary
-        .sections
-        .iter()
-        .find(|s| s.id == "decisions")
-        .unwrap_or_else(|| panic!("{summary:?}"));
-    assert_eq!(decisions.items.len(), 1);
-    assert_eq!(decisions.items[0].text, "Перейти на новый график.");
+    assert!(summary.sections.is_empty());
+    assert_eq!(summary.items_dropped, 1);
     assert!(summary.warnings.contains(&Warning::DecisionWithoutCue));
 }
 
@@ -447,7 +463,7 @@ fn decision_without_cue_stays_in_preset_without_brief() {
 fn negated_utterance_does_not_disable_decisions() {
     let summary = run(
         "meeting",
-        "## Решения\n- Запуск переносится на среду.\n",
+        "## Решения\n- Решили перенести запуск на среду. [#0]\n",
         vec![
             u(0.0, "Анна", "Решили перенести запуск на среду."),
             u(1.0, "Борис", "Сроки проверки пока не решили."),
@@ -493,7 +509,7 @@ fn quote_markers_are_stripped_without_refs() {
 }
 
 #[test]
-fn closing_small_talk_moves_to_brief() {
+fn closing_small_talk_is_removed_from_tasks() {
     let summary = run(
         "meeting",
         "## Задачи\n- Всё тогда, всем хорошего дня! Да. Да. Борис, давай я тебе наберу.\n",
@@ -508,13 +524,8 @@ fn closing_small_talk_moves_to_brief() {
         "{:?}",
         summary.sections
     );
-    assert_eq!(summary.items_dropped, 0);
-    let brief = summary
-        .sections
-        .iter()
-        .find(|s| s.id == "brief")
-        .expect("текст не должен потеряться");
-    assert!(brief.items[0].text.contains("хорошего дня"));
+    assert_eq!(summary.items_dropped, 1);
+    assert!(summary.sections.is_empty());
 }
 
 #[test]
@@ -600,14 +611,14 @@ fn speaker_name_supports_hard_fact() {
 }
 
 #[test]
-fn inflected_name_matches_speaker() {
+fn unstated_beneficiary_cannot_be_inferred_from_speaker() {
     let summary = run(
         "meeting",
         "## Задачи\n- Подготовить отчёт для Олега.\n",
         vec![u(0.0, "Олег", "Подготовить отчёт.")],
     );
-    assert_eq!(summary.items_dropped, 0, "{summary:?}");
-    assert!(summary.sections.iter().any(|s| s.id == "tasks"));
+    assert_eq!(summary.items_dropped, 1, "{summary:?}");
+    assert!(summary.sections.is_empty());
 }
 
 #[test]
@@ -642,11 +653,7 @@ fn assignee_from_another_utterance_is_dropped() {
         "meeting",
         "## Задачи\n- Подготовить отчёт; Кто: Вера\n",
         vec![
-            u(
-                0.0,
-                "Анна",
-                "Анна обсуждала, как подготовить отчёт к среде.",
-            ),
+            u(0.0, "Анна", "Надо подготовить отчёт к среде."),
             u(1.0, "Анна", "Обсудили сроки."),
             u(2.0, "Анна", "Проверили план."),
             u(3.0, "Вера", "Вера проверит журнал."),
@@ -704,7 +711,7 @@ fn sentence_start_common_noun_is_not_a_hard_fact() {
 
 #[test]
 fn task_survives_reject_words_elsewhere_in_source_utterance() {
-    let summary = run(
+    let summary = run_review(
         "meeting",
         "## Задачи\n- Проверить логи до среды.\n",
         vec![u(
@@ -712,6 +719,7 @@ fn task_survives_reject_words_elsewhere_in_source_utterance() {
             "Анна",
             "Коллеги, я считаю, что тут есть риск, поэтому я до среды проверю логи.",
         )],
+        |_| Some(r#"[{"id":0,"refs":[0],"who":null,"due":"до среды"}]"#),
     );
     let tasks = summary
         .sections
@@ -799,4 +807,79 @@ fn english_sections_and_deadline_are_preserved() {
     assert_eq!(task.assignee.as_deref(), Some("Bob"));
     assert_eq!(task.deadline.as_deref(), Some("by Friday"));
     assert!(summary.sections.iter().all(|s| s.title != "Задачи"));
+}
+
+#[test]
+fn review_is_scoped_and_rejects_proposals_and_unrelated_numbers() {
+    let mut calls = 0;
+    let summary = run_review(
+        "meeting",
+        "## Решения\n- Перенести запуск. [#0,#1]\n- Купить 80 лицензий. [#2]\n## Задачи\n- Проверить журнал; Кто: Спикер 9; Срок: до среды [#3]",
+        vec![
+            u(0.0, "Спикер 1", "Предлагаю перенести запуск."),
+            u(1.0, "Спикер 2", "Да, согласовано."),
+            u(2.0, "Спикер 1", "Предлагаю купить 8 лицензий."),
+            u(3.0, "Спикер 2", "Завтра проверю журнал."),
+            u(4.0, "Спикер 2", "На складе 80 коробок."),
+        ],
+        |prompt| {
+            calls += 1;
+            assert!(prompt.contains("[#0 | Спикер 1]"));
+            Some(r#"[{"id":0,"refs":[0,1]},{"id":1,"refs":[2,4]},{"id":2,"refs":[3],"who":"Спикер 9","due":"Завтра"}]"#)
+        },
+    );
+    assert_eq!(calls, 1);
+    let decisions = &summary.sections[0].items;
+    assert_eq!(decisions.len(), 1);
+    assert_eq!(decisions[0].text, "Перенести запуск.");
+    let task = summary.sections[1].items[0].task.as_ref().unwrap();
+    assert_eq!(task.assignee, None);
+    assert_eq!(task.deadline.as_deref(), Some("Завтра"));
+}
+
+#[test]
+fn cancelled_decision_does_not_survive_review() {
+    for answer in [Some("[]"), None] {
+        let summary = run_review(
+            "meeting",
+            "## Решения\n- Решили перенести запуск. [#0]",
+            vec![
+                u(0.0, "Спикер 1", "Решили перенести запуск."),
+                u(1.0, "Спикер 2", "Начинаем проверку документации."),
+                u(2.0, "Спикер 1", "Перенос запуска отменили."),
+            ],
+            |prompt| {
+                assert!(prompt.contains("[#2 | Спикер 1]"));
+                answer
+            },
+        );
+        assert!(summary.sections.is_empty());
+    }
+}
+
+#[test]
+fn review_can_correct_a_number_and_preserve_the_decision() {
+    let summary = run_review(
+        "meeting",
+        "## Решения\n- Купить 80 лицензий. [#0]",
+        vec![u(0.0, "Спикер 1", "Решили купить 8 лицензий.")],
+        |_| Some(r#"[{"id":0,"refs":[0],"text":"Купить 8 лицензий."}]"#),
+    );
+    assert_eq!(summary.sections[0].items[0].text, "Купить 8 лицензий.");
+}
+
+#[test]
+fn approval_of_another_topic_does_not_confirm_a_proposal_or_its_duplicate() {
+    let summary = run_review(
+        "meeting",
+        "## Кратко\n- Запуск переносится на пятницу.\n- Предложили перенос.\n## Решения\n- Запуск переносится на пятницу. [#0,#1]",
+        vec![
+            u(0.0, "Спикер 1", "Предлагаю перенести запуск на пятницу."),
+            u(1.0, "Спикер 2", "Решили купить лицензии."),
+        ],
+        |_| Some(r#"[{"id":0,"refs":[0,1]}]"#),
+    );
+    assert_eq!(summary.sections.len(), 1);
+    assert_eq!(summary.sections[0].items.len(), 1);
+    assert_eq!(summary.sections[0].items[0].text, "Предложили перенос.");
 }
