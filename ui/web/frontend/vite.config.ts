@@ -4,7 +4,11 @@ import { defineConfig } from 'vite'
 
 const readRecentChangelog = (limit = 7): string => {
   try {
-    const raw = readFileSync(new URL('../../../CHANGELOG.md', import.meta.url), 'utf8')
+    // На Windows checkout без eol=lf даёт CRLF и ломает побайтовый smoke статики.
+    const raw = readFileSync(new URL('../../../CHANGELOG.md', import.meta.url), 'utf8').replace(
+      /\r\n/g,
+      '\n',
+    )
     const blocks = raw.split(/(?=^## \[)/m).filter((s) => s.startsWith('## ['))
     return blocks.slice(0, limit).join('').trim()
   } catch {

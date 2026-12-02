@@ -6,4 +6,5 @@
 *.ps1      text eol=lf
 ui/web/frontend/** text=auto eol=lf
 ui/web/static/** text=auto eol=lf
+CHANGELOG.md text eol=lf
 src-tauri/crates/mr-summarize/** text=auto eol=lf
