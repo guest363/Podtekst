@@ -44,7 +44,7 @@ use super::json_response;
 use source::fetch_latest;
 pub(crate) use source::version_is_newer;
 
-const CACHE_TTL: Duration = Duration::from_secs(6 * 3600);
+const CACHE_TTL: Duration = Duration::from_secs(3600);
 
 type Cache = Mutex<Option<(Instant, Value)>>;
 

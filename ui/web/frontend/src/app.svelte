@@ -222,10 +222,12 @@ onMount(() => {
   window.addEventListener('focus', refreshSystem)
   document.addEventListener('visibilitychange', refreshSystem)
   const systemTimer = setInterval(refreshSystem, 5 * 60 * 1000)
+  const updateTimer = setInterval(() => void checkUpdate(), 60 * 60 * 1000)
   return () => {
     window.removeEventListener('focus', refreshSystem)
     document.removeEventListener('visibilitychange', refreshSystem)
     clearInterval(systemTimer)
+    clearInterval(updateTimer)
   }
 })
 </script>
@@ -241,6 +243,19 @@ onMount(() => {
       <div class="sidebar-brand">
         <img src="/favicon.svg" class="app-brand-logo" alt="" width="22" height="22" />
         <span class="app-title-text">Подтекст</span>
+        <button
+          type="button"
+          class="sidebar-version-btn {update.isNewer ? 'has-update' : ''}"
+          title={update.isNewer && update.latest
+            ? `Доступна версия ${update.latest} — открыть обновления`
+            : 'Версия и история изменений'}
+          onclick={openUpdateModal}
+        >
+          {#if update.isNewer}
+            <span class="sidebar-version-dot" aria-hidden="true"></span>
+          {/if}
+          <span>{update.current ? `v${update.current}` : '…'}</span>
+        </button>
       </div>
 
       <nav class="sidebar-nav" aria-label="Основная навигация">
@@ -386,18 +401,6 @@ onMount(() => {
             <span class="status-pill-text">{statusLabel}</span>
           </button>
         </div>
-
-        <button
-          type="button"
-          class="sidebar-version-btn"
-          title="Версия и история изменений"
-          onclick={openUpdateModal}
-        >
-          <span>{update.current ? `v${update.current}` : 'Версия…'}</span>
-          {#if update.isNewer && update.latest}
-            <span class="sidebar-version-new">→ {update.latest}</span>
-          {/if}
-        </button>
       </div>
     </aside>
 
@@ -1200,12 +1203,11 @@ onMount(() => {
     flex-shrink: 0;
   }
   .sidebar-version-btn {
-    display: flex;
+    margin-left: auto;
+    display: inline-flex;
     align-items: center;
-    justify-content: space-between;
-    gap: 6px;
-    width: 100%;
-    padding: 4px 10px;
+    gap: 5px;
+    padding: 2px 6px;
     border: none;
     border-radius: var(--radius-sm);
     background: transparent;
@@ -1213,6 +1215,7 @@ onMount(() => {
     font-family: var(--font-mono);
     font-size: 11px;
     cursor: pointer;
+    flex-shrink: 0;
     transition:
       background 140ms ease,
       color 140ms ease;
@@ -1221,14 +1224,16 @@ onMount(() => {
     background: var(--bg-inset);
     color: var(--text-primary);
   }
-  .sidebar-version-new {
-    font-family: var(--font-sans);
-    font-size: 10.5px;
-    font-weight: 700;
+  .sidebar-version-btn.has-update {
     color: var(--accent-ok);
     background: var(--accent-ok-bg);
-    padding: 1px 6px;
-    border-radius: var(--radius-pill);
+  }
+  .sidebar-version-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: var(--accent-ok);
+    flex-shrink: 0;
   }
   .sidebar-status {
     flex: 1;
@@ -1334,6 +1339,9 @@ onMount(() => {
   .system-page-card,
   .templates-page-card {
     border-color: transparent;
+  }
+  .update-card {
+    border-color: #9fd8c0;
   }
 
   /* На десктопе мобильная шапка и мобильный таббар СТРОГО скрыты */

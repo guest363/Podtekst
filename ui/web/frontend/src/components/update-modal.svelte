@@ -49,7 +49,7 @@ const releases = $derived.by((): ReleaseEntry[] => {
     if (idx >= 0) list[idx] = entry
     else list.unshift(entry)
   }
-  return list
+  return list.slice(0, 7)
 })
 
 const activeRelease = $derived(

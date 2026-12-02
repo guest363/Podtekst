@@ -2,7 +2,7 @@ import { readFileSync } from 'node:fs'
 import { svelte } from '@sveltejs/vite-plugin-svelte'
 import { defineConfig } from 'vite'
 
-const readRecentChangelog = (limit = 15): string => {
+const readRecentChangelog = (limit = 7): string => {
   try {
     const raw = readFileSync(new URL('../../../CHANGELOG.md', import.meta.url), 'utf8')
     const blocks = raw.split(/(?=^## \[)/m).filter((s) => s.startsWith('## ['))
