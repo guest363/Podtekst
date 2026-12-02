@@ -111,8 +111,8 @@ def check_summary(base, data, expect_runtime):
             fail(f"/api/status: нет поля {key}")
 
     presets = read_json(f"{base}/api/summary/presets")
-    if presets.get("ok") is not True or len(presets.get("presets", [])) != 7:
-        fail("/api/summary/presets: ожидались 7 шаблонов без модели")
+    if presets.get("ok") is not True or len(presets.get("presets", [])) != 10:
+        fail("/api/summary/presets: ожидались 10 шаблонов без модели")
 
     missing = f"{base}/api/summary?file=smoke.wav"
     status_code, body = request(missing)
