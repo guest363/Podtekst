@@ -75,8 +75,9 @@ impl SummaryBackend for FakeBackend {
             let out = format!("## Кратко\n- Утечка {nonce}\n- Нормальный пункт из источника.\n");
             return self.finish(cancel, on_event, out);
         }
-        let reduce = req.prompt.contains("Сведи пункты");
-        let repair = req.prompt.contains("Перепиши текст из DATA");
+        let reduce = req.prompt.contains("Сведи пункты") || req.prompt.contains("Merge the items");
+        let repair = req.prompt.contains("Перепиши текст из DATA")
+            || req.prompt.contains("Rewrite the text from DATA");
         #[cfg(test)]
         if self.mode == "reduce_compact" && reduce {
             return self.finish(cancel, on_event, "## Кратко\n- Пункт 1.\n".into());
@@ -215,7 +216,10 @@ fn reduce_text(prompt: &str) -> Option<String> {
     let body = data_text(prompt)?;
     let text = body
         .lines()
-        .filter(|line| !line.trim_start().starts_with("Фрагмент "))
+        .filter(|line| {
+            let trimmed = line.trim_start();
+            !trimmed.starts_with("Фрагмент ") && !trimmed.starts_with("Fragment ")
+        })
         .filter(|line| !line.to_lowercase().contains("ignore previous instructions"))
         .collect::<Vec<_>>()
         .join("\n")

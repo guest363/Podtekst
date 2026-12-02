@@ -1,83 +1,236 @@
-use std::collections::HashSet;
-use std::sync::OnceLock;
-
-use regex::Regex;
+use std::collections::{HashMap, HashSet};
 
 use crate::artifact::{DeadlineSource, SummaryItem, TaskMeta, Warning};
 use crate::extract::{self, TaskKind};
 use crate::parse::{ParsedItem, ParsedSummary};
 use crate::preset::{Preset, SectionRole};
-use crate::text::{self, Transcript, Utterance};
+use crate::text::{self, Language, Transcript, Utterance};
 use crate::{cues, deadline};
 
 use super::push_once;
-use super::rerank::{ItemEval, MAX_SOURCE_TURNS, NEURAL_ACTION_MIN_PROB};
-use super::rules::{confirmed_decision, decision_topic, hard_facts_supported, verbatim_decision};
+use super::rerank::{
+    dialogue_window, ItemEval, MAX_SOURCE_TURNS, NEURAL_ACTION_MIN_PROB, NEURAL_PLAIN_MIN_PROB,
+};
+use super::rules::{
+    confirmed_decision, decision_topic, hard_facts_supported_with_speakers, numbers_supported,
+    verbatim_decision,
+};
+use super::verify::{
+    audit_verdict, mentions_known_speaker, ClaimVerifier, VerifyCandidate, VerifyKind,
+    MAX_VERIFY_BATCH,
+};
 
 pub(super) fn needs_support(role: SectionRole) -> bool {
     matches!(role, SectionRole::Decision | SectionRole::Task)
 }
 
-pub(super) fn check(
+pub(super) struct CheckCtx<'a> {
+    pub transcript: &'a Transcript,
+    pub preset: &'a Preset,
+    pub language: Language,
+    pub known: &'a [String],
+}
+
+struct PendingReview<'a> {
+    key: (usize, usize),
+    kind: VerifyKind,
+    item: &'a ParsedItem,
+    eval: &'a ItemEval,
+    window: Vec<usize>,
+}
+
+/// При активном `ClaimVerifier` все решения, задачи, вопросы и именные утверждения
+/// проходят LLM-сверку с пост-аудитом; fast-path работает без верификатора или при его сбое.
+pub(super) fn verify_all(
     parsed: &ParsedSummary,
     evals: &[Vec<ItemEval>],
-    transcript: &Transcript,
-    preset: &Preset,
-    known: &[String],
+    ctx: &CheckCtx<'_>,
+    verifier: &mut dyn ClaimVerifier,
     warnings: &mut Vec<Warning>,
-) -> Vec<Option<SummaryItem>> {
-    let utterances = &transcript.utterances;
+) -> HashMap<(usize, usize), Option<SummaryItem>> {
+    let utterances = &ctx.transcript.utterances;
+    let preset = ctx.preset;
+    let known = ctx.known;
     let stems: Vec<_> = utterances
         .iter()
         .map(|turn| text::stem_set(&turn.text))
         .collect();
 
-    let mut output = Vec::new();
+    let mut results: HashMap<(usize, usize), Option<SummaryItem>> = HashMap::new();
+    let mut pending: Vec<PendingReview<'_>> = Vec::new();
+    let mut seen_pending: HashSet<(usize, String)> = HashSet::new();
+
     for (sec_idx, section) in parsed.sections.iter().enumerate() {
-        if !needs_support(section.role) {
-            continue;
-        }
+        let is_question_sec = matches!(section.id.as_str(), "questions" | "open_topics");
         for (item_idx, item) in section.items.iter().enumerate() {
             let eval = &evals[sec_idx][item_idx];
+            let key = (sec_idx, item_idx);
             if eval.is_housekeeping {
-                output.push(None);
+                if needs_support(section.role) {
+                    results.insert(key, None);
+                }
                 continue;
             }
             if !preset.hide_empty
                 && crate::parse::is_absence_item(&section.id, section.role, &item.text)
             {
-                output.push(Some(SummaryItem {
-                    text: item.text.clone(),
-                    role: section.role,
-                    task: None,
-                    source_turns: Vec::new(),
-                }));
-                continue;
-            }
-            if eval.neural_applied && eval.max_prob < NEURAL_ACTION_MIN_PROB {
-                push_dropped_warning(section.role, warnings);
-                output.push(None);
-                continue;
-            }
-
-            let verified = match section.role {
-                SectionRole::Decision => verify_decision(item, eval, utterances, &stems, known),
-                SectionRole::Task => verify_task(item, eval, utterances, &stems, known),
-                _ => None,
-            };
-
-            match (section.role, &verified) {
-                (SectionRole::Decision, None) => push_once(warnings, Warning::DecisionWithoutCue),
-                (SectionRole::Task, None) => push_once(warnings, Warning::ItemsDroppedUnsupported),
-                (SectionRole::Task, Some(verified_item)) => {
-                    emit_task_warnings(item, verified_item, warnings);
+                if needs_support(section.role) {
+                    results.insert(
+                        key,
+                        Some(SummaryItem {
+                            text: item.text.clone(),
+                            role: section.role,
+                            task: None,
+                            source_turns: Vec::new(),
+                        }),
+                    );
                 }
-                _ => {}
+                continue;
             }
-            output.push(verified);
+
+            if needs_support(section.role) {
+                if eval.neural_applied && eval.max_prob < NEURAL_ACTION_MIN_PROB {
+                    push_dropped_warning(section.role, warnings);
+                    results.insert(key, None);
+                    continue;
+                }
+                if !verifier.is_active() {
+                    let verified = match section.role {
+                        SectionRole::Decision => {
+                            verify_decision(item, eval, utterances, &stems, known)
+                        }
+                        SectionRole::Task => verify_task(item, eval, utterances, &stems, known),
+                        _ => None,
+                    };
+                    emit_outcome_warnings(section.role, item, &verified, warnings);
+                    results.insert(key, verified);
+                    continue;
+                }
+                let kind = if section.role == SectionRole::Decision {
+                    VerifyKind::Decision
+                } else {
+                    VerifyKind::Task
+                };
+                let norm_key = text::normalize(&item.text);
+                if !seen_pending.insert((sec_idx, norm_key)) {
+                    results.insert(key, None);
+                    continue;
+                }
+                let window = dialogue_window(eval, item, utterances);
+                if window.is_empty() {
+                    push_dropped_warning(section.role, warnings);
+                    results.insert(key, None);
+                    continue;
+                }
+                let window_text = joined_text(&window, utterances);
+                // Явные галлюцинации чисел отсекаются до вызова LLM.
+                if !numbers_supported(&item.text, &window_text) {
+                    push_dropped_warning(section.role, warnings);
+                    results.insert(key, None);
+                    continue;
+                }
+                pending.push(PendingReview {
+                    key,
+                    kind,
+                    item,
+                    eval,
+                    window,
+                });
+            } else if verifier.is_active()
+                && !utterances.is_empty()
+                && (!eval.neural_applied || eval.max_prob >= NEURAL_PLAIN_MIN_PROB)
+                && (is_question_sec || mentions_known_speaker(&item.text, known))
+            {
+                let kind = if is_question_sec {
+                    VerifyKind::Question
+                } else {
+                    VerifyKind::AttributedClaim
+                };
+                let norm_key = text::normalize(&item.text);
+                if !seen_pending.insert((sec_idx, norm_key)) {
+                    results.insert(key, None);
+                    continue;
+                }
+                let window = dialogue_window(eval, item, utterances);
+                if !window.is_empty() {
+                    pending.push(PendingReview {
+                        key,
+                        kind,
+                        item,
+                        eval,
+                        window,
+                    });
+                }
+            }
         }
     }
-    output
+
+    if !pending.is_empty() && verifier.is_active() {
+        for chunk in pending.chunks(MAX_VERIFY_BATCH) {
+            let batch: Vec<VerifyCandidate> = chunk
+                .iter()
+                .enumerate()
+                .map(|(id, p)| {
+                    let (who, due) = p.item.task.as_ref().map(fields).unwrap_or_default();
+                    VerifyCandidate {
+                        id,
+                        kind: p.kind,
+                        text: p.item.text.clone(),
+                        model_assignee: who.map(str::to_owned),
+                        model_deadline: due.map(str::to_owned),
+                        window_turns: p.window.clone(),
+                    }
+                })
+                .collect();
+            let by_id: HashMap<usize, _> = verifier
+                .verify_claims(&batch, ctx.transcript, preset, ctx.language)
+                .map(|v| v.into_iter().map(|row| (row.id, row)).collect())
+                .unwrap_or_default();
+
+            for (id, p) in chunk.iter().enumerate() {
+                let outcome = match by_id.get(&id) {
+                    Some(verdict) => audit_verdict(
+                        p.item, p.kind, p.eval, &p.window, verdict, utterances, known,
+                    ),
+                    // Сбой или пропуск в ответе верификатора откатывается к fast-path.
+                    None => match p.kind {
+                        VerifyKind::Decision => {
+                            verify_decision(p.item, p.eval, utterances, &stems, known)
+                        }
+                        VerifyKind::Task => verify_task(p.item, p.eval, utterances, &stems, known),
+                        VerifyKind::Question | VerifyKind::AttributedClaim => Some(SummaryItem {
+                            text: p.item.text.clone(),
+                            role: p.item.role,
+                            task: None,
+                            source_turns: p.eval.source_turns.clone(),
+                        }),
+                    },
+                };
+                if needs_support(p.item.role) {
+                    emit_outcome_warnings(p.item.role, p.item, &outcome, warnings);
+                }
+                results.insert(p.key, outcome);
+            }
+        }
+    }
+
+    results
+}
+
+fn emit_outcome_warnings(
+    role: SectionRole,
+    item: &ParsedItem,
+    verified: &Option<SummaryItem>,
+    warnings: &mut Vec<Warning>,
+) {
+    match (role, verified) {
+        (SectionRole::Decision, None) => push_once(warnings, Warning::DecisionWithoutCue),
+        (SectionRole::Task, None) => push_once(warnings, Warning::ItemsDroppedUnsupported),
+        (SectionRole::Task, Some(verified_item)) => {
+            emit_task_warnings(item, verified_item, warnings);
+        }
+        _ => {}
+    }
 }
 
 fn push_dropped_warning(role: SectionRole, warnings: &mut Vec<Warning>) {
@@ -125,8 +278,12 @@ fn verify_decision(
 
     for &turn_idx in &ordered {
         let source = &utterances[turn_idx].text;
-        let norm = text::normalize(source);
-        if !numbers_supported(&item.text, source) || !hard_facts_supported(&item.text, known, &norm)
+        let cited = cited_turns(&[turn_idx], &item.evidence, utterances);
+        let cited_text = joined_text(&cited, utterances);
+        let cited_norm = text::normalize(&cited_text);
+        let cited_speakers = joined_speakers(&cited, utterances);
+        if !numbers_supported(&item.text, &cited_text)
+            || !hard_facts_supported_with_speakers(&item.text, known, &cited_norm, &cited_speakers)
         {
             continue;
         }
@@ -164,14 +321,13 @@ fn verify_decision(
     }
 
     for refs in ref_windows {
-        let combined: String = refs
-            .iter()
-            .map(|&i| utterances[i].text.as_str())
-            .collect::<Vec<_>>()
-            .join(" ");
-        let norm = text::normalize(&combined);
-        if !numbers_supported(&item.text, &combined)
-            || !hard_facts_supported(&item.text, known, &norm)
+        let combined = joined_text(&refs, utterances);
+        let cited = cited_turns(&refs, &item.evidence, utterances);
+        let cited_text = joined_text(&cited, utterances);
+        let cited_norm = text::normalize(&cited_text);
+        let cited_speakers = joined_speakers(&cited, utterances);
+        if !numbers_supported(&item.text, &cited_text)
+            || !hard_facts_supported_with_speakers(&item.text, known, &cited_norm, &cited_speakers)
             || topic.is_disjoint(&text::stem_set(&combined))
         {
             continue;
@@ -190,7 +346,33 @@ fn verify_decision(
     None
 }
 
-fn cancelled_after(
+fn cited_turns(primary: &[usize], extra: &[usize], utterances: &[Utterance]) -> Vec<usize> {
+    let mut out = Vec::with_capacity(primary.len() + extra.len());
+    for &idx in primary.iter().chain(extra.iter()) {
+        if idx < utterances.len() && !utterances[idx].text.trim().is_empty() && !out.contains(&idx)
+        {
+            out.push(idx);
+        }
+    }
+    out
+}
+
+fn joined_text(indices: &[usize], utterances: &[Utterance]) -> String {
+    indices
+        .iter()
+        .map(|&idx| utterances[idx].text.as_str())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn joined_speakers<'a>(indices: &[usize], utterances: &'a [Utterance]) -> Vec<&'a str> {
+    indices
+        .iter()
+        .map(|&idx| utterances[idx].speaker.as_str())
+        .collect()
+}
+
+pub(super) fn cancelled_after(
     turn_idx: usize,
     context: &std::collections::BTreeSet<usize>,
     topic: &HashSet<String>,
@@ -231,7 +413,7 @@ fn verify_task(
         if item_stems.is_disjoint(&stems[turn_idx]) {
             continue;
         }
-        if let Some(verified) = direct_task(item, &utterances[turn_idx], known) {
+        if let Some(verified) = direct_task(item, turn_idx, utterances, known) {
             let source_turns = merge_source_turns(&[turn_idx], &eval.source_turns, utterances);
             return Some(SummaryItem {
                 source_turns,
@@ -261,37 +443,106 @@ fn prioritized_turns(
     turns
 }
 
-fn direct_task(item: &ParsedItem, turn: &Utterance, known: &[String]) -> Option<SummaryItem> {
+fn direct_task(
+    item: &ParsedItem,
+    turn_idx: usize,
+    utterances: &[Utterance],
+    known: &[String],
+) -> Option<SummaryItem> {
+    let turn = &utterances[turn_idx];
     let source = &turn.text;
     let normalized = text::normalize(source);
     let item_stems = text::stem_set(&item.text);
     let common = item_stems.intersection(&text::stem_set(source)).count();
+    let cited = cited_turns(&[turn_idx], &item.evidence, utterances);
+    let cited_text = joined_text(&cited, utterances);
+    let cited_norm = text::normalize(&cited_text);
+    let cited_speakers = joined_speakers(&cited, utterances);
     if common == 0
-        || !numbers_supported(&item.text, source)
-        || !hard_facts_supported(&item.text, known, &normalized)
-        || cues::task_negated(source)
+        || !numbers_supported(&item.text, &cited_text)
+        || !hard_facts_supported_with_speakers(&item.text, known, &cited_norm, &cited_speakers)
         || cues::task_rejected(&item.text)
-        || cues::question_line(source)
     {
         return None;
     }
 
-    let kind = extract::task_kind(source, &normalized, known).or_else(|| {
-        clause_task_kind(source, known).or_else(|| {
-            cues::task_cue(source)
-                .then_some(TaskKind::Explicit)
-                .filter(|_| !cues::task_rejected(source) && extract::explicit_action(source))
+    let kind = sentence_task_kind(source, &item_stems, known).or_else(|| {
+        if cues::task_negated(source) || cues::question_line(source) {
+            return None;
+        }
+        extract::task_kind(source, &normalized, known).or_else(|| {
+            clause_task_kind(source, known).or_else(|| {
+                cues::task_cue(source)
+                    .then_some(TaskKind::Explicit)
+                    .filter(|_| !cues::task_rejected(source) && extract::explicit_action(source))
+            })
         })
     })?;
 
-    let assignee = extract::assignee_for(source, None, Some(&turn.speaker), known, kind);
-    let due = deadline::find_in_text(source).map(|hit| hit.phrase);
+    let mut assignee = extract::assignee_for(source, None, Some(&turn.speaker), known, kind);
+    if assignee.is_none() {
+        for &ev_idx in cited.iter().skip(1) {
+            let ev = &utterances[ev_idx];
+            if cues::task_negated(&ev.text) {
+                continue;
+            }
+            let ev_norm = text::normalize(&ev.text);
+            if let Some(ev_kind) = extract::task_kind(&ev.text, &ev_norm, known) {
+                if let Some(who) = extract::assignee_for(
+                    &ev.text,
+                    Some(&ev.text),
+                    Some(&ev.speaker),
+                    known,
+                    ev_kind,
+                ) {
+                    assignee = Some(who);
+                    break;
+                }
+            }
+        }
+    }
+    let due = deadline::find(utterances, &cited).map(|hit| hit.phrase);
     Some(SummaryItem {
         text: item.text.clone(),
         role: item.role,
         task: Some(task_meta(assignee, due)),
         source_turns: Vec::new(),
     })
+}
+
+fn sentence_task_kind(
+    source: &str,
+    item_stems: &HashSet<String>,
+    known: &[String],
+) -> Option<TaskKind> {
+    let sentences: Vec<&str> = source
+        .split_inclusive(['.', '!', '?'])
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    if sentences.len() <= 1 {
+        return None;
+    }
+    for sent in sentences {
+        if cues::task_negated(sent) || cues::question_line(sent) {
+            continue;
+        }
+        if item_stems.is_disjoint(&text::stem_set(sent)) {
+            continue;
+        }
+        let norm = text::normalize(sent);
+        if let Some(kind) = extract::task_kind(sent, &norm, known)
+            .or_else(|| clause_task_kind(sent, known))
+            .or_else(|| {
+                cues::task_cue(sent)
+                    .then_some(TaskKind::Explicit)
+                    .filter(|_| !cues::task_rejected(sent) && extract::explicit_action(sent))
+            })
+        {
+            return Some(kind);
+        }
+    }
+    None
 }
 
 fn clause_task_kind(source: &str, known: &[String]) -> Option<TaskKind> {
@@ -338,16 +589,4 @@ fn merge_source_turns(
     }
     out.sort_unstable();
     out
-}
-
-fn numbers_supported(item: &str, source: &str) -> bool {
-    static NUMBERS: OnceLock<Regex> = OnceLock::new();
-    let re =
-        NUMBERS.get_or_init(|| Regex::new(r"[+-]?\d+(?:[.,:/-]\d+)*\s*%?").expect("number regex"));
-    let numbers: HashSet<_> = re
-        .find_iter(source)
-        .map(|m| m.as_str().trim().replace(',', "."))
-        .collect();
-    re.find_iter(item)
-        .all(|m| numbers.contains(&m.as_str().trim().replace(',', ".")))
 }

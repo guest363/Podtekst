@@ -35,6 +35,7 @@ pub struct GenerateRequest {
     pub n_ctx: u32,
     pub threads: u32,
     pub stop: Vec<String>,
+    pub grammar: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy)]

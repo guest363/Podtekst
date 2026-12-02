@@ -11,10 +11,56 @@ use super::PairScorer;
 
 pub(super) const MAX_CANDIDATES_PER_ITEM: usize = 8;
 pub(super) const MAX_SOURCE_TURNS: usize = 4;
+const MAX_VERIFY_WINDOW_TURNS: usize = 8;
+const MAX_VERIFY_WINDOW_CHARS: usize = 2600;
 const NEURAL_SALIENT_TURN_MIN: f32 = 0.18;
 const NEURAL_FALLBACK_TURN_MIN: f32 = 0.12;
 pub(super) const NEURAL_ACTION_MIN_PROB: f32 = 0.22;
 pub(super) const NEURAL_PLAIN_MIN_PROB: f32 = 0.12;
+
+struct Bm25Index<'a> {
+    df: HashMap<&'a str, usize>,
+    doc_count: f64,
+    avg_len: f64,
+}
+
+impl<'a> Bm25Index<'a> {
+    fn build(stems: &'a [HashSet<String>]) -> Self {
+        let mut df: HashMap<&'a str, usize> = HashMap::new();
+        let mut total_len = 0usize;
+        for doc in stems {
+            total_len += doc.len();
+            for stem in doc {
+                *df.entry(stem.as_str()).or_insert(0) += 1;
+            }
+        }
+        let doc_count = stems.len().max(1) as f64;
+        let avg_len = (total_len as f64 / doc_count).max(1.0);
+        Self {
+            df,
+            doc_count,
+            avg_len,
+        }
+    }
+
+    fn score(&self, query: &HashSet<String>, doc: &HashSet<String>) -> f64 {
+        if query.is_empty() || doc.is_empty() {
+            return 0.0;
+        }
+        let mut sum = 0.0;
+        for stem in query {
+            if doc.contains(stem) {
+                let df = *self.df.get(stem.as_str()).unwrap_or(&1) as f64;
+                sum += ((self.doc_count - df + 0.5) / (df + 0.5) + 1.0).ln();
+            }
+        }
+        if sum == 0.0 {
+            return 0.0;
+        }
+        let norm = (0.5 + 0.5 * (doc.len() as f64 / self.avg_len)).max(0.5);
+        sum / norm
+    }
+}
 
 #[derive(Clone)]
 pub(super) struct ItemEval {
@@ -42,6 +88,7 @@ pub(super) fn evaluate(
     scorer: &mut dyn PairScorer,
 ) -> Vec<Vec<ItemEval>> {
     let utterances = &transcript.utterances;
+    let bm25 = Bm25Index::build(stems);
     let mut evals: Vec<Vec<ItemEval>> = parsed
         .sections
         .iter()
@@ -55,6 +102,7 @@ pub(super) fn evaluate(
                         item,
                         utterances,
                         stems,
+                        &bm25,
                         preset.ignore_chatter,
                         is_empty_stub,
                     )
@@ -168,6 +216,7 @@ fn build_item_eval(
     item: &ParsedItem,
     utterances: &[Utterance],
     stems: &[HashSet<String>],
+    bm25: &Bm25Index<'_>,
     ignore_chatter: bool,
     is_empty_stub: bool,
 ) -> ItemEval {
@@ -208,21 +257,31 @@ fn build_item_eval(
         .take(MAX_SOURCE_TURNS)
         .collect();
 
-    let mut ranked: Vec<(usize, usize)> = (0..stems.len())
-        .map(|i| (overlap(i), i))
-        .filter(|&(score, _)| score > 0)
+    let mut ranked: Vec<(f64, usize, usize)> = (0..stems.len())
+        .filter_map(|i| {
+            let hits = overlap(i);
+            (hits > 0).then(|| (bm25.score(&tokens, &stems[i]), hits, i))
+        })
         .collect();
-    ranked.sort_unstable_by_key(|&(score, i)| {
-        let same_object = object.as_ref().is_some_and(|key| stems[i].contains(key));
-        (std::cmp::Reverse((same_object, score)), i)
+    ranked.sort_unstable_by(|&(score_a, _, a), &(score_b, _, b)| {
+        let obj_a = object.as_ref().is_some_and(|key| stems[a].contains(key));
+        let obj_b = object.as_ref().is_some_and(|key| stems[b].contains(key));
+        obj_b
+            .cmp(&obj_a)
+            .then_with(|| score_b.total_cmp(&score_a))
+            .then_with(|| a.cmp(&b))
     });
 
     let best_overlap = citations
         .iter()
         .copied()
         .filter(|&i| overlap(i) > 0)
-        .max_by_key(|&i| overlap(i))
-        .or_else(|| ranked.first().map(|&(_, i)| i));
+        .max_by(|&a, &b| {
+            bm25.score(&tokens, &stems[a])
+                .total_cmp(&bm25.score(&tokens, &stems[b]))
+                .then_with(|| b.cmp(&a))
+        })
+        .or_else(|| ranked.first().map(|&(_, _, i)| i));
 
     let mut context: BTreeSet<usize> = citations.iter().copied().collect();
     if let Some(best) = best_overlap {
@@ -233,18 +292,20 @@ fn build_item_eval(
     let correction = best_overlap.and_then(|best| {
         ranked
             .iter()
-            .filter_map(|&(_, j)| (j > best && reversal_signal(&utterances[j].text)).then_some(j))
+            .filter_map(|&(_, _, j)| {
+                (j > best && reversal_signal(&utterances[j].text)).then_some(j)
+            })
             .max()
     });
     let later = best_overlap.and_then(|best| {
         ranked
             .iter()
-            .find(|&&(score, j)| j > best && score >= 2)
-            .map(|&(_, j)| j)
+            .find(|&&(_, hits, j)| j > best && hits >= 2)
+            .map(|&(_, _, j)| j)
     });
     context.extend(correction);
     context.extend(later);
-    context.extend(ranked.iter().take(4).map(|&(_, i)| i));
+    context.extend(ranked.iter().take(4).map(|&(_, _, i)| i));
 
     let mut candidates: Vec<usize> = Vec::with_capacity(MAX_CANDIDATES_PER_ITEM);
     for &idx in &citations {
@@ -257,7 +318,7 @@ fn build_item_eval(
             }
         }
     }
-    for &(_, idx) in &ranked {
+    for &(_, _, idx) in &ranked {
         if candidates.len() >= MAX_CANDIDATES_PER_ITEM {
             break;
         }
@@ -281,7 +342,7 @@ fn build_item_eval(
         .filter(|&i| overlap(i) > 0)
         .collect();
     if heuristic.is_empty() {
-        heuristic = ranked.iter().take(3).map(|&(_, i)| i).collect();
+        heuristic = ranked.iter().take(3).map(|&(_, _, i)| i).collect();
     } else {
         for &c in &citations {
             if !heuristic.contains(&c) && c.checked_sub(1).is_some_and(|p| heuristic.contains(&p)) {
@@ -302,6 +363,72 @@ fn build_item_eval(
         turn_probs: HashMap::new(),
         source_turns: heuristic,
     }
+}
+
+/// Собирает компактное окно смежных реплик (предложение + согласие / вопрос + ответ)
+/// и возможную последующую отмену для точечной проверки спорного пункта.
+pub(super) fn dialogue_window(
+    eval: &ItemEval,
+    item: &ParsedItem,
+    utterances: &[Utterance],
+) -> Vec<usize> {
+    if utterances.is_empty() {
+        return Vec::new();
+    }
+    let mut anchors: Vec<usize> = Vec::new();
+    for &idx in item
+        .evidence
+        .iter()
+        .chain(eval.source_turns.iter())
+        .chain(eval.candidates.iter().take(2))
+    {
+        if idx < utterances.len()
+            && !utterances[idx].text.trim().is_empty()
+            && !anchors.contains(&idx)
+        {
+            anchors.push(idx);
+        }
+        if anchors.len() >= 3 {
+            break;
+        }
+    }
+    let mut picked: BTreeSet<usize> = BTreeSet::new();
+    let mut chars = 0usize;
+    let mut try_add = |idx: usize| -> bool {
+        if idx >= utterances.len()
+            || picked.contains(&idx)
+            || picked.len() >= MAX_VERIFY_WINDOW_TURNS
+        {
+            return false;
+        }
+        let len = utterances[idx].text.trim().chars().count();
+        if len == 0 || (chars > 0 && chars + len > MAX_VERIFY_WINDOW_CHARS) {
+            return false;
+        }
+        chars += len;
+        picked.insert(idx);
+        true
+    };
+    for &a in &anchors {
+        try_add(a);
+    }
+    for &a in &anchors {
+        for delta in 1..=2usize {
+            if let Some(prev) = a.checked_sub(delta) {
+                try_add(prev);
+            }
+            if a + delta < utterances.len() {
+                try_add(a + delta);
+            }
+        }
+    }
+    let max_anchor = anchors.iter().copied().max().unwrap_or(0);
+    for &later in eval.context.range(max_anchor + 1..) {
+        if reversal_signal(&utterances[later].text) {
+            try_add(later);
+        }
+    }
+    picked.into_iter().collect()
 }
 
 fn item_tokens(item: &ParsedItem) -> HashSet<String> {

@@ -192,8 +192,7 @@ pub(super) fn map_ureq(error: ureq::Error) -> BackendError {
     }
 }
 
-/// Убирает thinking и служебные токены chat-template: JSON/GBNF не
-/// используется, схема проверяется постфактум.
+/// Убирает thinking и служебные токены chat-template поверх GBNF-выхода.
 pub(super) fn sanitize_output(text: &str) -> String {
     let text = match text.rsplit_once("</think>") {
         Some((_, body)) => body,

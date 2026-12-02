@@ -1,10 +1,13 @@
 use std::collections::HashSet;
 
-use super::Scored;
+use super::rerank::calibrate_logit;
+use super::{PairScorer, Scored};
 use crate::artifact::SummaryItem;
 use crate::parse::ParsedSection;
-use crate::preset::{Detail, Preset};
+use crate::preset::{Detail, Preset, SectionRole};
 use crate::text::{self, Transcript};
+
+const NEURAL_DEDUPE_MIN_PROB: f32 = 0.72;
 
 pub(super) fn merge_fallback(
     sections: &mut [Vec<Scored>],
@@ -71,21 +74,179 @@ fn metadata_score(item: &SummaryItem) -> u8 {
     u8::from(task.assignee.is_some()) + u8::from(task.deadline.is_some())
 }
 
-pub(super) fn dedupe(items: &mut Vec<Scored>) {
+fn shares_source_turn(a: &SummaryItem, b: &SummaryItem) -> bool {
+    !a.source_turns.is_empty() && a.source_turns.iter().any(|t| b.source_turns.contains(t))
+}
+
+fn better_scored(candidate: &Scored, existing: &Scored) -> bool {
+    candidate
+        .ev
+        .total_cmp(&existing.ev)
+        .then_with(|| metadata_score(&candidate.item).cmp(&metadata_score(&existing.item)))
+        .is_gt()
+}
+
+pub(super) fn dedupe(items: &mut Vec<Scored>, role: SectionRole, lexical_shared: bool) {
     let mut kept: Vec<Scored> = Vec::new();
     for candidate in items.drain(..) {
         let tokens = text::stem_set(&candidate.item.text);
         let duplicate = kept.iter_mut().find(|existing| {
             let other = text::stem_set(&existing.item.text);
-            jaccard(&tokens, &other) >= 0.8
+            let j = jaccard(&tokens, &other);
+            if j >= 0.8 {
+                return true;
+            }
+            if !lexical_shared
+                || !shares_source_turn(&candidate.item, &existing.item)
+                || tokens.is_empty()
+                || other.is_empty()
+            {
+                return false;
+            }
+            let inter = tokens.intersection(&other).count();
+            let containment = inter as f64 / tokens.len().min(other.len()).max(1) as f64;
+            if role == SectionRole::Status {
+                inter >= 3 && (containment >= 0.60 || j >= 0.45)
+            } else {
+                inter >= 4 && containment >= 0.60
+            }
         });
         match duplicate {
-            Some(existing) if candidate.ev > existing.ev => *existing = candidate,
+            Some(existing) if better_scored(&candidate, existing) => *existing = candidate,
             Some(_) => {}
             None => kept.push(candidate),
         }
     }
     *items = kept;
+}
+
+pub(super) fn dedupe_status_sections(
+    sections: &mut [Vec<Scored>],
+    specs: &[ParsedSection],
+    lexical_shared: bool,
+) {
+    if !lexical_shared {
+        return;
+    }
+    let priority = status_priority(specs);
+    if priority.len() < 2 {
+        return;
+    }
+    let mut seen: Vec<(Vec<usize>, HashSet<String>)> = Vec::new();
+    for sec_idx in priority {
+        let mut kept = Vec::with_capacity(sections[sec_idx].len());
+        for scored in sections[sec_idx].drain(..) {
+            let stems = text::stem_set(&scored.item.text);
+            let turns = &scored.item.source_turns;
+            let duplicate = seen.iter().any(|(prev_turns, prev_stems)| {
+                let shares = !turns.is_empty() && turns.iter().any(|t| prev_turns.contains(t));
+                if !shares || stems.is_empty() || prev_stems.is_empty() {
+                    return false;
+                }
+                let inter = stems.intersection(prev_stems).count();
+                let jac = inter as f64 / stems.union(prev_stems).count().max(1) as f64;
+                let cont = inter as f64 / stems.len().min(prev_stems.len()).max(1) as f64;
+                inter >= 3 && (cont >= 0.60 || jac >= 0.45)
+            });
+            if !duplicate {
+                seen.push((turns.clone(), stems));
+                kept.push(scored);
+            }
+        }
+        sections[sec_idx] = kept;
+    }
+}
+
+/// Семантическая дедупликация пар с общей опорной репликой через уже загруженный
+/// реранкер: отличает перефраз одной мысли от двух разных фактов из длинной реплики.
+pub(super) fn dedupe_neural(
+    sections: &mut [Vec<Scored>],
+    specs: &[ParsedSection],
+    scorer: &mut dyn PairScorer,
+) {
+    if !scorer.is_neural() {
+        return;
+    }
+    let mut pair_indices: Vec<(usize, usize, usize, usize)> = Vec::new();
+    for (sec_idx, group) in sections.iter().enumerate() {
+        for i in 0..group.len() {
+            for j in (i + 1)..group.len() {
+                if shares_source_turn(&group[i].item, &group[j].item) {
+                    pair_indices.push((sec_idx, i, sec_idx, j));
+                }
+            }
+        }
+    }
+    let priority = status_priority(specs);
+    for (pos, &hi_sec) in priority.iter().enumerate() {
+        for &lo_sec in priority.iter().skip(pos + 1) {
+            for i in 0..sections[hi_sec].len() {
+                for j in 0..sections[lo_sec].len() {
+                    if shares_source_turn(&sections[hi_sec][i].item, &sections[lo_sec][j].item) {
+                        pair_indices.push((hi_sec, i, lo_sec, j));
+                    }
+                }
+            }
+        }
+    }
+    if pair_indices.is_empty() {
+        return;
+    }
+    let pairs: Vec<(&str, &str)> = pair_indices
+        .iter()
+        .map(|&(sa, ia, sb, ib)| {
+            (
+                sections[sa][ia].item.text.as_str(),
+                sections[sb][ib].item.text.as_str(),
+            )
+        })
+        .collect();
+    let Ok(logits) = scorer.score_pairs(&pairs) else {
+        return;
+    };
+    if logits.len() != pair_indices.len() {
+        return;
+    }
+    let mut drop_set: HashSet<(usize, usize)> = HashSet::new();
+    for (&(sa, ia, sb, ib), logit) in pair_indices.iter().zip(logits) {
+        if calibrate_logit(logit) < NEURAL_DEDUPE_MIN_PROB {
+            continue;
+        }
+        if drop_set.contains(&(sa, ia)) || drop_set.contains(&(sb, ib)) {
+            continue;
+        }
+        if sa != sb {
+            drop_set.insert((sb, ib));
+        } else if better_scored(&sections[sb][ib], &sections[sa][ia]) {
+            drop_set.insert((sa, ia));
+        } else {
+            drop_set.insert((sb, ib));
+        }
+    }
+    if drop_set.is_empty() {
+        return;
+    }
+    for (sec_idx, group) in sections.iter_mut().enumerate() {
+        let mut idx = 0usize;
+        group.retain(|_| {
+            let keep = !drop_set.contains(&(sec_idx, idx));
+            idx += 1;
+            keep
+        });
+    }
+}
+
+fn status_priority(specs: &[ParsedSection]) -> Vec<usize> {
+    let mut priority: Vec<usize> = ["blockers", "in_progress", "done"]
+        .iter()
+        .filter_map(|id| specs.iter().position(|s| s.id == *id))
+        .collect();
+    for (idx, spec) in specs.iter().enumerate() {
+        if spec.role == SectionRole::Status && !priority.contains(&idx) {
+            priority.push(idx);
+        }
+    }
+    priority
 }
 
 fn jaccard(a: &HashSet<String>, b: &HashSet<String>) -> f64 {
@@ -100,48 +261,91 @@ fn jaccard(a: &HashSet<String>, b: &HashSet<String>) -> f64 {
     }
 }
 
-pub(super) fn cap(sections: &mut [Vec<Scored>], specs: &[ParsedSection], detail: Detail) -> usize {
+/// При равенстве оценок распределяет отбор по всей длине встречи,
+/// чтобы итоговые задачи из конца записи не обрезались первыми.
+fn priority_order(items: &[Scored]) -> Vec<usize> {
+    let n = items.len();
+    if n <= 2 {
+        return (0..n).collect();
+    }
+    let first_ev = items[0].ev;
+    let first_meta = metadata_score(&items[0].item);
+    let uniform = items
+        .iter()
+        .all(|s| (s.ev - first_ev).abs() < 1e-6 && metadata_score(&s.item) == first_meta);
+    if !uniform {
+        let mut order: Vec<usize> = (0..n).collect();
+        order.sort_by(|&a, &b| {
+            items[b]
+                .ev
+                .total_cmp(&items[a].ev)
+                .then_with(|| metadata_score(&items[b].item).cmp(&metadata_score(&items[a].item)))
+                .then_with(|| a.cmp(&b))
+        });
+        return order;
+    }
+    let mut order = Vec::with_capacity(n);
+    let mut used = vec![false; n];
+    for idx in [0, n - 1] {
+        order.push(idx);
+        used[idx] = true;
+    }
+    let mut step = n / 2;
+    while step > 0 {
+        let mut idx = step;
+        while idx < n {
+            if !used[idx] {
+                order.push(idx);
+                used[idx] = true;
+            }
+            idx += step;
+        }
+        step /= 2;
+    }
+    for (idx, &taken) in used.iter().enumerate() {
+        if !taken {
+            order.push(idx);
+        }
+    }
+    order
+}
+
+pub(super) fn cap(
+    sections: &mut [Vec<Scored>],
+    specs: &[ParsedSection],
+    detail: Detail,
+    transcript_chars: usize,
+) -> usize {
     let before: usize = sections.iter().map(Vec::len).sum();
-    let max = detail.max_items();
+    let (max, brief_cap, questions_cap) = detail.item_budget(transcript_chars);
     if let Some(brief) = specs.iter().position(|s| s.id == "brief") {
         // Модель любит 10+ пунктов «Кратко»; оставляем только главное,
         // чтобы шум не вытеснял задачи/решения.
-        sections[brief].truncate(4);
+        sections[brief].truncate(brief_cap);
+    }
+    for (idx, spec) in specs.iter().enumerate() {
+        if matches!(spec.id.as_str(), "questions" | "open_topics") {
+            sections[idx].truncate(questions_cap);
+        }
     }
     let mut selected: HashSet<(usize, usize)> = HashSet::new();
     let task_ids = &["tasks", "next_steps", "todo"][..];
     let is_task = |spec: &ParsedSection| {
-        spec.role == crate::preset::SectionRole::Task || task_ids.contains(&spec.id.as_str())
+        spec.role == SectionRole::Task || task_ids.contains(&spec.id.as_str())
     };
-    let is_decision = |spec: &ParsedSection| {
-        spec.role == crate::preset::SectionRole::Decision || spec.id == "decisions"
-    };
-    // Сначала задачи: при усечении они важнее решений.
-    for (section_index, spec) in specs.iter().enumerate() {
-        if !is_task(spec) {
-            continue;
-        }
-        for item_index in 0..sections[section_index].len() {
-            if selected.len() >= max {
-                break;
-            }
-            selected.insert((section_index, item_index));
-        }
-        if selected.len() >= max {
-            break;
-        }
-    }
-    // Первое решение, первый вопрос, первый brief и первые пункты остальных
-    // секций — чтобы ни одна непустая секция не исчезла.
-    for step in 0..4 {
+    let is_decision =
+        |spec: &ParsedSection| spec.role == SectionRole::Decision || spec.id == "decisions";
+    // Первый пункт каждой непустой секции: ни один раздел не исчезает целиком.
+    for step in 0..5 {
         for (section_index, spec) in specs.iter().enumerate() {
             if selected.len() >= max {
                 break;
             }
             let target = match step {
-                0 => is_decision(spec),
-                1 => spec.id == "questions",
-                2 => spec.id == "brief",
+                0 => is_task(spec),
+                1 => is_decision(spec),
+                2 => spec.id == "questions",
+                3 => spec.id == "brief",
                 _ => {
                     !is_task(spec)
                         && !is_decision(spec)
@@ -153,20 +357,64 @@ pub(super) fn cap(sections: &mut [Vec<Scored>], specs: &[ParsedSection], detail:
             }
         }
     }
-    // Затем остальные решения: первое уже попало выше.
+    // Квоты для задач и решений не дают одной секции съесть весь бюджет встречи.
+    let task_quota = (max / 3).max(5).min(max);
+    let mut tasks_selected: usize = selected
+        .iter()
+        .filter(|&&(sec, _)| is_task(&specs[sec]))
+        .count();
+    for (section_index, spec) in specs.iter().enumerate() {
+        if !is_task(spec) {
+            continue;
+        }
+        for item_index in priority_order(&sections[section_index]) {
+            if selected.len() >= max || tasks_selected >= task_quota {
+                break;
+            }
+            if selected.insert((section_index, item_index)) {
+                tasks_selected += 1;
+            }
+        }
+    }
+    let decision_quota = (max / 3).max(4).min(max);
+    let mut decisions_selected: usize = selected
+        .iter()
+        .filter(|&&(sec, _)| is_decision(&specs[sec]))
+        .count();
     for (section_index, spec) in specs.iter().enumerate() {
         if !is_decision(spec) {
             continue;
         }
-        for item_index in 1..sections[section_index].len() {
+        for item_index in priority_order(&sections[section_index]) {
+            if selected.len() >= max || decisions_selected >= decision_quota {
+                break;
+            }
+            if selected.insert((section_index, item_index)) {
+                decisions_selected += 1;
+            }
+        }
+    }
+    let max_depth = sections.iter().map(Vec::len).max().unwrap_or(0);
+    for depth in 1..max_depth {
+        if selected.len() >= max {
+            break;
+        }
+        for (section_index, spec) in specs.iter().enumerate() {
             if selected.len() >= max {
                 break;
             }
-            selected.insert((section_index, item_index));
+            if is_task(spec)
+                || is_decision(spec)
+                || matches!(spec.id.as_str(), "questions" | "brief")
+            {
+                continue;
+            }
+            if depth < sections[section_index].len() {
+                selected.insert((section_index, depth));
+            }
         }
     }
-    // Вопросы и brief — в последнюю очередь: место может кончиться.
-    for ids in [&["questions"][..], &["brief"][..]] {
+    for ids in [&["brief"][..], &["questions"][..]] {
         for (section_index, spec) in specs.iter().enumerate() {
             if !ids.contains(&spec.id.as_str()) {
                 continue;

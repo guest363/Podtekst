@@ -1,7 +1,7 @@
 use crate::cues;
 use crate::text;
 
-use super::{is_placeholder_name, known_name, name_key, TaskKind, FIRST_PERSON};
+use super::{is_placeholder_name, known_name, person_matches, TaskKind, FIRST_PERSON};
 
 pub(crate) fn assignee_for(
     task_text: &str,
@@ -44,11 +44,10 @@ fn speaker_name_in_text(speaker: Option<&str>, support: &str, task_text: &str) -
     if is_placeholder_name(speaker) {
         return None;
     }
-    let key = name_key(speaker);
     let appears = support
         .split_whitespace()
         .chain(task_text.split_whitespace())
-        .any(|word| name_key(word) == key);
+        .any(|word| person_matches(word, speaker));
     appears.then(|| speaker.to_owned())
 }
 

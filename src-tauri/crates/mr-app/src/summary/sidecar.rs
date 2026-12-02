@@ -321,7 +321,7 @@ impl SidecarBackend {
             .post(&format!("http://127.0.0.1:{port}/v1/chat/completions"))
             .set("Content-Type", "application/json")
             .set("Authorization", &auth(&token))
-            .send_string(&completion_body(req).to_string())
+            .send_string(&completion_body(req, true).to_string())
             .map_err(map_ureq)?;
         on_event(BackendEvent {
             phase: Phase::Generate,
@@ -342,8 +342,8 @@ fn stream_cap(max_tokens: u32) -> usize {
         .clamp(256 * 1024, STREAM_CEILING)
 }
 
-fn completion_body(req: &GenerateRequest) -> serde_json::Value {
-    serde_json::json!({
+fn completion_body(req: &GenerateRequest, include_grammar: bool) -> serde_json::Value {
+    let mut body = serde_json::json!({
         "model": config::model_id(),
         "messages": [
             {"role": "system", "content": req.system},
@@ -358,7 +358,13 @@ fn completion_body(req: &GenerateRequest) -> serde_json::Value {
         "stream": true,
         "return_progress": true,
         "sse_ping_interval": 30,
-    })
+    });
+    if include_grammar {
+        if let Some(grammar) = req.grammar.as_deref() {
+            body["grammar"] = serde_json::Value::String(grammar.to_owned());
+        }
+    }
+    body
 }
 
 fn read_stream<R: BufRead>(
@@ -468,7 +474,7 @@ impl SummaryBackend for SidecarBackend {
             ))
             .set("Content-Type", "application/json")
             .set("Authorization", &auth(&token))
-            .send_string(&completion_body(req).to_string())
+            .send_string(&completion_body(req, false).to_string())
             .map_err(map_ureq)?;
         let count: TokenCount = serde_json::from_reader(response.into_reader().take(1024))
             .map_err(|_| BackendError::Http("invalid input token count".to_string()))?;

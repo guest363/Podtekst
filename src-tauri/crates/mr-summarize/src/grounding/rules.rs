@@ -10,16 +10,32 @@ use std::collections::{BTreeSet, HashSet};
 /// `support` уже нормализован вызывающим: нормализация всего транскрипта на
 /// каждый пункт была квадратичной по размеру встречи.
 pub(super) fn hard_facts_supported(item: &str, known: &[String], support: &str) -> bool {
-    hard_facts(item, known)
-        .iter()
-        .all(|fact| fact_supported(fact, support))
+    hard_facts_supported_with_speakers(item, known, support, &[])
 }
 
-fn hard_facts(text: &str, known: &[String]) -> Vec<String> {
+/// Проверяет факты по тексту реплик, допуская имя спикера только в позиции
+/// подлежащего в начале предложения (но не как выдуманного бенефициара в середине).
+pub(super) fn hard_facts_supported_with_speakers(
+    item: &str,
+    known: &[String],
+    text_support: &str,
+    speakers: &[&str],
+) -> bool {
+    let mut word_nums: Option<HashSet<String>> = None;
+    hard_facts(item, known).iter().all(|(fact, at_start)| {
+        fact_supported(fact, text_support, &mut word_nums)
+            || (*at_start
+                && speakers
+                    .iter()
+                    .any(|spk| crate::extract::person_matches(fact, spk)))
+    })
+}
+
+fn hard_facts(text: &str, known: &[String]) -> Vec<(String, bool)> {
     let mut facts = Vec::new();
     for pattern in fact_patterns() {
         for m in pattern.find_iter(text) {
-            facts.push(m.as_str().to_owned());
+            facts.push((m.as_str().to_owned(), false));
         }
     }
     let words: Vec<&str> = text.split_whitespace().collect();
@@ -32,26 +48,21 @@ fn hard_facts(text: &str, known: &[String]) -> Vec<String> {
         if !first.is_uppercase() || !chars.any(|c| c.is_lowercase()) {
             continue;
         }
+        let at_start = sentence_start(&words, index);
         // Заглавная в начале пункта — начало фразы («Обсудили», «Команда»),
         // а не имя; имя в этой позиции подтверждает только список спикеров.
-        if sentence_start(&words, index) && !known_speaker(clean, known) {
+        if at_start && !known_speaker(clean, known) {
             continue;
         }
-        facts.push(clean.to_owned());
+        facts.push((clean.to_owned(), at_start));
     }
     facts
 }
 
 fn known_speaker(word: &str, known: &[String]) -> bool {
-    let word = text::normalize(word);
-    known.iter().any(|name| {
-        let name = text::normalize(name);
-        word.chars()
-            .zip(name.chars())
-            .take_while(|(a, b)| a == b)
-            .count()
-            >= 3
-    })
+    known
+        .iter()
+        .any(|name| crate::extract::person_matches(word, name))
 }
 
 fn sentence_start(words: &[&str], index: usize) -> bool {
@@ -81,30 +92,257 @@ fn fact_patterns() -> &'static [Regex] {
     })
 }
 
-fn fact_supported(fact: &str, normalized_support: &str) -> bool {
+fn russian_word_number(token: &str) -> Option<u32> {
+    match token {
+        "один" | "одна" | "одно" | "одну" | "одним" | "одного" | "одной" | "первый" | "первая"
+        | "первое" | "первую" | "первого" => Some(1),
+        "два" | "две" | "двух" | "двумя" | "второй" | "вторая" | "второе" | "вторую" => {
+            Some(2)
+        }
+        "три" | "трех" | "третий" | "третья" | "третье" => Some(3),
+        "четыре" | "четырех" | "четвертый" | "четвертая" | "четвертое" => {
+            Some(4)
+        }
+        "пять" | "пяти" | "пятый" | "пятая" | "пятое" => Some(5),
+        "шесть" | "шести" | "шестой" | "шестая" => Some(6),
+        "семь" | "семи" | "седьмой" | "седьмая" => Some(7),
+        "восемь" | "восьми" | "восьмой" | "восьмая" => Some(8),
+        "девять" | "девяти" | "девятый" | "девятая" => Some(9),
+        "десять" | "десяти" | "десятый" | "десятая" => Some(10),
+        "одиннадцать" | "одиннадцати" => Some(11),
+        "двенадцать" | "двенадцати" => Some(12),
+        "тринадцать" | "тринадцати" => Some(13),
+        "четырнадцать" | "четырнадцати" => Some(14),
+        "пятнадцать" | "пятнадцати" => Some(15),
+        "шестнадцать" | "шестнадцати" => Some(16),
+        "семнадцать" | "семнадцати" => Some(17),
+        "восемнадцать" | "восемнадцати" => Some(18),
+        "девятнадцать" | "девятнадцати" => Some(19),
+        "двадцать" | "двадцати" => Some(20),
+        "тридцать" | "тридцати" => Some(30),
+        "сорок" | "сорока" => Some(40),
+        "пятьдесят" | "пятидесяти" => Some(50),
+        "шестьдесят" | "шестидесяти" => Some(60),
+        "семьдесят" | "семидесяти" => Some(70),
+        "восемьдесят" | "восьмидесяти" => Some(80),
+        "девяносто" | "девяноста" => Some(90),
+        "сто" | "ста" | "сотня" | "сотни" => Some(100),
+        "двести" | "двухсот" => Some(200),
+        "триста" | "трехсот" => Some(300),
+        "четыреста" | "четырехсот" => Some(400),
+        "пятьсот" | "пятисот" => Some(500),
+        "шестьсот" | "шестисот" => Some(600),
+        "семьсот" | "семисот" => Some(700),
+        "восемьсот" | "восьмисот" => Some(800),
+        "девятьсот" | "девятисот" => Some(900),
+        "тысяча" | "тысячи" | "тысяч" | "тыс" => Some(1000),
+        _ => None,
+    }
+}
+
+fn collect_word_numbers(norm: &str, out: &mut HashSet<String>) {
+    let mut group: u32 = 0;
+    let mut total: u32 = 0;
+    let mut last_rank: u8 = u8::MAX;
+    let mut prev_digits: Option<u32> = None;
+    let flush =
+        |total: &mut u32, group: &mut u32, last_rank: &mut u8, out: &mut HashSet<String>| {
+            let sum = total.saturating_add(*group);
+            if sum > 0 {
+                out.insert(sum.to_string());
+            }
+            *total = 0;
+            *group = 0;
+            *last_rank = u8::MAX;
+        };
+    for token in norm.split_whitespace() {
+        let Some(val) = russian_word_number(token) else {
+            flush(&mut total, &mut group, &mut last_rank, out);
+            prev_digits = token
+                .chars()
+                .all(|c| c.is_ascii_digit())
+                .then(|| token.parse::<u32>().ok())
+                .flatten();
+            continue;
+        };
+        // Вставляем только итоговое собранное число на flush, чтобы «сто пятьдесят тысяч»
+        // не подтверждало выдуманные «50» или «100».
+        if val == 1000 {
+            let mult = if group > 0 {
+                group
+            } else {
+                prev_digits.unwrap_or(1)
+            };
+            total = total.saturating_add(mult.saturating_mul(1000));
+            group = 0;
+            last_rank = 3;
+            prev_digits = None;
+            continue;
+        }
+        prev_digits = None;
+        let rank = if val >= 100 {
+            2
+        } else if val >= 20 {
+            1
+        } else {
+            0
+        };
+        if rank < last_rank {
+            group = group.saturating_add(val);
+            last_rank = rank;
+        } else {
+            flush(&mut total, &mut group, &mut last_rank, out);
+            group = val;
+            last_rank = rank;
+        }
+    }
+    flush(&mut total, &mut group, &mut last_rank, out);
+}
+
+pub(super) fn numbers_supported(item: &str, source: &str) -> bool {
+    static NUMBERS: OnceLock<Regex> = OnceLock::new();
+    static GROUPED: OnceLock<Regex> = OnceLock::new();
+    static CLOCK_MIN: OnceLock<Regex> = OnceLock::new();
+    static CLOCK_HOUR: OnceLock<Regex> = OnceLock::new();
+    let re = NUMBERS.get_or_init(|| Regex::new(r"[+-]?\d+(?:[.,:/-]\d+)*").expect("number regex"));
+    let re_grouped =
+        GROUPED.get_or_init(|| Regex::new(r"\b\d{1,3}(?:\s+\d{3})+\b").expect("grouped regex"));
+    let re_clock_min = CLOCK_MIN.get_or_init(|| {
+        Regex::new(r"(?i)\b(\d{1,2})\s*час(?:а|ов)?\s+(\d{1,2})\s*минут\b")
+            .expect("clock min regex")
+    });
+    let re_clock_hour = CLOCK_HOUR
+        .get_or_init(|| Regex::new(r"(?i)\b(\d{1,2})\s*час(?:а|ов)?\b").expect("clock hour regex"));
+
+    let mut numbers: HashSet<String> = re
+        .find_iter(source)
+        .map(|m| m.as_str().trim().replace(',', "."))
+        .collect();
+    for m in re_grouped.find_iter(source) {
+        let collapsed: String = m.as_str().chars().filter(char::is_ascii_digit).collect();
+        numbers.insert(collapsed);
+    }
+    for cap in re_clock_min.captures_iter(source) {
+        if let (Ok(h), Ok(m)) = (cap[1].parse::<u8>(), cap[2].parse::<u8>()) {
+            if h <= 23 && m <= 59 {
+                numbers.insert(format!("{h}:{m:02}"));
+                numbers.insert(format!("{h}.{m:02}"));
+            }
+        }
+    }
+    for cap in re_clock_hour.captures_iter(source) {
+        if let Ok(h) = cap[1].parse::<u8>() {
+            if h <= 23 {
+                numbers.insert(format!("{h}:00"));
+                numbers.insert(format!("{h}.00"));
+            }
+        }
+    }
+    let norm_source = text::normalize(source);
+    collect_word_numbers(&norm_source, &mut numbers);
+
+    let grouped_ranges: Vec<(usize, usize)> = re_grouped
+        .find_iter(item)
+        .map(|m| (m.start(), m.end()))
+        .collect();
+    for &(start, end) in &grouped_ranges {
+        let collapsed: String = item[start..end]
+            .chars()
+            .filter(char::is_ascii_digit)
+            .collect();
+        if !numbers.contains(&collapsed) {
+            return false;
+        }
+    }
+
+    re.find_iter(item).all(|m| {
+        if grouped_ranges
+            .iter()
+            .any(|&(s, e)| m.start() >= s && m.end() <= e)
+        {
+            return true;
+        }
+        let token = m.as_str().trim().replace(',', ".");
+        numbers.contains(&token) || time_token_supported_as_words(&token, &norm_source)
+    })
+}
+
+fn time_token_supported_as_words(token: &str, norm_source: &str) -> bool {
+    let Some((h_str, m_str)) = token.split_once(':').or_else(|| token.split_once('.')) else {
+        return false;
+    };
+    let (Ok(h), Ok(m)) = (h_str.parse::<u8>(), m_str.parse::<u8>()) else {
+        return false;
+    };
+    if h > 23 || m > 59 || m_str.len() != 2 {
+        return false;
+    }
+    let has_h = norm_source.contains(&format!("{h} час"));
+    if m == 0 {
+        has_h
+    } else {
+        has_h && norm_source.contains(&format!("{m} мин"))
+    }
+}
+
+fn fact_supported(
+    fact: &str,
+    normalized_support: &str,
+    word_nums: &mut Option<HashSet<String>>,
+) -> bool {
+    if fact.trim() == "%" {
+        return normalized_support.contains("процент") || normalized_support.contains('%');
+    }
     let normalized_fact = text::normalize(fact);
     if normalized_fact.is_empty() {
         return true;
     }
-    if normalized_fact.contains(' ') {
-        return format!(" {normalized_support} ").contains(&format!(" {normalized_fact} "));
+    if time_token_supported_as_words(fact.trim(), normalized_support) {
+        return true;
     }
-    let fact_stem = text::stem_token(&normalized_fact);
+    if normalized_fact.contains(' ') {
+        return text::contains_phrase_normalized(normalized_support, &normalized_fact);
+    }
+    let fact_len = normalized_fact.chars().count();
+    let fact_stem = stem_slice(&normalized_fact);
     let name_like = normalized_fact.chars().all(char::is_alphabetic);
-    normalized_support.split_whitespace().any(|token| {
+    if normalized_support.split_whitespace().any(|token| {
+        let tok_len = token.chars().count();
         token == normalized_fact
-            || (normalized_fact.chars().count() >= 5 && token.starts_with(&normalized_fact))
-            || (token.chars().count() >= 5 && normalized_fact.starts_with(token))
-            || (normalized_fact.chars().count() >= 4 && fact_stem == text::stem_token(token))
+            || (fact_len >= 5 && token.starts_with(&normalized_fact))
+            || (tok_len >= 5 && normalized_fact.starts_with(token))
+            || (fact_len >= 4 && fact_stem == stem_slice(token))
             // Падеж меняет 4–5-й символ («Катя/Катю»), короткие имена — по общему началу.
-            || (name_like
-                && common_prefix(&normalized_fact, token)
-                    >= if normalized_fact.chars().count().min(token.chars().count()) <= 4 {
-                        3
-                    } else {
-                        4
-                    })
-    })
+            || (name_like && common_prefix(&normalized_fact, token) >= if fact_len.min(tok_len) <= 4 { 3 } else { 4 })
+    }) {
+        return true;
+    }
+    if normalized_fact.chars().all(|c| c.is_ascii_digit()) {
+        let nums = word_nums.get_or_insert_with(|| {
+            let mut set = HashSet::new();
+            collect_word_numbers(normalized_support, &mut set);
+            set
+        });
+        return nums.contains(&normalized_fact);
+    }
+    false
+}
+
+fn stem_slice(token: &str) -> &str {
+    let Some(first) = token.chars().next() else {
+        return "";
+    };
+    let take = if first.is_ascii_alphabetic() {
+        4
+    } else if first.is_alphabetic() {
+        5
+    } else {
+        return token;
+    };
+    match token.char_indices().nth(take) {
+        Some((byte_idx, _)) => &token[..byte_idx],
+        None => token,
+    }
 }
 
 fn common_prefix(a: &str, b: &str) -> usize {
@@ -169,6 +407,12 @@ pub(super) fn explicit_decision(clause: &str) -> bool {
                 "согласовано",
                 "утверждено",
                 "так и сделаем",
+                "договорились",
+                "решено",
+                "принято",
+                "давай сделаем",
+                "давайте сделаем",
+                "делаем так",
                 "go ahead",
             ]
             .iter(),
@@ -226,7 +470,10 @@ pub(super) fn confirmed_decision(
             text::normalize(reply).as_str(),
             "да" | "да согласовано"
                 | "да согласен"
+                | "да согласна"
                 | "согласовано"
+                | "договорились"
+                | "принято"
                 | "так и сделаем"
                 | "yes"
                 | "agreed"

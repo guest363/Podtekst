@@ -65,7 +65,10 @@ fn matches_in(text: &str) -> Vec<(usize, usize, usize)> {
     let mut found = Vec::new();
     for pattern in patterns() {
         for m in pattern.find_iter(text) {
-            if m.start() == m.end() {
+            if m.start() == m.end()
+                || preceded_by_document_date_prep(text, m.start())
+                || inside_compound_identifier(text, m.start(), m.end())
+            {
                 continue;
             }
             found.push((m.start(), m.end() - m.start(), m.end()));
@@ -75,13 +78,55 @@ fn matches_in(text: &str) -> Vec<(usize, usize, usize)> {
     found
 }
 
+fn inside_compound_identifier(text: &str, start: usize, end: usize) -> bool {
+    let prev = text[..start].chars().next_back();
+    let next = text[end..].chars().next();
+    matches!(prev, Some('-' | '/' | '.' | '№')) || matches!(next, Some('-' | '/'))
+}
+
+fn preceded_by_document_date_prep(text: &str, start: usize) -> bool {
+    let prefix = &text[..start];
+    let trimmed = prefix.trim_end();
+    if trimmed.len() == prefix.len() {
+        return false;
+    }
+    trimmed
+        .rsplit(|c: char| !c.is_alphanumeric())
+        .next()
+        .is_some_and(|word| word.to_lowercase() == "от")
+}
+
+pub(crate) fn is_document_date_in_text(text: &str, phrase: &str) -> bool {
+    let needle = phrase.trim();
+    if needle.is_empty() {
+        return false;
+    }
+    let lower_text = text.to_lowercase();
+    let lower_needle = needle.to_lowercase();
+    let mut matched = false;
+    let mut offset = 0;
+    while let Some(rel) = lower_text[offset..].find(&lower_needle) {
+        matched = true;
+        let start = offset + rel;
+        let end = start + lower_needle.len();
+        if !preceded_by_document_date_prep(&lower_text, start)
+            && !inside_compound_identifier(&lower_text, start, end)
+        {
+            return false;
+        }
+        offset = end;
+    }
+    matched
+}
+
 fn patterns() -> &'static [Regex] {
     static PATTERNS: OnceLock<Vec<Regex>> = OnceLock::new();
     PATTERNS.get_or_init(|| {
         [
-            r"\b(до|к|ко|в|во|на)\s+(понедельник[ау]?|вторник[ау]?|сред[ауы]|четверг[ау]?|пятниц[ауые]|суббот[ауы]|воскресень[еяю])\b",
+            r"\b(?:раз\s+в\s+неделю\s+)?по\s+(понедельникам|вторникам|средам|четвергам|пятницам|субботам|воскресеньям)\b",
+            r"\b(до|к|ко|в|во|на)\s+(?:(?:утр[ау]|вечер[ау]|конц[ау])\s+)?(?:(?:эт(?:у|ой|ом)|следующ(?:ую|ей|ем)|ближайш(?:ую|ей|ем)|текущ(?:ую|ей|ем))\s+)?(понедельник[ауе]?|вторник[ауе]?|сред[ауые]|четверг[ауе]?|пятниц[ауые]|суббот[ауые]|воскресень[еяю])\b",
             r"\b(by|before|on|until|till)\s+(monday|tuesday|wednesday|thursday|friday|saturday|sunday)\b",
-            r"\b(сегодня|завтра|послезавтра|на этой неделе|на следующей неделе|к концу (недели|месяца|квартала|года)|в конце (недели|месяца)|через\s+\d+\s+(день|дня|дней|неделю|недели|недель|месяц|месяца|месяцев))\b",
+            r"\b(сегодня|завтра|послезавтра|на этой неделе|на следующей неделе|(?:до|к)\s+конц[ау]\s+(?:(?:этой|следующей)\s+)?(недели|месяца|квартала|года)|в конце (недели|месяца)|(?:до|к)\s+следующ(?:его|ей|ему)\s+(?:заседани[яю]|встреч[ие]|сесси[ию]|спринт[ау])|через\s+(?:\d+|пару)\s+(день|дня|дней|неделю|недели|недель|месяц|месяца|месяцев))\b",
             r"\b(today|tomorrow|tonight|this week|next week|next month|next quarter|by the end of (the )?(week|month|quarter|year)|in\s+\d+\s+(day|days|week|weeks|month|months))\b",
             // Только дата: «1.5»/«2.5» — десятичные числа и версии, а не срок.
             // Полная дата — с годом; без года день должен быть > 12 (иначе
@@ -89,9 +134,10 @@ fn patterns() -> &'static [Regex] {
             r"\b(0?[1-9]|[12]\d|3[01])[./-](0?[1-9]|1[0-2])[./-](\d{2}|\d{4})\b",
             r"\b(1[3-9]|[23]\d)[./-](0?[1-9]|1[0-2])\b",
             r"\b(до|к|ко|на)\s+(0[1-9]|[12]\d|3[01])[./-](0?[1-9]|1[0-2])\b",
-            r"\b\d{1,2}\s+(января|февраля|марта|апреля|мая|июня|июля|августа|сентября|октября|ноября|декабря)\b",
+            r"\b\d{1,2}\s+(января|февраля|марта|апреля|мая|июня|июля|августа|сентября|октября|ноября|декабря)(?:\s+\d{4}(?:\s*(?:года|г\.?))?)?(?:,?\s*(?:в|на)\s+\d{1,2}(?:[:.]\d{2}|\s*час(?:а|ов)?(?:\s*\d{1,2}\s*минут)?))?\b",
             r"\b\d{1,2}(st|nd|rd|th)?\s+(of\s+)?(january|february|march|april|may|june|july|august|september|october|november|december)\b",
             r"\b(январь|февраль|март|апрель|май|июнь|июль|август|сентябрь|октябрь|ноябрь|декабрь)\s+\d{4}\b",
+            r"\b(?:в|до|к)\s+(?:(?:начал[еу]|середин[еы]|конц[еу])\s+)?(январ[еяю]|феврал[еяю]|март[еау]|апрел[еяю]|ма[еяю]|июн[еяю]|июл[еяю]|август[еау]|сентябр[еяю]|октябр[еяю]|ноябр[еяю]|декабр[еяю])\b",
             r"\b(january|february|march|april|may|june|july|august|september|october|november|december)\s+\d{1,2}(st|nd|rd|th)?(,?\s*\d{4})?\b",
             r"\b(до|к)\s+\d{1,2}[:.]\d{2}\b",
             r"\b(до конца (квартала|года)|в (первом|втором|третьем|четвёртом) квартале|Q[1-4])\b",
@@ -258,5 +304,31 @@ mod tests {
         let found = find(&utterances, &[1, 0]).unwrap();
         assert_eq!(found.utterance_index, 1);
         assert_eq!(found.phrase, "в пятницу");
+    }
+
+    #[test]
+    fn document_dates_and_compound_ids_are_not_deadlines() {
+        assert!(find_in_text("Проверить договор от 12.05.2025.").is_none());
+        assert!(find_in_text("Сверить акт №14-05/2026.").is_none());
+        assert!(is_document_date_in_text(
+            "Проверить договор от 12.05.2025.",
+            "12.05.2025"
+        ));
+        assert!(!is_document_date_in_text(
+            "Отправить отчёт 12.05.2025.",
+            "12.05.2025"
+        ));
+        assert_eq!(
+            find_in_text("Подготовить отчёт к следующему заседанию.")
+                .map(|m| m.phrase)
+                .as_deref(),
+            Some("к следующему заседанию")
+        );
+        assert_eq!(
+            find_in_text("Прогнать тесты к вечеру среды.")
+                .map(|m| m.phrase)
+                .as_deref(),
+            Some("к вечеру среды")
+        );
     }
 }

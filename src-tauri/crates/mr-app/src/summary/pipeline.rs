@@ -5,7 +5,8 @@ use mr_summarize::artifact::{
     SummaryBody, Timings, Warning,
 };
 use mr_summarize::{
-    classify, parse, preset, prompt, text, Detail, NoReranker, PairScorer, SummaryError, Transcript,
+    classify, parse, preset, prompt, text, ClaimVerifier, Detail, NoReranker, PairScorer,
+    SummaryError, Transcript, VerifyCandidate, VerifyVerdict,
 };
 
 use super::backend::{
@@ -131,6 +132,8 @@ pub fn run(
             let mut partials: Vec<String> = Vec::new();
             let mut empty_chunks = 0usize;
             let mut last_map_request = None;
+            let total_turns = transcript.utterances.len();
+            let time_spans = plan.time_spans;
             for (index, prompt) in plan.requests.into_iter().enumerate() {
                 cancel.check().map_err(map_backend)?;
                 (ctx.on_event)(BackendEvent {
@@ -149,7 +152,25 @@ pub fn run(
                 if items == 0 {
                     empty_chunks += 1;
                 }
-                partials.push(generated.raw);
+                if chunk_count > 1 && items > 0 {
+                    // В reduce идут только повествовательные секции: задачи и решения
+                    // сводятся из map без переписывания, сохраняя точные [#i] и формулировки.
+                    let rendered = mr_summarize::grounding::render_parsed_narrative(
+                        &generated.parsed,
+                        preset,
+                        total_turns,
+                        output_language,
+                    );
+                    if !rendered.is_empty() {
+                        let partial = match time_spans.get(index).copied() {
+                            Some((s, e)) if e > s => {
+                                format!("[{}–{}]\n{rendered}", format_mmss(s), format_mmss(e))
+                            }
+                            _ => rendered,
+                        };
+                        partials.push(partial);
+                    }
+                }
                 for warning in &generated.parsed.warnings {
                     if !map_warnings.contains(warning) {
                         map_warnings.push(*warning);
@@ -167,7 +188,7 @@ pub fn run(
             if merged.sections.iter().all(|s| s.items.is_empty()) {
                 return Err(super::SummaryJobError::InvalidOutput);
             }
-            if chunk_count == 1 {
+            if chunk_count == 1 || partials.is_empty() {
                 (merged, last_map_request)
             } else {
                 (ctx.on_event)(BackendEvent {
@@ -176,9 +197,10 @@ pub fn run(
                     tokens_total: 0,
                 });
                 match budget::reduce(backend, preset, &partials, &mut ctx, &mut reduce_levels)? {
-                    budget::Reduction::Generated(generated) => {
-                        (generated.parsed, Some(generated.prompt))
-                    }
+                    budget::Reduction::Generated(generated) => (
+                        combine_hybrid(generated.parsed, merged),
+                        Some(generated.prompt),
+                    ),
                     budget::Reduction::Merge(repair_request) => {
                         // Reduce не дал валидных секций: не теряем job, отдаём
                         // заземлённый merge частичных ответов.
@@ -204,14 +226,24 @@ pub fn run(
     let mut verify_ms = 0u64;
     let started_grounding = Instant::now();
     let mut scorer = build_pair_scorer();
-    let mut grounded = mr_summarize::grounding::ground(
-        &parsed,
-        &transcript,
-        preset,
-        spec.detail,
-        output_language,
-        scorer.as_mut(),
-    );
+    let mut grounded = {
+        let mut verifier = BackendClaimVerifier {
+            backend,
+            info: &info,
+            cancel,
+            on_event: &mut *ctx.on_event,
+        };
+        mr_summarize::grounding::ground_with_verifier(
+            &parsed,
+            &transcript,
+            preset,
+            spec.detail,
+            output_language,
+            scorer.as_mut(),
+            &mut verifier,
+        )
+    };
+    cancel.check().map_err(map_backend)?;
     verify_ms += started_grounding.elapsed().as_millis() as u64;
     let count_items = |grounded: &mr_summarize::grounding::GroundedSummary| -> usize {
         grounded
@@ -242,13 +274,15 @@ pub fn run(
             .iter()
             .any(|section| section.role == decision_role && !section.items.is_empty())
     };
+    let parsed_had_decisions = parsed
+        .sections
+        .iter()
+        .any(|s| s.role == decision_role && !s.items.is_empty());
     let thin = items_total == 0 || (chars >= 1000 && items_total < 2);
-    let decision_missed = decision_cue
-        && decisions_empty(&grounded)
-        && !parsed
-            .sections
-            .iter()
-            .any(|s| s.role == decision_role && !s.items.is_empty());
+    // В map_reduce последний запрос — нарративный reduce без стенограммы; повторный
+    // прогон по decision_missed имеет смысл только в single-pass, когда модель сама их пропустила.
+    let decision_missed =
+        single && decision_cue && decisions_empty(&grounded) && !parsed_had_decisions;
     if let Some(last_request) = last_request.filter(|_| thin || decision_missed) {
         let repair = repair_request(&last_request.req, thin, decision_missed, single);
         let repaired = match budget::fits(backend, &repair, cancel, 0) {
@@ -277,14 +311,24 @@ pub fn run(
                             mark_injection(&mut parsed2);
                         }
                         let retry_grounding = Instant::now();
-                        let grounded2 = mr_summarize::grounding::ground(
-                            &parsed2,
-                            &transcript,
-                            preset,
-                            spec.detail,
-                            output_language,
-                            scorer.as_mut(),
-                        );
+                        let grounded2 = {
+                            let mut verifier = BackendClaimVerifier {
+                                backend,
+                                info: &info,
+                                cancel,
+                                on_event: &mut *ctx.on_event,
+                            };
+                            mr_summarize::grounding::ground_with_verifier(
+                                &parsed2,
+                                &transcript,
+                                preset,
+                                spec.detail,
+                                output_language,
+                                scorer.as_mut(),
+                                &mut verifier,
+                            )
+                        };
+                        cancel.check().map_err(map_backend)?;
                         verify_ms += retry_grounding.elapsed().as_millis() as u64;
                         let items2 = count_items(&grounded2);
                         let thin2 = items2 == 0 || (chars >= 1000 && items2 < 2);
@@ -522,7 +566,13 @@ fn generate_with_retry(
         }
         Err(_) => {
             let repair_prompt = prompt::build_repair(preset, ctx.language, &out);
-            let mut repair = request(ctx.info, repair_prompt, ctx.max_tokens);
+            let grammar = prompt::markdown_grammar(
+                preset,
+                ctx.language,
+                prompt::ReduceScope::AllSections,
+                prompt::CitationMode::Optional,
+            );
+            let mut repair = request(ctx.info, repair_prompt, ctx.max_tokens, Some(grammar));
             repair.req.seed = 43;
             if !budget::fits(backend, &repair.req, ctx.cancel, budget::REPAIR_RESERVE)? {
                 return Err(super::SummaryJobError::InvalidOutput);
@@ -546,6 +596,79 @@ fn generate_with_retry(
                 prompt: repair,
             })
         }
+    }
+}
+
+fn combine_hybrid(
+    mut reduced: parse::ParsedSummary,
+    merged: parse::ParsedSummary,
+) -> parse::ParsedSummary {
+    for (red_sec, map_sec) in reduced.sections.iter_mut().zip(merged.sections) {
+        if matches!(
+            red_sec.role,
+            preset::SectionRole::Decision | preset::SectionRole::Task
+        ) && !map_sec.items.is_empty()
+        {
+            red_sec.items = map_sec.items;
+        }
+    }
+    reduced.parser_recovered += merged.parser_recovered;
+    reduced.injection_flagged += merged.injection_flagged;
+    for warning in merged.warnings {
+        if !reduced.warnings.contains(&warning) {
+            reduced.warnings.push(warning);
+        }
+    }
+    reduced
+}
+
+struct BackendClaimVerifier<'a> {
+    backend: &'a mut dyn SummaryBackend,
+    info: &'a BackendInfo,
+    cancel: &'a CancelToken,
+    on_event: &'a mut dyn FnMut(BackendEvent),
+}
+
+impl ClaimVerifier for BackendClaimVerifier<'_> {
+    fn is_active(&self) -> bool {
+        // FakeBackend в контрактных тестах имитирует только генерацию Markdown.
+        self.info.runtime != "fake"
+    }
+
+    fn verify_claims(
+        &mut self,
+        candidates: &[VerifyCandidate],
+        transcript: &Transcript,
+        preset: &preset::Preset,
+        language: text::Language,
+    ) -> Result<Vec<VerifyVerdict>, String> {
+        if candidates.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.cancel.check().map_err(|_| "cancelled".to_string())?;
+        let verify_prompt =
+            prompt::build_verify(preset, &transcript.utterances, candidates, language);
+        let mut req = request(
+            self.info,
+            verify_prompt,
+            512,
+            Some(prompt::VERIFY_GRAMMAR.to_owned()),
+        );
+        req.req.temperature = 0.0;
+        req.req.top_p = 1.0;
+        if !budget::fits(self.backend, &req.req, self.cancel, 0).unwrap_or(false) {
+            return Err("verify prompt exceeds context".to_string());
+        }
+        let mut forward = |mut ev: BackendEvent| {
+            ev.phase = Phase::Verify;
+            (self.on_event)(ev);
+        };
+        let raw = self
+            .backend
+            .generate(&req.req, self.cancel, &mut forward)
+            .map_err(|e| format!("{e:?}"))?;
+        let (clean, _) = screen_output(raw, &req.nonce);
+        mr_summarize::grounding::parse_verdicts_json(&clean)
     }
 }
 
@@ -610,6 +733,7 @@ fn request(
     info: &BackendInfo,
     prompt: mr_summarize::prompt::Prompt,
     max_tokens: u32,
+    grammar: Option<String>,
 ) -> PromptRequest {
     PromptRequest {
         req: GenerateRequest {
@@ -624,6 +748,7 @@ fn request(
             n_ctx: info.n_ctx,
             threads: info.threads,
             stop: vec!["<|im_end|>".to_string(), "<|endoftext|>".to_string()],
+            grammar,
         },
         nonce: prompt.nonce,
     }
@@ -633,6 +758,11 @@ fn request_seed(req: &GenerateRequest, seed: u64) -> GenerateRequest {
     let mut retry = req.clone();
     retry.seed = seed;
     retry
+}
+
+fn format_mmss(seconds: f64) -> String {
+    let total = seconds.max(0.0).floor() as u64;
+    format!("{:02}:{:02}", total / 60, total % 60)
 }
 
 fn duration(transcript: &Transcript) -> f64 {
@@ -749,9 +879,9 @@ mod tests {
             .expect("fake map-reduce должен завершиться");
         assert_eq!(output.artifact.provenance.mode, "map_reduce");
         assert_eq!(output.artifact.provenance.reduce_levels, 1);
-        assert_eq!(output.artifact.provenance.chunks, 3);
+        assert!(output.artifact.provenance.chunks >= 2);
         assert_eq!(output.artifact.summary.coverage, 1.0);
-        assert_eq!(backend.calls(), 4);
+        assert_eq!(backend.calls(), output.artifact.provenance.chunks + 1);
         assert!(!output.artifact.summary.sections.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }

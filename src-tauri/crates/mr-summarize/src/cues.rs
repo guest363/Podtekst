@@ -177,10 +177,9 @@ pub const TASK_REJECT: &[&str] = &[
     "обсудим",
     "обсудить",
     "обсуждение",
+    "обсуждения",
+    "обсуждать",
     "предлагаю",
-    "должн",
-    "требован",
-    "риск",
     "если пользователь",
     "нужно увидеть",
     "убедиться",
@@ -192,9 +191,22 @@ pub const TASK_REJECT: &[&str] = &[
     "не готов",
 ];
 
+const SOFT_TASK_REJECT_PREFIXES: &[&str] = &["требован", "риск", "должн"];
+
 pub fn task_rejected(text: &str) -> bool {
     let normalized = normalize(text);
-    TASK_REJECT.iter().any(|marker| normalized.contains(marker))
+    if TASK_REJECT
+        .iter()
+        .any(|marker| text::contains_phrase_normalized(&normalized, marker))
+    {
+        return true;
+    }
+    let soft_hit = normalized.split_whitespace().any(|word| {
+        SOFT_TASK_REJECT_PREFIXES
+            .iter()
+            .any(|prefix| word.starts_with(prefix))
+    });
+    soft_hit && !action_verb(&normalized)
 }
 
 /// Отрицание в реплике-источнике отменяет задачу, даже если модель её
@@ -404,5 +416,6 @@ mod tests {
             assert!(task_rejected(text), "{text}");
         }
         assert!(!task_rejected("Борис обновит экран до вторника."));
+        assert!(!task_rejected("Подготовить требования к релизу."));
     }
 }

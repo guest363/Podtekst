@@ -1,4 +1,5 @@
 use mr_summarize::chunk::{self, Chunk, MAX_CHUNKS};
+use mr_summarize::prompt::{CitationMode, ReduceScope};
 use mr_summarize::{preset, prompt, Transcript, Utterance};
 
 use super::super::SummaryJobError;
@@ -37,7 +38,9 @@ pub(super) fn plan(
     chars: usize,
     ctx: &GenCtx<'_>,
 ) -> Result<Plan, SummaryJobError> {
-    if chars > super::config::MAX_CHARS {
+    // Порог одного прохода совпадает с `chunk::MAX_CHARS` (P1): выше него 4B-модель
+    // теряет середину встречи даже внутри 16k контекста.
+    if chars > super::config::MAX_CHARS || chars > chunk::MAX_CHARS {
         return Ok(Plan::Map(map_plan(backend, preset, transcript, ctx)?));
     }
     match single_pass(backend, preset, transcript, ctx)? {
@@ -52,16 +55,24 @@ fn single_pass(
     transcript: &Transcript,
     ctx: &GenCtx<'_>,
 ) -> Result<Option<PromptRequest>, SummaryJobError> {
+    let grammar = prompt::markdown_grammar(
+        preset,
+        ctx.language,
+        ReduceScope::AllSections,
+        CitationMode::Required,
+    );
     let candidate = request(
         ctx.info,
         prompt::build(preset, &transcript.utterances, ctx.language),
         ctx.max_tokens,
+        Some(grammar),
     );
     Ok(fits(backend, &candidate.req, ctx.cancel, REPAIR_RESERVE)?.then_some(candidate))
 }
 
 pub(super) struct MapPlan {
     pub(super) requests: Vec<PromptRequest>,
+    pub(super) time_spans: Vec<(f64, f64)>,
     pub(super) coverage: f64,
 }
 
@@ -71,9 +82,16 @@ fn map_plan(
     transcript: &Transcript,
     ctx: &GenCtx<'_>,
 ) -> Result<MapPlan, SummaryJobError> {
+    let grammar = prompt::markdown_grammar(
+        preset,
+        ctx.language,
+        ReduceScope::AllSections,
+        CitationMode::Required,
+    );
     let mut pending = chunk::plan(transcript, MAX_CHUNKS).chunks;
     pending.reverse();
     let mut requests = Vec::new();
+    let mut time_spans = Vec::new();
     let mut covered_end = 0;
     let mut partial_chars = 0;
     while let Some(mut chunk) = pending.pop() {
@@ -84,11 +102,17 @@ fn map_plan(
         }
         let candidate = request(
             ctx.info,
-            prompt::build_at(preset, utterances, ctx.language, chunk.start),
+            prompt::build_map(preset, utterances, ctx.language, chunk.start),
             ctx.max_tokens,
+            Some(grammar.clone()),
         );
         if fits(backend, &candidate.req, ctx.cancel, REPAIR_RESERVE)? {
+            let span = (
+                utterances.first().map(|u| u.start).unwrap_or(0.0),
+                utterances.last().map(|u| u.end).unwrap_or(0.0),
+            );
             requests.push(candidate);
+            time_spans.push(span);
             covered_end = chunk.end;
         } else if chunk.start < covered_end {
             chunk.start = covered_end;
@@ -105,7 +129,19 @@ fn map_plan(
             });
         } else {
             let turn = &utterances[0];
-            let consumed = split_turn(backend, preset, chunk.start, turn, ctx, &mut requests)?;
+            let before = requests.len();
+            let consumed = split_turn(
+                backend,
+                preset,
+                chunk.start,
+                turn,
+                ctx,
+                &grammar,
+                &mut requests,
+            )?;
+            for _ in before..requests.len() {
+                time_spans.push((turn.start, turn.end));
+            }
             let text = turn.text.trim();
             if consumed < text.len() {
                 partial_chars = text[..consumed].chars().count();
@@ -127,6 +163,7 @@ fn map_plan(
         + partial_chars;
     Ok(MapPlan {
         requests,
+        time_spans,
         coverage: covered_chars as f64 / transcript.total_chars() as f64,
     })
 }
@@ -137,6 +174,7 @@ fn split_turn(
     index: usize,
     turn: &Utterance,
     ctx: &GenCtx<'_>,
+    grammar: &str,
     requests: &mut Vec<PromptRequest>,
 ) -> Result<usize, SummaryJobError> {
     let text = turn.text.trim();
@@ -157,8 +195,9 @@ fn split_turn(
         };
         let candidate = request(
             ctx.info,
-            prompt::build_at(preset, &[slice], ctx.language, index),
+            prompt::build_map(preset, &[slice], ctx.language, index),
             ctx.max_tokens,
+            Some(grammar.to_owned()),
         );
         if fits(backend, &candidate.req, ctx.cancel, REPAIR_RESERVE)? {
             requests.push(candidate);
@@ -244,10 +283,22 @@ pub(super) fn reduce(
 }
 
 fn reduce_request(preset: &preset::Preset, partials: &[String], ctx: &GenCtx<'_>) -> PromptRequest {
+    let grammar = prompt::markdown_grammar(
+        preset,
+        ctx.language,
+        ReduceScope::NarrativeOnly,
+        CitationMode::Optional,
+    );
+    let max_tokens = if partials.len() >= 4 {
+        ctx.max_tokens.max(1536)
+    } else {
+        ctx.max_tokens
+    };
     request(
         ctx.info,
-        prompt::build_reduce(preset, ctx.language, partials),
-        ctx.max_tokens,
+        prompt::build_reduce_scoped(preset, ctx.language, partials, ReduceScope::NarrativeOnly),
+        max_tokens,
+        Some(grammar),
     )
 }
 

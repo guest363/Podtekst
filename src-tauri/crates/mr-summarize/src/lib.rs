@@ -19,6 +19,8 @@ pub use artifact::{
 };
 pub use classify::{classify, validate_source, Classification, Confidence, Metrics, Signal};
 pub use error::{Result, SummaryError};
-pub use grounding::{NoReranker, PairScorer};
+pub use grounding::{
+    ClaimVerifier, NoReranker, NoVerifier, PairScorer, VerifyCandidate, VerifyKind, VerifyVerdict,
+};
 pub use preset::{Detail, Preset, PresetKind, ProtocolMode, SectionRole, SectionSpec};
 pub use text::{Language, Style, Transcript, Utterance};

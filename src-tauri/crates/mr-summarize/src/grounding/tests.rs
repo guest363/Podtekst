@@ -1023,3 +1023,248 @@ fn hide_empty_false_and_ignore_chatter_false_preserve_items_without_spurious_war
     assert!(!grounded.warnings.contains(&Warning::DecisionWithoutCue));
     assert!(!grounded.warnings.contains(&Warning::FactUnverified));
 }
+
+#[test]
+fn numbers_support_grouped_clock_and_russian_words() {
+    assert!(rules::numbers_supported(
+        "Оплатить 150 000 рублей.",
+        "Оплатим 150 тысяч рублей."
+    ));
+    assert!(rules::numbers_supported(
+        "Скидка 25% к 14:30.",
+        "Скидка двадцать пять процентов к 14 часам 30 минутам."
+    ));
+    assert!(rules::numbers_supported(
+        "Бюджет 150000.",
+        "Бюджет сто пятьдесят тысяч."
+    ));
+    assert!(!rules::numbers_supported(
+        "Скидка 50%.",
+        "Бюджет сто пятьдесят тысяч."
+    ));
+    assert!(!rules::numbers_supported(
+        "Срок 3 дня.",
+        "Выделили треть бюджета."
+    ));
+    assert!(!rules::numbers_supported("Срок 5 дней.", "На два три дня."));
+}
+
+#[test]
+fn multi_sentence_turn_with_question_keeps_task_and_cited_meta() {
+    let summary = run(
+        "meeting",
+        "## Задачи\n- Проверить смету [#0]\n- Подготовить отчёт; Кто: Борис; Срок: к пятнице [#1,#2]\n",
+        vec![
+            u(0.0, "Анна", "Обсудили бюджет? Я проверю смету до среды."),
+            u(1.0, "Анна", "Надо подготовить отчёт по релизу."),
+            u(2.0, "Борис", "Я подготовлю отчёт к пятнице."),
+        ],
+    );
+    let tasks = summary
+        .sections
+        .iter()
+        .find(|s| s.id == "tasks")
+        .expect("tasks");
+    assert_eq!(tasks.items.len(), 2, "{:?}", tasks.items);
+    let first = tasks.items[0].task.as_ref().unwrap();
+    assert_eq!(first.assignee.as_deref(), Some("Анна"));
+    assert_eq!(first.deadline.as_deref(), Some("до среды"));
+    let second = tasks.items[1].task.as_ref().unwrap();
+    assert_eq!(second.assignee.as_deref(), Some("Борис"));
+    assert_eq!(second.deadline.as_deref(), Some("к пятнице"));
+}
+
+#[test]
+fn backchannel_does_not_confirm_decision() {
+    for reply in ["Ага", "Угу", "Хорошо", "Ок"] {
+        let summary = run(
+            "meeting",
+            "## Решения\n- Перенести релиз на пятницу. [#0,#1]\n",
+            vec![
+                u(0.0, "Анна", "Предлагаю перенести релиз на пятницу."),
+                u(1.0, "Борис", reply),
+            ],
+        );
+        assert!(
+            summary.sections.iter().all(|s| s.id != "decisions"),
+            "{reply} не должно подтверждать решение"
+        );
+    }
+}
+
+#[test]
+fn render_partial_roundtrips_tasks_and_citations() {
+    let preset = crate::preset::get("meeting").unwrap();
+    let summary = run(
+        "meeting",
+        "## Задачи\n- Подготовить отчёт [#0]\n",
+        vec![u(0.0, "Борис", "Борис подготовит отчёт до среды.")],
+    );
+    let rendered = super::render_partial(&summary.sections, Language::Ru);
+    assert!(
+        rendered.contains("Кто: Борис; Срок: до среды [#0]"),
+        "{rendered}"
+    );
+    let reparsed = parse::parse(&rendered, preset).unwrap();
+    let task_item = &reparsed
+        .sections
+        .iter()
+        .find(|s| s.id == "tasks")
+        .unwrap()
+        .items[0];
+    assert_eq!(task_item.evidence, vec![0]);
+    assert_eq!(
+        task_item.task.as_ref().unwrap().assignee.as_deref(),
+        Some("Борис")
+    );
+    assert_eq!(
+        task_item.task.as_ref().unwrap().deadline.as_deref(),
+        Some("до среды")
+    );
+}
+
+struct MockVerifier {
+    verdicts: Vec<VerifyVerdict>,
+}
+
+impl ClaimVerifier for MockVerifier {
+    fn verify_claims(
+        &mut self,
+        _candidates: &[VerifyCandidate],
+        _transcript: &Transcript,
+        _preset: &Preset,
+        _language: Language,
+    ) -> Result<Vec<VerifyVerdict>, String> {
+        Ok(self.verdicts.clone())
+    }
+}
+
+#[test]
+fn targeted_verifier_rescues_dialogue_task_and_audits_invented_fields() {
+    let transcript = Transcript {
+        utterances: vec![
+            u(0.0, "Анна", "Кирилл, сможешь прогнать нагрузочный тест?"),
+            u(1.0, "Кирилл", "Без проблем, к вечеру среды будет готово."),
+            u(2.0, "Анна", "Проверь договор от 12.05.2025."),
+        ],
+    };
+    let preset = crate::preset::get("meeting").unwrap();
+    let parsed = parse::parse(
+        "## Задачи\n- Прогнать нагрузочный тест; Кто: Кирилл; Срок: к вечеру среды [#0,#1]\n- Проверить договор; Кто: Фантом; Срок: 12.05.2025 [#2]\n",
+        preset,
+    )
+    .unwrap();
+    let mut scorer = NoReranker;
+    let mut verifier = MockVerifier {
+        verdicts: vec![
+            VerifyVerdict {
+                id: 0,
+                confirmed: true,
+                assignee: Some("Кирилл".into()),
+                deadline: Some("к вечеру среды".into()),
+                turns: vec![0, 1],
+            },
+            VerifyVerdict {
+                id: 1,
+                confirmed: true,
+                assignee: Some("Фантом".into()),
+                deadline: Some("12.05.2025".into()),
+                turns: vec![2],
+            },
+        ],
+    };
+    let summary = ground_with_verifier(
+        &parsed,
+        &transcript,
+        preset,
+        Detail::Normal,
+        Language::Ru,
+        &mut scorer,
+        &mut verifier,
+    );
+    let tasks = summary
+        .sections
+        .iter()
+        .find(|s| s.id == "tasks")
+        .expect("tasks");
+    assert_eq!(tasks.items.len(), 2, "{:?}", tasks.items);
+    let first = tasks.items[0].task.as_ref().unwrap();
+    assert_eq!(first.assignee.as_deref(), Some("Кирилл"));
+    assert_eq!(first.deadline.as_deref(), Some("к вечеру среды"));
+    assert_eq!(tasks.items[0].source_turns, vec![0, 1]);
+    // Пост-аудит отбрасывает выдуманного исполнителя и дату документа «от ...».
+    let second = tasks.items[1].task.as_ref().unwrap();
+    assert_eq!(second.assignee, None);
+    assert_eq!(second.deadline, None);
+}
+
+#[test]
+fn verifier_rejects_fabricated_questions_misattributed_claims_and_external_cases() {
+    let transcript = Transcript {
+        utterances: vec![
+            u(0.0, "Анна", "Нужно чтобы бухгалтерия отвечала за выплаты."),
+            u(1.0, "Борис", "На самом деле отвечаю я."),
+            u(
+                2.0,
+                "Вера",
+                "На конференции рассказали кейс: у них аналитик должен сделать прототип.",
+            ),
+        ],
+    };
+    let preset = crate::preset::get("meeting").unwrap();
+    let parsed = parse::parse(
+        "## Кратко\n- Борис предложил бухгалтерии отвечать за выплаты [#0,#1]\n\
+         ## Задачи\n- Сделать прототип; Кто: Вера [#2]\n\
+         ## Открытые вопросы\n- Нужно ли регулярно обновлять методику? [#2]\n",
+        preset,
+    )
+    .unwrap();
+    let mut scorer = NoReranker;
+    let mut verifier = MockVerifier {
+        verdicts: vec![
+            VerifyVerdict {
+                id: 0,
+                confirmed: false,
+                assignee: None,
+                deadline: None,
+                turns: vec![],
+            },
+            VerifyVerdict {
+                id: 1,
+                confirmed: false,
+                assignee: None,
+                deadline: None,
+                turns: vec![],
+            },
+            VerifyVerdict {
+                id: 2,
+                confirmed: false,
+                assignee: None,
+                deadline: None,
+                turns: vec![],
+            },
+        ],
+    };
+    let summary = ground_with_verifier(
+        &parsed,
+        &transcript,
+        preset,
+        Detail::Normal,
+        Language::Ru,
+        &mut scorer,
+        &mut verifier,
+    );
+    assert!(summary.sections.is_empty(), "{:?}", summary.sections);
+    assert_eq!(summary.items_dropped, 3);
+}
+
+#[test]
+fn parse_verdicts_json_handles_compact_and_wrapped_arrays() {
+    let raw = r#"[{"id":0,"status":"confirmed","assignee":"Борис","deadline":"до среды","turns":[1,2]},{"id":1,"status":"rejected","assignee":null,"deadline":null,"turns":[]}]"#;
+    let parsed = parse_verdicts_json(raw).unwrap();
+    assert_eq!(parsed.len(), 2);
+    assert!(parsed[0].confirmed);
+    assert_eq!(parsed[0].assignee.as_deref(), Some("Борис"));
+    assert_eq!(parsed[0].turns, vec![1, 2]);
+    assert!(!parsed[1].confirmed);
+}

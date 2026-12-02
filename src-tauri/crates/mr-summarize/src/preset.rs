@@ -508,7 +508,7 @@ pub static PRESETS: [Preset; 10] = [
         sections: Cow::Borrowed(MEETING_SECTIONS),
         speaker_primary: Cow::Borrowed(&[]),
         speaker_secondary: Cow::Borrowed(&[]),
-        prompt_version: Cow::Borrowed("meeting-v6"),
+        prompt_version: Cow::Borrowed("meeting-v7"),
     },
     Preset {
         id: Cow::Borrowed("scrum"),
@@ -528,7 +528,7 @@ pub static PRESETS: [Preset; 10] = [
         sections: Cow::Borrowed(SCRUM_SECTIONS),
         speaker_primary: Cow::Borrowed(&[]),
         speaker_secondary: Cow::Borrowed(&[]),
-        prompt_version: Cow::Borrowed("scrum-v6"),
+        prompt_version: Cow::Borrowed("scrum-v7"),
     },
     Preset {
         id: Cow::Borrowed("legal"),
@@ -540,7 +540,7 @@ pub static PRESETS: [Preset; 10] = [
         caution_ru: Cow::Borrowed("Это черновик, не юридическая консультация. Проверьте нормы, номера и формулировки."),
         caution_en: Cow::Borrowed("This is a draft, not legal advice. Verify norms, numbers, and wording against the source utterances."),
         role: Cow::Borrowed("Ты — составитель протокола юридического заседания или консультации."),
-        domain: Cow::Borrowed("Фиксируй процессуальные позиции сторон, ходатайства, ссылки на статьи и акты, точные формулировки решений; слова судьи и юриста приоритетнее."),
+        domain: Cow::Borrowed("Фиксируй процессуальные позиции сторон, ходатайства, ссылки на статьи и акты, точные формулировки решений; слова судьи и юриста приоритетнее. Не путай заявленные требования сторон с вынесенным решением суда."),
         protocol_mode: ProtocolMode::Strict,
         ignore_chatter: true,
         hide_empty: true,
@@ -553,7 +553,7 @@ pub static PRESETS: [Preset; 10] = [
             Cow::Borrowed("lawyer"),
         ]),
         speaker_secondary: Cow::Borrowed(&[]),
-        prompt_version: Cow::Borrowed("legal-v6"),
+        prompt_version: Cow::Borrowed("legal-v7"),
     },
     Preset {
         id: Cow::Borrowed("lecture"),
@@ -578,7 +578,7 @@ pub static PRESETS: [Preset; 10] = [
             Cow::Borrowed("teacher"),
         ]),
         speaker_secondary: Cow::Borrowed(&[Cow::Borrowed("студент"), Cow::Borrowed("student")]),
-        prompt_version: Cow::Borrowed("lecture-v6"),
+        prompt_version: Cow::Borrowed("lecture-v7"),
     },
     Preset {
         id: Cow::Borrowed("psychology"),
@@ -603,7 +603,7 @@ pub static PRESETS: [Preset; 10] = [
             Cow::Borrowed("therapist"),
             Cow::Borrowed("psychologist"),
         ]),
-        prompt_version: Cow::Borrowed("psychology-v6"),
+        prompt_version: Cow::Borrowed("psychology-v7"),
     },
     Preset {
         id: Cow::Borrowed("personal"),
@@ -623,7 +623,7 @@ pub static PRESETS: [Preset; 10] = [
         sections: Cow::Borrowed(PERSONAL_SECTIONS),
         speaker_primary: Cow::Borrowed(&[]),
         speaker_secondary: Cow::Borrowed(&[]),
-        prompt_version: Cow::Borrowed("personal-v6"),
+        prompt_version: Cow::Borrowed("personal-v7"),
     },
     Preset {
         id: Cow::Borrowed("universal"),
@@ -643,7 +643,7 @@ pub static PRESETS: [Preset; 10] = [
         sections: Cow::Borrowed(UNIVERSAL_SECTIONS),
         speaker_primary: Cow::Borrowed(&[]),
         speaker_secondary: Cow::Borrowed(&[]),
-        prompt_version: Cow::Borrowed("universal-v6"),
+        prompt_version: Cow::Borrowed("universal-v7"),
     },
     Preset {
         id: Cow::Borrowed("spin"),
@@ -759,12 +759,35 @@ impl Detail {
         }
     }
 
-    pub fn max_items(self) -> usize {
+    /// Возвращает `(всего_пунктов, лимит_кратко, лимит_вопросов)` с учётом длины записи.
+    pub fn item_budget(self, transcript_chars: usize) -> (usize, usize, usize) {
         match self {
-            Self::Short => 5,
-            Self::Normal => 10,
-            Self::Long => 12,
+            Self::Short => (5, 4, 3),
+            Self::Normal => {
+                if transcript_chars >= 45_000 {
+                    (18, 6, 4)
+                } else if transcript_chars >= 25_000 {
+                    (14, 5, 4)
+                } else {
+                    (10, 4, 3)
+                }
+            }
+            Self::Long => {
+                if transcript_chars >= 45_000 {
+                    (28, 8, 5)
+                } else if transcript_chars >= 25_000 {
+                    (22, 7, 5)
+                } else if transcript_chars >= 6_000 {
+                    (18, 6, 4)
+                } else {
+                    (14, 5, 4)
+                }
+            }
         }
+    }
+
+    pub fn max_items(self) -> usize {
+        self.item_budget(0).0
     }
 
     pub fn map_bullets(self) -> usize {
@@ -834,9 +857,9 @@ mod tests {
             assert!(p.prompt_version.starts_with(&format!("{}-v", p.id)));
             assert!(get(&p.id).is_some());
         }
-        assert_eq!(get("meeting").unwrap().prompt_version, "meeting-v6");
-        assert_eq!(get("universal").unwrap().prompt_version, "universal-v6");
-        assert_eq!(get("legal").unwrap().prompt_version, "legal-v6");
+        assert_eq!(get("meeting").unwrap().prompt_version, "meeting-v7");
+        assert_eq!(get("universal").unwrap().prompt_version, "universal-v7");
+        assert_eq!(get("legal").unwrap().prompt_version, "legal-v7");
         assert!(require("other").is_err());
     }
 
