@@ -44,11 +44,14 @@
   принимается дословный фрагмент процитированной реплики.
 - **Промпт:** системные инварианты — дословно `SYSTEM_PROMPT`; перед ними
   подставляется роль пресета (`Preset::role`) и доменная инструкция
-  (`Preset::domain`), для пресетов с ролями — приоритет
-  `speaker_primary`/`speaker_secondary`. Данные — компактный текст
+  (`Preset::domain`), затем модификатор `ProtocolMode` (`Balanced|Qa|Strict`), флаги
+  `ignore_chatter`/`hide_empty`, приоритет `speaker_primary`/`speaker_secondary`.
+  Для методик и пользовательских пресетов ориентиры разделов (`SectionSpec::hint`)
+  выносятся под заголовки в `user`, не меняя строки `## {title}`. Данные — компактный текст
   `[#i | спикер]: реплика` внутри nonce-маркеров
   `<<<DATA_<32hex>_BEGIN>>>`; chat-template маркеры в DATA нейтрализуются.
-  `prompt_version=<id>-vN` закреплён в `preset.rs`, вариант — `hybrid-v6`.
+  `CATALOG_VERSION = 2` (10 встроенных: 7 `Builtin` + 3 `Methodology`: SPIN/STAR/SOAP),
+  `Cow`-поля для динамических пользовательских шаблонов, вариант — `hybrid-v6`.
   Для map-reduce есть `build_reduce`: те же инварианты, частичные ответы —
   недоверенные DATA, без транскрипта. Номера реплик сквозные для всех частей.
 - **Размеры:** JSON <=1 МиБ, MD <=2 МиБ; optional-секции удаляются в фиксированном
@@ -59,7 +62,7 @@
 | Файл | Ответственность |
 |---|---|
 | `src/lib.rs` | Публичный API и реэкспорты |
-| `src/preset.rs` | 7 шаблонов, секции/роли, caution, `Detail`, версии |
+| `src/preset.rs` | 10 шаблонов (7 встроенных + SPIN/STAR/SOAP), `Cow`-секции, `ProtocolMode`, версии |
 | `src/classify.rs` + `classify/{spec,signals}.rs` | Эвристика, скоринг, сигналы |
 | `src/text.rs` | Транскрипт, нормализация, токены, язык, стиль, окно |
 | `src/chunk.rs` | Границы частей по числу символов, overlap, coverage, `MAX_CHUNKS`; токены запроса считает `mr-app` |

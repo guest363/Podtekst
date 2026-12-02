@@ -970,3 +970,56 @@ fn neural_scorer_ranks_salience_drops_unsupported_and_attaches_source_turns() {
         .expect("tasks");
     assert_eq!(tasks.items[0].source_turns, vec![2]);
 }
+
+#[test]
+fn hide_empty_false_and_ignore_chatter_false_preserve_items_without_spurious_warnings() {
+    let mut custom = preset::get("meeting").unwrap().clone();
+    custom.kind = crate::preset::PresetKind::Custom;
+    custom.ignore_chatter = false;
+    custom.hide_empty = false;
+    custom.sections = vec![
+        crate::preset::SectionSpec {
+            id: "sec_1".into(),
+            title_ru: "Договорённости".into(),
+            title_en: "Decisions".into(),
+            hint: "".into(),
+            role: SectionRole::Decision,
+        },
+        crate::preset::SectionSpec {
+            id: "sec_2".into(),
+            title_ru: "Факты".into(),
+            title_en: "Facts".into(),
+            hint: "".into(),
+            role: SectionRole::Plain,
+        },
+    ]
+    .into();
+    let utterances = vec![
+        u(
+            0.0,
+            "Анна",
+            "Всем привет, давайте созвонимся завтра в 10:00 по новой ссылке.",
+        ),
+        u(
+            1.0,
+            "Анна",
+            "Подтверждаю, запуск переносим на следующую неделю.",
+        ),
+    ];
+    let parsed = parse::parse(
+        "## Договорённости\n- не обсуждалось\n## Факты\n- Созвонимся завтра в 10:00 по новой ссылке [#0].\n",
+        &custom,
+    )
+    .unwrap();
+    let grounded = ground(
+        &parsed,
+        &crate::text::Transcript { utterances },
+        &custom,
+        Detail::Normal,
+        Language::Ru,
+    );
+    assert_eq!(grounded.sections.len(), 2);
+    assert_eq!(grounded.sections[0].items[0].text, "не обсуждалось");
+    assert!(!grounded.warnings.contains(&Warning::DecisionWithoutCue));
+    assert!(!grounded.warnings.contains(&Warning::FactUnverified));
+}

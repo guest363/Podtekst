@@ -57,8 +57,9 @@ pub fn run(
         SummaryError::TooShort { .. } => super::SummaryJobError::TooShort,
         _ => super::SummaryJobError::NoText,
     })?;
-    let preset =
-        preset::require(&spec.preset_id).map_err(|_| super::SummaryJobError::InvalidPreset)?;
+    let preset_owned = super::catalog::resolve_preset(&spec.preset_id)
+        .ok_or(super::SummaryJobError::InvalidPreset)?;
+    let preset = &preset_owned;
     let rev = mr_summarize::artifact::source_rev(&transcript.utterances);
     let language = mr_summarize::text::language_of(&transcript.full_text());
     let output_language = if language == text::Language::En {
@@ -212,7 +213,23 @@ pub fn run(
         scorer.as_mut(),
     );
     verify_ms += started_grounding.elapsed().as_millis() as u64;
-    let mut items_total: usize = grounded.sections.iter().map(|s| s.items.len()).sum();
+    let count_items = |grounded: &mr_summarize::grounding::GroundedSummary| -> usize {
+        grounded
+            .sections
+            .iter()
+            .map(|s| {
+                if preset.hide_empty {
+                    s.items.len()
+                } else {
+                    s.items
+                        .iter()
+                        .filter(|it| !mr_summarize::parse::is_absence_item(&s.id, s.role, &it.text))
+                        .count()
+                }
+            })
+            .sum()
+    };
+    let mut items_total = count_items(&grounded);
     let decision_role = preset::SectionRole::Decision;
     let decision_cue = preset
         .sections
@@ -269,7 +286,7 @@ pub fn run(
                             scorer.as_mut(),
                         );
                         verify_ms += retry_grounding.elapsed().as_millis() as u64;
-                        let items2: usize = grounded2.sections.iter().map(|s| s.items.len()).sum();
+                        let items2 = count_items(&grounded2);
                         let thin2 = items2 == 0 || (chars >= 1000 && items2 < 2);
                         if thin2 {
                             if thin {

@@ -3,7 +3,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use crate::extract;
 use crate::noise;
 use crate::parse::{ParsedItem, ParsedSummary};
-use crate::preset::SectionRole;
+use crate::preset::{Preset, SectionRole};
 use crate::text::{self, Transcript, Utterance};
 
 use super::rules::{decision_topic, reversal_signal};
@@ -37,6 +37,7 @@ pub(super) fn calibrate_logit(logit: f32) -> f32 {
 pub(super) fn evaluate(
     parsed: &ParsedSummary,
     transcript: &Transcript,
+    preset: &Preset,
     stems: &[HashSet<String>],
     scorer: &mut dyn PairScorer,
 ) -> Vec<Vec<ItemEval>> {
@@ -47,7 +48,17 @@ pub(super) fn evaluate(
         .map(|sec| {
             sec.items
                 .iter()
-                .map(|item| build_item_eval(item, utterances, stems))
+                .map(|item| {
+                    let is_empty_stub = !preset.hide_empty
+                        && crate::parse::is_absence_item(&sec.id, sec.role, &item.text);
+                    build_item_eval(
+                        item,
+                        utterances,
+                        stems,
+                        preset.ignore_chatter,
+                        is_empty_stub,
+                    )
+                })
                 .collect()
         })
         .collect();
@@ -157,8 +168,21 @@ fn build_item_eval(
     item: &ParsedItem,
     utterances: &[Utterance],
     stems: &[HashSet<String>],
+    ignore_chatter: bool,
+    is_empty_stub: bool,
 ) -> ItemEval {
-    if noise::is_housekeeping_item(&item.text) {
+    if is_empty_stub {
+        return ItemEval {
+            is_housekeeping: false,
+            candidates: Vec::new(),
+            context: BTreeSet::new(),
+            neural_applied: false,
+            max_prob: 0.0,
+            turn_probs: HashMap::new(),
+            source_turns: Vec::new(),
+        };
+    }
+    if ignore_chatter && noise::is_housekeeping_item(&item.text) {
         return ItemEval {
             is_housekeeping: true,
             candidates: Vec::new(),

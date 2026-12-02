@@ -50,12 +50,15 @@ const activeSections = $derived.by(() => {
 
 const activeFullPrompt = $derived.by(() => {
   if (!activePreset) return ''
-  let text = `${activePreset.role || ''} ${activePreset.domain || ''}`
+  let text = systemPromptBase ? `${systemPromptBase}\n\n` : ''
+  text += `${activePreset.role || ''} ${activePreset.domain || ''}`.trim()
+  if (activePreset.protocol_mode === 'qa') {
+    text += ' Разделяй вопросы ведущего и фактические ответы собеседника.'
+  } else if (activePreset.protocol_mode === 'strict') {
+    text += ' Сохраняй позиции, нормы, номера, даты и суммы дословно без домыслов.'
+  }
   if (activePreset.speaker_primary && activePreset.speaker_primary.length > 0) {
     text += ` Приоритет при противоречиях: слова ${activePreset.speaker_primary.join(', ')} важнее остальных.`
-  }
-  if (systemPromptBase) {
-    text += `\n\n${systemPromptBase}`
   }
   return text.trim()
 })

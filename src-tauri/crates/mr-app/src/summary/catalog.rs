@@ -232,34 +232,66 @@ pub fn limits() -> Value {
     })
 }
 
+pub fn all_presets() -> Vec<mr_summarize::Preset> {
+    super::templates::load_presets()
+}
+
+pub fn resolve_preset(id: &str) -> Option<mr_summarize::Preset> {
+    super::templates::find_preset(id)
+}
+
+pub fn preset_json(p: &mr_summarize::Preset) -> Value {
+    json!({
+        "id": p.id,
+        "kind": p.kind.as_str(),
+        "editable": p.kind == mr_summarize::PresetKind::Custom,
+        "label": p.label_ru,
+        "short": p.short_ru,
+        "caution": p.caution_ru,
+        "sections": p.sections.iter().map(|s| s.id.as_ref()).collect::<Vec<_>>(),
+        "sections_detail": p.sections.iter().map(|s| json!({
+            "id": s.id,
+            "title": s.title_ru,
+            "hint": s.hint,
+            "role": s.role.as_str(),
+        })).collect::<Vec<_>>(),
+        "role": p.role,
+        "domain": p.domain,
+        "protocol_mode": p.protocol_mode.as_str(),
+        "ignore_chatter": p.ignore_chatter,
+        "hide_empty": p.hide_empty,
+        "sensitive": p.sensitive,
+        "speaker_primary": p.speaker_primary,
+        "prompt_version": p.prompt_version,
+    })
+}
+
 pub fn presets_json() -> Value {
-    let list: Vec<Value> = mr_summarize::preset::all()
-        .iter()
-        .map(|p| {
-            json!({
-                "id": p.id,
-                "label": p.label_ru,
-                "short": p.short_ru,
-                "caution": p.caution_ru,
-                "sections": p.sections.iter().map(|s| s.id).collect::<Vec<_>>(),
-                "sections_detail": p.sections.iter().map(|s| json!({
-                    "id": s.id,
-                    "title": s.title_ru,
-                    "role": s.role.as_str(),
-                })).collect::<Vec<_>>(),
-                "role": p.role,
-                "domain": p.domain,
-                "sensitive": p.sensitive,
-                "speaker_primary": p.speaker_primary,
-                "prompt_version": p.prompt_version,
-            })
-        })
-        .collect();
+    let list: Vec<Value> = all_presets().iter().map(preset_json).collect();
     json!({
         "catalog_version": mr_summarize::preset::CATALOG_VERSION,
         "presets": list,
         "system_prompt_base": mr_summarize::prompt::SYSTEM_PROMPT,
     })
+}
+
+pub fn upsert_template(body: &Value) -> Result<Value, ApiError> {
+    let (preset, list) = super::templates::upsert(body)?;
+    let presets: Vec<Value> = list.iter().map(preset_json).collect();
+    Ok(json!({
+        "preset": preset_json(&preset),
+        "presets": presets,
+    }))
+}
+
+pub fn delete_template(id: &str) -> Result<Value, ApiError> {
+    let id = id.trim();
+    let list = super::templates::delete(id)?;
+    if super::config::load().default_preset.as_deref() == Some(id) {
+        let _ = update_settings(&json!({ "default_preset": Value::Null }));
+    }
+    let presets: Vec<Value> = list.iter().map(preset_json).collect();
+    Ok(json!({ "presets": presets }))
 }
 
 pub fn settings_view() -> Value {
@@ -292,7 +324,7 @@ pub fn update_settings(body: &Value) -> Result<Value, ApiError> {
     if let Some(preset) = body.get("default_preset") {
         settings.default_preset = match preset.as_str() {
             Some(id) if !id.is_empty() => {
-                mr_summarize::preset::get(id)
+                resolve_preset(id)
                     .ok_or_else(|| ApiError::new(400, "invalid_preset", "Неизвестный шаблон."))?;
                 Some(id.to_string())
             }

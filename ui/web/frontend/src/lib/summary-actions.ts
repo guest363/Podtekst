@@ -6,6 +6,7 @@ import type {
   SummaryGpuStatus,
   SummaryPreset,
   SummarySettings,
+  SummaryTemplatePayload,
 } from './api'
 import { baseName } from './api'
 import { buildComposedMarkdown, downloadMarkdown } from './export.ts'
@@ -402,4 +403,30 @@ export const summaryModelPct = (): number | null => {
   if (!id) return null
   const pct = engine.downloading[id]
   return pct === undefined ? null : pct
+}
+
+export const saveCustomTemplate = async (
+  payload: SummaryTemplatePayload,
+): Promise<SummaryPreset> => {
+  const d = await apiJson<{ ok: boolean; preset: SummaryPreset; presets: SummaryPreset[] }>(
+    '/api/summary/templates',
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload),
+    },
+  )
+  if (Array.isArray(d.presets)) summaryState.presets = d.presets
+  return d.preset
+}
+
+export const deleteCustomTemplate = async (id: string): Promise<void> => {
+  const d = await apiJson<{ ok: boolean; presets: SummaryPreset[] }>(
+    `/api/summary/templates?id=${encodeURIComponent(id)}`,
+    { method: 'DELETE' },
+  )
+  if (Array.isArray(d.presets)) summaryState.presets = d.presets
+  if (summaryState.settings?.default_preset === id) {
+    summaryState.settings = { ...summaryState.settings, default_preset: null }
+  }
 }

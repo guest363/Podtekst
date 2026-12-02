@@ -35,6 +35,11 @@
   display: none !important;
 }
 
+:focus,
+:focus-visible {
+  outline: none;
+}
+
 body {
   background: var(--bg-canvas);
   color: var(--text-primary);

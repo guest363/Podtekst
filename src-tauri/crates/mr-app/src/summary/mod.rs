@@ -54,6 +54,7 @@ mod runtime_locator;
 #[cfg(not(target_os = "android"))]
 mod sidecar;
 mod store;
+pub mod templates;
 mod view;
 
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -62,7 +63,8 @@ use std::sync::OnceLock;
 use serde_json::{json, Value};
 
 pub use catalog::{
-    model_path, model_ready, model_status, presets_json, settings_view, update_settings,
+    delete_template, model_path, model_ready, model_status, presets_json, settings_view,
+    update_settings, upsert_template,
 };
 pub use gpu::{
     cancel as gpu_cancel, install as gpu_install, remove as gpu_remove, status_json as gpu_status,

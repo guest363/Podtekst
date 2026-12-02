@@ -696,7 +696,7 @@ mod live_api_tests {
         // маршруты не должны вернуться под новыми именами.
         let (st, v) = json(http(port, "GET", "/api/summary/presets", &[], &[]));
         assert_eq!(st, 200, "summary presets: {v}");
-        assert_eq!(v["presets"].as_array().map(Vec::len), Some(7));
+        assert_eq!(v["presets"].as_array().map(Vec::len), Some(10));
         let (st, v) = json(http(port, "GET", "/api/summary/settings", &[], &[]));
         assert_eq!(st, 200, "summary settings: {v}");
         assert_eq!(v["capabilities"]["classifier"].as_str(), Some("heuristic"));
