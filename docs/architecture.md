@@ -51,6 +51,7 @@
 | Каталог ИИ-моделей | `mr_models::Manifest` | `models-manifest.json` в коде | Ссылки, SHA-256 и размеры |
 | Скачанные веса | `PathBuf` к ONNX-файлам | `<app_data>/models/<id>/` | Проверенные `.onnx` файлы |
 | Настройки приложения | `mr_app::config::AppConfig` | `<app_data>/config.json` | Устройства, пороги, язык и автоопределение звонков |
+| Словарь и пресеты | `mr_app::hotwords` | `<app_data>/config.json` | Личный словарь (до 500) и активные тематические пресеты (`hotword_presets`) |
 | Шаблоны итогов | `mr_app::summary::templates` | `<app_data>/summary_templates.json` | Пользовательские шаблоны итогов; встроенные и SPIN/STAR/SOAP в `mr-summarize` |
 
 ## Диаризация: текущая конфигурация
