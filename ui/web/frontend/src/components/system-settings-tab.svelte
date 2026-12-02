@@ -19,7 +19,7 @@ import {
   runChecks,
   system,
 } from '../lib/system.svelte.ts'
-import { emit } from '../lib/ui.svelte.ts'
+import { selectTab } from '../lib/ui.svelte.ts'
 import { openUpdateModal, update } from '../lib/update.svelte.ts'
 
 let journalExpanded = $state(false)
@@ -162,7 +162,7 @@ const handleFix = (fix: CheckFix | null): void => {
   if (fix.kind === 'open_folder' || fix.kind === 'open_settings') {
     void openTarget(fix.target)
   } else if (fix.kind === 'download_model' || fix.kind === 'download_ffmpeg') {
-    emit('open-settings', 'models')
+    selectTab('models')
   } else if (fix.kind === 'open_update') {
     openUpdateModal()
   } else if (fix.kind === 'collect_diagnostics') {
@@ -194,7 +194,8 @@ const crashKind = (): string => {
   </div>
 {/snippet}
 
-<div class="settings-pane" role="tabpanel" tabindex="0" aria-label="Система и логи">
+<div class="settings-pane" aria-label="Система и логи">
+  <div class="card-title">Система и логи</div>
   <div class="system-section">
     <div class="system-card-head">
       <span class="card-title">Состояние системы</span>

@@ -1,5 +1,16 @@
+import { readFileSync } from 'node:fs'
 import { svelte } from '@sveltejs/vite-plugin-svelte'
 import { defineConfig } from 'vite'
+
+const readRecentChangelog = (limit = 15): string => {
+  try {
+    const raw = readFileSync(new URL('../../../CHANGELOG.md', import.meta.url), 'utf8')
+    const blocks = raw.split(/(?=^## \[)/m).filter((s) => s.startsWith('## ['))
+    return blocks.slice(0, limit).join('').trim()
+  } catch {
+    return ''
+  }
+}
 
 const isMobilePlatform = Boolean(
   process.env.TAURI_ENV_PLATFORM === 'android' ||
@@ -14,6 +25,7 @@ export default defineConfig({
   plugins: [svelte()],
   define: {
     __IS_MOBILE_BUILD__: JSON.stringify(isMobilePlatform),
+    __RECENT_CHANGELOG__: JSON.stringify(readRecentChangelog()),
   },
   base: '/',
   build: {

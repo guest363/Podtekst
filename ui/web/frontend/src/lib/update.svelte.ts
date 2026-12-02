@@ -48,6 +48,10 @@ type UpdateProgressResponse = {
   running?: boolean
 }
 
+declare const __RECENT_CHANGELOG__: string
+
+export const recentChangelog = typeof __RECENT_CHANGELOG__ === 'string' ? __RECENT_CHANGELOG__ : ''
+
 export type UpdateAttempt = {
   from: string
   to: string

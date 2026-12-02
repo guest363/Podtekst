@@ -1,13 +1,9 @@
 import { isVideoPath } from './api'
 
-export type AppTab = 'studio' | 'queue' | 'people' | 'dict' | 'templates' | 'models' | 'settings'
-export type SettingsTab = 'record' | 'voices' | 'system'
+export type AppTab = 'studio' | 'queue' | 'people' | 'dict' | 'templates' | 'models' | 'system'
 
 type UiState = {
   activeTab: AppTab
-  settingsTab: SettingsTab
-  settingsOpen: boolean
-  systemOpen: boolean
   donateOpen: boolean
   transcriptOpen: boolean
   currentTranscriptPath: string
@@ -16,9 +12,6 @@ type UiState = {
 
 export const ui: UiState = $state({
   activeTab: 'studio',
-  settingsTab: 'record',
-  settingsOpen: false,
-  systemOpen: false,
   donateOpen: false,
   transcriptOpen: false,
   currentTranscriptPath: '',
@@ -89,8 +82,8 @@ export const initRouting = (): void => {
       ui.activeTab = 'templates'
     } else if (hash === '#/models') {
       ui.activeTab = 'models'
-    } else if (hash === '#/settings') {
-      ui.activeTab = 'settings'
+    } else if (hash === '#/system' || hash === '#/settings') {
+      ui.activeTab = 'system'
     } else {
       ui.activeTab = 'studio'
     }

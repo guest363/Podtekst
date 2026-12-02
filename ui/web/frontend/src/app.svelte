@@ -8,7 +8,7 @@ import People from './components/people.svelte'
 import QueueHub from './components/queue-hub.svelte'
 import RecordingDeck from './components/recording-deck.svelte'
 import Recordings from './components/recordings.svelte'
-import SettingsModal from './components/settings-modal.svelte'
+import SystemSettingsTab from './components/system-settings-tab.svelte'
 import Templates from './components/templates.svelte'
 import Toasts from './components/toasts.svelte'
 import TranscriptPage from './components/transcript-page.svelte'
@@ -43,8 +43,7 @@ import {
   openTranscriptFile,
   syncEngineFromStatus,
 } from './lib/transcript.svelte.ts'
-import type { SettingsTab } from './lib/ui.svelte.ts'
-import { emit, initRouting, on, openTranscript, selectTab, ui } from './lib/ui.svelte.ts'
+import { initRouting, on, openTranscript, selectTab, ui } from './lib/ui.svelte.ts'
 import { checkUpdate, dismissUpdate, openUpdateModal, update } from './lib/update.svelte.ts'
 
 let introOpen = $state(false)
@@ -86,67 +85,23 @@ const startRecordingFromPrompt = async (): Promise<void> => {
 }
 
 const openDiagnostics = (): void => {
-  selectTab('settings')
   if (system.summary?.status === 'error' || system.summary?.status === 'warn') {
-    const hasAudio = system.checks.some(
-      (c) =>
-        (c.id.includes('audio') || c.id.includes('mic')) &&
-        (c.status === 'warn' || c.status === 'error'),
-    )
     const hasModel = system.checks.some(
       (c) =>
         (c.id.includes('model') || c.id.includes('vad') || c.id.includes('asr')) &&
         (c.status === 'warn' || c.status === 'error'),
     )
-    if (hasAudio) {
-      emit('open-settings', 'record')
-      return
-    }
     if (hasModel) {
-      emit('open-settings', 'models')
+      selectTab('models')
       return
     }
   }
-  emit('open-settings', 'system')
-}
-
-// Слушатель диплинков живёт на уровне приложения: страница настроек
-// монтируется только на своей вкладке, и событие уходило в пустоту.
-const openSettings = (value?: unknown): void => {
-  const target = String(value ?? 'record')
-  if (
-    target === 'people' ||
-    target === 'dict' ||
-    target === 'templates' ||
-    target === 'models' ||
-    target === 'summary'
-  ) {
-    selectTab(target === 'summary' ? 'models' : target)
-    return
-  }
-  const known: SettingsTab[] = ['record', 'voices', 'system']
-  const tab = known.find((t) => t === target) ?? 'record'
-  ui.settingsTab = tab
-  selectTab('settings')
+  selectTab('system')
 }
 
 $effect(() => {
   if (settings.summaryFeature === true && !isAndroid) {
     void loadSummaryPresets()
-  }
-})
-
-$effect(() => {
-  if (ui.systemOpen) {
-    ui.systemOpen = false
-    openDiagnostics()
-  }
-})
-
-$effect(() => {
-  if (ui.settingsOpen) {
-    selectTab('settings')
-    ui.settingsOpen = false
   }
 })
 
@@ -208,7 +163,7 @@ const TAB_TITLES: Record<string, string> = {
   dict: 'Словарь',
   templates: 'Шаблоны',
   models: 'Модели ИИ',
-  settings: 'Настройки',
+  system: 'Система и логи',
 }
 
 const closeIntro = (): void => {
@@ -238,7 +193,6 @@ onMount(() => {
   on('transcript-reload', () => {
     if (ui.currentTranscriptPath) void openTranscriptFile(ui.currentTranscriptPath)
   })
-  on('open-settings', openSettings)
   void Promise.allSettled([
     loadPeople(),
     loadHotwords(),
@@ -398,41 +352,51 @@ onMount(() => {
         <button
           type="button"
           class="sidebar-btn"
-          class:active={ui.activeTab === 'settings'}
-          onclick={() => selectTab('settings')}
+          class:active={ui.activeTab === 'system'}
+          onclick={() => selectTab('system')}
         >
-          <svg class="nav-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true">
-            <path d="M4 6h9M18 6h2M4 12h3M12 12h8M4 18h11M20 18h0" />
-            <circle cx="15.5" cy="6" r="2.5" />
-            <circle cx="9.5" cy="12" r="2.5" />
-            <circle cx="17.5" cy="18" r="2.5" />
+          <svg class="nav-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <polyline points="22 12 18 12 15 21 9 3 6 12 2 12" />
           </svg>
-          <span class="sidebar-btn-label">Настройки</span>
+          <span class="sidebar-btn-label">Система и логи</span>
         </button>
       </nav>
 
       <div class="sidebar-footer">
         <button
           type="button"
-          class="status-pill sidebar-status"
-          title="Состояние системы: {statusLabel}"
-          aria-label="Открыть состояние системы"
-          onclick={openDiagnostics}
+          class="support-sidebar-btn"
+          onclick={() => (ui.donateOpen = true)}
         >
-          <span class="status-dot {statusTone}" aria-hidden="true"></span>
-          <span class="status-pill-text">{statusLabel}</span>
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M19 14c1.49-1.46 3-3.21 3-5.5A5.5 5.5 0 0 0 16.5 3c-1.76 0-3 .5-4.5 2-1.5-1.5-2.74-2-4.5-2A5.5 5.5 0 0 0 2 8.5c0 2.3 1.5 4.05 3 5.5l7 7Z" />
+          </svg>
+          <span>Поддержать проект</span>
         </button>
+
+        <div class="sidebar-footer-row">
+          <button
+            type="button"
+            class="status-pill sidebar-status"
+            title="Состояние системы: {statusLabel}"
+            aria-label="Открыть состояние системы"
+            onclick={openDiagnostics}
+          >
+            <span class="status-dot {statusTone}" aria-hidden="true"></span>
+            <span class="status-pill-text">{statusLabel}</span>
+          </button>
+        </div>
+
         <button
           type="button"
-          class="icon-btn help-btn"
-          title="Как это работает"
-          aria-label="Справка"
-          onclick={() => {
-            introStep = 1
-            introOpen = true
-          }}
+          class="sidebar-version-btn"
+          title="Версия и история изменений"
+          onclick={openUpdateModal}
         >
-          ?
+          <span>{update.current ? `v${update.current}` : 'Версия…'}</span>
+          {#if update.isNewer && update.latest}
+            <span class="sidebar-version-new">→ {update.latest}</span>
+          {/if}
         </button>
       </div>
     </aside>
@@ -457,15 +421,14 @@ onMount(() => {
           </button>
           <button
             type="button"
-            class="icon-btn help-btn"
-            title="Как это работает"
-            aria-label="Справка"
-            onclick={() => {
-              introStep = 1
-              introOpen = true
-            }}
+            class="icon-btn mobile-support-btn"
+            title="Поддержать проект"
+            aria-label="Поддержать проект"
+            onclick={() => (ui.donateOpen = true)}
           >
-            ?
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M19 14c1.49-1.46 3-3.21 3-5.5A5.5 5.5 0 0 0 16.5 3c-1.76 0-3 .5-4.5 2-1.5-1.5-2.74-2-4.5-2A5.5 5.5 0 0 0 2 8.5c0 2.3 1.5 4.05 3 5.5l7 7Z" />
+            </svg>
           </button>
         </div>
       </header>
@@ -551,9 +514,9 @@ onMount(() => {
           <div class="card models-page-card">
             <ModelsTab />
           </div>
-        {:else if ui.activeTab === 'settings'}
-          <div class="card settings-page-card">
-            <SettingsModal inline={true} />
+        {:else if ui.activeTab === 'system'}
+          <div class="card system-page-card">
+            <SystemSettingsTab />
           </div>
         {/if}
       </main>
@@ -650,16 +613,13 @@ onMount(() => {
         <button
           type="button"
           class="mobile-tab-btn"
-          class:active={ui.activeTab === 'settings'}
-          onclick={() => selectTab('settings')}
+          class:active={ui.activeTab === 'system'}
+          onclick={() => selectTab('system')}
         >
-          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true">
-            <path d="M4 6h9M18 6h2M4 12h3M12 12h8M4 18h11M20 18h0" />
-            <circle cx="15.5" cy="6" r="2.5" />
-            <circle cx="9.5" cy="12" r="2.5" />
-            <circle cx="17.5" cy="18" r="2.5" />
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <polyline points="22 12 18 12 15 21 9 3 6 12 2 12" />
           </svg>
-          <span>Настройки</span>
+          <span>Система</span>
         </button>
       </nav>
     </div>
@@ -1201,12 +1161,74 @@ onMount(() => {
   }
   .sidebar-footer {
     margin-top: auto;
-    padding-top: 14px;
+    padding-top: 12px;
     border-top: 1px solid var(--border-soft);
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .sidebar-footer-row {
     display: flex;
     align-items: center;
     justify-content: space-between;
     gap: 8px;
+  }
+  .support-sidebar-btn {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 6px 10px;
+    border-radius: var(--radius-inner);
+    border: 1px solid transparent;
+    background: transparent;
+    color: var(--text-muted);
+    font: inherit;
+    font-size: 12.5px;
+    font-weight: 600;
+    cursor: pointer;
+    width: 100%;
+    text-align: left;
+    transition: all 140ms ease;
+  }
+  .support-sidebar-btn:hover {
+    background: var(--bg-inset);
+    color: var(--accent-blue);
+  }
+  .support-sidebar-btn svg,
+  .mobile-support-btn svg {
+    color: var(--accent-rec);
+    flex-shrink: 0;
+  }
+  .sidebar-version-btn {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    width: 100%;
+    padding: 4px 10px;
+    border: none;
+    border-radius: var(--radius-sm);
+    background: transparent;
+    color: var(--text-faint);
+    font-family: var(--font-mono);
+    font-size: 11px;
+    cursor: pointer;
+    transition:
+      background 140ms ease,
+      color 140ms ease;
+  }
+  .sidebar-version-btn:hover {
+    background: var(--bg-inset);
+    color: var(--text-primary);
+  }
+  .sidebar-version-new {
+    font-family: var(--font-sans);
+    font-size: 10.5px;
+    font-weight: 700;
+    color: var(--accent-ok);
+    background: var(--accent-ok-bg);
+    padding: 1px 6px;
+    border-radius: var(--radius-pill);
   }
   .sidebar-status {
     flex: 1;
@@ -1293,7 +1315,7 @@ onMount(() => {
     .queue-page-card,
     .dict-page-card,
     .models-page-card,
-    .settings-page-card,
+    .system-page-card,
     .templates-page-card {
       flex: 1 1 auto;
       min-height: 0;
@@ -1305,8 +1327,12 @@ onMount(() => {
     }
   }
 
+  .people-page-card,
+  .queue-page-card,
+  .dict-page-card,
   .models-page-card,
-  .settings-page-card {
+  .system-page-card,
+  .templates-page-card {
     border-color: transparent;
   }
 
@@ -1341,7 +1367,7 @@ onMount(() => {
     .queue-page-card,
     .dict-page-card,
     .models-page-card,
-    .settings-page-card {
+    .system-page-card {
       padding: 14px 14px;
     }
     .templates-page-card {

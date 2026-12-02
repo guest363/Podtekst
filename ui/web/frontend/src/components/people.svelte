@@ -12,7 +12,19 @@ import {
   snippetUrl,
   voiceprintCount,
 } from '../lib/people.svelte.ts'
+import {
+  createPack,
+  deletePack,
+  exportPack,
+  importPack,
+  settings,
+  statusBadge,
+  togglePack,
+} from '../lib/settings.svelte.ts'
 import { toast, toastConfirm } from '../lib/toast.svelte.ts'
+
+let subTab = $state<'list' | 'packs'>('list')
+let packFileInput: HTMLInputElement | null = $state(null)
 
 let filtered = $derived(
   peopleState.list.filter((p) => {
@@ -201,19 +213,43 @@ const removePerson = async (name: string, packId: string): Promise<void> => {
 </script>
 
 <div class="people-pane" aria-label="Участники встречи">
-  <div class="row-between">
-    <div class="card-title">
-      Участники
-      {#if peopleState.list.length > 0}
-        <span class="count-badge">{peopleState.list.length}</span>
-      {/if}
+  <div class="people-head">
+    <div class="people-head-left">
+      <div class="card-title">
+        Участники
+        {#if peopleState.list.length > 0}
+          <span class="count-badge">{peopleState.list.length}</span>
+        {/if}
+      </div>
+      <div class="seg-bar people-seg" role="tablist" aria-label="Подразделы участников">
+        <button
+          type="button"
+          class="seg-item {subTab === 'list' ? 'active' : ''}"
+          role="tab"
+          aria-selected={subTab === 'list'}
+          onclick={() => (subTab = 'list')}
+        >
+          Участники ({peopleState.list.length})
+        </button>
+        <button
+          type="button"
+          class="seg-item {subTab === 'packs' ? 'active' : ''}"
+          role="tab"
+          aria-selected={subTab === 'packs'}
+          onclick={() => (subTab = 'packs')}
+        >
+          Голосовые пакеты ({settings.packs.length})
+        </button>
+      </div>
     </div>
-    {#if !formOpen}
+    {#if subTab === 'list' && !formOpen}
       <button class="btn-secondary" onclick={startAdd}>
         + Добавить участника
       </button>
     {/if}
   </div>
+
+  {#if subTab === 'list'}
 
   {#if formOpen}
     <div class="inline-person-form">
@@ -507,6 +543,82 @@ const removePerson = async (name: string, packId: string): Promise<void> => {
       {/each}
     {/if}
   </div>
+  {:else}
+    <div class="packs-pane" role="tabpanel" aria-label="Голосовые пакеты">
+      <div class="help-text">
+        Наборы голосов и участников: личные, рабочие или проектные. Выключенный пакет не участвует
+        в распознавании. Экспорт сохраняет пакет в папку записей, импорт принимает файлы .voicepack.zip и .json.
+      </div>
+      <div class="row-start">
+        <input
+          type="text"
+          class="input-field"
+          placeholder="Название нового пакета"
+          autocomplete="off"
+          aria-label="Название нового пакета"
+          bind:value={settings.newPackName}
+          onkeydown={(e) => {
+            if (e.key === 'Enter') void createPack()
+          }}
+        />
+        <button class="btn-secondary" onclick={() => void createPack()}>Создать пакет</button>
+        <button class="btn-secondary" onclick={() => packFileInput?.click()}>Импортировать</button>
+        <input
+          type="file"
+          accept=".zip,.json"
+          hidden
+          aria-label="Выбрать файл пакета для импорта"
+          bind:this={packFileInput}
+          onchange={(e) => {
+            const f = e.currentTarget.files?.[0]
+            e.currentTarget.value = ''
+            if (f) void importPack(f)
+          }}
+        />
+      </div>
+      <div class="recordings-list" id="packsListSettings">
+        {#if settings.packs.length === 0}
+          <div class="empty-note">Пакетов пока нет. Создайте первый кнопкой выше.</div>
+        {:else}
+          {#each settings.packs as p (p.id)}
+            <div class="rec-item">
+              <div class="rec-info">
+                <span class="rec-name">{p.name}</span>
+                <span class="rec-meta">
+                  Голосов: {p.voiceprints_count || 0} •
+                  <button
+                    type="button"
+                    class="link-meta-btn"
+                    title="Показать участников этого пакета"
+                    onclick={() => {
+                      peopleState.selectedPackFilter = p.id
+                      subTab = 'list'
+                    }}
+                  >
+                    Участников: {p.people_count || 0} →
+                  </button>
+                </span>
+              </div>
+              <div class="rec-actions">
+                {@html statusBadge(p.enabled ? 'ok' : '', p.enabled ? 'Вкл' : 'Выкл')}
+                <button class="btn-secondary btn-sm" onclick={() => void togglePack(p)}>
+                  {p.enabled ? 'Выключить' : 'Включить'}
+                </button>
+                <button class="btn-secondary btn-sm" onclick={() => void exportPack(p)}>
+                  Экспорт
+                </button>
+                {#if p.id !== 'default'}
+                  <button class="btn-secondary btn-sm" onclick={() => deletePack(p)}>
+                    Удалить
+                  </button>
+                {/if}
+              </div>
+            </div>
+          {/each}
+        {/if}
+      </div>
+    </div>
+  {/if}
 </div>
 
 <style>
@@ -516,6 +628,44 @@ const removePerson = async (name: string, packId: string): Promise<void> => {
     gap: 12px;
     width: 100%;
     min-width: 0;
+  }
+  .people-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px 14px;
+    flex-wrap: wrap;
+  }
+  .people-head-left {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    flex-wrap: wrap;
+  }
+  .people-seg .seg-item {
+    flex: 0 0 auto;
+    padding: 5px 12px;
+    white-space: nowrap;
+  }
+  .packs-pane {
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+  }
+  .link-meta-btn {
+    border: none;
+    background: transparent;
+    padding: 0;
+    font: inherit;
+    font-size: 11.5px;
+    font-weight: 600;
+    color: var(--accent-blue);
+    cursor: pointer;
+    text-decoration: underline;
+    text-underline-offset: 2px;
+  }
+  .link-meta-btn:hover {
+    color: #1a4299;
   }
   :global(.chip) {
     box-sizing: border-box;

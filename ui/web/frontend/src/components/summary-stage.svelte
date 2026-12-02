@@ -11,7 +11,7 @@ import {
   summaryState,
 } from '../lib/summary.svelte.ts'
 import { summaryElapsed } from '../lib/summary-ui.ts'
-import { closeTranscript, emit } from '../lib/ui.svelte.ts'
+import { closeTranscript, selectTab } from '../lib/ui.svelte.ts'
 
 let confirmHead = $state<HTMLElement | null>(null)
 
@@ -60,7 +60,7 @@ $effect(() => {
 })
 
 const openSettings = (): void => {
-  emit('open-settings', 'summary')
+  selectTab('models')
 }
 
 const retryShort = async (): Promise<void> => {

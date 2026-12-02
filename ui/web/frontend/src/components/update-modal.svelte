@@ -6,18 +6,71 @@ import {
   applyUpdate,
   checkUpdate,
   closeUpdateModal,
+  recentChangelog,
   skipVersion,
   update,
 } from '../lib/update.svelte.ts'
 
+type ReleaseEntry = {
+  version: string
+  date: string
+  body: string
+}
+
+const parseChangelog = (raw: string): ReleaseEntry[] => {
+  if (!raw) return []
+  return raw
+    .split(/(?=^## \[)/m)
+    .map((block): ReleaseEntry | null => {
+      const m = block.match(/^## \[([^\]]+)\](?:\s*-\s*(\S+))?[^\n]*\n?([\s\S]*)$/)
+      if (!m) return null
+      return { version: m[1].trim(), date: (m[2] || '').trim(), body: m[3].trim() }
+    })
+    .filter((item): item is ReleaseEntry => item !== null && item.body.length > 0)
+}
+
+const changelogEntries = parseChangelog(recentChangelog)
+
 let { recording }: { recording?: boolean } = $props()
+let selectedVersion = $state('')
 
 const isRecording = $derived(recording ?? system.snapshot?.recording?.active === true)
 const releaseUrl = $derived(update.url || 'https://github.com/guest363/podtekst/releases/latest')
 
+const releases = $derived.by((): ReleaseEntry[] => {
+  const list = [...changelogEntries]
+  if (update.latest && update.notes) {
+    const idx = list.findIndex((r) => r.version === update.latest)
+    const entry: ReleaseEntry = {
+      version: update.latest,
+      date: update.date ? update.date.slice(0, 10) : '',
+      body: update.notes,
+    }
+    if (idx >= 0) list[idx] = entry
+    else list.unshift(entry)
+  }
+  return list
+})
+
+const activeRelease = $derived(
+  releases.find((r) => r.version === selectedVersion) ?? releases[0] ?? null,
+)
+
 // Владелец пропа может не передать состояние записи: читаем его из снимка системы.
 $effect(() => {
   if (update.modalOpen && recording === undefined && !system.snapshot) void loadSystem()
+})
+
+$effect(() => {
+  if (!update.modalOpen) {
+    selectedVersion = ''
+    return
+  }
+  if (!selectedVersion || !releases.some((r) => r.version === selectedVersion)) {
+    const preferred = update.isNewer ? update.latest : update.current
+    selectedVersion =
+      releases.find((r) => r.version === preferred)?.version ?? releases[0]?.version ?? ''
+  }
 })
 
 $effect(() => {
@@ -47,8 +100,9 @@ $effect(() => {
 
 // Очистка заметок от универсальных шаблонов установки других ОС и diff-ссылок
 const cleanedNotes = $derived.by(() => {
-  if (!update.notes) return ''
-  return update.notes
+  const raw = activeRelease?.body || update.notes || ''
+  if (!raw) return ''
+  return raw
     .replace(/##?\s*Как обновиться[\s\S]*?(?=##|Z)/gi, '')
     .replace(/Инструкция по установке без подписи ОС:.*$/gim, '')
     .replace(/Полный список изменений:.*$/gim, '')
@@ -291,8 +345,18 @@ const onWindowKey = (e: KeyboardEvent): void => {
                 <a class="btn-primary side-action-btn" href={releaseUrl} target="_blank" rel="noopener noreferrer">
                   Страница релиза
                 </a>
+              {:else}
+                <button
+                  class="btn-secondary side-action-btn"
+                  disabled={update.checking}
+                  onclick={() => void checkUpdate(true, true)}
+                >
+                  {update.checking ? 'Проверяю…' : 'Проверить обновления'}
+                </button>
               {/if}
-              <button class="btn-secondary side-action-btn" onclick={closeUpdateModal}>Позже</button>
+              <button class="btn-secondary side-action-btn" onclick={closeUpdateModal}>
+                {update.isNewer ? 'Позже' : 'Закрыть'}
+              </button>
               {#if update.isNewer && !update.error}
                 <div class="side-skip-wrap">
                   {#if update.skippedVersion === update.latest}
@@ -313,11 +377,31 @@ const onWindowKey = (e: KeyboardEvent): void => {
         <section class="update-split-main" aria-label="Список изменений">
           <div class="main-header">
             <div class="main-title-row">
-              <span class="main-title">Что изменилось</span>
+              <span class="main-title">
+                Что изменилось{activeRelease ? ` в ${activeRelease.version}` : ''}
+              </span>
               {#if parsedNotes.items.length > 0}
                 <span class="count-badge">{parsedNotes.items.length}</span>
               {/if}
+              {#if activeRelease?.date}
+                <span class="release-date-tag">{activeRelease.date}</span>
+              {/if}
             </div>
+            {#if releases.length > 1}
+              <div class="version-pills" role="tablist" aria-label="Версии релизов">
+                {#each releases as rel (rel.version)}
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={activeRelease?.version === rel.version}
+                    class="version-pill {activeRelease?.version === rel.version ? 'active' : ''}"
+                    onclick={() => (selectedVersion = rel.version)}
+                  >
+                    {rel.version}
+                  </button>
+                {/each}
+              </div>
+            {/if}
             {#if parsedNotes.intro}
               <p class="main-intro">{parsedNotes.intro}</p>
             {/if}
@@ -546,6 +630,44 @@ const onWindowKey = (e: KeyboardEvent): void => {
     font-size: 13.5px;
     font-weight: 700;
     color: var(--text-primary);
+  }
+  .release-date-tag {
+    margin-left: auto;
+    font-size: 11px;
+    font-family: var(--font-mono);
+    color: var(--text-faint);
+  }
+  .version-pills {
+    display: flex;
+    gap: 5px;
+    overflow-x: auto;
+    padding: 3px 0 2px;
+    scrollbar-width: none;
+  }
+  .version-pills::-webkit-scrollbar {
+    display: none;
+  }
+  .version-pill {
+    flex: 0 0 auto;
+    border: 1px solid var(--border-card);
+    background: #fff;
+    color: var(--text-muted);
+    font-family: var(--font-mono);
+    font-size: 11px;
+    font-weight: 600;
+    padding: 2px 8px;
+    border-radius: var(--radius-pill);
+    cursor: pointer;
+    transition: all 140ms ease;
+  }
+  .version-pill:hover {
+    background: var(--bg-inset);
+    color: var(--text-primary);
+  }
+  .version-pill.active {
+    background: #16233a;
+    border-color: #16233a;
+    color: #fff;
   }
   .main-intro {
     font-size: 11.5px;
