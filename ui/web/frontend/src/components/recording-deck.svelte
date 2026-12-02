@@ -11,12 +11,16 @@ import {
 import {
   clearAutoDetectPrompt,
   hasSystemAudio,
+  setAutoDetectMode,
+  setAutoTranscribe,
+  setRecordMode,
   settings,
   syncAutoDetectStatus,
 } from '../lib/settings.svelte.ts'
+import { runChecks, system } from '../lib/system.svelte.ts'
 import { toast } from '../lib/toast.svelte.ts'
 import { engine, syncEngineFromStatus } from '../lib/transcript.svelte.ts'
-import { emit, openTranscript, ui } from '../lib/ui.svelte.ts'
+import { emit, openTranscript, selectTab } from '../lib/ui.svelte.ts'
 
 type RecordStartResponse = OkResponse & {
   mic_muted?: boolean
@@ -44,7 +48,7 @@ type StatusResponse = {
   system_audio_permission?: boolean
   recording?: boolean
   elapsed?: number
-  device?: { mic_name?: string; mic_muted?: boolean }
+  device?: { mic_name?: string; mic_muted?: boolean; has_system_audio?: boolean }
   auto_detect?: unknown
 }
 
@@ -56,6 +60,7 @@ let systemAudioPermission = $state(true)
 let timerText = $state('00:00:00')
 let micName = $state('Определение…')
 let micMuted = $state(false)
+let probingMic = $state(false)
 let micRms = $state(0)
 let sysRms = $state(0)
 
@@ -72,6 +77,26 @@ let busyFile = $derived(
 )
 
 const hotkeyLabel = /Mac/i.test(navigator.userAgent) ? 'Cmd+Shift+R' : 'Ctrl+Shift+R'
+
+const cycleAutoDetect = (): void => {
+  const next =
+    settings.autoDetectMode === 'off'
+      ? 'notify'
+      : settings.autoDetectMode === 'notify'
+        ? 'auto'
+        : 'off'
+  void setAutoDetectMode(next)
+}
+
+const probeMic = async (): Promise<void> => {
+  if (probingMic || system.checksLoading) return
+  probingMic = true
+  try {
+    await runChecks(true)
+  } finally {
+    probingMic = false
+  }
+}
 
 const WAVE_BARS_COUNT = 44
 const waveDelays = Array.from({ length: WAVE_BARS_COUNT }, (_, i) => {
@@ -209,6 +234,9 @@ const pollLevels = async (): Promise<void> => {
     if (d.device) {
       micName = d.device.mic_name || 'Недоступен'
       micMuted = !!d.device.mic_muted
+      if (typeof d.device.has_system_audio === 'boolean' && !isMobile) {
+        settings.systemAudio = d.device.has_system_audio
+      }
     } else {
       micName = 'Недоступен'
     }
@@ -322,10 +350,8 @@ onMount(() => {
           <button
             type="button"
             class="clean-chip"
-            onclick={() => {
-              ui.settingsOpen = true
-            }}
-            title="ffmpeg нужен для записи экрана — установите его в Настройках → Компоненты"
+            onclick={() => selectTab('models')}
+            title="ffmpeg нужен для записи экрана — установите его в разделе «Модели ИИ»"
           >
             <span>Запись экрана: нужен ffmpeg</span>
           </button>
@@ -341,17 +367,64 @@ onMount(() => {
         {/if}
 
         {#if !isMobile}
-          <div
-            class="clean-chip static {micMuted ? 'warn' : ''}"
-            title={micMuted ? 'Микрофон выключен в системе' : `Микрофон: ${micName}`}
+          <button
+            type="button"
+            class="clean-chip {micMuted ? 'warn' : ''}"
+            disabled={isRecording || probingMic || system.checksLoading}
+            onclick={() => void probeMic()}
+            title={micMuted ? 'Микрофон выключен в системе' : `Микрофон: ${micName}. Нажмите для проверки`}
           >
             <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
               <path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"/>
               <path d="M19 10v2a7 7 0 0 1-14 0v-2"/>
               <line x1="12" y1="19" x2="12" y2="22"/>
             </svg>
-            <span class="mic-name-text">{micMuted ? 'Микрофон заглушен' : micName}</span>
-          </div>
+            <span class="mic-name-text">
+              {probingMic ? 'Проверка…' : micMuted ? 'Микрофон заглушен' : micName}
+            </span>
+          </button>
+
+          {#if hasSystemAudio()}
+            <button
+              type="button"
+              class="clean-chip {settings.recordMode === 'split' ? 'active' : ''}"
+              disabled={isRecording}
+              aria-pressed={settings.recordMode === 'split'}
+              onclick={() => void setRecordMode(settings.recordMode === 'split' ? 'mix' : 'split')}
+              title={settings.recordMode === 'split'
+                ? 'Встреча · 2 канала (микрофон и собеседники раздельно)'
+                : 'Обычная · 1 канал (только микрофон)'}
+            >
+              <span>{settings.recordMode === 'split' ? 'Встреча · 2 кан.' : 'Обычная · 1 кан.'}</span>
+            </button>
+          {/if}
+        {/if}
+
+        <button
+          type="button"
+          class="clean-chip {settings.autoTranscribe ? 'ok' : ''}"
+          aria-pressed={settings.autoTranscribe}
+          onclick={() => void setAutoTranscribe(!settings.autoTranscribe)}
+          title="Расшифровывать автоматически после остановки записи"
+        >
+          <span>Авторасшифровка: {settings.autoTranscribe ? 'Вкл' : 'Выкл'}</span>
+        </button>
+
+        {#if !isMobile && settings.autoDetectSupported}
+          <button
+            type="button"
+            class="clean-chip"
+            onclick={cycleAutoDetect}
+            title="Автоопределение звонков: Выкл → Уведомлять → Автозапись"
+          >
+            <span>
+              Звонки: {settings.autoDetectMode === 'off'
+                ? 'Выкл'
+                : settings.autoDetectMode === 'notify'
+                  ? 'Уведомлять'
+                  : 'Автозапись'}
+            </span>
+          </button>
         {/if}
       </div>
     </div>

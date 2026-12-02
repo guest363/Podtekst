@@ -1,17 +1,12 @@
 <script lang="ts">
-import type { ModelInfo } from '../lib/api'
-import { isAndroid, isMobile, remainingMb } from '../lib/api'
+import { isMobile } from '../lib/api'
 import { peopleState } from '../lib/people.svelte.ts'
 import {
   createPack,
   deletePack,
-  downloadFfmpeg,
   exportPack,
-  ffmpeg,
   hasSystemAudio,
   importPack,
-  loadFfmpeg,
-  loadModels,
   setAutoDetectMode,
   setAutoTranscribe,
   setRecordMode,
@@ -20,11 +15,9 @@ import {
   togglePack,
 } from '../lib/settings.svelte.ts'
 import type { DevicesInfo } from '../lib/system.svelte.ts'
-import { openTarget, runChecks, system } from '../lib/system.svelte.ts'
-import { downloadModel, engine, ensureStream } from '../lib/transcript.svelte.ts'
+import { runChecks, system } from '../lib/system.svelte.ts'
 import { selectTab, ui } from '../lib/ui.svelte.ts'
 import { checkUpdate, update } from '../lib/update.svelte.ts'
-import SummarySettingsTab from './summary-settings-tab.svelte'
 import SystemSettingsTab from './system-settings-tab.svelte'
 
 type Props = {
@@ -47,53 +40,6 @@ const systemAudio = $derived(system.snapshot?.devices?.has_system_audio === true
 const systemAudioText = $derived(
   systemAudio ? 'доступен' : settings.platform === 'macos' ? 'нужен BlackHole' : 'не найден',
 )
-const coreReady = $derived(system.snapshot?.models?.core_ready === true)
-const summaryModels = $derived(settings.models.filter((m) => m.kind === 'summary'))
-const visibleModels = $derived(settings.models.filter((m) => m.kind !== 'summary'))
-const systemModels = $derived(
-  (system.snapshot?.models?.items || []).filter((m) => m.kind !== 'summary'),
-)
-const allInstalled = $derived(
-  Boolean(
-    systemModels.length &&
-      systemModels.every((m) => m.is_installed && !m.has_update && !m.needs_reinstall),
-  ),
-)
-const modelsBadgeKind = $derived(allInstalled ? 'ok' : coreReady ? 'ok' : 'warn')
-const modelsBadgeLabel = $derived(
-  allInstalled ? 'Все готовы' : coreReady ? 'Базовые готовы' : 'Не всё',
-)
-// Манифест несёт дату ISO вида 2026-11-15T00:00:00; в интерфейсе нужен только день.
-const manifestDate = $derived(
-  settings.manifestUpdatedAt
-    ? settings.manifestUpdatedAt.slice(0, 10).split('-').reverse().join('.')
-    : '',
-)
-const ffmpegSourceText = $derived(
-  ffmpeg.source === 'app'
-    ? 'управляется приложением'
-    : ffmpeg.source === 'path'
-      ? 'системный'
-      : 'не определён',
-)
-const ffmpegBadge = $derived(
-  ffmpeg.downloading
-    ? statusBadge('info', `Скачивание ${ffmpeg.pct}%`)
-    : !ffmpeg.known
-      ? statusBadge('info', 'Проверка…')
-      : !ffmpeg.available
-        ? statusBadge('warn', ffmpeg.installed ? 'Нужна переустановка' : 'Не установлен')
-        : ffmpeg.canUpdate
-          ? statusBadge(
-              'warn',
-              ffmpeg.pairOk === false
-                ? 'Нужна переустановка'
-                : `Обновление до ${ffmpeg.expectedVersion || 'версии сборки'}`,
-            )
-          : statusBadge('ok', 'Готов'),
-)
-
-void loadFfmpeg()
 
 const onWindowKey = (e: KeyboardEvent): void => {
   if (!inline && ui.settingsOpen && !ui.donateOpen && e.key === 'Escape') {
@@ -141,24 +87,6 @@ const onWindowKey = (e: KeyboardEvent): void => {
     >
       Голосовые пакеты
     </button>
-    <button
-      class="settings-tab {tab === 'models' ? 'active' : ''}"
-      role="tab"
-      aria-selected={tab === 'models'}
-      onclick={() => (ui.settingsTab = 'models')}
-    >
-      Компоненты
-    </button>
-    {#if settings.summaryFeature === true && !isAndroid}
-      <button
-        class="settings-tab {tab === 'summary' ? 'active' : ''}"
-        role="tab"
-        aria-selected={tab === 'summary'}
-        onclick={() => (ui.settingsTab = 'summary')}
-      >
-        Итоги
-      </button>
-    {/if}
     <button
       class="settings-tab {tab === 'system' ? 'active' : ''}"
       role="tab"
@@ -368,161 +296,6 @@ const onWindowKey = (e: KeyboardEvent): void => {
             {/if}
           </div>
         </div>
-      {:else if tab === 'models'}
-        <div class="settings-pane models-pane" role="tabpanel" tabindex="0" aria-label="Компоненты">
-          <div class="row-between">
-            <div class="card-title">Модели и компоненты</div>
-            {@html statusBadge(modelsBadgeKind, modelsBadgeLabel)}
-          </div>
-          <div class="help-text">
-            Нейросети работают полностью офлайн на вашем процессоре. Для первой расшифровки достаточно Silero VAD и GigaAM.
-          </div>
-          <div id="modelsListSettings">
-            {#if !isMobile}
-              <div class="rec-item">
-                <div class="rec-info">
-                  <span class="rec-name">ffmpeg</span>
-                  <span class="rec-meta">
-                    Нужен для записи экрана, импорта видео (MP4, MKV, MOV, WEBM) и экспорта MP3.
-                    Для записи звука и расшифровки не нужен.
-                  </span>
-                  {#if ffmpeg.available}
-                    <div class="system-facts">
-                      <span class="system-key">Версия</span>
-                      <span class="system-val">
-                        {ffmpeg.version || 'не определена'}{ffmpeg.ffprobeVersion
-                          ? ` · ffprobe ${ffmpeg.ffprobeVersion}`
-                          : ''}
-                      </span>
-                      <span class="system-key">Источник</span>
-                      <span class="system-val">{ffmpegSourceText}</span>
-                      {#if ffmpeg.pairOk !== null}
-                        <span class="system-key">ffmpeg и ffprobe</span>
-                        <span class="system-val">
-                          {ffmpeg.pairOk ? 'версии совпадают' : 'версии не совпадают'}
-                        </span>
-                      {/if}
-                    </div>
-                  {/if}
-                  {#if ffmpeg.error && !ffmpeg.downloading}
-                    <span class="rec-meta ffmpeg-error">
-                      {ffmpeg.error}
-                      {#if ffmpeg.manualUrl}
-                        <a href={ffmpeg.manualUrl} target="_blank" rel="noreferrer">
-                          Страница загрузки
-                        </a>
-                      {/if}
-                    </span>
-                  {/if}
-                  {#if ffmpeg.downloading}
-                    <div
-                      class="vu-track progress-track"
-                      role="progressbar"
-                      aria-valuenow={ffmpeg.pct}
-                      aria-label="Прогресс установки ffmpeg"
-                    >
-                      <div class="vu-bar" style={`width: ${ffmpeg.pct}%`}></div>
-                    </div>
-                  {/if}
-                </div>
-                <div class="rec-actions">
-                  {@html ffmpegBadge}
-                  {#if ffmpeg.known && !ffmpeg.available}
-                    <button
-                      class="btn-primary btn-sm"
-                      disabled={ffmpeg.downloading}
-                      onclick={() => void downloadFfmpeg(ffmpeg.installed)}
-                    >
-                      {ffmpeg.installed ? 'Переустановить' : 'Скачать'}
-                    </button>
-                  {:else if ffmpeg.canUpdate}
-                    <button
-                      class="btn-primary btn-sm"
-                      disabled={ffmpeg.downloading}
-                      onclick={() => void downloadFfmpeg(ffmpeg.pairOk === false)}
-                    >
-                      {ffmpeg.pairOk === false ? 'Переустановить' : 'Обновить'}
-                    </button>
-                  {/if}
-                </div>
-              </div>
-            {/if}
-            {#if visibleModels.length === 0}
-              <div class="empty-note">Не удалось загрузить модели</div>
-            {:else}
-              {#each visibleModels as m (m.id)}
-                {@const sizeMb = remainingMb(m)}
-                {@const pct = engine.downloading[m.id]}
-                {@const badge = pct !== undefined
-                  ? statusBadge('info', `Скачивание ${pct}%`)
-                  : m.is_installed
-                    ? m.needs_reinstall
-                      ? statusBadge('warn', 'Нужна переустановка')
-                      : m.has_update
-                        ? statusBadge('warn', `Обновление до v${m.version}`)
-                        : statusBadge('ok', `Скачана v${m.installed_version ?? m.version}`)
-                    : statusBadge('info', `${sizeMb} МБ`)}
-                <div class="rec-item">
-                  <div class="rec-info">
-                    <span class="rec-name">{m.title}</span>
-                    <span class="rec-meta">{m.description || m.id}</span>
-                    {#if pct !== undefined}
-                      <div class="vu-track progress-track" role="progressbar" aria-valuenow={pct} aria-label={`Прогресс скачивания ${m.title}`}>
-                        <div class="vu-bar" style={`width: ${pct}%`}></div>
-                      </div>
-                    {/if}
-                  </div>
-                  <div class="rec-actions">
-                    {@html badge}
-                    {#if !m.is_installed}
-                      <button
-                        class="btn-secondary btn-sm"
-                        disabled={pct !== undefined}
-                        onclick={() => void downloadModel(m)}
-                      >
-                        Скачать
-                      </button>
-                    {:else if m.has_update || m.needs_reinstall}
-                      <button
-                        class="btn-primary btn-sm"
-                        disabled={pct !== undefined}
-                        onclick={() => void downloadModel(m)}
-                      >
-                        {m.has_update ? 'Обновить' : 'Переустановить'}
-                      </button>
-                    {/if}
-                  </div>
-                </div>
-              {/each}
-            {/if}
-          </div>
-          {#if isAndroid}
-            <div class="help-text">
-              На Android ffmpeg не используется: запись экрана и импорт видео там недоступны.
-            </div>
-          {/if}
-          <div class="help-text">
-            Версии этой сборки. {#if manifestDate}Манифест моделей от {manifestDate}.{/if}
-            Новые версии моделей приходят с обновлением приложения, ffmpeg
-            устанавливается по кнопке.
-          </div>
-          {#if summaryModels.length > 0 && settings.summaryFeature === true && !isAndroid}
-            <div class="help-text">
-              Модель итогов — в разделе
-              <button class="link-btn" onclick={() => (ui.settingsTab = 'summary')}>«Итоги»</button>.
-            </div>
-          {/if}
-          <div class="row-start">
-            <button class="btn-secondary" onclick={() => void loadModels()}>Обновить список</button>
-            {#if !isMobile}
-              <button class="btn-secondary" onclick={() => void openTarget('models')}>
-                Открыть папку моделей
-              </button>
-            {/if}
-          </div>
-        </div>
-      {:else if tab === 'summary' && settings.summaryFeature === true && !isAndroid}
-        <SummarySettingsTab />
       {:else if tab === 'system'}
         <SystemSettingsTab />
       {/if}
@@ -645,47 +418,6 @@ const onWindowKey = (e: KeyboardEvent): void => {
     display: flex; flex-direction: column; gap: 14px;
     padding-top: 2px;
   }
-  .models-pane {
-    gap: 10px;
-  }
-  .models-pane :global(.status-badge) {
-    border: 0;
-    background: transparent;
-    padding-inline: 0;
-    white-space: normal;
-  }
-  #modelsListSettings .rec-item {
-    align-items: start;
-    padding-block: 7px;
-  }
-  #modelsListSettings .rec-item:first-child {
-    border-top: 0;
-    padding-top: 4px;
-  }
-  #modelsListSettings .rec-name {
-    white-space: normal;
-    overflow-wrap: anywhere;
-  }
-  #modelsListSettings .rec-actions {
-    min-height: 22px;
-    flex-wrap: wrap;
-  }
-  #modelsListSettings .progress-track {
-    max-width: 33rem;
-  }
-  #modelsListSettings .rec-item:has(.progress-track) .rec-actions button:disabled {
-    display: none;
-  }
-  @media (min-width: 1240px) {
-    .settings-inline-wrap #modelsListSettings .system-facts {
-      grid-template-columns: repeat(3, max-content minmax(0, max-content));
-      column-gap: 8px;
-      padding-top: 2px;
-    }
-    .settings-inline-wrap #modelsListSettings .system-key:not(:first-child) {
-      margin-inline-start: 16px;
-    }
-  }
   .link-meta-btn {
     border: none;
     background: transparent;
@@ -700,12 +432,6 @@ const onWindowKey = (e: KeyboardEvent): void => {
   }
   .link-meta-btn:hover {
     color: #1a4299;
-  }
-  .ffmpeg-error {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 6px;
-    color: var(--accent-rec);
   }
   .audio-diag-block {
     border-top: 1px solid var(--border-soft);

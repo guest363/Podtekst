@@ -1,6 +1,6 @@
 import type { ModelInfo, Voicepack } from './api'
 import { isMobile, readJsonSafe } from './api'
-import { errText, isRecord, readLocal } from './guards.ts'
+import { errText, isRecord } from './guards.ts'
 import { loadPeople } from './people.svelte.ts'
 import { toast, toastConfirm } from './toast.svelte.ts'
 
@@ -60,19 +60,11 @@ type SettingsState = {
   autoDetectCapability: AutoDetectCapability
   autoRecording: boolean
   autoDetectPrompt: AutoDetectPrompt | null
-  speakers: number
   hotwords: string[]
   ctcEnabled: boolean
   hotwordsLoaded: boolean
   summaryFeature: boolean | null
   manifestUpdatedAt: string
-}
-
-// 0 — автоопределение диаризации; 2..6 — фиксированное число спикеров.
-const storedSpeakers = (): number => {
-  if (typeof localStorage === 'undefined') return 0
-  const n = Number(readLocal('mr_speakers'))
-  return Number.isInteger(n) && n >= 2 && n <= 6 ? n : 0
 }
 
 export const settings: SettingsState = $state({
@@ -89,7 +81,6 @@ export const settings: SettingsState = $state({
   autoDetectCapability: 'unsupported',
   autoRecording: false,
   autoDetectPrompt: null,
-  speakers: storedSpeakers(),
   hotwords: [],
   ctcEnabled: true,
   hotwordsLoaded: false,
@@ -250,15 +241,6 @@ export const setAutoTranscribe = async (enabled: boolean): Promise<void> => {
   } catch {
     settings.autoTranscribe = previous
     toast('Не удалось сохранить авто-расшифровку', 'error')
-  }
-}
-
-export const setSpeakers = (n: number): void => {
-  settings.speakers = Number.isInteger(n) && n >= 2 && n <= 6 ? n : 0
-  try {
-    localStorage.setItem('mr_speakers', String(settings.speakers))
-  } catch {
-    /* приватный режим: настройка просто не переживёт перезагрузку */
   }
 }
 

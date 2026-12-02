@@ -3,6 +3,7 @@ import { onMount } from 'svelte'
 import CrashBanner from './components/crash-banner.svelte'
 import Dictionary from './components/dictionary.svelte'
 import DonateModal from './components/donate-modal.svelte'
+import ModelsTab from './components/models-tab.svelte'
 import People from './components/people.svelte'
 import QueueHub from './components/queue-hub.svelte'
 import RecordingDeck from './components/recording-deck.svelte'
@@ -113,14 +114,19 @@ const openDiagnostics = (): void => {
 // монтируется только на своей вкладке, и событие уходило в пустоту.
 const openSettings = (value?: unknown): void => {
   const target = String(value ?? 'record')
-  if (target === 'people' || target === 'dict' || target === 'templates') {
-    selectTab(target)
+  if (
+    target === 'people' ||
+    target === 'dict' ||
+    target === 'templates' ||
+    target === 'models' ||
+    target === 'summary'
+  ) {
+    selectTab(target === 'summary' ? 'models' : target)
     return
   }
-  const known: SettingsTab[] = ['record', 'voices', 'models', 'summary', 'system']
+  const known: SettingsTab[] = ['record', 'voices', 'system']
   const tab = known.find((t) => t === target) ?? 'record'
-  ui.settingsTab =
-    tab === 'summary' && (settings.summaryFeature !== true || isAndroid) ? 'record' : tab
+  ui.settingsTab = tab
   selectTab('settings')
 }
 
@@ -201,6 +207,7 @@ const TAB_TITLES: Record<string, string> = {
   people: 'Участники',
   dict: 'Словарь',
   templates: 'Шаблоны',
+  models: 'Модели ИИ',
   settings: 'Настройки',
 }
 
@@ -283,6 +290,7 @@ onMount(() => {
       </div>
 
       <nav class="sidebar-nav" aria-label="Основная навигация">
+        <div class="sidebar-group-label">Работа</div>
         <button
           type="button"
           class="sidebar-btn"
@@ -317,6 +325,7 @@ onMount(() => {
           {/if}
         </button>
 
+        <div class="sidebar-group-label spaced">База знаний</div>
         <button
           type="button"
           class="sidebar-btn"
@@ -367,6 +376,24 @@ onMount(() => {
             {/if}
           </button>
         {/if}
+
+        <div class="sidebar-group-label spaced">Система</div>
+        <button
+          type="button"
+          class="sidebar-btn"
+          class:active={ui.activeTab === 'models'}
+          onclick={() => selectTab('models')}
+        >
+          <svg class="nav-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <rect x="4" y="4" width="16" height="16" rx="2" />
+            <rect x="9" y="9" width="6" height="6" />
+            <path d="M9 1v3M15 1v3M9 20v3M15 20v3M20 9h3M20 14h3M1 9h3M1 14h3" />
+          </svg>
+          <span class="sidebar-btn-label">Модели ИИ</span>
+          {#if coreModels.length > 0 && !coreInstalled}
+            <span class="sidebar-dot-warn" title="Не все базовые модели скачаны" aria-hidden="true"></span>
+          {/if}
+        </button>
 
         <button
           type="button"
@@ -520,6 +547,10 @@ onMount(() => {
           <div class="card templates-page-card">
             <Templates />
           </div>
+        {:else if ui.activeTab === 'models'}
+          <div class="card models-page-card">
+            <ModelsTab />
+          </div>
         {:else if ui.activeTab === 'settings'}
           <div class="card settings-page-card">
             <SettingsModal inline={true} />
@@ -601,6 +632,20 @@ onMount(() => {
             <span>Шаблоны</span>
           </button>
         {/if}
+
+        <button
+          type="button"
+          class="mobile-tab-btn"
+          class:active={ui.activeTab === 'models'}
+          onclick={() => selectTab('models')}
+        >
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <rect x="4" y="4" width="16" height="16" rx="2" />
+            <rect x="9" y="9" width="6" height="6" />
+            <path d="M9 1v3M15 1v3M9 20v3M15 20v3M20 9h3M20 14h3M1 9h3M1 14h3" />
+          </svg>
+          <span>Модели</span>
+        </button>
 
         <button
           type="button"
@@ -1125,6 +1170,17 @@ onMount(() => {
   .sidebar-btn.active .nav-icon {
     color: inherit;
   }
+  .sidebar-group-label {
+    font-size: 10.5px;
+    font-weight: 700;
+    letter-spacing: 0.04em;
+    text-transform: uppercase;
+    color: var(--text-faint);
+    padding: 2px 12px 1px;
+  }
+  .sidebar-group-label.spaced {
+    margin-top: 10px;
+  }
   .sidebar-count {
     margin-left: auto;
     font-size: 11px;
@@ -1134,6 +1190,14 @@ onMount(() => {
     border: 1px solid var(--border-soft);
     border-radius: var(--radius-pill);
     padding: 0 6px;
+  }
+  .sidebar-dot-warn {
+    margin-left: auto;
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background: var(--accent-amber);
+    flex-shrink: 0;
   }
   .sidebar-footer {
     margin-top: auto;
@@ -1228,6 +1292,7 @@ onMount(() => {
     .people-page-card,
     .queue-page-card,
     .dict-page-card,
+    .models-page-card,
     .settings-page-card,
     .templates-page-card {
       flex: 1 1 auto;
@@ -1240,6 +1305,7 @@ onMount(() => {
     }
   }
 
+  .models-page-card,
   .settings-page-card {
     border-color: transparent;
   }
@@ -1274,6 +1340,7 @@ onMount(() => {
     .people-page-card,
     .queue-page-card,
     .dict-page-card,
+    .models-page-card,
     .settings-page-card {
       padding: 14px 14px;
     }

@@ -385,8 +385,6 @@ export const startTranscription = async (rawPath: string): Promise<void> => {
       body: JSON.stringify({
         file: rawPath,
         engine: 'auto',
-        min_speakers: settings.speakers,
-        max_speakers: settings.speakers,
       }),
     })
     const d = await readJsonSafe<TranscribeStartResponse>(r)
