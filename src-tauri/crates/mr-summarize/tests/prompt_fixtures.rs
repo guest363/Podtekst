@@ -30,7 +30,7 @@ fn prompts_for_matrix_fixtures_contain_catalog_sections() {
         let preset = preset::get(preset_id).unwrap();
         let built = build(preset, file, language);
         assert_eq!(built.prompt_version, preset.prompt_version);
-        for section in preset.sections {
+        for section in preset.sections.iter() {
             assert!(
                 built.user.contains(&format!("## {}", section.title_ru)),
                 "{preset_id} missing {}",

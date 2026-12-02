@@ -312,6 +312,7 @@ pub(super) fn run(
                 }
                 if is_gigaam_quiet_latin_hallucination(
                     gigaam_is_v4,
+                    &opts.language,
                     rms_raw,
                     ctc.used,
                     ctc.conf_min,
@@ -694,16 +695,17 @@ fn apply_dictionary(dictionary: &Dictionary, ctc_used: bool, text: &mut String) 
 
 fn is_gigaam_quiet_latin_hallucination(
     gigaam_is_v4: bool,
+    language: &str,
     rms_raw: f32,
     ctc_used: bool,
     ctc_conf_min: f32,
     text: &str,
 ) -> bool {
     const QUIET_HALLUCINATION_RMS: f32 = 0.004;
-    if !gigaam_is_v4 || rms_raw >= QUIET_HALLUCINATION_RMS {
-        return false;
-    }
-    if ctc_used && ctc_conf_min >= confidence_threshold() as f32 {
+    // Порог калиброван по замеру на стереозаписях с GigaAM-v4 + CTC:
+    // ложные одиночные Okay./Yeah. на шуме и обрывках эха держат conf 0.49–0.57.
+    const LATIN_FILLER_CTC_CONF: f32 = 0.65;
+    if !gigaam_is_v4 || language.eq_ignore_ascii_case("en") {
         return false;
     }
     let trimmed = text.trim();
@@ -718,7 +720,25 @@ fn is_gigaam_quiet_latin_hallucination(
             return false;
         }
     }
-    has_ascii_alpha
+    if !has_ascii_alpha {
+        return false;
+    }
+    let token = trimmed.trim_matches(|c: char| !c.is_alphanumeric() && c != '-');
+    if ["mm-hmm", "uh-huh", "mhm", "hmm"]
+        .iter()
+        .any(|f| token.eq_ignore_ascii_case(f))
+    {
+        return true;
+    }
+    if ["okay", "yeah"]
+        .iter()
+        .any(|f| token.eq_ignore_ascii_case(f))
+        && ctc_used
+        && ctc_conf_min < LATIN_FILLER_CTC_CONF
+    {
+        return true;
+    }
+    rms_raw < QUIET_HALLUCINATION_RMS && (!ctc_used || ctc_conf_min < confidence_threshold() as f32)
 }
 
 #[cfg(test)]
@@ -762,25 +782,41 @@ mod tests {
     #[test]
     fn gigaam_v4_quiet_latin_hallucination_guard_preserves_real_speech() {
         assert!(is_gigaam_quiet_latin_hallucination(
-            true, 0.001, false, 0.0, "Okay."
+            true, "auto", 0.001, false, 0.0, "Okay."
         ));
         assert!(is_gigaam_quiet_latin_hallucination(
-            true, 0.002, true, 0.40, "Okay."
+            true, "auto", 0.002, true, 0.40, "Okay."
+        ));
+        assert!(is_gigaam_quiet_latin_hallucination(
+            true, "auto", 0.0075, true, 0.565, "Okay."
+        ));
+        assert!(is_gigaam_quiet_latin_hallucination(
+            true, "auto", 0.030, true, 0.493, "Yeah."
+        ));
+        assert!(is_gigaam_quiet_latin_hallucination(
+            true, "ru", 0.019, true, 0.681, "Mm-hmm."
         ));
         assert!(!is_gigaam_quiet_latin_hallucination(
-            true, 0.002, true, 0.75, "Okay."
+            true, "en", 0.019, true, 0.681, "Mm-hmm."
         ));
         assert!(!is_gigaam_quiet_latin_hallucination(
-            true, 0.01, false, 0.0, "Okay."
+            true, "auto", 0.002, true, 0.75, "Okay."
         ));
         assert!(!is_gigaam_quiet_latin_hallucination(
-            true, 0.001, false, 0.0, "Да."
+            true, "auto", 0.01, false, 0.0, "Okay."
         ));
         assert!(!is_gigaam_quiet_latin_hallucination(
-            false, 0.001, false, 0.0, "Okay."
+            true, "auto", 0.030, true, 0.918, "No."
+        ));
+        assert!(!is_gigaam_quiet_latin_hallucination(
+            true, "auto", 0.001, false, 0.0, "Да."
+        ));
+        assert!(!is_gigaam_quiet_latin_hallucination(
+            false, "auto", 0.001, false, 0.0, "Okay."
         ));
         assert!(!is_gigaam_quiet_latin_hallucination(
             true,
+            "auto",
             0.001,
             false,
             0.0,

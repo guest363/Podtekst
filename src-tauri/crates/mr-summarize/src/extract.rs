@@ -12,7 +12,7 @@ pub(crate) use assignee::assignee_for;
 pub(crate) use clean::{clean_task_text, task_object_key};
 
 pub(crate) struct Candidate {
-    pub section_id: &'static str,
+    pub section_id: String,
     pub item: SummaryItem,
 }
 
@@ -55,9 +55,13 @@ const FIRST_PERSON: &[&str] = &[
 /// Fallback обязан остаться заземлённым: только явные source-реплики,
 /// без новых фактов.
 pub(crate) fn candidates(transcript: &Transcript, preset: &Preset) -> Vec<Candidate> {
-    let decisions = section_id(preset, &["decisions"]);
-    let tasks = section_id(preset, &["tasks", "next_steps", "todo"]);
-    let questions = section_id(preset, &["questions"]);
+    let decisions = section_id(preset, &["decisions"], Some(SectionRole::Decision));
+    let tasks = section_id(
+        preset,
+        &["tasks", "next_steps", "todo"],
+        Some(SectionRole::Task),
+    );
+    let questions = section_id(preset, &["questions"], None);
     let known = speaker_names(&transcript.utterances);
     let mut decision_items = Vec::new();
     let mut task_items: Vec<(Candidate, u8)> = Vec::new();
@@ -69,25 +73,25 @@ pub(crate) fn candidates(transcript: &Transcript, preset: &Preset) -> Vec<Candid
             continue;
         }
         let normalized = text::normalize(source);
-        if let Some(section) = questions {
+        if let Some(section) = questions.as_ref() {
             if cues::question_line(source) {
                 question_items.push(Candidate {
-                    section_id: section,
+                    section_id: section.clone(),
                     item: plain_item(source, SectionRole::Plain, utterance_index),
                 });
                 continue;
             }
         }
-        if let Some(section) = decisions {
+        if let Some(section) = decisions.as_ref() {
             if cues::decision_cue(source) {
                 decision_items.push(Candidate {
-                    section_id: section,
+                    section_id: section.clone(),
                     item: plain_item(source, SectionRole::Decision, utterance_index),
                 });
                 continue;
             }
         }
-        if let Some(section) = tasks {
+        if let Some(section) = tasks.as_ref() {
             if let Some(kind) = task_kind(source, &normalized, &known) {
                 // Обязательство без объекта («Возьму... сделаю») — шум, не задача.
                 if task_object_key(source).is_none() {
@@ -98,7 +102,7 @@ pub(crate) fn candidates(transcript: &Transcript, preset: &Preset) -> Vec<Candid
                 let text = clean_task_text(source, task.deadline.as_deref());
                 task_items.push((
                     Candidate {
-                        section_id: section,
+                        section_id: section.clone(),
                         item: SummaryItem {
                             text,
                             role: SectionRole::Task,
@@ -146,10 +150,14 @@ fn name_key(name: &str) -> String {
     normalized.chars().take(take).collect()
 }
 
-fn section_id(preset: &Preset, ids: &[&str]) -> Option<&'static str> {
-    ids.iter()
-        .find_map(|id| preset.sections.iter().find(|s| s.id == *id))
-        .map(|s| s.id)
+fn section_id(preset: &Preset, ids: &[&str], fallback_role: Option<SectionRole>) -> Option<String> {
+    fallback_role
+        .and_then(|role| preset.sections.iter().find(|s| s.role == role))
+        .or_else(|| {
+            ids.iter()
+                .find_map(|id| preset.sections.iter().find(|s| s.id == *id))
+        })
+        .map(|s| s.id.clone().into_owned())
 }
 
 fn plain_item(source: &str, role: SectionRole, utterance_index: usize) -> SummaryItem {

@@ -1,6 +1,6 @@
 import { isVideoPath } from './api'
 
-export type AppTab = 'studio' | 'queue' | 'people' | 'dict' | 'settings'
+export type AppTab = 'studio' | 'queue' | 'people' | 'dict' | 'templates' | 'settings'
 export type SettingsTab = 'record' | 'voices' | 'models' | 'summary' | 'system'
 
 type UiState = {
@@ -85,6 +85,8 @@ export const initRouting = (): void => {
       ui.activeTab = 'people'
     } else if (hash === '#/dict') {
       ui.activeTab = 'dict'
+    } else if (hash === '#/templates') {
+      ui.activeTab = 'templates'
     } else if (hash === '#/settings') {
       ui.activeTab = 'settings'
     } else {

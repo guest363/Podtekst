@@ -77,6 +77,7 @@ pub(super) fn dispatch(
     }
     let get = matches!(method, tiny_http::Method::Get);
     let post = matches!(method, tiny_http::Method::Post);
+    let delete = matches!(method, tiny_http::Method::Delete);
     let _: Result<(), ApiError> = match (method, path) {
         (tiny_http::Method::Get, "/api/summary") => {
             let Some(file) = query_param(query, "file") else {
@@ -197,6 +198,45 @@ pub(super) fn dispatch(
             );
             Ok(())
         }
+        (tiny_http::Method::Post, "/api/summary/templates") => {
+            if let Err(error) = summary::ensure_enabled() {
+                error_response(request, error);
+                return;
+            }
+            match read_json(&mut request) {
+                Ok(body) => match summary::upsert_template(&body) {
+                    Ok(view) => json_response(request, merge_ok(view), 200),
+                    Err(error) => error_response(request, error),
+                },
+                Err(error) => error_response(request, error),
+            }
+            Ok(())
+        }
+        (tiny_http::Method::Delete, "/api/summary/templates") => {
+            if let Err(error) = summary::ensure_enabled() {
+                error_response(request, error);
+                return;
+            }
+            let id = match query_param(query, "id") {
+                Some(q) if !q.trim().is_empty() => q,
+                _ => match read_json(&mut request) {
+                    Ok(body) => body
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string(),
+                    Err(error) => {
+                        error_response(request, error);
+                        return;
+                    }
+                },
+            };
+            match summary::delete_template(id.trim()) {
+                Ok(view) => json_response(request, merge_ok(view), 200),
+                Err(error) => error_response(request, error),
+            }
+            Ok(())
+        }
         (tiny_http::Method::Get, "/api/summary/gpu") => {
             if let Err(error) = summary::ensure_enabled() {
                 error_response(request, error);
@@ -263,8 +303,28 @@ pub(super) fn dispatch(
             }
             Ok(())
         }
+        (
+            _,
+            "/api/summary"
+            | "/api/summary/classify"
+            | "/api/summary/generate"
+            | "/api/summary/cancel"
+            | "/api/summary/presets"
+            | "/api/summary/templates"
+            | "/api/summary/gpu"
+            | "/api/summary/gpu/install"
+            | "/api/summary/gpu/cancel"
+            | "/api/summary/gpu/remove"
+            | "/api/summary/settings",
+        ) => {
+            error_response(
+                request,
+                ApiError::new(405, "method_not_allowed", "Метод не поддерживается."),
+            );
+            Ok(())
+        }
         _ if path == "/api/summary" || path.starts_with("/api/summary/") => {
-            if get || post {
+            if get || post || delete {
                 error_response(
                     request,
                     ApiError::new(404, "not_found", "Маршрут итогов не найден."),

@@ -8,13 +8,14 @@ import QueueHub from './components/queue-hub.svelte'
 import RecordingDeck from './components/recording-deck.svelte'
 import Recordings from './components/recordings.svelte'
 import SettingsModal from './components/settings-modal.svelte'
+import Templates from './components/templates.svelte'
 import Toasts from './components/toasts.svelte'
 import TranscriptPage from './components/transcript-page.svelte'
 import UpdateModal from './components/update-modal.svelte'
 import type { OkResponse } from './lib/api'
 import { isAndroid, isCoreModel, isMobile, readJsonSafe, remainingMb } from './lib/api'
 import { errText, readLocal } from './lib/guards.ts'
-import { loadPeople } from './lib/people.svelte.ts'
+import { loadPeople, peopleState } from './lib/people.svelte.ts'
 import { loadQueue, queueState } from './lib/queue.svelte.ts'
 import { loadRecordings, recordings } from './lib/recordings.svelte.ts'
 import {
@@ -22,6 +23,7 @@ import {
   dismissAutoDetectPrompt,
   loadAutoDetect,
   loadAutoTranscribe,
+  loadHotwords,
   loadModels,
   loadRecordMode,
   loadSummaryFeature,
@@ -29,6 +31,7 @@ import {
   refreshAutoDetectStatus,
   settings,
 } from './lib/settings.svelte.ts'
+import { loadSummaryPresets, summaryState } from './lib/summary.svelte.ts'
 import { loadSupportInfo } from './lib/support.svelte.ts'
 import { loadSystem, runChecks, system } from './lib/system.svelte.ts'
 import { toast } from './lib/toast.svelte.ts'
@@ -110,7 +113,7 @@ const openDiagnostics = (): void => {
 // монтируется только на своей вкладке, и событие уходило в пустоту.
 const openSettings = (value?: unknown): void => {
   const target = String(value ?? 'record')
-  if (target === 'people' || target === 'dict') {
+  if (target === 'people' || target === 'dict' || target === 'templates') {
     selectTab(target)
     return
   }
@@ -120,6 +123,12 @@ const openSettings = (value?: unknown): void => {
     tab === 'summary' && (settings.summaryFeature !== true || isAndroid) ? 'record' : tab
   selectTab('settings')
 }
+
+$effect(() => {
+  if (settings.summaryFeature === true && !isAndroid) {
+    void loadSummaryPresets()
+  }
+})
 
 $effect(() => {
   if (ui.systemOpen) {
@@ -191,6 +200,7 @@ const TAB_TITLES: Record<string, string> = {
   queue: 'Очередь',
   people: 'Участники',
   dict: 'Словарь',
+  templates: 'Шаблоны',
   settings: 'Настройки',
 }
 
@@ -224,6 +234,7 @@ onMount(() => {
   on('open-settings', openSettings)
   void Promise.allSettled([
     loadPeople(),
+    loadHotwords(),
     loadRecordings(),
     loadQueue().then(() => syncEngineFromStatus(queueState.running, queueState.currentFile || '')),
     loadVoicePacks(),
@@ -317,6 +328,9 @@ onMount(() => {
             <path d="M5.5 21a6.5 6.5 0 0 1 13 0" />
           </svg>
           <span class="sidebar-btn-label">Участники</span>
+          {#if peopleState.list.length > 0}
+            <span class="sidebar-count">{peopleState.list.length}</span>
+          {/if}
         </button>
 
         <button
@@ -335,6 +349,24 @@ onMount(() => {
             <span class="sidebar-count">{settings.hotwords.length}</span>
           {/if}
         </button>
+
+        {#if settings.summaryFeature === true && !isAndroid}
+          <button
+            type="button"
+            class="sidebar-btn"
+            class:active={ui.activeTab === 'templates'}
+            onclick={() => selectTab('templates')}
+          >
+            <svg class="nav-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <rect x="3" y="3" width="18" height="18" rx="2" />
+              <path d="M9 3v18M9 9h12" />
+            </svg>
+            <span class="sidebar-btn-label">Шаблоны</span>
+            {#if summaryState.presets.length > 0}
+              <span class="sidebar-count">{summaryState.presets.length}</span>
+            {/if}
+          </button>
+        {/if}
 
         <button
           type="button"
@@ -484,6 +516,10 @@ onMount(() => {
           <div class="card dict-page-card">
             <Dictionary />
           </div>
+        {:else if ui.activeTab === 'templates' && settings.summaryFeature === true && !isAndroid}
+          <div class="card templates-page-card">
+            <Templates />
+          </div>
         {:else if ui.activeTab === 'settings'}
           <div class="card settings-page-card">
             <SettingsModal inline={true} />
@@ -550,6 +586,21 @@ onMount(() => {
           </svg>
           <span>Словарь</span>
         </button>
+
+        {#if settings.summaryFeature === true && !isAndroid}
+          <button
+            type="button"
+            class="mobile-tab-btn"
+            class:active={ui.activeTab === 'templates'}
+            onclick={() => selectTab('templates')}
+          >
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <rect x="3" y="3" width="18" height="18" rx="2" />
+              <path d="M9 3v18M9 9h12" />
+            </svg>
+            <span>Шаблоны</span>
+          </button>
+        {/if}
 
         <button
           type="button"
@@ -1177,11 +1228,15 @@ onMount(() => {
     .people-page-card,
     .queue-page-card,
     .dict-page-card,
-    .settings-page-card {
+    .settings-page-card,
+    .templates-page-card {
       flex: 1 1 auto;
       min-height: 0;
       overflow-y: auto;
       padding: 18px 20px;
+    }
+    .templates-page-card {
+      padding: 0;
     }
   }
 
@@ -1221,6 +1276,10 @@ onMount(() => {
     .dict-page-card,
     .settings-page-card {
       padding: 14px 14px;
+    }
+    .templates-page-card {
+      padding: 0;
+      overflow: hidden;
     }
     .mobile-header {
       display: flex !important;

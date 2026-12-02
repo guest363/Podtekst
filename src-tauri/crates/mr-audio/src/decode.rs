@@ -373,8 +373,54 @@ pub fn is_video_path(path: &Path) -> bool {
     matches!(ext.as_str(), "mp4" | "mkv" | "mov" | "avi" | "webm" | "m4v")
 }
 
+fn symphonia_media_info(path: &Path, count_packets: bool) -> Option<(f64, usize)> {
+    let file = std::fs::File::open(path).ok()?;
+    let mss = symphonia::core::io::MediaSourceStream::new(Box::new(file), Default::default());
+    let mut hint = symphonia::core::probe::Hint::new();
+    if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+        hint.with_extension(ext);
+    }
+    let mut probed = symphonia::default::get_probe()
+        .format(&hint, mss, &Default::default(), &Default::default())
+        .ok()?;
+    let track = probed
+        .format
+        .tracks()
+        .iter()
+        .find(|t| t.codec_params.codec != symphonia::core::codecs::CODEC_TYPE_NULL)?;
+    let track_id = track.id;
+    let channels = track.codec_params.channels.map(|c| c.count()).unwrap_or(0);
+    let time_base = track.codec_params.time_base.or_else(|| {
+        track
+            .codec_params
+            .sample_rate
+            .filter(|&r| r > 0)
+            .map(|r| symphonia::core::units::TimeBase::new(1, r))
+    })?;
+    if let Some(n_frames) = track.codec_params.n_frames.filter(|&n| n > 0) {
+        let dur = ts_to_sec(time_base, 0, n_frames);
+        if dur > 0.0 {
+            return Some((dur, channels));
+        }
+    }
+    if !count_packets {
+        return None;
+    }
+    let mut total_dur: u64 = 0;
+    while let Ok(pkt) = probed.format.next_packet() {
+        if pkt.track_id() == track_id {
+            total_dur = total_dur.saturating_add(pkt.dur);
+        }
+    }
+    if total_dur == 0 {
+        return None;
+    }
+    Some((ts_to_sec(time_base, 0, total_dur), channels))
+}
+
 /// Длительность и число каналов без полного декодирования: WAV — из заголовка,
-/// остальные контейнеры — `ffprobe` (он уже нужен для MKV/WebM/MOV/AVI).
+/// форматы symphonia (MP3/M4A/OGG/FLAC) — нативно, остальное — `ffprobe` с
+/// пакетным fallback через symphonia для MP3 без Xing-заголовка.
 pub fn media_info(path: &Path) -> Option<(f64, usize)> {
     let is_wav = path
         .extension()
@@ -389,9 +435,10 @@ pub fn media_info(path: &Path) -> Option<(f64, usize)> {
             return Some((dur, ch as usize));
         }
     }
-    // shortcut: ffprobe — внешний бинарник; без него длительность не-WAV
-    // догрузит плеер из метаданных. upgrade: symphonia для MP3/M4A/OGG.
-    let out = crate::tools::external_command(crate::tools::ffprobe_path())
+    if let Some(info) = symphonia_media_info(path, false) {
+        return Some(info);
+    }
+    if let Some(out) = crate::tools::external_command(crate::tools::ffprobe_path())
         .args([
             "-v",
             "error",
@@ -404,20 +451,23 @@ pub fn media_info(path: &Path) -> Option<(f64, usize)> {
         ])
         .arg(path)
         .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let text = String::from_utf8_lossy(&out.stdout);
-    let (mut duration, mut channels) = (None, 0usize);
-    for line in text.lines() {
-        if let Some(v) = line.strip_prefix("duration=") {
-            duration = v.trim().parse::<f64>().ok();
-        } else if let Some(v) = line.strip_prefix("channels=") {
-            channels = v.trim().parse().unwrap_or(0);
+        .ok()
+        .filter(|o| o.status.success())
+    {
+        let text = String::from_utf8_lossy(&out.stdout);
+        let (mut duration, mut channels) = (None, 0usize);
+        for line in text.lines() {
+            if let Some(v) = line.strip_prefix("duration=") {
+                duration = v.trim().parse::<f64>().ok().filter(|&d| d > 0.0);
+            } else if let Some(v) = line.strip_prefix("channels=") {
+                channels = v.trim().parse().unwrap_or(0);
+            }
+        }
+        if let Some(dur) = duration {
+            return Some((dur, channels));
         }
     }
-    Some((duration?, channels))
+    symphonia_media_info(path, true)
 }
 
 pub fn has_audio_track(path: &Path) -> bool {
@@ -690,6 +740,12 @@ mod tests {
         std::fs::write(&path, &wav).unwrap();
 
         assert!(has_audio_track(&path), "ADPCM WAV признан без аудио");
+        let (dur, ch) = media_info(&path).expect("длительность ADPCM WAV");
+        assert!(
+            dur > 0.1 && ch == 1,
+            "ожидалась длительность >0.1 с и 1 канал, получено {dur}, {ch}"
+        );
+        assert!(symphonia_media_info(&path, true).is_some());
         let chans = decode_to_channels_16k(&path).expect("декодирование IMA ADPCM");
         assert_eq!(chans.len(), 1);
         let n = chans[0].len();

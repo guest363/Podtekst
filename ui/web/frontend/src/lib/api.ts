@@ -101,14 +101,35 @@ export type SummarySection = {
   items: SummaryItem[]
 }
 
+export type SummaryPresetKind = 'builtin' | 'methodology' | 'custom'
+
+export type SummaryProtocolMode = 'balanced' | 'qa' | 'strict'
+
 export type SummaryPresetSection = {
   id: string
   title: string
+  hint?: string
   role: SummaryRole
+}
+
+export type SummaryTemplatePayload = {
+  id?: string
+  label: string
+  short?: string
+  caution?: string
+  role?: string
+  domain?: string
+  protocol_mode: SummaryProtocolMode
+  ignore_chatter: boolean
+  hide_empty: boolean
+  sensitive?: boolean
+  sections: SummaryPresetSection[]
 }
 
 export type SummaryPreset = {
   id: string
+  kind?: SummaryPresetKind
+  editable?: boolean
   label: string
   short: string
   caution: string
@@ -117,6 +138,9 @@ export type SummaryPreset = {
   sensitive: boolean
   role?: string
   domain?: string
+  protocol_mode?: SummaryProtocolMode
+  ignore_chatter?: boolean
+  hide_empty?: boolean
   prompt_version?: string
   speaker_primary?: string[]
 }

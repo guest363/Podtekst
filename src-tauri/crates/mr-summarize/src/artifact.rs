@@ -166,12 +166,12 @@ pub struct PresetInfo {
 impl PresetInfo {
     pub fn from_preset(preset: &Preset, confirmed_sensitive: bool, language: Language) -> Self {
         Self {
-            id: preset.id.to_owned(),
+            id: preset.id.as_ref().to_owned(),
             version: crate::preset::PRESET_VERSION,
             label: if language == Language::En {
-                preset.label_en
+                preset.label_en.as_ref()
             } else {
-                preset.label_ru
+                preset.label_ru.as_ref()
             }
             .to_owned(),
             confirmed_sensitive,
@@ -272,6 +272,20 @@ impl SummaryArtifact {
                 break;
             }
             self.summary.sections.retain(|s| s.id != *id);
+            self.summary.items_total = self.summary.sections.iter().map(|s| s.items.len()).sum();
+            size = serde_json::to_vec(self)?.len();
+        }
+        // Кастомные и методические id отсутствуют в DROP_ORDER: дорезаем хвост при переполнении.
+        while size > MAX_JSON_BYTES && self.summary.sections.len() > 1 {
+            let Some(pos) = self
+                .summary
+                .sections
+                .iter()
+                .rposition(|s| !NEVER_DROP.contains(&s.id.as_str()))
+            else {
+                break;
+            };
+            self.summary.sections.remove(pos);
             self.summary.items_total = self.summary.sections.iter().map(|s| s.items.len()).sum();
             size = serde_json::to_vec(self)?.len();
         }

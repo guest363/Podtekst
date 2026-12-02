@@ -126,7 +126,7 @@ fn flat_output_infers_decisions_tasks_questions() {
         .sections
         .iter()
         .filter(|s| !s.items.is_empty())
-        .map(|s| s.id)
+        .map(|s| s.id.as_str())
         .collect();
     assert!(ids.contains(&"decisions"), "{ids:?}");
     assert!(ids.contains(&"tasks"), "{ids:?}");
@@ -320,5 +320,91 @@ fn strips_closed_range_inline_and_truncated_citations() {
     assert_eq!(
         tasks.items[0].task.as_ref().unwrap().deadline.as_deref(),
         Some("до пятницы")
+    );
+}
+
+#[test]
+fn methodology_heading_tail_and_universal_absence_work() {
+    let output = "\
+## Ситуация у клиента
+- Нагрузка 100 запросов в минуту [#1].
+## I · Последствия и потери
+- не обсуждалось
+## Следующие шаги
+- Проверить пилот [#2]; Кто: Анна; Срок: к пятнице
+";
+    let parsed = parse(output, p("spin")).unwrap();
+    let sit = parsed
+        .sections
+        .iter()
+        .find(|s| s.id == "situation")
+        .unwrap();
+    assert_eq!(sit.items.len(), 1);
+    let imp = parsed
+        .sections
+        .iter()
+        .find(|s| s.id == "implication")
+        .unwrap();
+    assert!(imp.items.is_empty(), "{:?}", imp.items);
+    let next = parsed
+        .sections
+        .iter()
+        .find(|s| s.id == "next_steps")
+        .unwrap();
+    assert_eq!(next.items.len(), 1);
+    assert!(next.items[0].task.is_some());
+
+    let mut custom = p("meeting").clone();
+    custom.kind = preset::PresetKind::Custom;
+    custom.hide_empty = true;
+    custom.sections = vec![
+        preset::SectionSpec {
+            id: "sec_1".into(),
+            title_ru: "Решения встречи".into(),
+            title_en: "Decisions".into(),
+            hint: "".into(),
+            role: SectionRole::Decision,
+        },
+        preset::SectionSpec {
+            id: "sec_2".into(),
+            title_ru: "Поручения".into(),
+            title_en: "Tasks".into(),
+            hint: "".into(),
+            role: SectionRole::Task,
+        },
+    ]
+    .into();
+    let p2 = parse(
+        "## Решения встречи\n- Решений не принималось.\n## Поручения\n- Задач нет\n",
+        &custom,
+    );
+    assert!(p2.is_err());
+
+    custom.hide_empty = false;
+    let kept = parse(
+        "## Решения встречи\n- не обсуждалось\n## Поручения\n- Проверить отчёт [#0]; Кто: Анна; Срок: завтра\n",
+        &custom,
+    )
+    .unwrap();
+    assert_eq!(kept.sections[0].items.len(), 1);
+
+    let spin_variants = parse(
+        "## 1. Ситуация у клиента\n- Отдел из 5 человек [#0].\n## Следующие шаги (поручения)\n- Выслать расчёт [#1]; Кто: Анна; Срок: завтра\n",
+        p("spin"),
+    )
+    .unwrap();
+    assert_eq!(spin_variants.parser_recovered, 0);
+    let next_s = spin_variants
+        .sections
+        .iter()
+        .find(|s| s.id == "next_steps")
+        .unwrap();
+    assert_eq!(next_s.items.len(), 1);
+    assert_eq!(
+        next_s.items[0]
+            .task
+            .as_ref()
+            .and_then(|t| t.assignee.as_deref()),
+        Some("Анна")
     );
 }
