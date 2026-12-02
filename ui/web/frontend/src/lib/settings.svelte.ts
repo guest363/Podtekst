@@ -7,6 +7,7 @@ import { toast, toastConfirm } from './toast.svelte.ts'
 export type AutoDetectMode = 'off' | 'notify' | 'auto'
 export type AutoDetectCapability = 'process' | 'device_only' | 'unsupported'
 export type AutoDetectPrompt = { id: string; app: string }
+export type HotwordPreset = { id: string; name: string; description: string; terms: string[] }
 
 type StatusResponse = {
   platform?: string
@@ -41,6 +42,8 @@ type HotwordsResponse = {
   error?: string
   hotwords?: unknown[]
   ctc_enabled?: boolean
+  active_presets?: unknown[]
+  presets?: unknown[]
 }
 type ExportPackResponse = { ok?: boolean; path?: string; error?: string }
 type ImportPackResponse = { ok?: boolean; pack?: { name?: string }; error?: string }
@@ -61,6 +64,8 @@ type SettingsState = {
   autoRecording: boolean
   autoDetectPrompt: AutoDetectPrompt | null
   hotwords: string[]
+  hotwordPresets: HotwordPreset[]
+  activeHotwordPresets: string[]
   ctcEnabled: boolean
   hotwordsLoaded: boolean
   summaryFeature: boolean | null
@@ -82,6 +87,8 @@ export const settings: SettingsState = $state({
   autoRecording: false,
   autoDetectPrompt: null,
   hotwords: [],
+  hotwordPresets: [],
+  activeHotwordPresets: [],
   ctcEnabled: true,
   hotwordsLoaded: false,
   summaryFeature: null,
@@ -421,32 +428,59 @@ export const loadModels = async (): Promise<void> => {
   } catch {}
 }
 
+const parseStringList = (raw: unknown): string[] =>
+  Array.isArray(raw) ? raw.filter((x): x is string => typeof x === 'string') : []
+
+const parsePresets = (raw: unknown): HotwordPreset[] => {
+  if (!Array.isArray(raw)) return []
+  const out: HotwordPreset[] = []
+  for (const item of raw) {
+    if (!isRecord(item)) continue
+    const id = typeof item.id === 'string' ? item.id : ''
+    const name = typeof item.name === 'string' ? item.name : ''
+    const description = typeof item.description === 'string' ? item.description : ''
+    const terms = parseStringList(item.terms)
+    if (id && name) out.push({ id, name, description, terms })
+  }
+  return out
+}
+
 export const loadHotwords = async (): Promise<void> => {
   try {
     const d = await readJsonSafe<HotwordsResponse>(await fetch('/api/hotwords'))
-    if (Array.isArray(d.hotwords))
-      settings.hotwords = d.hotwords.filter((x: unknown) => typeof x === 'string')
+    if (Array.isArray(d.hotwords)) settings.hotwords = parseStringList(d.hotwords)
+    if (Array.isArray(d.active_presets))
+      settings.activeHotwordPresets = parseStringList(d.active_presets)
+    if (Array.isArray(d.presets)) settings.hotwordPresets = parsePresets(d.presets)
     if (typeof d.ctc_enabled === 'boolean') settings.ctcEnabled = d.ctc_enabled
     settings.hotwordsLoaded = true
   } catch {}
 }
 
-export const saveHotwords = async (hotwords: string[], ctcEnabled: boolean): Promise<boolean> => {
+export const saveHotwords = async (
+  hotwords: string[],
+  ctcEnabled: boolean,
+  activePresets: string[] = settings.activeHotwordPresets,
+): Promise<boolean> => {
   try {
     const d = await readJsonSafe<HotwordsResponse>(
       await fetch('/api/hotwords', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ hotwords, ctc_enabled: ctcEnabled }),
+        body: JSON.stringify({
+          hotwords,
+          ctc_enabled: ctcEnabled,
+          active_presets: activePresets,
+        }),
       }),
     )
     if (!d.ok) {
       toast(d.error || 'Не удалось сохранить словарь', 'error')
       return false
     }
-    settings.hotwords = Array.isArray(d.hotwords)
-      ? d.hotwords.filter((x): x is string => typeof x === 'string')
-      : []
+    settings.hotwords = parseStringList(d.hotwords)
+    if (Array.isArray(d.active_presets))
+      settings.activeHotwordPresets = parseStringList(d.active_presets)
     settings.ctcEnabled = d.ctc_enabled !== false
     settings.hotwordsLoaded = true
     return true
@@ -454,6 +488,13 @@ export const saveHotwords = async (hotwords: string[], ctcEnabled: boolean): Pro
     toast(`Не удалось сохранить словарь: ${errText(e)}`, 'error')
     return false
   }
+}
+
+export const toggleHotwordPreset = async (presetId: string): Promise<boolean> => {
+  const active = settings.activeHotwordPresets.includes(presetId)
+    ? settings.activeHotwordPresets.filter((id) => id !== presetId)
+    : [...settings.activeHotwordPresets, presetId]
+  return saveHotwords(settings.hotwords, settings.ctcEnabled, active)
 }
 
 export const addHotword = async (term: string): Promise<boolean> => {

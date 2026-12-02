@@ -80,7 +80,7 @@ impl Cli {
             language: self.language.to_lowercase(),
             min_speakers: self.min_speakers,
             max_speakers: self.max_speakers,
-            hotwords: crate::config::configured_hotwords(),
+            hotwords: crate::config::effective_hotwords(),
             ctc_enabled: self.ctc.allows(crate::config::configured_ctc_enabled()),
         }
     }

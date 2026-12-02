@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use mr_audio::decode::{decode_to_channels_16k_auto, is_video_path};
-use mr_ml::hotwords::{confidence_threshold, sanitize_hotwords};
+use mr_ml::hotwords::{confidence_threshold, sanitize_effective_hotwords};
 
 use super::artifacts::{write_run_manifest, write_transcript_doc};
 use super::asr_engine::{pick_asr_engine, AsrEngine};
@@ -331,7 +331,7 @@ fn transcribe_file_inner(
     if ctc_used_any {
         engine_name.push_str(" + CTC-уточнение");
     }
-    let hotwords_applied = sanitize_hotwords(&opts.hotwords);
+    let hotwords_applied = sanitize_effective_hotwords(&opts.hotwords);
     let speakers_info_json: Vec<serde_json::Value> =
         speakers_info.iter().map(report::speaker_to_json).collect();
     let diarized = merged.iter().any(|utterance| utterance.diarized);

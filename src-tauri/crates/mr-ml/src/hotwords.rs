@@ -2,6 +2,7 @@ use std::collections::HashSet;
 
 /// Без зависимости от ONNX: конфиг и HTTP собираются и без моделей.
 pub const MAX_HOTWORDS: usize = 500;
+pub const MAX_EFFECTIVE_HOTWORDS: usize = 700;
 pub const MAX_HOTWORD_CHARS: usize = 64;
 pub const DEFAULT_CONFIDENCE_THRESHOLD: f64 = 0.55;
 
@@ -39,7 +40,7 @@ pub fn normalize_word(s: &str) -> String {
         .to_string()
 }
 
-pub fn sanitize_hotwords(raw: &[String]) -> Vec<String> {
+fn sanitize_capped(raw: &[String], max_items: usize) -> Vec<String> {
     let mut seen = HashSet::new();
     let mut out = Vec::new();
     for r in raw {
@@ -50,11 +51,19 @@ pub fn sanitize_hotwords(raw: &[String]) -> Vec<String> {
         if seen.insert(n) {
             out.push(r.trim().to_string());
         }
-        if out.len() >= MAX_HOTWORDS {
+        if out.len() >= max_items {
             break;
         }
     }
     out
+}
+
+pub fn sanitize_hotwords(raw: &[String]) -> Vec<String> {
+    sanitize_capped(raw, MAX_HOTWORDS)
+}
+
+pub fn sanitize_effective_hotwords(raw: &[String]) -> Vec<String> {
+    sanitize_capped(raw, MAX_EFFECTIVE_HOTWORDS)
 }
 
 pub struct HotwordEntry {
@@ -66,7 +75,7 @@ pub struct HotwordEntry {
 pub fn parse_hotwords(raw: &[String]) -> Vec<HotwordEntry> {
     let mut out = Vec::new();
     let mut seen: std::collections::HashSet<(String, String)> = std::collections::HashSet::new();
-    for r in sanitize_hotwords(raw) {
+    for r in sanitize_effective_hotwords(raw) {
         if let Some((a, b)) = r.split_once("=>") {
             let from: Vec<String> = normalize_term(a)
                 .split(' ')
@@ -162,5 +171,16 @@ mod tests {
         assert_eq!(entries[2].to_display, "User Flow");
         assert_eq!(entries[3].from, Some(vec!["сбер".to_string()]));
         assert_eq!(entries[3].boost, "сбербанк");
+    }
+
+    #[test]
+    fn effective_limit_keeps_presets_beyond_personal_cap() {
+        let mut combined: Vec<String> = (0..500).map(|i| format!("личный{i}")).collect();
+        combined.extend((0..120).map(|i| format!("пресет{i}")));
+        combined.push("личный0".to_string());
+        assert_eq!(sanitize_hotwords(&combined).len(), MAX_HOTWORDS);
+        let eff = sanitize_effective_hotwords(&combined);
+        assert_eq!(eff.len(), 620);
+        assert_eq!(parse_hotwords(&combined).len(), 620);
     }
 }

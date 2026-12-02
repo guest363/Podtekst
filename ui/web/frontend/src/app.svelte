@@ -156,6 +156,12 @@ const statusLabel = $derived(
             : 'Не проверялось',
 )
 
+const activePresetWords = $derived(
+  settings.hotwordPresets
+    .filter((p) => settings.activeHotwordPresets.includes(p.id))
+    .reduce((sum, p) => sum + p.terms.length, 0),
+)
+
 const TAB_TITLES: Record<string, string> = {
   studio: 'Запись',
   queue: 'Очередь',
@@ -325,6 +331,8 @@ onMount(() => {
           <span class="sidebar-btn-label">Словарь</span>
           {#if settings.hotwords.length > 0}
             <span class="sidebar-count">{settings.hotwords.length}</span>
+          {:else if activePresetWords > 0}
+            <span class="sidebar-count">+{activePresetWords}</span>
           {/if}
         </button>
 

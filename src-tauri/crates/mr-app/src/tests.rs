@@ -746,6 +746,27 @@ mod live_api_tests {
             (200, Some(true), Some(0))
         );
 
+        let (st, v) = json(http(port, "GET", "/api/hotwords", &[], &[]));
+        assert_eq!(st, 200);
+        assert_eq!(v["limit"].as_u64(), Some(500));
+        assert_eq!(v["presets"].as_array().map(Vec::len), Some(3));
+        assert_eq!(v["active_presets"].as_array().map(Vec::len), Some(0));
+        let (st, v) = json(http(
+            port,
+            "POST",
+            "/api/hotwords",
+            &[("Content-Type", "application/json")],
+            json!({"hotwords": ["докер => Docker"], "active_presets": ["it", "unknown"]})
+                .to_string()
+                .as_bytes(),
+        ));
+        assert_eq!(
+            (st, v.get("ok").and_then(|x| x.as_bool())),
+            (200, Some(true))
+        );
+        assert_eq!(v["active_presets"], json!(["it"]));
+        assert_eq!(v["hotwords"], json!(["докер => Docker"]));
+
         let (st, v) = json(http(port, "GET", "/api/system", &[], &[]));
         assert_eq!(st, 200);
         assert_eq!(

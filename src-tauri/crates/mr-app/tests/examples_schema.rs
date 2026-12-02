@@ -11,12 +11,13 @@ fn example(name: &str) -> String {
 }
 
 /// Ровно те ключи, которые читает `config.rs` (плюс служебные счётчики).
-const CONFIG_KEYS: [&str; 11] = [
+const CONFIG_KEYS: [&str; 12] = [
     "save_dir",
     "record_mode",
     "record_mode_explicit",
     "auto_transcribe",
     "hotwords",
+    "hotword_presets",
     "ctc_enabled",
     "diar",
     "transcribed_count",

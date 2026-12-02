@@ -158,6 +158,18 @@ pub(crate) fn configured_hotwords() -> Vec<String> {
     mr_ml::hotwords::sanitize_hotwords(&raw)
 }
 
+pub(crate) fn configured_hotword_presets() -> Vec<String> {
+    let raw: Vec<String> = load_config()
+        .get("hotword_presets")
+        .and_then(|v| serde_json::from_value(v.clone()).ok())
+        .unwrap_or_default();
+    crate::hotwords::sanitize_preset_ids(&raw)
+}
+
+pub(crate) fn effective_hotwords() -> Vec<String> {
+    crate::hotwords::merge_with_presets(&configured_hotwords(), &configured_hotword_presets())
+}
+
 pub(crate) fn configured_ctc_enabled() -> bool {
     load_config()
         .get("ctc_enabled")
@@ -183,11 +195,18 @@ pub(crate) fn configured_diar_new_speaker_min_sim() -> f64 {
         .unwrap_or(0.35)
 }
 
-pub(crate) fn save_hotwords_cfg(hotwords: Vec<String>, ctc_enabled: Option<bool>) {
+pub(crate) fn save_hotwords_cfg(
+    hotwords: Vec<String>,
+    ctc_enabled: Option<bool>,
+    active_presets: Option<Vec<String>>,
+) {
     update_config(|cfg| {
         cfg["hotwords"] = json!(mr_ml::hotwords::sanitize_hotwords(&hotwords));
         if let Some(e) = ctc_enabled {
             cfg["ctc_enabled"] = json!(e);
+        }
+        if let Some(ids) = active_presets {
+            cfg["hotword_presets"] = json!(crate::hotwords::sanitize_preset_ids(&ids));
         }
     });
 }

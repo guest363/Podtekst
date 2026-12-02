@@ -332,6 +332,8 @@ pub(super) fn serve_hotwords(request: tiny_http::Request) {
             "hotwords": crate::config::configured_hotwords(),
             "ctc_enabled": crate::config::configured_ctc_enabled(),
             "limit": crate::hotwords::MAX_HOTWORDS,
+            "active_presets": crate::config::configured_hotword_presets(),
+            "presets": crate::hotwords::presets(),
         }),
         200,
     );
@@ -356,14 +358,23 @@ pub(super) fn handle_hotwords_save(request: tiny_http::Request, body: serde_json
         return;
     }
     let ctc_enabled = body.get("ctc_enabled").and_then(|v| v.as_bool());
+    let active_presets: Option<Vec<String>> = body
+        .get("active_presets")
+        .and_then(|v| v.as_array())
+        .map(|a| {
+            a.iter()
+                .filter_map(|x| x.as_str().map(str::to_string))
+                .collect()
+        });
     let clean = crate::hotwords::sanitize(&raw);
-    crate::config::save_hotwords_cfg(clean.clone(), ctc_enabled);
+    crate::config::save_hotwords_cfg(clean.clone(), ctc_enabled, active_presets);
     json_response(
         request,
         json!({
             "ok": true,
             "hotwords": clean,
             "ctc_enabled": ctc_enabled.unwrap_or_else(crate::config::configured_ctc_enabled),
+            "active_presets": crate::config::configured_hotword_presets(),
         }),
         200,
     );
@@ -372,7 +383,7 @@ pub(super) fn handle_hotwords_save(request: tiny_http::Request, body: serde_json
 #[cfg(feature = "onnx")]
 fn hotwords_from_body(body: &serde_json::Value) -> Vec<String> {
     match body.get("hotwords").and_then(|v| v.as_array()) {
-        None => crate::config::configured_hotwords(),
+        None => crate::config::effective_hotwords(),
         Some(a) => crate::hotwords::sanitize(
             &a.iter()
                 .filter_map(|x| x.as_str().map(str::to_string))
