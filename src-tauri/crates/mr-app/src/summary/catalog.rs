@@ -79,13 +79,13 @@ fn hex(bytes: &[u8]) -> String {
     out
 }
 
-/// SHA-256 файла модели с кэшем по (путь, размер, mtime). 2.3 ГБ на каждый
+/// SHA-256 файла модели с кэшем по (путь, размер, mtime). 5.6 ГиБ на каждый
 /// job читать нельзя, но подменённый файл обязан изменить mtime/размер.
 /// Кэш переживает перезапуск: `<файл>.sha256.json` пишется после первой проверки,
 /// иначе каждый старт приложения читал бы модель целиком на HTTP-потоке.
 pub fn verified_model_sha(path: &std::path::Path) -> Option<String> {
     static CACHE: OnceLock<Mutex<Option<Verified>>> = OnceLock::new();
-    // Один хэш на файл: фоновый прогрев и запрос не должны читать 2.4 ГБ вдвоём.
+    // Один хэш на файл: фоновый прогрев и запрос не должны читать 5.6 ГиБ вдвоём.
     static COMPUTE: Mutex<()> = Mutex::new(());
     let cache = CACHE.get_or_init(|| Mutex::new(None));
     let metadata = std::fs::metadata(path).ok()?;

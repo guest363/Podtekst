@@ -454,9 +454,9 @@ fn eleven_modalities_grammar_routing_and_synthesis_filtering() {
     let lecture = preset::get("lecture").unwrap();
     let grammar = json_map_grammar(meeting, 0, 6);
     for expected in [
-        "\"existing_status\"",
-        "\"external_example\"",
-        "\"wish_or_complaint\"",
+        "\\\"existing_status\\\"",
+        "\\\"external_example\\\"",
+        "\\\"wish_or_complaint\\\"",
     ] {
         assert!(grammar.contains(expected), "в GBNF нет {expected}");
     }

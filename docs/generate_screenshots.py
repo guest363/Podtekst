@@ -449,7 +449,9 @@ def write_fresh_summary(port: int, rec_dir: Path, stem: str) -> None:
     golden["source"]["rev"] = source_rev
     golden["source"]["utterances"] = 8
     golden["source"]["duration_sec"] = 40.0
-    golden["generator"]["model_title"] = "RuadaptQwen3-4B Instruct (итоги, Q5_K_M)"
+    golden["generator"]["model_id"] = "sum-qwen35-9b-ud-q4kxl"
+    golden["generator"]["model_title"] = "Qwen3.5-9B (итоги, UD-Q4_K_XL)"
+    golden["generator"]["quant"] = "UD-Q4_K_XL"
     golden["generator"]["duration_ms"] = 14000
     golden["summary"]["sections"] = [
         {
