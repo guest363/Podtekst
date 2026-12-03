@@ -3,11 +3,13 @@ use std::sync::Arc;
 use serde_json::json;
 
 use super::backend::{BackendEvent, Phase, SummaryBackend};
+#[cfg(any(debug_assertions, test))]
+use super::fake;
 use super::job::{job_cell, Job};
 use super::pipeline;
 #[cfg(not(target_os = "android"))]
 use super::sidecar;
-use super::{activity_finish, backend, emit_event, fake, SummaryJobError};
+use super::{activity_finish, backend, emit_event, SummaryJobError};
 
 /// RAII: паника или ранний выход не оставляет вечный `summarizing` и живой
 /// счётчик SSE. Снимает только свой job, не чужой.
@@ -39,21 +41,17 @@ pub(super) fn run_pipeline(
     spec: &pipeline::JobSpec,
     threads: u32,
 ) -> Result<pipeline::PipelineOutput, SummaryJobError> {
-    let fake = backend::fake_mode();
-    let mut backend: Box<dyn SummaryBackend> = if let Some(mode) = fake {
-        Box::new(fake::FakeBackend::new(mode))
-    } else {
-        #[cfg(not(target_os = "android"))]
-        {
-            Box::new(
-                open_backend(spec.model_sha.clone(), threads)
-                    .map_err(|_| SummaryJobError::ModelLoad)?,
-            )
+    let mut backend: Box<dyn SummaryBackend> = {
+        #[cfg(any(debug_assertions, test))]
+        if let Some(mode) = backend::fake_mode() {
+            Box::new(fake::FakeBackend::new(mode))
+        } else {
+            open_real_backend(spec, threads)?
         }
-        #[cfg(target_os = "android")]
+        #[cfg(not(any(debug_assertions, test)))]
         {
-            let _ = threads;
-            return Err(SummaryJobError::ModelLoad);
+            let _ = backend::fake_mode();
+            open_real_backend(spec, threads)?
         }
     };
     let mut on_event = |event: BackendEvent| stage(job, event);
@@ -171,42 +169,23 @@ fn open_backend(model_sha: String, threads: u32) -> Result<sidecar::SidecarBacke
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
+#[path = "runner_tests.rs"]
+mod tests;
 
-    fn event(phase: Phase, done: u32, total: u32) -> BackendEvent {
-        BackendEvent {
-            phase,
-            tokens_done: done,
-            tokens_total: total,
-        }
+fn open_real_backend(
+    spec: &pipeline::JobSpec,
+    threads: u32,
+) -> Result<Box<dyn SummaryBackend>, SummaryJobError> {
+    #[cfg(not(target_os = "android"))]
+    {
+        Ok(Box::new(
+            open_backend(spec.model_sha.clone(), threads)
+                .map_err(|_| SummaryJobError::ModelLoad)?,
+        ))
     }
-
-    #[test]
-    fn generate_after_reduce_moves_tail() {
-        let (phase, pct, _, _) =
-            stage_progress("reduce", 88, None, None, event(Phase::Generate, 40, 80));
-        assert_eq!((phase, pct), ("reduce", 90));
-    }
-
-    #[test]
-    fn generate_after_verify_moves_tail() {
-        let (phase, pct, _, _) =
-            stage_progress("verify", 92, None, None, event(Phase::Generate, 40, 80));
-        assert_eq!((phase, pct), ("verify", 94));
-    }
-
-    #[test]
-    fn generate_during_map_keeps_map_and_chunk() {
-        let (phase, pct, chunk, chunks) =
-            stage_progress("map", 55, Some(2), Some(4), event(Phase::Generate, 40, 80));
-        assert_eq!((phase, pct, chunk, chunks), ("map", 55, Some(2), Some(4)));
-    }
-
-    #[test]
-    fn first_generate_uses_main_scale() {
-        let (phase, pct, _, _) =
-            stage_progress("prepare", 8, None, None, event(Phase::Generate, 40, 80));
-        assert_eq!((phase, pct), ("generate", 50));
+    #[cfg(target_os = "android")]
+    {
+        let _ = (spec, threads);
+        Err(SummaryJobError::ModelLoad)
     }
 }

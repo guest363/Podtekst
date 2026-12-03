@@ -1,17 +1,5 @@
 use crate::preset::{Preset, SectionRole};
-
-fn escape_gbnf(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
-    for ch in raw.chars() {
-        match ch {
-            '\\' => out.push_str("\\\\"),
-            '"' => out.push_str("\\\""),
-            '\n' | '\r' => out.push(' '),
-            _ => out.push(ch),
-        }
-    }
-    out
-}
+use crate::prompt::grammar::{escape_gbnf, push_json_string_and_int};
 
 fn optional_chain(item_rule: &str, count: usize) -> String {
     if count <= 1 {
@@ -50,13 +38,9 @@ pub(super) fn bounded_list(item_rule: &str, min_items: usize, max_items: usize) 
 }
 
 fn push_common_json_primitives(out: &mut String) {
-    // Плоское правило string без квантификаторов вроде char?×240 обязательно:
-    // ограниченные строки в llama.cpp обрушивают скорость генерации в десятки раз.
     out.push_str("opt-str ::= \"null\" | string\n");
     out.push_str("int-list ::= \"[\" int (\",\" int)? (\",\" int)? \"]\"\n");
-    out.push_str("int ::= [0-9] [0-9]? [0-9]? [0-9]? [0-9]?\n");
-    out.push_str("string ::= \"\\\"\" char* \"\\\"\"\n");
-    out.push_str("char ::= [^\"\\\\\\r\\n] | \"\\\\\" (\"\\\"\" | \"\\\\\" | \"/\" | \"b\" | \"f\" | \"n\" | \"r\" | \"t\")\n");
+    push_json_string_and_int(out);
 }
 
 fn enum_literals<'a>(items: impl Iterator<Item = &'a str>) -> String {

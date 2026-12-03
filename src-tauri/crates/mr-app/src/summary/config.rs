@@ -1,6 +1,4 @@
 use std::path::PathBuf;
-#[cfg(test)]
-use std::sync::Mutex;
 use std::sync::OnceLock;
 
 use serde::{Deserialize, Serialize};
@@ -80,11 +78,6 @@ pub fn context_tokens_for_ram_mb_and_uma(
         Some(mb) if mb > RECOMMENDED_RAM_MB => CONTEXT_HIGH_RAM_TOKENS,
         _ => CONTEXT_STANDARD_RAM_TOKENS,
     }
-}
-
-#[cfg(test)]
-pub fn context_tokens_for_ram_mb(total_mb: Option<u64>) -> u32 {
-    context_tokens_for_ram_mb_and_uma(total_mb, None)
 }
 
 pub fn context_tokens() -> u32 {
@@ -277,24 +270,8 @@ impl Settings {
     }
 }
 
-#[cfg(test)]
-static TEST_CONFIG_PATH: Mutex<Option<PathBuf>> = Mutex::new(None);
-
 pub fn config_path() -> PathBuf {
-    #[cfg(test)]
-    if let Some(path) = TEST_CONFIG_PATH
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .as_ref()
-    {
-        return path.clone();
-    }
     app_data_dir().join("summary-config.json")
-}
-
-#[cfg(test)]
-fn set_test_config_path(path: Option<PathBuf>) {
-    *TEST_CONFIG_PATH.lock().unwrap_or_else(|e| e.into_inner()) = path;
 }
 
 /// Сохранённые настройки без env-оверрайдов: их и только их пишем в файл, иначе
@@ -339,135 +316,5 @@ pub fn enabled() -> bool {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn default_is_heuristic_not_manual_only() {
-        assert_eq!(
-            Settings::default().classifier,
-            ClassifierMode::Heuristic,
-            "D15: manual_only не дефолт"
-        );
-    }
-
-    #[test]
-    fn old_config_without_new_fields_loads() {
-        let s: Settings =
-            serde_json::from_str(r#"{"auto_suggest":false,"detail":"short"}"#).unwrap();
-        assert!(!s.auto_suggest);
-        assert_eq!(s.detail, mr_summarize::Detail::Short);
-        assert_eq!(s.classifier, ClassifierMode::Heuristic);
-        assert!(s.enabled);
-        assert!(s.default_preset.is_none());
-        assert_eq!(s.gpu, GpuMode::Auto);
-    }
-
-    #[test]
-    fn public_settings_match_dto() {
-        let value = Settings::default().public_json();
-        assert_eq!(value["detail"], "normal");
-        assert_eq!(value["auto_suggest"], true);
-        assert_eq!(value["gpu"], "auto");
-        assert!(value.get("classifier").is_none());
-    }
-
-    #[test]
-    fn gpu_mode_parses_only_known_values() {
-        assert_eq!(GpuMode::parse("auto"), Some(GpuMode::Auto));
-        assert_eq!(GpuMode::parse(" OFF "), Some(GpuMode::Off));
-        assert_eq!(GpuMode::parse("cuda"), None);
-    }
-
-    /// Базовые факты манифеста (16K) и расчётные профили 16K/32K по ОЗУ.
-    #[test]
-    fn model_facts_come_from_manifest_and_stay_calibrated() {
-        let entry = summary_model();
-        assert_eq!(model_id(), "sum-qwen35-9b-ud-q4kxl");
-        assert_eq!(model_id(), entry.id);
-        assert_eq!(model_file(), "Qwen3.5-9B-UD-Q4_K_XL.gguf");
-        assert_eq!(model_quant(), "UD-Q4_K_XL");
-        assert_eq!(model_sha256(), entry.files[0].sha256);
-        assert_eq!(model_sha256().len(), 64);
-        assert_eq!(entry.context_tokens, 16384);
-        assert_eq!(estimate_peak_mb_for(16384), 7168);
-        assert_eq!(required_free_mb_for(16384), 8192);
-        assert_eq!(min_system_ram_mb(), 16384);
-        assert_eq!(model_title(), entry.title);
-        assert_eq!(model_title_en(), entry.title_en);
-        assert_eq!(min_system_ram_mb(), entry.min_system_ram_mb);
-        assert!(entry.order > 0, "у модели есть порядок версии");
-        assert!(!entry.upstream.revision.is_empty(), "ревизия закреплена");
-    }
-
-    #[test]
-    fn context_and_ram_scale_by_system_memory() {
-        assert_eq!(context_tokens_for_ram_mb(None), 16_384);
-        assert_eq!(context_tokens_for_ram_mb(Some(12_288)), 16_384);
-        assert_eq!(context_tokens_for_ram_mb(Some(16_384)), 16_384);
-        assert_eq!(context_tokens_for_ram_mb(Some(16_385)), 32_768);
-        assert_eq!(context_tokens_for_ram_mb(Some(32_768)), 32_768);
-        assert_eq!(
-            context_tokens_for_ram_mb_and_uma(Some(32_768), Some(true)),
-            16_384
-        );
-        assert_eq!(
-            context_tokens_for_ram_mb_and_uma(Some(32_768), Some(false)),
-            32_768
-        );
-        assert!(estimate_peak_mb_for(32_768) > estimate_peak_mb_for(16_384));
-        assert!(required_free_mb_for(32_768) > required_free_mb_for(16_384));
-        assert!(peak_limit_mb_for(16_384) > estimate_peak_mb_for(16_384));
-        assert!(peak_limit_mb_for(32_768) > estimate_peak_mb_for(32_768));
-        assert_eq!(
-            cpu_fallback_context_tokens_for(32_768, Some(10_000)),
-            16_384
-        );
-        assert_eq!(cpu_fallback_context_tokens_for(32_768, Some(4_000)), 8_192);
-        assert_eq!(cpu_fallback_context_tokens_for(131_072, None), 16_384);
-    }
-    #[test]
-    fn env_override_is_not_persisted_by_settings_update() {
-        let _guard = crate::TEST_ENV_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let old_mode = std::env::var_os("SUMMARY_CLASSIFIER_MODE");
-        let old_enabled = std::env::var_os("PODTEKST_SUMMARY_ENABLED");
-        let dir = std::env::temp_dir().join(format!(
-            "mr-summary-config-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        set_test_config_path(Some(dir.join("summary-config.json")));
-        std::env::set_var("SUMMARY_CLASSIFIER_MODE", "manual_only");
-        std::env::set_var("PODTEKST_SUMMARY_ENABLED", "0");
-        assert_eq!(load().classifier, ClassifierMode::ManualOnly);
-        assert!(!load().enabled);
-        super::super::catalog::update_settings(&serde_json::json!({"detail": "short"}))
-            .expect("settings update");
-        std::env::remove_var("SUMMARY_CLASSIFIER_MODE");
-        std::env::remove_var("PODTEKST_SUMMARY_ENABLED");
-        let loaded = load();
-        assert_eq!(
-            loaded.classifier,
-            ClassifierMode::Heuristic,
-            "env закреплён"
-        );
-        assert!(loaded.enabled, "env enabled закреплён");
-        assert_eq!(loaded.detail, mr_summarize::Detail::Short);
-        match old_mode {
-            Some(value) => std::env::set_var("SUMMARY_CLASSIFIER_MODE", value),
-            None => std::env::remove_var("SUMMARY_CLASSIFIER_MODE"),
-        }
-        match old_enabled {
-            Some(value) => std::env::set_var("PODTEKST_SUMMARY_ENABLED", value),
-            None => std::env::remove_var("PODTEKST_SUMMARY_ENABLED"),
-        }
-        set_test_config_path(None);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-}
+#[path = "config_tests.rs"]
+mod tests;

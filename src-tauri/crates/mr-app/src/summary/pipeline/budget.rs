@@ -1,18 +1,14 @@
 use mr_summarize::chunk::{self, Chunk, MAX_CHUNKS};
-use mr_summarize::prompt::{CitationMode, ReduceScope};
+use mr_summarize::prompt::CitationMode;
 use mr_summarize::{preset, prompt, structured, Detail, Transcript, Utterance};
 
 use super::super::SummaryJobError;
-#[cfg(test)]
-use super::{generate_with_retry, Generated};
 use super::{
     map_backend, request, CancelToken, GenCtx, GenerateRequest, PromptRequest, SummaryBackend,
 };
 
 pub(super) const REPAIR_RESERVE: u32 = 256;
 const SINGLE_PASS_MAX_CHARS: usize = 10_000;
-#[cfg(test)]
-const REDUCE_GROUP_SIZE: usize = 4;
 
 pub(super) fn map_max_events(detail: Detail, chars: usize, chunk_count: usize) -> usize {
     // Общий бюджет событий растёт от длины записи, а не фиксируется на чанк:
@@ -101,12 +97,7 @@ fn single_pass(
     transcript: &Transcript,
     ctx: &GenCtx<'_>,
 ) -> Result<Option<PromptRequest>, SummaryJobError> {
-    let grammar = prompt::markdown_grammar(
-        preset,
-        ctx.language,
-        ReduceScope::AllSections,
-        CitationMode::Required,
-    );
+    let grammar = prompt::markdown_grammar(preset, ctx.language, CitationMode::Required);
     let candidate = request(
         ctx.info,
         prompt::build(preset, &transcript.utterances, ctx.language),
@@ -304,204 +295,5 @@ fn split_point(text: &str) -> Option<usize> {
 }
 
 #[cfg(test)]
-#[allow(dead_code)]
-pub(super) enum Reduction {
-    Generated(Generated),
-    Merge(Option<PromptRequest>),
-}
-
-#[cfg(test)]
-pub(super) fn reduce(
-    backend: &mut dyn SummaryBackend,
-    preset: &preset::Preset,
-    partials: &[String],
-    ctx: &mut GenCtx<'_>,
-    levels: &mut usize,
-) -> Result<Reduction, SummaryJobError> {
-    let candidate = reduce_request(preset, partials, ctx);
-    if fits(backend, &candidate.req, ctx.cancel, REPAIR_RESERVE)? {
-        *levels = 1;
-        return finish_reduce(backend, preset, candidate, ctx);
-    }
-
-    let mut next_level = Vec::new();
-    let group_size = REDUCE_GROUP_SIZE.min(partials.len().div_ceil(2));
-    let mut groups = partials.chunks(group_size).rev().collect::<Vec<_>>();
-    while let Some(group) = groups.pop() {
-        if group.len() == 1 {
-            next_level.push(group[0].clone());
-            continue;
-        }
-        let candidate = reduce_request(preset, group, ctx);
-        if !fits(backend, &candidate.req, ctx.cancel, REPAIR_RESERVE)? {
-            let (first, second) = group.split_at(group.len() / 2);
-            groups.push(second);
-            groups.push(first);
-            continue;
-        }
-        match generate_with_retry(backend, candidate, preset, ctx) {
-            Ok(generated) => next_level.push(generated.raw),
-            Err(SummaryJobError::InvalidOutput) => return Ok(Reduction::Merge(None)),
-            Err(error) => return Err(error),
-        }
-    }
-    if next_level.len() == partials.len() {
-        return Ok(Reduction::Merge(None));
-    }
-    *levels = 1;
-    let candidate = reduce_request(preset, &next_level, ctx);
-    if !fits(backend, &candidate.req, ctx.cancel, REPAIR_RESERVE)? {
-        return Ok(Reduction::Merge(None));
-    }
-    *levels = 2;
-    finish_reduce(backend, preset, candidate, ctx)
-}
-
-#[cfg(test)]
-fn reduce_request(preset: &preset::Preset, partials: &[String], ctx: &GenCtx<'_>) -> PromptRequest {
-    let grammar = prompt::markdown_grammar(
-        preset,
-        ctx.language,
-        ReduceScope::NarrativeOnly,
-        CitationMode::Optional,
-    );
-    let max_tokens = if partials.len() >= 4 {
-        ctx.max_tokens.max(1536)
-    } else {
-        ctx.max_tokens
-    };
-    request(
-        ctx.info,
-        prompt::build_reduce_scoped(preset, ctx.language, partials, ReduceScope::NarrativeOnly),
-        max_tokens,
-        Some(grammar),
-    )
-}
-
-#[cfg(test)]
-fn finish_reduce(
-    backend: &mut dyn SummaryBackend,
-    preset: &preset::Preset,
-    candidate: PromptRequest,
-    ctx: &mut GenCtx<'_>,
-) -> Result<Reduction, SummaryJobError> {
-    match generate_with_retry(backend, candidate.clone(), preset, ctx) {
-        Ok(generated) => Ok(Reduction::Generated(generated)),
-        Err(SummaryJobError::InvalidOutput) => Ok(Reduction::Merge(Some(candidate))),
-        Err(error) => Err(error),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use crate::summary::fake::FakeBackend;
-    use mr_summarize::text::Language;
-
-    use super::*;
-
-    #[test]
-    fn single_pass_counts_speaker_labels_and_reserves_output() {
-        let mut backend = FakeBackend::new("ok");
-        let info = backend.probe().unwrap();
-        let ctx = GenCtx {
-            info: &info,
-            detail: Detail::Long,
-            max_tokens: mr_summarize::Detail::Long.max_tokens(),
-            cancel: &CancelToken::new(),
-            on_event: &mut |_| {},
-            retry: &mut Default::default(),
-            language: Language::Ru,
-        };
-        let mut transcript = Transcript {
-            utterances: vec![Utterance {
-                speaker: "S".to_string(),
-                text: "я".repeat((info.n_ctx as usize / 2).min(9_000)),
-                ..Default::default()
-            }],
-        };
-        let preset = preset::require("meeting").unwrap();
-        assert!(single_pass(&mut backend, preset, &transcript, &ctx)
-            .unwrap()
-            .is_some());
-
-        transcript.utterances[0].speaker = "S".repeat(info.n_ctx as usize * 2 + 4_000);
-        assert!(single_pass(&mut backend, preset, &transcript, &ctx)
-            .unwrap()
-            .is_none());
-    }
-
-    #[test]
-    fn long_turn_splits_without_losing_utf8_or_speaker() {
-        let mut backend = FakeBackend::new("ok");
-        let info = backend.probe().unwrap();
-        let ctx = GenCtx {
-            info: &info,
-            detail: Detail::Long,
-            max_tokens: mr_summarize::Detail::Long.max_tokens(),
-            cancel: &CancelToken::new(),
-            on_event: &mut |_| {},
-            retry: &mut Default::default(),
-            language: Language::Other,
-        };
-        let speaker = "S".repeat(info.n_ctx as usize + 4_000);
-        let source = Transcript {
-            utterances: vec![Utterance {
-                speaker: speaker.clone(),
-                text: "👋".repeat(info.n_ctx as usize + 4_000),
-                ..Default::default()
-            }],
-        };
-        let preset = preset::require("meeting").unwrap();
-        let plan = map_plan(&mut backend, preset, &source, &ctx).unwrap();
-        assert!(plan.requests.len() > 1);
-        assert!(plan
-            .requests
-            .iter()
-            .all(|prompt| prompt.req.prompt.contains(&speaker)));
-        let covered: usize = plan
-            .requests
-            .iter()
-            .map(|prompt| prompt.req.prompt.matches('👋').count())
-            .sum();
-        assert_eq!(covered, source.total_chars());
-        assert_eq!(plan.coverage, 1.0);
-    }
-
-    #[test]
-    fn large_reduce_uses_two_levels() {
-        let mut backend = FakeBackend::new("reduce_compact");
-        let info = backend.probe().unwrap();
-        let mut ctx = GenCtx {
-            info: &info,
-            detail: Detail::Long,
-            max_tokens: mr_summarize::Detail::Long.max_tokens(),
-            cancel: &CancelToken::new(),
-            on_event: &mut |_| {},
-            retry: &mut Default::default(),
-            language: Language::Ru,
-        };
-        let partial_len = (info.n_ctx as usize / 4).max(4_000);
-        let partials = vec!["я".repeat(partial_len); 9];
-        let preset = preset::require("meeting").unwrap();
-        let mut levels = 0;
-        let result = reduce(&mut backend, preset, &partials, &mut ctx, &mut levels).unwrap();
-        assert!(matches!(result, Reduction::Generated(_)));
-        assert_eq!(levels, 2);
-        assert_eq!(backend.calls(), 3);
-    }
-
-    #[test]
-    fn map_event_and_token_budgets_scale_with_recording_length() {
-        // Короткая 2-чанковая встреча получает высокий потолок на чанк, а 3-часовая укладывается в reconcile.
-        let short_ev = map_max_events(Detail::Normal, 14_000, 2);
-        let hour_ev = map_max_events(Detail::Long, 57_000, 6);
-        let long_ev = map_max_events(Detail::Long, 150_000, 16);
-        assert_eq!(short_ev, 12);
-        assert!((9..=12).contains(&hour_ev), "hour_ev={hour_ev}");
-        assert_eq!(long_ev, 5);
-        assert!(long_ev * 16 <= mr_summarize::structured::reconcile::MAX_RECONCILED_EVENTS);
-        assert!(map_max_tokens(hour_ev) >= 1024);
-        assert_eq!(synthesis_a_max_tokens(Detail::Long, 57_000), 2048);
-        assert_eq!(synthesis_b_max_tokens(Detail::Long, 57_000), 3072);
-    }
-}
+#[path = "budget_tests.rs"]
+mod tests;

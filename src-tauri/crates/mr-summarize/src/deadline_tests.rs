@@ -1,0 +1,143 @@
+use super::*;
+
+fn u(text: &str) -> Utterance {
+    Utterance {
+        start: 0.0,
+        end: 1.0,
+        speaker: "A".into(),
+        text: text.into(),
+    }
+}
+
+#[test]
+fn recall_english_relative_and_absolute() {
+    let utterances = [
+        u("I will send the report by Friday."),
+        u("We will check it tomorrow."),
+        u("Prepare the deck by the end of the week."),
+        u("Ship it on November 14."),
+    ];
+    let phrases: Vec<_> = (0..4)
+        .map(|i| find(&utterances, &[i]).unwrap().phrase)
+        .collect();
+    assert_eq!(
+        phrases,
+        [
+            "by Friday",
+            "tomorrow",
+            "by the end of the week",
+            "November 14"
+        ]
+    );
+}
+
+#[test]
+fn english_placeholder_is_not_an_invented_deadline() {
+    let outcome = reconcile(Some("no deadline"), None);
+    assert!(outcome.deadline.is_none());
+    assert!(outcome.warning.is_none());
+}
+
+#[test]
+fn recall_three_relative_and_one_absolute() {
+    let utterances = [
+        u("Сделаю отчёт до среды."),
+        u("Позвоню завтра."),
+        u("Проверю к концу недели."),
+        u("Отправлю 14.11.2026."),
+    ];
+    let phrases: Vec<_> = (0..4)
+        .map(|i| find(&utterances, &[i]).unwrap().phrase)
+        .collect();
+    assert_eq!(
+        phrases,
+        ["до среды", "завтра", "к концу недели", "14.11.2026"]
+    );
+}
+
+#[test]
+fn decimal_numbers_and_versions_are_not_deadlines() {
+    for text in [
+        "Обновлю до версии 1.5.",
+        "Сократим до 2.5 млн.",
+        "Проверю на 0.5 с.",
+    ] {
+        assert!(find_in_text(text).is_none(), "{text}");
+    }
+    assert_eq!(
+        find_in_text("Отправлю 14.11.2026.")
+            .map(|found| found.phrase)
+            .as_deref(),
+        Some("14.11.2026")
+    );
+}
+
+#[test]
+fn negative_task_stays_null() {
+    let utterances = [u("Проверю журнал ошибок.")];
+    assert!(find(&utterances, &[0]).is_none());
+    let outcome = reconcile(None, None);
+    assert!(outcome.deadline.is_none());
+    assert!(outcome.warning.is_none());
+}
+
+#[test]
+fn model_invented_deadline_is_removed() {
+    let outcome = reconcile(Some("до пятницы"), None);
+    assert!(outcome.deadline.is_none());
+    assert_eq!(outcome.warning, Some(Warning::DeadlineNotStated));
+}
+
+#[test]
+fn extracted_phrase_overrides_model() {
+    let utterances = [u("Сделаю до среды.")];
+    let found = find(&utterances, &[0]).unwrap();
+    let outcome = reconcile(Some("до четверга"), Some(&found));
+    assert_eq!(outcome.deadline.as_deref(), Some("до среды"));
+    assert_eq!(outcome.warning, Some(Warning::DeadlineRecovered));
+}
+
+#[test]
+fn leftmost_longest_prefers_earlier_phrase() {
+    let utterances = [u("Сделаю до среды или 14.11.2026.")];
+    assert_eq!(find(&utterances, &[0]).unwrap().phrase, "до среды");
+}
+
+#[test]
+fn supplied_ref_order_wins_over_utterance_index() {
+    let utterances = [u("Сделаю до среды."), u("Позвоню в пятницу.")];
+    let found = find(&utterances, &[1, 0]).unwrap();
+    assert_eq!(found.utterance_index, 1);
+    assert_eq!(found.phrase, "в пятницу");
+}
+
+#[test]
+fn document_dates_and_compound_ids_are_not_deadlines() {
+    assert!(find_in_text("Проверить договор от 12.05.2025.").is_none());
+    assert!(find_in_text("Сверить акт №14-05/2026.").is_none());
+    assert!(is_document_date_in_text(
+        "Проверить договор от 12.05.2025.",
+        "12.05.2025"
+    ));
+    assert!(!is_document_date_in_text(
+        "Отправить отчёт 12.05.2025.",
+        "12.05.2025"
+    ));
+    assert_eq!(
+        find_in_text("Подготовить отчёт к следующему заседанию.")
+            .map(|m| m.phrase)
+            .as_deref(),
+        Some("к следующему заседанию")
+    );
+    assert_eq!(
+        find_in_text("Прогнать тесты к вечеру среды.")
+            .map(|m| m.phrase)
+            .as_deref(),
+        Some("к вечеру среды")
+    );
+    assert!(find_in_text("Сейчас проверим журнал.").is_none());
+    assert!(is_filler_deadline("сейчас"));
+    assert!(is_filler_deadline("прямо сейчас"));
+    assert!(is_filler_deadline("later"));
+    assert!(!is_filler_deadline("до пятницы"));
+}

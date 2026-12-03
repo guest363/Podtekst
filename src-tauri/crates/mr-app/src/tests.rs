@@ -1419,9 +1419,17 @@ mod live_api_tests {
 
         let rec = base.join("rec_01.wav");
         std::fs::write(&rec, b"RIFF").unwrap();
+        let long_text = format!("{} проверка длинной строки", "слово ".repeat(24));
         std::fs::write(
             base.join("rec_01.transcript.json"),
-            r#"{"utterances":[{"start":12.5,"speaker":"Speaker_01","text":"TokenAlpha check"},{"start":30.0,"speaker":"Speaker_02","text":"Second TokenAlpha"}]}"#,
+            serde_json::to_vec(&serde_json::json!({
+                "utterances": [
+                    {"start": 12.5, "speaker": "Speaker_01", "text": "TokenAlpha check"},
+                    {"start": 30.0, "speaker": "Speaker_02", "text": "Second TokenAlpha"},
+                    {"start": 45.0, "speaker": "Иван Петров", "text": long_text},
+                ]
+            }))
+            .unwrap(),
         )
         .unwrap();
         std::fs::write(base.join("rec_01.summary.md"), "## Summary\nTokenBeta\n").unwrap();
@@ -1449,7 +1457,13 @@ mod live_api_tests {
         assert_eq!(m["count"], 2);
         assert!(m["snippet"].as_str().unwrap().contains("TokenAlpha"));
 
-        for (q, src) in [("speaker_01", "transcript"), ("tokenbeta", "summary")] {
+        for (q, src) in [
+            ("speaker_01", "transcript"),
+            ("tokenbeta", "summary"),
+            // Кириллица в URL-кодировке («длин» -> %D0%B4%D0%BB%D0%B8%D0%BD) и поиск по имени спикера.
+            ("%D0%B4%D0%BB%D0%B8%D0%BD", "transcript"),
+            ("%D0%BF%D0%B5%D1%82%D1%80%D0%BE%D0%B2", "transcript"),
+        ] {
             let (st, v) = json(http(
                 port,
                 "GET",
@@ -1463,6 +1477,29 @@ mod live_api_tests {
             assert_eq!(arr[0]["path"], expected);
             assert_eq!(arr[0]["source"], src);
         }
+
+        // Обновление файла на диске должно сбрасывать кэш по размеру и mtime.
+        std::fs::write(
+            base.join("rec_01.summary.md"),
+            "## Summary\nTokenGamma обновлено\n",
+        )
+        .unwrap();
+        let (_, v_old) = json(http(
+            port,
+            "GET",
+            "/api/recordings/search?q=tokenbeta",
+            &[],
+            &[],
+        ));
+        assert!(v_old["matches"].as_array().unwrap().is_empty());
+        let (_, v_new) = json(http(
+            port,
+            "GET",
+            "/api/recordings/search?q=tokengamma",
+            &[],
+            &[],
+        ));
+        assert_eq!(v_new["matches"].as_array().unwrap().len(), 1);
 
         let (st, v) = json(http(port, "GET", "/api/recordings/search?q=", &[], &[]));
         assert_eq!(st, 200);

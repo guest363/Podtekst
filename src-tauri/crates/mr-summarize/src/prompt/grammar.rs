@@ -1,14 +1,8 @@
 use crate::grounding::{VerifyCandidate, VerifyKind};
-use crate::preset::{Preset, SectionRole, SectionSpec};
+use crate::preset::{Preset, SectionSpec};
 use crate::text::{Language, Utterance};
 
 use super::{append_speakers, data_block, new_nonce, sanitize_data, sanitize_field, Prompt};
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ReduceScope {
-    AllSections,
-    NarrativeOnly,
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CitationMode {
@@ -16,33 +10,10 @@ pub enum CitationMode {
     Optional,
 }
 
-pub(crate) fn select_sections(preset: &Preset, scope: ReduceScope) -> Vec<&SectionSpec> {
-    let filtered: Vec<&SectionSpec> = preset
-        .sections
-        .iter()
-        .filter(|sec| match scope {
-            ReduceScope::AllSections => true,
-            ReduceScope::NarrativeOnly => {
-                matches!(sec.role, SectionRole::Plain | SectionRole::Status)
-            }
-        })
-        .collect();
-    if filtered.is_empty() {
-        preset.sections.iter().collect()
-    } else {
-        filtered
-    }
-}
-
 /// Строит детерминированную GBNF-грамматику под заголовки и поля пресета,
 /// чтобы `llama-server` гарантировал валидный Markdown без повторного repair.
-pub fn markdown_grammar(
-    preset: &Preset,
-    language: Language,
-    scope: ReduceScope,
-    citations: CitationMode,
-) -> String {
-    let sections = select_sections(preset, scope);
+pub fn markdown_grammar(preset: &Preset, language: Language, citations: CitationMode) -> String {
+    let sections: Vec<&SectionSpec> = preset.sections.iter().collect();
     let mut out = String::with_capacity(512);
     if preset.hide_empty {
         out.push_str("root ::= (");
@@ -150,10 +121,16 @@ pub fn verify_grammar(kind: VerifyKind) -> String {
         );
     }
     out.push_str("int-list ::= \"[\" (int (\",\" int (\",\" int)?)?)? \"]\"\n");
+    push_json_string_and_int(&mut out);
+    out
+}
+
+pub(crate) fn push_json_string_and_int(out: &mut String) {
+    // Плоское правило string без квантификаторов вроде char?×240 обязательно:
+    // ограниченные строки в llama.cpp обрушивают скорость генерации в десятки раз.
     out.push_str("int ::= [0-9] [0-9]? [0-9]? [0-9]? [0-9]?\n");
     out.push_str("string ::= \"\\\"\" char* \"\\\"\"\n");
     out.push_str("char ::= [^\"\\\\\\r\\n] | \"\\\\\" (\"\\\"\" | \"\\\\\" | \"/\" | \"b\" | \"f\" | \"n\" | \"r\" | \"t\")\n");
-    out
 }
 
 pub fn build_verify(
@@ -256,7 +233,7 @@ pub fn build_verify_with_nonce(
     }
 }
 
-fn escape_gbnf(raw: &str) -> String {
+pub(crate) fn escape_gbnf(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     for ch in raw.chars() {
         match ch {

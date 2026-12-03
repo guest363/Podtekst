@@ -283,11 +283,6 @@ fn collect_word_numbers(norm: &str, out: &mut HashSet<String>) {
     flush(&mut total, &mut group, &mut last_rank, out);
 }
 
-#[cfg(test)]
-pub(super) fn numbers_supported(item: &str, source: &str) -> bool {
-    numbers_supported_with_speakers(item, source, &[])
-}
-
 fn number_regex() -> &'static Regex {
     static NUMBERS: OnceLock<Regex> = OnceLock::new();
     NUMBERS.get_or_init(|| Regex::new(r"[+-]?\d+(?:[.,:/-]\d+)*").expect("number regex"))
@@ -595,3 +590,7 @@ pub(super) fn confirmed_decision(
             })
     })
 }
+
+#[cfg(test)]
+#[path = "rules_tests.rs"]
+mod tests;

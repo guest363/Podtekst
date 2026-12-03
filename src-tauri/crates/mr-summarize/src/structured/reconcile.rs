@@ -159,23 +159,23 @@ pub fn reconcile_map_events(
     let known = extract::speaker_names(utterances);
     let (normalized, cancelled) = gate_and_validate_events(events, utterances, &known);
 
-    let mut deduped: Vec<MapEvent> = Vec::new();
+    let mut deduped: Vec<(MapEvent, HashSet<String>)> = Vec::new();
     for ev in drop_cancelled(normalized, &cancelled) {
         let ev_stems = text::stem_set(&ev.summary);
-        if let Some(prev) = deduped.iter_mut().find(|prev| {
+        if let Some((prev, _)) = deduped.iter_mut().find(|(prev, prev_stems)| {
             same_role_family(prev.kind, ev.kind)
                 && (prev.chunk_index.abs_diff(ev.chunk_index) <= 1
                     || !ev.turns.iter().all(|t| !prev.turns.contains(t)))
                 && same_numbers(&prev.summary, &ev.summary)
-                && stems_similar(&prev.summary, &ev_stems)
+                && stems_similar(prev_stems, &ev_stems)
         }) {
             merge_duplicate(prev, ev);
         } else {
-            deduped.push(ev);
+            deduped.push((ev, ev_stems));
         }
     }
 
-    let selected = balance_quarters(deduped, total_turns);
+    let selected = balance_quarters(deduped.into_iter().map(|(ev, _)| ev).collect(), total_turns);
     let mut events_out = Vec::with_capacity(selected.len());
     let mut by_id = HashMap::with_capacity(selected.len());
     for (idx, (quarter, ev)) in selected.into_iter().enumerate() {
@@ -393,8 +393,7 @@ fn same_numbers(a: &str, b: &str) -> bool {
     nums(a) == nums(b)
 }
 
-fn stems_similar(a_text: &str, b_stems: &HashSet<String>) -> bool {
-    let a_stems = text::stem_set(a_text);
+fn stems_similar(a_stems: &HashSet<String>, b_stems: &HashSet<String>) -> bool {
     if a_stems.is_empty() || b_stems.is_empty() {
         return false;
     }

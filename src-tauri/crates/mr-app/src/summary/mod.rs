@@ -4,6 +4,7 @@ mod backend;
 mod cache;
 pub mod catalog;
 pub mod config;
+#[cfg(any(debug_assertions, test))]
 mod fake;
 #[cfg(not(target_os = "android"))]
 pub mod gpu;

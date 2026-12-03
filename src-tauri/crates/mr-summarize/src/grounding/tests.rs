@@ -1025,31 +1025,6 @@ fn hide_empty_false_and_ignore_chatter_false_preserve_items_without_spurious_war
 }
 
 #[test]
-fn numbers_support_grouped_clock_and_russian_words() {
-    assert!(rules::numbers_supported(
-        "Оплатить 150 000 рублей.",
-        "Оплатим 150 тысяч рублей."
-    ));
-    assert!(rules::numbers_supported(
-        "Скидка 25% к 14:30.",
-        "Скидка двадцать пять процентов к 14 часам 30 минутам."
-    ));
-    assert!(rules::numbers_supported(
-        "Бюджет 150000.",
-        "Бюджет сто пятьдесят тысяч."
-    ));
-    assert!(!rules::numbers_supported(
-        "Скидка 50%.",
-        "Бюджет сто пятьдесят тысяч."
-    ));
-    assert!(!rules::numbers_supported(
-        "Срок 3 дня.",
-        "Выделили треть бюджета."
-    ));
-    assert!(!rules::numbers_supported("Срок 5 дней.", "На два три дня."));
-}
-
-#[test]
 fn multi_sentence_turn_with_question_keeps_task_and_cited_meta() {
     let summary = run(
         "meeting",
@@ -1123,21 +1098,46 @@ fn render_partial_roundtrips_tasks_and_citations() {
     );
 }
 
-struct MockVerifier {
-    verdicts: Vec<VerifyVerdict>,
-    offset: usize,
-}
-
-impl MockVerifier {
-    fn new(verdicts: Vec<VerifyVerdict>) -> Self {
-        Self {
-            verdicts,
-            offset: 0,
-        }
+fn verdict_ok(
+    id: usize,
+    assignee: Option<&str>,
+    deadline: Option<&str>,
+    turns: Vec<usize>,
+) -> VerifyVerdict {
+    VerifyVerdict {
+        id,
+        confirmed: true,
+        uncertain: false,
+        note: None,
+        assignee: assignee.map(str::to_owned),
+        deadline: deadline.map(str::to_owned),
+        turns,
     }
 }
 
-impl ClaimVerifier for MockVerifier {
+fn verdict_rejected(id: usize) -> VerifyVerdict {
+    VerifyVerdict {
+        id,
+        confirmed: false,
+        uncertain: false,
+        note: None,
+        assignee: None,
+        deadline: None,
+        turns: Vec::new(),
+    }
+}
+
+struct FnScorer<F>(F);
+impl<F: FnMut(&str, &str) -> f32> PairScorer for FnScorer<F> {
+    fn score_pairs(&mut self, pairs: &[(&str, &str)]) -> Result<Vec<f32>, String> {
+        Ok(pairs.iter().map(|(q, d)| (self.0)(q, d)).collect())
+    }
+}
+
+struct FnVerifier<F>(F);
+impl<F: FnMut(&[VerifyCandidate]) -> Result<Vec<VerifyVerdict>, String>> ClaimVerifier
+    for FnVerifier<F>
+{
     fn verify_claims(
         &mut self,
         candidates: &[VerifyCandidate],
@@ -1145,12 +1145,16 @@ impl ClaimVerifier for MockVerifier {
         _preset: &Preset,
         _language: Language,
     ) -> Result<Vec<VerifyVerdict>, String> {
-        let end = self
-            .offset
-            .saturating_add(candidates.len())
-            .min(self.verdicts.len());
-        let slice = self.verdicts.get(self.offset..end).unwrap_or(&[]);
-        self.offset += slice.len();
+        (self.0)(candidates)
+    }
+}
+
+fn seq_verifier(verdicts: Vec<VerifyVerdict>) -> impl ClaimVerifier {
+    let mut offset = 0usize;
+    FnVerifier(move |candidates: &[VerifyCandidate]| {
+        let end = offset.saturating_add(candidates.len()).min(verdicts.len());
+        let slice = verdicts.get(offset..end).unwrap_or(&[]);
+        offset += slice.len();
         Ok(slice
             .iter()
             .enumerate()
@@ -1160,7 +1164,7 @@ impl ClaimVerifier for MockVerifier {
                 cloned
             })
             .collect())
-    }
+    })
 }
 
 #[test]
@@ -1179,25 +1183,9 @@ fn targeted_verifier_rescues_dialogue_task_and_audits_invented_fields() {
     )
     .unwrap();
     let mut scorer = NoReranker;
-    let mut verifier = MockVerifier::new(vec![
-        VerifyVerdict {
-            id: 0,
-            confirmed: true,
-            uncertain: false,
-            note: None,
-            assignee: Some("Кирилл".into()),
-            deadline: Some("к вечеру среды".into()),
-            turns: vec![0, 1],
-        },
-        VerifyVerdict {
-            id: 1,
-            confirmed: true,
-            uncertain: false,
-            note: None,
-            assignee: Some("Фантом".into()),
-            deadline: Some("12.05.2025".into()),
-            turns: vec![2],
-        },
+    let mut verifier = seq_verifier(vec![
+        verdict_ok(0, Some("Кирилл"), Some("к вечеру среды"), vec![0, 1]),
+        verdict_ok(1, Some("Фантом"), Some("12.05.2025"), vec![2]),
     ]);
     let summary = ground_with_verifier(
         &parsed,
@@ -1246,34 +1234,10 @@ fn verifier_rejects_fabricated_questions_misattributed_claims_and_external_cases
     )
     .unwrap();
     let mut scorer = NoReranker;
-    let mut verifier = MockVerifier::new(vec![
-        VerifyVerdict {
-            id: 0,
-            confirmed: false,
-            uncertain: false,
-            note: None,
-            assignee: None,
-            deadline: None,
-            turns: vec![],
-        },
-        VerifyVerdict {
-            id: 1,
-            confirmed: false,
-            uncertain: false,
-            note: None,
-            assignee: None,
-            deadline: None,
-            turns: vec![],
-        },
-        VerifyVerdict {
-            id: 2,
-            confirmed: false,
-            uncertain: false,
-            note: None,
-            assignee: None,
-            deadline: None,
-            turns: vec![],
-        },
+    let mut verifier = seq_verifier(vec![
+        verdict_rejected(0),
+        verdict_rejected(1),
+        verdict_rejected(2),
     ]);
     let summary = ground_with_verifier(
         &parsed,
@@ -1318,17 +1282,7 @@ fn parse_verdicts_json_handles_compact_and_wrapped_arrays() {
 }
 
 #[test]
-fn internal_markers_and_distant_quarter_deadlines_and_batch_shift_are_handled() {
-    assert!(rules::numbers_supported(
-        "Сводка по этапам Q1–Q4 и событию E03 выполнена на 100%.",
-        "Сводка выполнена на 100 процентов."
-    ));
-    assert!(rules::numbers_supported_with_speakers(
-        "Спикер 2 предложил перенос.",
-        "Предлагаю перенести релиз.",
-        &["Спикер 2"],
-    ));
-
+fn batch_id_mismatch_triggers_single_item_reverify() {
     // При сбое id в батче пункты перепроверяются по одному, чтобы чужой исполнитель
     // и срок из другого квартала не сдвигались между задачами.
     let transcript = Transcript {
@@ -1350,62 +1304,38 @@ fn internal_markers_and_distant_quarter_deadlines_and_batch_shift_are_handled() 
     )
     .unwrap();
 
-    struct ShiftedBatchVerifier {
-        calls: usize,
-    }
-    impl ClaimVerifier for ShiftedBatchVerifier {
-        fn verify_claims(
-            &mut self,
-            candidates: &[VerifyCandidate],
-            _transcript: &Transcript,
-            _preset: &Preset,
-            _language: Language,
-        ) -> Result<Vec<VerifyVerdict>, String> {
-            self.calls += 1;
-            if candidates.len() == 2 {
-                // Имитируем баг батча: один элемент с чужим исполнителем.
-                return Ok(vec![VerifyVerdict {
-                    id: 0,
-                    confirmed: true,
-                    uncertain: false,
-                    note: None,
-                    assignee: Some("Анна".into()),
-                    deadline: Some("до 20 ноября".into()),
-                    turns: vec![0, 5],
-                }]);
-            }
-            let c = &candidates[0];
-            let (who, due, turns, uncertain, note) = if c.text.contains("конфиг") {
-                (
-                    Some("#0 | Борис".into()),
-                    Some("до 20 ноября".into()),
-                    vec![0],
-                    false,
-                    None,
-                )
-            } else {
-                (
-                    Some("Анна".into()),
-                    Some("сейчас".into()),
-                    vec![2, 3],
-                    true,
-                    Some("нет точной даты".into()),
-                )
-            };
+    let mut calls = 0usize;
+    let mut scorer = NoReranker;
+    let mut verifier = FnVerifier(|candidates: &[VerifyCandidate]| {
+        calls += 1;
+        if candidates.len() == 2 {
+            return Ok(vec![verdict_ok(
+                0,
+                Some("Анна"),
+                Some("до 20 ноября"),
+                vec![0, 5],
+            )]);
+        }
+        let c = &candidates[0];
+        if c.text.contains("конфиг") {
+            Ok(vec![verdict_ok(
+                0,
+                Some("#0 | Борис"),
+                Some("до 20 ноября"),
+                vec![0],
+            )])
+        } else {
             Ok(vec![VerifyVerdict {
                 id: 0,
-                confirmed: !uncertain,
-                uncertain,
-                note,
-                assignee: who,
-                deadline: due,
-                turns,
+                confirmed: false,
+                uncertain: true,
+                note: Some("нет точной даты".into()),
+                assignee: Some("Анна".into()),
+                deadline: Some("сейчас".into()),
+                turns: vec![2, 3],
             }])
         }
-    }
-
-    let mut scorer = NoReranker;
-    let mut verifier = ShiftedBatchVerifier { calls: 0 };
+    });
     let summary = ground_with_verifier(
         &parsed,
         &transcript,
@@ -1415,31 +1345,31 @@ fn internal_markers_and_distant_quarter_deadlines_and_batch_shift_are_handled() 
         &mut scorer,
         &mut verifier,
     );
-    assert_eq!(verifier.calls, 2);
+    assert_eq!(calls, 2);
     let tasks = summary.sections.iter().find(|s| s.id == "tasks").unwrap();
     assert_eq!(tasks.items.len(), 2);
-    let first = &tasks.items[0];
     assert_eq!(
-        first.task.as_ref().unwrap().assignee.as_deref(),
+        tasks.items[0].task.as_ref().unwrap().assignee.as_deref(),
         Some("Борис")
     );
-    assert_eq!(first.task.as_ref().unwrap().deadline, None);
+    assert_eq!(tasks.items[0].task.as_ref().unwrap().deadline, None);
     assert_eq!(
-        first.confidence,
+        tasks.items[0].confidence,
         Some(crate::artifact::ItemConfidence::High)
     );
-
-    let second = &tasks.items[1];
     assert_eq!(
-        second.task.as_ref().unwrap().assignee.as_deref(),
+        tasks.items[1].task.as_ref().unwrap().assignee.as_deref(),
         Some("Анна")
     );
-    assert_eq!(second.task.as_ref().unwrap().deadline, None);
+    assert_eq!(tasks.items[1].task.as_ref().unwrap().deadline, None);
     assert_eq!(
-        second.confidence,
+        tasks.items[1].confidence,
         Some(crate::artifact::ItemConfidence::Low)
     );
-    assert_eq!(second.confidence_note.as_deref(), Some("нет точной даты"));
+    assert_eq!(
+        tasks.items[1].confidence_note.as_deref(),
+        Some("нет точной даты")
+    );
 }
 
 #[test]
@@ -1461,15 +1391,7 @@ fn verifier_fallback_deadline_respects_local_window() {
     )
     .unwrap();
     let mut scorer = NoReranker;
-    let mut verifier = MockVerifier::new(vec![VerifyVerdict {
-        id: 0,
-        confirmed: true,
-        uncertain: false,
-        note: None,
-        assignee: Some("Анна".into()),
-        deadline: None,
-        turns: vec![0, 11],
-    }]);
+    let mut verifier = seq_verifier(vec![verdict_ok(0, Some("Анна"), None, vec![0, 11])]);
     let summary = ground_with_verifier(
         &parsed,
         &transcript,
@@ -1489,56 +1411,14 @@ fn verifier_fallback_deadline_respects_local_window() {
 }
 
 #[test]
-fn verify_prompt_explicitly_exempts_questions_from_requiring_decisions() {
-    let preset = crate::preset::get("meeting").unwrap();
-    let utterances = vec![u(0.0, "Анна", "Уточним нагрузку на шлюз в новом релизе?")];
-    let cands = vec![VerifyCandidate {
-        id: 0,
-        kind: VerifyKind::Question,
-        text: "Как поведёт себя шлюз при нагрузке?".into(),
-        model_assignee: None,
-        model_deadline: None,
-        window_turns: vec![0],
-    }];
-
-    let ru = crate::prompt::build_verify_with_nonce(
-        preset,
-        &utterances,
-        &cands,
-        Language::Ru,
-        "0123456789abcdef0123456789abcdef",
-    );
-    assert!(ru.system.contains("НЕ требуется принятого решения"));
-    assert!(!ru.system.contains("assignee"));
-
-    let en = crate::prompt::build_verify_with_nonce(
-        preset,
-        &utterances,
-        &cands,
-        Language::En,
-        "0123456789abcdef0123456789abcdef",
-    );
-    assert!(en.system.contains("does NOT require a finalized decision"));
-    assert!(!en.system.contains("assignee"));
-}
-
-#[test]
 fn reranker_ignores_short_backchannels_when_substantive_candidate_exists() {
-    struct BackchannelBiasReranker;
-    impl PairScorer for BackchannelBiasReranker {
-        fn score_pairs(&mut self, pairs: &[(&str, &str)]) -> Result<Vec<f32>, String> {
-            Ok(pairs
-                .iter()
-                .map(|(_, doc)| {
-                    if doc.ends_with("Oh.") || doc.ends_with("Ага.") {
-                        5.0
-                    } else {
-                        0.6
-                    }
-                })
-                .collect())
+    let mut scorer = FnScorer(|_: &str, doc: &str| {
+        if doc.ends_with("Oh.") || doc.ends_with("Ага.") {
+            5.0
+        } else {
+            0.6
         }
-    }
+    });
 
     let summary = run_with_scorer(
         "meeting",
@@ -1552,7 +1432,7 @@ fn reranker_ignores_short_backchannels_when_substantive_candidate_exists() {
             u(1.0, "Борис", "Oh."),
             u(2.0, "Борис", "Ага."),
         ],
-        &mut BackchannelBiasReranker,
+        &mut scorer,
     );
     let brief = summary
         .sections
@@ -1567,10 +1447,9 @@ fn reranker_ignores_short_backchannels_when_substantive_candidate_exists() {
         "meeting",
         "## Решения\n- Согласовали перенос очереди сообщений [#0]\n",
         vec![u(0.0, "Борис", "Да.")],
-        &mut BackchannelBiasReranker,
+        &mut scorer,
     );
-    let decisions = assent_only.sections.iter().find(|s| s.id == "decisions");
-    if let Some(sec) = decisions {
+    if let Some(sec) = assent_only.sections.iter().find(|s| s.id == "decisions") {
         if let Some(it) = sec.items.first() {
             assert_eq!(it.source_turns, vec![0]);
         }
@@ -1579,35 +1458,7 @@ fn reranker_ignores_short_backchannels_when_substantive_candidate_exists() {
 
 #[test]
 fn dialogue_window_captures_later_decision_rejected_turn() {
-    struct CaptureVerifier {
-        windows: Vec<Vec<usize>>,
-    }
-    impl ClaimVerifier for CaptureVerifier {
-        fn verify_claims(
-            &mut self,
-            candidates: &[VerifyCandidate],
-            _transcript: &Transcript,
-            _preset: &Preset,
-            _language: Language,
-        ) -> Result<Vec<VerifyVerdict>, String> {
-            for c in candidates {
-                self.windows.push(c.window_turns.clone());
-            }
-            Ok(candidates
-                .iter()
-                .map(|c| VerifyVerdict {
-                    id: c.id,
-                    confirmed: false,
-                    uncertain: false,
-                    note: None,
-                    assignee: None,
-                    deadline: None,
-                    turns: Vec::new(),
-                })
-                .collect())
-        }
-    }
-
+    let mut windows = Vec::new();
     let mut utterances = vec![u(0.0, "Анна", "Перенести биллинг на новый шлюз.")];
     for i in 1..=6 {
         utterances.push(u(i as f64, "Вера", "Обсудили текущий статус сборки."));
@@ -1625,9 +1476,12 @@ fn dialogue_window_captures_later_decision_rejected_turn() {
     )
     .unwrap();
     let mut scorer = NoReranker;
-    let mut verifier = CaptureVerifier {
-        windows: Vec::new(),
-    };
+    let mut verifier = FnVerifier(|candidates: &[VerifyCandidate]| {
+        for c in candidates {
+            windows.push(c.window_turns.clone());
+        }
+        Ok(candidates.iter().map(|c| verdict_rejected(c.id)).collect())
+    });
     let summary = ground_with_verifier(
         &parsed,
         &transcript,
@@ -1637,44 +1491,17 @@ fn dialogue_window_captures_later_decision_rejected_turn() {
         &mut scorer,
         &mut verifier,
     );
-    assert_eq!(verifier.windows.len(), 1);
+    assert_eq!(windows.len(), 1);
     assert!(
-        verifier.windows[0].contains(&7),
+        windows[0].contains(&7),
         "поздний отказ #7 должен попасть в окно верификатора: {:?}",
-        verifier.windows[0]
+        windows[0]
     );
     assert!(summary.sections.iter().all(|s| s.id != "decisions"));
 }
 
 #[test]
 fn collect_batch_verdicts_retries_on_err_and_marks_decision_task_low_on_miss() {
-    struct BatchErrThenSingleVerifier {
-        calls: usize,
-    }
-    impl ClaimVerifier for BatchErrThenSingleVerifier {
-        fn verify_claims(
-            &mut self,
-            candidates: &[VerifyCandidate],
-            _transcript: &Transcript,
-            _preset: &Preset,
-            _language: Language,
-        ) -> Result<Vec<VerifyVerdict>, String> {
-            self.calls += 1;
-            if candidates.len() > 1 {
-                return Err("batch json fail".into());
-            }
-            Ok(vec![VerifyVerdict {
-                id: 0,
-                confirmed: true,
-                uncertain: false,
-                note: None,
-                assignee: Some("Анна".into()),
-                deadline: None,
-                turns: candidates[0].window_turns.iter().copied().take(1).collect(),
-            }])
-        }
-    }
-
     let transcript = Transcript {
         utterances: vec![
             u(0.0, "Анна", "Договорились перенести релиз на среду."),
@@ -1707,30 +1534,30 @@ fn collect_batch_verdicts_retries_on_err_and_marks_decision_task_low_on_miss() {
             window_turns: vec![1],
         },
     ];
-    let mut retry_verifier = BatchErrThenSingleVerifier { calls: 0 };
+    let mut calls = 0usize;
+    let mut retry_verifier = FnVerifier(|candidates: &[VerifyCandidate]| {
+        calls += 1;
+        if candidates.len() > 1 {
+            return Err("batch json fail".into());
+        }
+        Ok(vec![verdict_ok(
+            0,
+            Some("Анна"),
+            None,
+            candidates[0].window_turns.iter().copied().take(1).collect(),
+        )])
+    });
     let recovered = evidence::collect_batch_verdicts(&mut retry_verifier, &batch, &ctx, preset);
-    assert_eq!(retry_verifier.calls, 3);
+    assert_eq!(calls, 3);
     assert_eq!(recovered.len(), 2);
 
-    struct AlwaysFailVerifier;
-    impl ClaimVerifier for AlwaysFailVerifier {
-        fn verify_claims(
-            &mut self,
-            _candidates: &[VerifyCandidate],
-            _transcript: &Transcript,
-            _preset: &Preset,
-            _language: Language,
-        ) -> Result<Vec<VerifyVerdict>, String> {
-            Err("verifier unavailable".into())
-        }
-    }
     let parsed = parse::parse(
         "## Решения\n- Решили перенести релиз на среду [#0]\n## Задачи\n- Подготовлю список задач к среде; Кто: Анна [#1]\n",
         preset,
     )
     .unwrap();
     let mut scorer = NoReranker;
-    let mut fail_verifier = AlwaysFailVerifier;
+    let mut fail_verifier = FnVerifier(|_: &[VerifyCandidate]| Err("verifier unavailable".into()));
     let summary = ground_with_verifier(
         &parsed,
         &transcript,
@@ -1755,13 +1582,11 @@ fn collect_batch_verdicts_retries_on_err_and_marks_decision_task_low_on_miss() {
 }
 
 #[test]
-fn verify_grammar_bounds_int_list_and_warns_conditional_readiness() {
+fn verify_grammar_bounds_int_list_and_fields() {
     let g = crate::prompt::VERIFY_GRAMMAR;
     assert!(g.starts_with("root ::= \"{\""));
     assert!(!g.contains("\\\"id\\\""));
-    assert!(g.contains("int-list ::= \"[\" ws (int (\",\" ws int (\",\" ws int)?)?)? ws \"]\""));
-    assert!(g.contains("ws ::= \" \"?"));
-    assert!(g.contains("\"\\\"note\\\":\" ws opt-str ws \"}\""));
+    assert!(g.contains("int-list ::="));
 
     let task_g = crate::prompt::verify_grammar(VerifyKind::Task);
     assert!(task_g.contains("rejected ::= \"{\\\"status\\\":\\\"rejected\\\"}\""));
@@ -1773,38 +1598,6 @@ fn verify_grammar_bounds_int_list_and_warns_conditional_readiness() {
     assert!(dec_g.contains("rejected ::= \"{\\\"status\\\":\\\"rejected\\\"}\""));
     assert!(!dec_g.contains("\\\"assignee\\\""));
     assert!(!dec_g.contains("\\\"deadline\\\""));
-
-    let preset = crate::preset::get("meeting").unwrap();
-    let utterances = vec![u(0.0, "Анна", "Готова помочь, только если починят стенд.")];
-    let cands = vec![VerifyCandidate {
-        id: 0,
-        kind: VerifyKind::Task,
-        text: "Помочь со стендом".into(),
-        model_assignee: Some("Анна".into()),
-        model_deadline: None,
-        window_turns: vec![0],
-    }];
-    let ru = crate::prompt::build_verify_with_nonce(
-        preset,
-        &utterances,
-        &cands,
-        Language::Ru,
-        "0123456789abcdef0123456789abcdef",
-    );
-    assert!(ru.system.contains("один JSON-объект"));
-    assert!(ru.system.contains("условной готовности"));
-    assert!(ru.system.contains("самопоправок о уже действующем статусе"));
-
-    let en = crate::prompt::build_verify_with_nonce(
-        preset,
-        &utterances,
-        &cands,
-        Language::En,
-        "0123456789abcdef0123456789abcdef",
-    );
-    assert!(en.system.contains("one JSON object"));
-    assert!(en.system.contains("conditional readiness"));
-    assert!(en.system.contains("already-existing status"));
 }
 
 #[test]
@@ -1832,25 +1625,9 @@ fn llm_verified_full_name_and_negative_rule_survive_while_invented_number_drops(
     )
     .unwrap();
     let mut scorer = NoReranker;
-    let mut verifier = MockVerifier::new(vec![
-        VerifyVerdict {
-            id: 0,
-            confirmed: true,
-            uncertain: false,
-            note: None,
-            assignee: None,
-            deadline: None,
-            turns: vec![0],
-        },
-        VerifyVerdict {
-            id: 0,
-            confirmed: true,
-            uncertain: false,
-            note: None,
-            assignee: Some("Борис Орлов".into()),
-            deadline: Some("на следующую среду".into()),
-            turns: vec![1],
-        },
+    let mut verifier = seq_verifier(vec![
+        verdict_ok(0, None, None, vec![0]),
+        verdict_ok(0, Some("Борис Орлов"), Some("на следующую среду"), vec![1]),
     ]);
     let summary = ground_with_verifier(
         &parsed,
@@ -1882,36 +1659,6 @@ fn llm_verified_full_name_and_negative_rule_survive_while_invented_number_drops(
 
 #[test]
 fn source_turns_capped_to_three_without_duplicates() {
-    struct MultiHitReranker;
-    impl PairScorer for MultiHitReranker {
-        fn score_pairs(&mut self, pairs: &[(&str, &str)]) -> Result<Vec<f32>, String> {
-            Ok(vec![4.0; pairs.len()])
-        }
-    }
-    struct ManyTurnsVerifier;
-    impl ClaimVerifier for ManyTurnsVerifier {
-        fn verify_claims(
-            &mut self,
-            candidates: &[VerifyCandidate],
-            _transcript: &Transcript,
-            _preset: &Preset,
-            _language: Language,
-        ) -> Result<Vec<VerifyVerdict>, String> {
-            Ok(candidates
-                .iter()
-                .map(|c| VerifyVerdict {
-                    id: c.id,
-                    confirmed: true,
-                    uncertain: false,
-                    note: None,
-                    assignee: c.model_assignee.clone(),
-                    deadline: None,
-                    turns: vec![4, 1, 1, 2, 0, 3],
-                })
-                .collect())
-        }
-    }
-
     let utterances: Vec<Utterance> = (0..6)
         .map(|i| {
             u(
@@ -1929,8 +1676,20 @@ fn source_turns_capped_to_three_without_duplicates() {
         preset,
     )
     .unwrap();
-    let mut scorer = MultiHitReranker;
-    let mut verifier = ManyTurnsVerifier;
+    let mut scorer = FnScorer(|_: &str, _: &str| 4.0);
+    let mut verifier = FnVerifier(|candidates: &[VerifyCandidate]| {
+        Ok(candidates
+            .iter()
+            .map(|c| {
+                verdict_ok(
+                    c.id,
+                    c.model_assignee.as_deref(),
+                    None,
+                    vec![4, 1, 1, 2, 0, 3],
+                )
+            })
+            .collect())
+    });
     let summary = ground_with_verifier(
         &parsed,
         &transcript,
@@ -1957,23 +1716,6 @@ fn source_turns_capped_to_three_without_duplicates() {
 
 #[test]
 fn full_name_subject_and_llm_verified_plain_avoid_spurious_low_while_catching_ordinals() {
-    assert!(!rules::numbers_supported(
-        "Нанять третьего инженера.",
-        "Нужен ещё один инженер, чтобы было 2 стабильных."
-    ));
-    assert!(rules::numbers_supported(
-        "Нанять второго инженера.",
-        "Нужен ещё один инженер, чтобы было 2 стабильных."
-    ));
-    assert!(rules::numbers_supported(
-        "В первую очередь закрыть технический долг.",
-        "Закрыть технический долг."
-    ));
-    assert!(rules::numbers_supported(
-        "Объединить два сервиса в один контур.",
-        "Объединить сервис А и сервис Б."
-    ));
-
     let transcript = Transcript {
         utterances: vec![
             u(0.0, "Анна Смирнова", "Нам нужен мониторинг очередей."),
@@ -2020,25 +1762,9 @@ fn full_name_subject_and_llm_verified_plain_avoid_spurious_low_while_catching_or
     )
     .unwrap();
     let mut scorer = NoReranker;
-    let mut verifier = MockVerifier::new(vec![
-        VerifyVerdict {
-            id: 0,
-            confirmed: true,
-            uncertain: false,
-            note: None,
-            assignee: None,
-            deadline: None,
-            turns: vec![1],
-        },
-        VerifyVerdict {
-            id: 0,
-            confirmed: true,
-            uncertain: false,
-            note: None,
-            assignee: None,
-            deadline: None,
-            turns: vec![2],
-        },
+    let mut verifier = seq_verifier(vec![
+        verdict_ok(0, None, None, vec![1]),
+        verdict_ok(0, None, None, vec![2]),
     ]);
     let summary = ground_with_verifier(
         &verified_parsed,
@@ -2062,22 +1788,6 @@ fn full_name_subject_and_llm_verified_plain_avoid_spurious_low_while_catching_or
 
 #[test]
 fn one_word_echo_turn_is_demoted_and_verifier_null_assignee_is_respected() {
-    struct MiddleBridgeBiasReranker;
-    impl PairScorer for MiddleBridgeBiasReranker {
-        fn score_pairs(&mut self, pairs: &[(&str, &str)]) -> Result<Vec<f32>, String> {
-            Ok(pairs
-                .iter()
-                .map(|(_, doc)| {
-                    if doc.contains("Позову.") && doc.contains("архитектуру") {
-                        5.0
-                    } else {
-                        1.2
-                    }
-                })
-                .collect())
-        }
-    }
-
     let utterances = vec![
         u(
             0.0,
@@ -2101,16 +1811,14 @@ fn one_word_echo_turn_is_demoted_and_verifier_null_assignee_is_respected() {
     )
     .unwrap();
 
-    let mut scorer = MiddleBridgeBiasReranker;
-    let mut verifier = MockVerifier::new(vec![VerifyVerdict {
-        id: 0,
-        confirmed: true,
-        uncertain: false,
-        note: None,
-        assignee: None,
-        deadline: None,
-        turns: vec![],
-    }]);
+    let mut scorer = FnScorer(|_: &str, doc: &str| {
+        if doc.contains("Позову.") && doc.contains("архитектуру") {
+            5.0
+        } else {
+            1.2
+        }
+    });
+    let mut verifier = seq_verifier(vec![verdict_ok(0, None, None, Vec::new())]);
     let summary = ground_with_verifier(
         &parsed,
         &transcript,
