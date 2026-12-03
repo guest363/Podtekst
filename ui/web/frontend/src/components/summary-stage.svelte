@@ -10,7 +10,7 @@ import {
   showPreviousResult,
   summaryState,
 } from '../lib/summary.svelte.ts'
-import { summaryElapsed } from '../lib/summary-ui.ts'
+import { summaryElapsed, summaryLowMemoryText } from '../lib/summary-ui.ts'
 import { closeTranscript, selectTab } from '../lib/ui.svelte.ts'
 
 let confirmHead = $state<HTMLElement | null>(null)
@@ -30,7 +30,7 @@ const hardBlock = $derived(
 const blockingText = $derived.by(() => {
   switch (summaryState.blockReason) {
     case 'low_memory':
-      return 'Для модели нужно не меньше 12 ГБ ОЗУ и около 6,5 ГБ свободно. Закройте приложения и повторите.'
+      return summaryLowMemoryText(summaryState.limits)
     case 'runtime_missing':
       return 'Локальный движок итогов не установлен. Переустановите приложение из релизной сборки.'
     case 'too_short':

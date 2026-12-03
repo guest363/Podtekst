@@ -1,6 +1,6 @@
 use std::collections::HashSet;
 
-use crate::artifact::{SummaryItem, SummarySection, Warning};
+use crate::artifact::{ItemConfidence, SummaryItem, SummarySection, Warning};
 use crate::parse::ParsedSummary;
 use crate::preset::{self, Detail, Preset, SectionRole};
 use crate::text::{self, Language, Transcript};
@@ -10,7 +10,7 @@ mod merge;
 mod rerank;
 mod rules;
 mod verify;
-use rerank::{dialogue_window, NEURAL_PLAIN_MIN_PROB};
+use rerank::{dialogue_window, ItemEval, NEURAL_PLAIN_MIN_PROB};
 use rules::{decision_cue, hard_facts_supported, hard_facts_supported_with_speakers};
 pub use verify::{
     parse_verdicts_json, ClaimVerifier, NoVerifier, VerifyCandidate, VerifyKind, VerifyVerdict,
@@ -162,6 +162,8 @@ pub fn ground_with_verifier(
                         role: section.role,
                         task: None,
                         source_turns: Vec::new(),
+                        confidence: None,
+                        confidence_note: None,
                     }
                 } else {
                     if eval.neural_applied
@@ -190,7 +192,7 @@ pub fn ground_with_verifier(
                         rejected += 1;
                         continue;
                     }
-                    let checked_item = if let Some(entry) = verified_map.remove(&key) {
+                    let mut checked_item = if let Some(entry) = verified_map.remove(&key) {
                         let Some(ok) = entry else {
                             rejected += 1;
                             continue;
@@ -202,6 +204,8 @@ pub fn ground_with_verifier(
                             role: section.role,
                             task: None,
                             source_turns: eval.source_turns.clone(),
+                            confidence: None,
+                            confidence_note: None,
                         }
                     };
                     let window = dialogue_window(eval, item, &transcript.utterances);
@@ -228,10 +232,28 @@ pub fn ground_with_verifier(
                     };
                     if !facts_ok {
                         unverified += 1;
+                        checked_item.confidence = Some(ItemConfidence::Low);
+                        checked_item
+                            .confidence_note
+                            .get_or_insert_with(|| match language {
+                                Language::En => {
+                                    "some named details were not verified verbatim in cited turns"
+                                        .to_owned()
+                                }
+                                _ => "часть деталей не подтверждена дословно в опорных репликах"
+                                    .to_owned(),
+                            });
                     }
                     checked_item
                 }
             };
+
+            let mut output = output;
+            let is_absence = !preset.hide_empty
+                && crate::parse::is_absence_item(&section.id, section.role, &output.text);
+            if !is_absence {
+                calibrate_confidence(&mut output, eval, language);
+            }
 
             let ev = if eval.neural_applied {
                 f64::from(eval.max_prob)
@@ -267,6 +289,7 @@ pub fn ground_with_verifier(
             &parsed.sections,
             detail,
             transcript.total_chars(),
+            transcript.utterances.len(),
         );
     if unverified > 0 {
         push_once(&mut warnings, Warning::FactUnverified);
@@ -307,6 +330,28 @@ pub fn ground_with_verifier(
         items_dropped,
         soft_claims_dropped: 0,
         parser_recovered: parsed.parser_recovered,
+    }
+}
+
+fn calibrate_confidence(item: &mut SummaryItem, eval: &ItemEval, language: Language) {
+    if item.confidence.is_some() {
+        return;
+    }
+    if item.source_turns.is_empty() {
+        item.confidence = Some(ItemConfidence::Low);
+        item.confidence_note = Some(match language {
+            Language::En => "no direct turn anchor in transcript".to_owned(),
+            _ => "нет точной привязки к реплике стенограммы".to_owned(),
+        });
+    } else if eval.neural_applied && eval.max_prob < 0.45 {
+        item.confidence = Some(ItemConfidence::Low);
+        item.confidence_note = Some(match language {
+            Language::En => "moderate transcript support — worth verifying".to_owned(),
+            _ => "умеренная опора на реплики — стоит перепроверить".to_owned(),
+        });
+    } else {
+        item.confidence = Some(ItemConfidence::High);
+        item.confidence_note = None;
     }
 }
 

@@ -10,7 +10,7 @@ use super::rules::{decision_topic, reversal_signal};
 use super::PairScorer;
 
 pub(super) const MAX_CANDIDATES_PER_ITEM: usize = 8;
-pub(super) const MAX_SOURCE_TURNS: usize = 4;
+pub(super) const MAX_SOURCE_TURNS: usize = 3;
 const MAX_VERIFY_WINDOW_TURNS: usize = 8;
 const MAX_VERIFY_WINDOW_CHARS: usize = 2600;
 const NEURAL_SALIENT_TURN_MIN: f32 = 0.18;
@@ -177,6 +177,14 @@ pub(super) fn evaluate(
             let mut ranked: Vec<(usize, f32)> =
                 eval.turn_probs.iter().map(|(&t, &p)| (t, p)).collect();
             ranked.sort_unstable_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            // Короткие междометия вроде «Ага.» и «Oh.» не должны заменять содержательную
+            // опору пункта при ранжировании реранкером.
+            if ranked
+                .iter()
+                .any(|&(t, _)| !is_short_backchannel_anchor(&utterances[t].text))
+            {
+                ranked.retain(|&(t, _)| !is_short_backchannel_anchor(&utterances[t].text));
+            }
 
             let mut selected: Vec<usize> = ranked
                 .iter()
@@ -204,6 +212,7 @@ pub(super) fn evaluate(
             if !selected.is_empty() {
                 selected.sort_unstable();
                 selected.dedup();
+                selected.truncate(MAX_SOURCE_TURNS);
                 eval.source_turns = selected;
             }
         }
@@ -293,7 +302,10 @@ fn build_item_eval(
         ranked
             .iter()
             .filter_map(|&(_, _, j)| {
-                (j > best && reversal_signal(&utterances[j].text)).then_some(j)
+                (j > best
+                    && (reversal_signal(&utterances[j].text)
+                        || crate::cues::decision_rejected(&utterances[j].text)))
+                .then_some(j)
             })
             .max()
     });
@@ -424,11 +436,19 @@ pub(super) fn dialogue_window(
     }
     let max_anchor = anchors.iter().copied().max().unwrap_or(0);
     for &later in eval.context.range(max_anchor + 1..) {
-        if reversal_signal(&utterances[later].text) {
+        if reversal_signal(&utterances[later].text)
+            || crate::cues::decision_rejected(&utterances[later].text)
+        {
             try_add(later);
         }
     }
     picked.into_iter().collect()
+}
+
+fn is_short_backchannel_anchor(raw: &str) -> bool {
+    raw.split_whitespace().count() <= 2
+        && !raw.chars().any(|c| c.is_ascii_digit())
+        && (noise::is_pure_backchannel(raw) || noise::is_assent(raw))
 }
 
 fn item_tokens(item: &ParsedItem) -> HashSet<String> {

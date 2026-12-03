@@ -16,6 +16,7 @@ use super::config::{self, RUNTIME_COMMIT};
 use super::store::Paths;
 
 mod budget;
+mod structured_map;
 
 const SHORT_SOURCE_CHARS: usize = 12_000;
 
@@ -84,7 +85,7 @@ pub fn run(
         tokens_total: 0,
     });
     let chars = transcript.total_chars();
-    let max_tokens = spec.detail.max_tokens();
+    let max_tokens = effective_max_tokens(spec.detail, chars);
     let mut warnings: Vec<Warning> = Vec::new();
     if check.short {
         warnings.push(Warning::ShortSource);
@@ -106,14 +107,13 @@ pub fn run(
     let mut reduce_levels = 0usize;
     let mut ctx = GenCtx {
         info: &info,
+        detail: spec.detail,
         max_tokens,
         cancel,
         on_event: &mut *on_event,
         retry: &mut retry,
         language,
     };
-    let mut map_warnings: Vec<Warning> = Vec::new();
-    let mut map_injection = 0usize;
     let plan = budget::plan(backend, preset, &transcript, chars, &ctx)?;
     let prepare_load_ms = backend.last_load_ms();
     let prepare_ms = (prepare_started.elapsed().as_millis() as u64).saturating_sub(prepare_load_ms);
@@ -128,93 +128,20 @@ pub fn run(
             coverage = plan.coverage;
             truncated = coverage < 1.0;
             chunk_count = plan.requests.len();
-            let mut merged = parse::empty(preset);
-            let mut partials: Vec<String> = Vec::new();
-            let mut empty_chunks = 0usize;
-            let mut last_map_request = None;
-            let total_turns = transcript.utterances.len();
-            let time_spans = plan.time_spans;
-            for (index, prompt) in plan.requests.into_iter().enumerate() {
-                cancel.check().map_err(map_backend)?;
-                (ctx.on_event)(BackendEvent {
-                    phase: Phase::Map,
-                    tokens_done: index as u32,
-                    tokens_total: chunk_count as u32,
-                });
-                let generated = generate_with_retry(backend, prompt, preset, &mut ctx)?;
-                last_map_request = Some(generated.prompt);
-                let items = generated
-                    .parsed
-                    .sections
-                    .iter()
-                    .map(|s| s.items.len())
-                    .sum::<usize>();
-                if items == 0 {
-                    empty_chunks += 1;
-                }
-                if chunk_count > 1 && items > 0 {
-                    // В reduce идут только повествовательные секции: задачи и решения
-                    // сводятся из map без переписывания, сохраняя точные [#i] и формулировки.
-                    let rendered = mr_summarize::grounding::render_parsed_narrative(
-                        &generated.parsed,
-                        preset,
-                        total_turns,
-                        output_language,
-                    );
-                    if !rendered.is_empty() {
-                        let partial = match time_spans.get(index).copied() {
-                            Some((s, e)) if e > s => {
-                                format!("[{}–{}]\n{rendered}", format_mmss(s), format_mmss(e))
-                            }
-                            _ => rendered,
-                        };
-                        partials.push(partial);
-                    }
-                }
-                for warning in &generated.parsed.warnings {
-                    if !map_warnings.contains(warning) {
-                        map_warnings.push(*warning);
-                    }
-                }
-                map_injection += generated.parsed.injection_flagged;
-                for (target, source) in merged.sections.iter_mut().zip(generated.parsed.sections) {
-                    target.items.extend(source.items);
-                }
-                merged.parser_recovered += generated.parsed.parser_recovered;
-            }
-            if empty_chunks * 10 > chunk_count * 3 {
-                warnings.push(Warning::CoverageLow);
-            }
-            if merged.sections.iter().all(|s| s.items.is_empty()) {
-                return Err(super::SummaryJobError::InvalidOutput);
-            }
-            if chunk_count == 1 || partials.is_empty() {
-                (merged, last_map_request)
-            } else {
-                (ctx.on_event)(BackendEvent {
-                    phase: Phase::Reduce,
-                    tokens_done: 0,
-                    tokens_total: 0,
-                });
-                match budget::reduce(backend, preset, &partials, &mut ctx, &mut reduce_levels)? {
-                    budget::Reduction::Generated(generated) => (
-                        combine_hybrid(generated.parsed, merged),
-                        Some(generated.prompt),
-                    ),
-                    budget::Reduction::Merge(repair_request) => {
-                        // Reduce не дал валидных секций: не теряем job, отдаём
-                        // заземлённый merge частичных ответов.
-                        merged.parser_recovered += 1;
-                        warnings.push(Warning::ParserRecovered);
-                        ctx.retry.reason = Some("reduce_invalid".to_string());
-                        (merged, repair_request)
-                    }
-                }
-            }
+            reduce_levels = 1;
+            let parsed = structured_map::run_structured_map(
+                backend,
+                preset,
+                &transcript,
+                plan,
+                output_language,
+                &mut ctx,
+                &mut warnings,
+            )?;
+            (parsed, None)
         }
     };
-    warnings.extend(map_warnings);
-    if map_injection > 0 && !warnings.contains(&Warning::InjectionSuspected) {
+    if parsed.injection_flagged > 0 && !warnings.contains(&Warning::InjectionSuspected) {
         warnings.push(Warning::InjectionSuspected);
     }
 
@@ -225,7 +152,7 @@ pub fn run(
     });
     let mut verify_ms = 0u64;
     let started_grounding = Instant::now();
-    let mut scorer = build_pair_scorer();
+    let mut scorer = build_pair_scorer(&info.runtime);
     let mut grounded = {
         let mut verifier = BackendClaimVerifier {
             backend,
@@ -501,6 +428,7 @@ struct RetryState {
 
 struct GenCtx<'a> {
     info: &'a BackendInfo,
+    detail: Detail,
     max_tokens: u32,
     cancel: &'a CancelToken,
     on_event: &'a mut dyn FnMut(BackendEvent),
@@ -515,6 +443,7 @@ struct PromptRequest {
 }
 
 struct Generated {
+    #[cfg_attr(not(test), allow(dead_code))]
     raw: String,
     parsed: mr_summarize::parse::ParsedSummary,
     prompt: PromptRequest,
@@ -599,29 +528,6 @@ fn generate_with_retry(
     }
 }
 
-fn combine_hybrid(
-    mut reduced: parse::ParsedSummary,
-    merged: parse::ParsedSummary,
-) -> parse::ParsedSummary {
-    for (red_sec, map_sec) in reduced.sections.iter_mut().zip(merged.sections) {
-        if matches!(
-            red_sec.role,
-            preset::SectionRole::Decision | preset::SectionRole::Task
-        ) && !map_sec.items.is_empty()
-        {
-            red_sec.items = map_sec.items;
-        }
-    }
-    reduced.parser_recovered += merged.parser_recovered;
-    reduced.injection_flagged += merged.injection_flagged;
-    for warning in merged.warnings {
-        if !reduced.warnings.contains(&warning) {
-            reduced.warnings.push(warning);
-        }
-    }
-    reduced
-}
-
 struct BackendClaimVerifier<'a> {
     backend: &'a mut dyn SummaryBackend,
     info: &'a BackendInfo,
@@ -651,7 +557,7 @@ impl ClaimVerifier for BackendClaimVerifier<'_> {
         let mut req = request(
             self.info,
             verify_prompt,
-            512,
+            320,
             Some(prompt::VERIFY_GRAMMAR.to_owned()),
         );
         req.req.temperature = 0.0;
@@ -682,7 +588,10 @@ impl PairScorer for OrtPairScorer {
     }
 }
 
-fn build_pair_scorer() -> Box<dyn PairScorer> {
+fn build_pair_scorer(runtime: &str) -> Box<dyn PairScorer> {
+    if runtime == "fake" {
+        return Box::new(NoReranker);
+    }
     #[cfg(feature = "onnx")]
     if let Some((dir, from_env)) = super::catalog::reranker_dir() {
         let min_free = config::reranker_required_free_mb();
@@ -729,6 +638,16 @@ fn repair_request(
     retry
 }
 
+fn effective_max_tokens(detail: Detail, chars: usize) -> u32 {
+    let base = detail.max_tokens();
+    match detail {
+        Detail::Short => base,
+        Detail::Normal if chars >= 6_000 => base.max(1536),
+        Detail::Long if chars >= 6_000 => base.max(2304),
+        _ => base,
+    }
+}
+
 fn request(
     info: &BackendInfo,
     prompt: mr_summarize::prompt::Prompt,
@@ -758,11 +677,6 @@ fn request_seed(req: &GenerateRequest, seed: u64) -> GenerateRequest {
     let mut retry = req.clone();
     retry.seed = seed;
     retry
-}
-
-fn format_mmss(seconds: f64) -> String {
-    let total = seconds.max(0.0).floor() as u64;
-    format!("{:02}:{:02}", total / 60, total % 60)
 }
 
 fn duration(transcript: &Transcript) -> f64 {
@@ -840,9 +754,9 @@ mod tests {
     }
 
     #[test]
-    fn fake_long_source_uses_reduce_and_grounds() {
+    fn fake_meeting_above_10k_routes_to_bounded_map_reduce() {
         let dir = std::env::temp_dir().join(format!(
-            "mr-pipeline-reduce-{}-{}",
+            "mr-pipeline-single-large-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -876,12 +790,60 @@ mod tests {
         let cancel = CancelToken::new();
         let mut on_event = |_event: BackendEvent| {};
         let output = super::run(&spec, &mut backend, &cancel, &mut on_event)
+            .expect("map_reduce для 50k символов должен завершиться");
+        assert_eq!(output.artifact.provenance.mode, "map_reduce");
+        assert!(output.artifact.provenance.chunks >= 2);
+        assert_eq!(output.artifact.provenance.reduce_levels, 1);
+        assert_eq!(output.artifact.summary.coverage, 1.0);
+        assert_eq!(backend.calls(), output.artifact.provenance.chunks + 2);
+        assert!(!output.artifact.summary.sections.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fake_oversized_source_uses_reduce_and_grounds() {
+        let dir = std::env::temp_dir().join(format!(
+            "mr-pipeline-reduce-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let pad = "детали ".repeat(65);
+        let utterances: Vec<serde_json::Value> = (0..650)
+            .map(|i| {
+                serde_json::json!({
+                    "start": i as f64,
+                    "end": i as f64 + 0.9,
+                    "speaker": "Спикер 1",
+                    "text": format!("Обсудили пункт {i}: решили подготовить отчёт и проверить срок до среды. {pad}"),
+                })
+            })
+            .collect();
+        let transcript = serde_json::json!({"utterances": utterances});
+        let paths = super::super::store::summary_paths(&dir, "long", "long.wav".into());
+        std::fs::write(&paths.transcript, serde_json::to_vec(&transcript).unwrap()).unwrap();
+        let spec = JobSpec {
+            paths,
+            preset_id: "meeting".to_string(),
+            detail: Detail::Normal,
+            confirmed_sensitive: false,
+            allow_downgrade: false,
+            force: false,
+            model_sha: config::model_sha256().to_string(),
+        };
+        let mut backend = super::super::fake::FakeBackend::new("ok");
+        let cancel = CancelToken::new();
+        let mut on_event = |_event: BackendEvent| {};
+        let output = super::run(&spec, &mut backend, &cancel, &mut on_event)
             .expect("fake map-reduce должен завершиться");
         assert_eq!(output.artifact.provenance.mode, "map_reduce");
         assert_eq!(output.artifact.provenance.reduce_levels, 1);
         assert!(output.artifact.provenance.chunks >= 2);
         assert_eq!(output.artifact.summary.coverage, 1.0);
-        assert_eq!(backend.calls(), output.artifact.provenance.chunks + 1);
+        assert_eq!(backend.calls(), output.artifact.provenance.chunks + 2);
         assert!(!output.artifact.summary.sections.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1025,13 +987,14 @@ mod tests {
                 .as_nanos()
         ));
         std::fs::create_dir_all(&dir).unwrap();
-        let utterances: Vec<serde_json::Value> = (0..700)
+        let pad = "детали ".repeat(65);
+        let utterances: Vec<serde_json::Value> = (0..650)
             .map(|i| {
                 serde_json::json!({
                     "start": i as f64,
                     "end": i as f64 + 0.9,
                     "speaker": "Спикер 1",
-                    "text": format!("Обсудили пункт {i}: решили подготовить отчёт и проверить срок до среды."),
+                    "text": format!("Обсудили пункт {i}: решили подготовить отчёт и проверить срок до среды. {pad}"),
                 })
             })
             .collect();
@@ -1113,6 +1076,132 @@ mod tests {
         };
         assert_eq!(error, super::super::SummaryJobError::ModelLoad);
         assert!(!paths.json.exists(), "артефакт записан после model_load");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn structured_map_preserves_quarter_coverage_and_confidence() {
+        let dir = std::env::temp_dir().join(format!(
+            "mr-pipeline-q4-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let pad = "контекст ".repeat(24);
+        let utterances: Vec<serde_json::Value> = (0..120)
+            .map(|i| {
+                let text = match i {
+                    5 => format!("Анна: решили заморозить API до среды. {pad}"),
+                    45 => {
+                        format!("Борис: нужно обновить схему миграции, Борис сделает завтра. {pad}")
+                    }
+                    75 => format!("Вера: какие риски с кэшем в модуле отчётов? {pad}"),
+                    110 => format!("Дмитрий: согласовано перенести релиз на пятницу. {pad}"),
+                    _ => format!("Обсудили этап номер {i} и сверили журнал. {pad}"),
+                };
+                serde_json::json!({
+                    "start": (i * 10) as f64,
+                    "end": (i * 10 + 8) as f64,
+                    "speaker": "Спикер 1",
+                    "text": text,
+                })
+            })
+            .collect();
+        let paths = super::super::store::summary_paths(&dir, "q4", "q4.wav".into());
+        std::fs::write(
+            &paths.transcript,
+            serde_json::to_vec(&serde_json::json!({"utterances": utterances})).unwrap(),
+        )
+        .unwrap();
+        let spec = JobSpec {
+            paths,
+            preset_id: "meeting".to_string(),
+            detail: Detail::Normal,
+            confirmed_sensitive: false,
+            allow_downgrade: false,
+            force: false,
+            model_sha: config::model_sha256().to_string(),
+        };
+        let mut backend = super::super::fake::FakeBackend::new("ok");
+        let cancel = CancelToken::new();
+        let mut on_event = |_event: BackendEvent| {};
+        let output = super::run(&spec, &mut backend, &cancel, &mut on_event)
+            .expect("четырёхквартальный конвейер должен завершиться");
+        assert_eq!(output.artifact.schema_minor, 2);
+        assert_eq!(output.artifact.provenance.mode, "map_reduce");
+        assert!(output.artifact.provenance.chunks >= 2);
+        let has_confidence = output
+            .artifact
+            .summary
+            .sections
+            .iter()
+            .flat_map(|s| &s.items)
+            .all(|it| it.confidence.is_some());
+        assert!(has_confidence);
+        let turns: Vec<usize> = output
+            .artifact
+            .summary
+            .sections
+            .iter()
+            .flat_map(|s| &s.items)
+            .flat_map(|it| it.source_turns.iter().copied())
+            .collect();
+        assert!(turns.iter().any(|&t| t < 30), "нет Q1: {turns:?}");
+        assert!(turns.iter().any(|&t| t >= 90), "нет Q4: {turns:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reduce_invalid_synthesis_falls_back_to_reconciled_events() {
+        let dir = std::env::temp_dir().join(format!(
+            "mr-pipeline-reduce-inv-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let pad = "детали ".repeat(65);
+        let utterances: Vec<serde_json::Value> = (0..650)
+            .map(|i| {
+                serde_json::json!({
+                    "start": i as f64,
+                    "end": i as f64 + 1.0,
+                    "speaker": "Анна",
+                    "text": format!("Обсудили пункт {i}: решили подготовить отчёт и проверить срок до среды. {pad}")
+                })
+            })
+            .collect();
+        let paths = super::super::store::summary_paths(&dir, "long", "long.wav".into());
+        std::fs::write(
+            &paths.transcript,
+            serde_json::to_vec(&serde_json::json!({"utterances": utterances})).unwrap(),
+        )
+        .unwrap();
+        let spec = JobSpec {
+            paths,
+            preset_id: "meeting".to_string(),
+            detail: Detail::Normal,
+            confirmed_sensitive: false,
+            allow_downgrade: false,
+            force: true,
+            model_sha: config::model_sha256().to_string(),
+        };
+        let mut backend = super::super::fake::FakeBackend::new("reduce_invalid");
+        let cancel = CancelToken::new();
+        let mut on_event = |_event: BackendEvent| {};
+        let output = super::run(&spec, &mut backend, &cancel, &mut on_event)
+            .expect("сбой синтеза должен переходить на резерв из событий");
+        assert_eq!(output.artifact.provenance.mode, "map_reduce");
+        assert_eq!(
+            output.artifact.provenance.retry_reason.as_deref(),
+            Some("reduce_invalid")
+        );
+        assert!(output.artifact.provenance.parser_recovered >= 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -65,6 +65,13 @@ pub(super) fn reserve_port() -> Result<PortReservation, BackendError> {
     Ok(PortReservation { listener, port })
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct GpuArgs {
+    pub layers: u32,
+    pub device: Option<u32>,
+    pub integrated: Option<bool>,
+}
+
 /// Без GPU/mlock/-march. Один слот: параллельные запросы раздувают KV и RSS,
 /// а суммаризация и так последовательная. Sampling задаётся в теле запроса,
 /// а не флагами сервера.
@@ -74,9 +81,16 @@ pub(super) fn build_args(
     token_path: &Path,
     threads: u32,
     n_ctx: u32,
-    gpu_layers: u32,
-    gpu_device: Option<u32>,
+    gpu: GpuArgs,
 ) -> Vec<String> {
+    // На встроенной графике (UMA) большие батчи 2048/512 превышают предел
+    // времени очереди i915 rcs0 (hangcheck -> ErrorDeviceLost); 1024/256
+    // укладываются в один квант планировщика.
+    let (batch_size, ubatch_size) = if gpu.layers > 0 && gpu.integrated == Some(true) {
+        ("1024", "256")
+    } else {
+        ("2048", "512")
+    };
     let mut args = vec![
         "--model".to_string(),
         model_path.to_string_lossy().to_string(),
@@ -91,9 +105,9 @@ pub(super) fn build_args(
         // Замер на 4B Q4/8 потоках: pp4096 54.6 против 50.1 t/s при 512/128,
         // RSS +63 МБ.
         "-b".to_string(),
-        "2048".to_string(),
+        batch_size.to_string(),
         "-ub".to_string(),
-        "512".to_string(),
+        ubatch_size.to_string(),
         "--threads".to_string(),
         threads.to_string(),
         // 16k контекста с q8 KV: память как у 8k f16, prefill заметно короче.
@@ -111,12 +125,12 @@ pub(super) fn build_args(
         token_path.to_string_lossy().to_string(),
         "--log-disable".to_string(),
         "--n-gpu-layers".to_string(),
-        gpu_layers.to_string(),
+        gpu.layers.to_string(),
         "--alias".to_string(),
         config::model_id().to_string(),
     ];
-    if gpu_layers > 0 {
-        if let Some(index) = gpu_device {
+    if gpu.layers > 0 {
+        if let Some(index) = gpu.device {
             args.extend(["--device".to_string(), format!("Vulkan{index}")]);
         }
         // При нехватке VRAM llama.cpp сам снизит число слоёв вместо падения.
@@ -216,8 +230,11 @@ mod tests {
             Path::new("/data/key"),
             6,
             8192,
-            0,
-            None,
+            GpuArgs {
+                layers: 0,
+                device: None,
+                integrated: None,
+            },
         );
         for flag in [
             "--jinja",
@@ -272,8 +289,11 @@ mod tests {
             Path::new("/data/key"),
             8,
             16384,
-            99,
-            Some(1),
+            GpuArgs {
+                layers: 99,
+                device: Some(1),
+                integrated: Some(false),
+            },
         );
         let ngl = args
             .iter()
@@ -282,6 +302,42 @@ mod tests {
         assert_eq!(args[ngl + 1], "99");
         assert!(args.windows(2).any(|w| w == ["--fit", "on"]));
         assert!(args.windows(2).any(|w| w == ["--device", "Vulkan1"]));
+        assert!(args.windows(2).any(|w| w == ["-b", "2048"]));
+        assert!(args.windows(2).any(|w| w == ["-ub", "512"]));
+    }
+
+    #[test]
+    fn integrated_gpu_uses_smaller_batch_to_avoid_hangcheck() {
+        let igpu = build_args(
+            Path::new("/models/q.gguf"),
+            8123,
+            Path::new("/data/key"),
+            8,
+            16384,
+            GpuArgs {
+                layers: 99,
+                device: Some(0),
+                integrated: Some(true),
+            },
+        );
+        assert!(igpu.windows(2).any(|w| w == ["-b", "1024"]));
+        assert!(igpu.windows(2).any(|w| w == ["-ub", "256"]));
+
+        // На CPU встроенный статус не должен резать батч: работает процессор, а не rcs0.
+        let cpu_on_igpu = build_args(
+            Path::new("/models/q.gguf"),
+            8123,
+            Path::new("/data/key"),
+            8,
+            16384,
+            GpuArgs {
+                layers: 0,
+                device: None,
+                integrated: Some(true),
+            },
+        );
+        assert!(cpu_on_igpu.windows(2).any(|w| w == ["-b", "2048"]));
+        assert!(cpu_on_igpu.windows(2).any(|w| w == ["-ub", "512"]));
     }
 
     #[test]

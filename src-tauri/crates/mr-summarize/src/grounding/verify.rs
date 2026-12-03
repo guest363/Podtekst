@@ -1,6 +1,6 @@
 use serde::Deserialize;
 
-use crate::artifact::{DeadlineSource, SummaryItem, TaskMeta};
+use crate::artifact::{DeadlineSource, ItemConfidence, SummaryItem, TaskMeta};
 use crate::deadline;
 use crate::extract;
 use crate::parse::ParsedItem;
@@ -10,10 +10,12 @@ use crate::text::{self, Language, Transcript, Utterance};
 use super::evidence::cancelled_after;
 use super::rerank::{ItemEval, MAX_SOURCE_TURNS};
 use super::rules::{
-    decision_rejected, decision_topic, hard_facts_supported_with_speakers, numbers_supported,
+    decision_rejected, decision_topic, hard_facts_supported_with_speakers,
+    numbers_supported_with_speakers,
 };
 
-pub const MAX_VERIFY_BATCH: usize = 8;
+// По одному пункту на вызов: исключает сдвиг id, сокращает контекст в 4 раза и лучше кэшируется.
+pub const MAX_VERIFY_BATCH: usize = 1;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VerifyKind {
@@ -37,6 +39,8 @@ pub struct VerifyCandidate {
 pub struct VerifyVerdict {
     pub id: usize,
     pub confirmed: bool,
+    pub uncertain: bool,
+    pub note: Option<String>,
     pub assignee: Option<String>,
     pub deadline: Option<String>,
     pub turns: Vec<usize>,
@@ -86,6 +90,20 @@ struct RawVerdict {
     deadline: Option<String>,
     #[serde(default)]
     turns: Vec<usize>,
+    #[serde(default)]
+    note: Option<String>,
+}
+
+fn clean_note(raw: Option<&str>) -> Option<String> {
+    let raw = raw?.split_whitespace().collect::<Vec<_>>().join(" ");
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || matches!(trimmed.to_ascii_lowercase().as_str(), "null" | "none" | "-")
+    {
+        return None;
+    }
+    let mut out: String = trimmed.chars().take(160).collect();
+    out = out.trim().to_owned();
+    (!out.is_empty()).then_some(out)
 }
 
 pub fn parse_verdicts_json(raw: &str) -> Result<Vec<VerifyVerdict>, String> {
@@ -98,12 +116,17 @@ pub fn parse_verdicts_json(raw: &str) -> Result<Vec<VerifyVerdict>, String> {
         serde_json::from_str(slice).map_err(|e| format!("невалидный JSON сверки: {e}"))?;
     Ok(parsed
         .into_iter()
-        .map(|row| VerifyVerdict {
-            id: row.id,
-            confirmed: row.status.eq_ignore_ascii_case("confirmed"),
-            assignee: row.assignee.filter(|s| !s.trim().is_empty()),
-            deadline: row.deadline.filter(|s| !s.trim().is_empty()),
-            turns: row.turns,
+        .map(|row| {
+            let uncertain = row.status.eq_ignore_ascii_case("uncertain");
+            VerifyVerdict {
+                id: row.id,
+                confirmed: row.status.eq_ignore_ascii_case("confirmed"),
+                uncertain,
+                note: clean_note(row.note.as_deref()),
+                assignee: row.assignee.filter(|s| !s.trim().is_empty()),
+                deadline: row.deadline.filter(|s| !s.trim().is_empty()),
+                turns: row.turns,
+            }
         })
         .collect())
 }
@@ -120,7 +143,7 @@ pub(super) fn audit_verdict(
     utterances: &[Utterance],
     known: &[String],
 ) -> Option<SummaryItem> {
-    if !verdict.confirmed {
+    if !verdict.confirmed && !verdict.uncertain {
         return None;
     }
     let mut turns: Vec<usize> = verdict
@@ -148,12 +171,20 @@ pub(super) fn audit_verdict(
         return None;
     }
 
+    let (confidence, confidence_note) = if verdict.uncertain {
+        (Some(ItemConfidence::Low), verdict.note.clone())
+    } else {
+        (Some(ItemConfidence::High), None)
+    };
+
     match kind {
         VerifyKind::Question | VerifyKind::AttributedClaim => Some(SummaryItem {
             text: item.text.clone(),
             role: item.role,
             task: None,
             source_turns: turns,
+            confidence,
+            confidence_note,
         }),
         VerifyKind::Decision => {
             let turns_text = join_texts(&turns, utterances);
@@ -162,7 +193,7 @@ pub(super) fn audit_verdict(
                 .iter()
                 .map(|&i| utterances[i].speaker.as_str())
                 .collect();
-            if !numbers_supported(&item.text, &turns_text)
+            if !numbers_supported_with_speakers(&item.text, &turns_text, &turns_speakers)
                 || !hard_facts_supported_with_speakers(
                     &item.text,
                     known,
@@ -184,6 +215,8 @@ pub(super) fn audit_verdict(
                 role: SectionRole::Decision,
                 task: None,
                 source_turns: turns,
+                confidence,
+                confidence_note,
             })
         }
         VerifyKind::Task => {
@@ -193,7 +226,7 @@ pub(super) fn audit_verdict(
                 .iter()
                 .map(|&i| utterances[i].speaker.as_str())
                 .collect();
-            if !numbers_supported(&item.text, &turns_text)
+            if !numbers_supported_with_speakers(&item.text, &turns_text, &turns_speakers)
                 || !hard_facts_supported_with_speakers(
                     &item.text,
                     known,
@@ -211,12 +244,36 @@ pub(super) fn audit_verdict(
             let assignee = verdict
                 .assignee
                 .as_deref()
-                .and_then(|raw| validate_assignee(raw, &window_text, &window_speakers, known));
+                .and_then(|raw| validate_assignee(raw, &window_text, &window_speakers, known))
+                .or_else(|| {
+                    item.task
+                        .as_ref()
+                        .and_then(|t| t.assignee.as_deref())
+                        .and_then(|raw| {
+                            validate_assignee(raw, &window_text, &window_speakers, known)
+                        })
+                });
+            // Срок берём только в +-2 репликах вокруг первичного кластера: широкое
+            // окно верификации может содержать чужую дату из другого квартала встречи.
+            let deadline_scope = local_deadline_turns(&turns, window_turns);
+            let deadline_text = join_texts(&deadline_scope, utterances);
+            // При автоматическом доборе срока берём только подтверждённые реплики внутри
+            // локального окна, чтобы не тянуть ни дальние кварталы, ни соседние задачи.
+            let scoped_turns: Vec<usize> = turns
+                .iter()
+                .copied()
+                .filter(|t| deadline_scope.contains(t))
+                .collect();
+            let fallback_turns = if scoped_turns.is_empty() {
+                &deadline_scope
+            } else {
+                &scoped_turns
+            };
             let deadline = verdict
                 .deadline
                 .as_deref()
-                .and_then(|raw| validate_deadline(raw, &window_text))
-                .or_else(|| deadline::find(utterances, &turns).map(|h| h.phrase));
+                .and_then(|raw| validate_deadline(raw, &deadline_text))
+                .or_else(|| deadline::find(utterances, fallback_turns).map(|h| h.phrase));
             let deadline_source = if deadline.is_some() {
                 DeadlineSource::Extracted
             } else {
@@ -231,9 +288,34 @@ pub(super) fn audit_verdict(
                     deadline_source,
                 }),
                 source_turns: turns,
+                confidence,
+                confidence_note,
             })
         }
     }
+}
+
+fn local_deadline_turns(turns: &[usize], window_turns: &[usize]) -> Vec<usize> {
+    let Some(&first) = turns.first() else {
+        return Vec::new();
+    };
+    let mut primary = vec![first];
+    for &t in turns.iter().skip(1) {
+        if t.abs_diff(first) <= 8 {
+            primary.push(t);
+        }
+    }
+    let mut scope: Vec<usize> = window_turns
+        .iter()
+        .copied()
+        .filter(|&w| primary.iter().any(|&p| p.abs_diff(w) <= 2))
+        .collect();
+    if scope.is_empty() {
+        scope = primary;
+    }
+    scope.sort_unstable();
+    scope.dedup();
+    scope
 }
 
 pub(super) fn mentions_known_speaker(item_text: &str, known: &[String]) -> bool {
@@ -255,13 +337,28 @@ fn join_texts(indices: &[usize], utterances: &[Utterance]) -> String {
         .join(" ")
 }
 
+fn strip_turn_prefix(raw: &str) -> &str {
+    if let Some((head, tail)) = raw.split_once('|') {
+        let prefix = head
+            .trim()
+            .trim_start_matches('[')
+            .trim_start_matches('#')
+            .trim();
+        if !prefix.is_empty() && prefix.chars().all(|c| c.is_ascii_digit()) {
+            return tail.trim();
+        }
+    }
+    raw
+}
+
 fn validate_assignee(
     raw: &str,
     window_text: &str,
     window_speakers: &[&str],
     known: &[String],
 ) -> Option<String> {
-    let clean = raw.trim().trim_matches(['*', '"', '«', '»', '.']).trim();
+    let trimmed = raw.trim().trim_matches(['*', '"', '«', '»', '.']).trim();
+    let clean = strip_turn_prefix(trimmed);
     if clean.is_empty() || is_absent_assignee(clean) || extract::is_placeholder_name(clean) {
         return None;
     }
@@ -297,7 +394,7 @@ fn validate_assignee(
 
 fn validate_deadline(raw: &str, window_text: &str) -> Option<String> {
     let clean = raw.trim().trim_matches(['*', '"', '«', '»', '.']).trim();
-    if clean.is_empty() || is_absent_deadline(clean) {
+    if clean.is_empty() || is_absent_deadline(clean) || deadline::is_filler_deadline(clean) {
         return None;
     }
     let norm_due = text::normalize(clean);

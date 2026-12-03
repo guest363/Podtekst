@@ -637,25 +637,33 @@ fn apply_task_field(item: &mut ParsedItem, label: &str, value: &str) {
 }
 
 fn parse_task(text: &str) -> (String, Option<TaskMeta>) {
+    // Модель иногда разделяет метаданные запятой, точкой или тире вместо «;»;
+    // нормализуем разделители, чтобы поля не дублировались и не оставались в тексте.
+    let normalized_delims = normalize_task_delimiters(text);
     let mut rest = Vec::new();
     let mut assignee = None;
     let mut deadline = None;
     let mut source = DeadlineSource::Model;
-    for part in text.split(';') {
+    for part in normalized_delims.split(';') {
         let part = part.trim();
         if let Some(value) =
             strip_label(part, &["кто", "ответственный", "who", "assignee", "owner"])
         {
-            if !is_no_assignee(value) {
-                assignee = Some(value.to_owned());
+            let clean = strip_trailing_meta_label(value);
+            if !clean.is_empty() && !is_no_assignee(clean) && assignee.is_none() {
+                assignee = Some(clean.to_owned());
             }
         } else if let Some(value) = strip_label(part, &["срок", "deadline", "due"]) {
-            if !is_no_deadline(value) {
-                deadline = Some(value.to_owned());
+            let clean = strip_trailing_meta_label(value);
+            if !clean.is_empty() && !is_no_deadline(clean) && deadline.is_none() {
+                deadline = Some(clean.to_owned());
                 source = DeadlineSource::Model;
             }
         } else if let Some(value) = strip_label(part, &["задача", "что", "task", "what"]) {
-            rest.push(value.to_owned());
+            let clean = value.trim();
+            if !clean.is_empty() {
+                rest.push(clean.to_owned());
+            }
         } else if !part.is_empty() {
             rest.push(part.to_owned());
         }
@@ -677,6 +685,23 @@ fn parse_task(text: &str) -> (String, Option<TaskMeta>) {
     (text, task)
 }
 
+fn normalize_task_delimiters(raw: &str) -> String {
+    static RE: OnceLock<regex::Regex> = OnceLock::new();
+    let re = RE.get_or_init(|| {
+        regex::Regex::new(
+            r"(?i)(?:[,.\u{2014}-]\s*|\s+)(кто|ответственный|who|assignee|owner|срок|deadline|due)\s*:",
+        )
+        .expect("task delimiter regex")
+    });
+    re.replace_all(raw, "; $1:").into_owned()
+}
+
+fn strip_trailing_meta_label(raw: &str) -> &str {
+    raw.trim()
+        .trim_end_matches([';', ',', '.', '—', '-'])
+        .trim()
+}
+
 fn strip_label<'a>(part: &'a str, labels: &[&str]) -> Option<&'a str> {
     let (head, value) = part.split_once(':')?;
     if labels.contains(&head.trim().to_lowercase().as_str()) {
@@ -690,7 +715,7 @@ fn is_no_deadline(value: &str) -> bool {
     matches!(
         normalize_placeholder(value).as_str(),
         "срок не назван" | "не назван" | "нет" | "no deadline" | "not stated" | "none"
-    )
+    ) || crate::deadline::is_filler_deadline(value)
 }
 
 fn is_no_assignee(value: &str) -> bool {

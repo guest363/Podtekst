@@ -322,7 +322,7 @@ pub fn generate(input: &GenerateInput, recording: bool) -> Result<StartOutcome, 
         }
     } else {
         memory::precheck(sidecar_loaded)
-            .map_err(|error| ApiError::new(422, "low_memory", error.user_message()))?
+            .map_err(|error| ApiError::new(422, "low_memory", &error.user_message()))?
     };
     if !fake && memory::free_disk_mb(&paths.parent).is_some_and(|free| free < 512) {
         return Err(ApiError::new(
@@ -407,6 +407,7 @@ fn cache_matches(
         && artifact.preset.version == mr_summarize::preset::PRESET_VERSION
         && artifact.detail.as_str() == input.detail
         && artifact.generator.model_sha256 == config::model_sha256()
+        && artifact.generator.context == config::context_tokens()
         && artifact.generator.prompt_version == preset.prompt_version.as_ref()
 }
 

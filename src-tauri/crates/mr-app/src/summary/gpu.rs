@@ -1,5 +1,5 @@
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI8, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use serde::{Deserialize, Serialize};
@@ -80,7 +80,40 @@ struct PackState {
     backend: String,
     #[serde(default)]
     device: Option<String>,
+    #[serde(default)]
+    integrated: Option<bool>,
     installed_at: String,
+}
+
+static LAST_INTEGRATED: AtomicI8 = AtomicI8::new(-1);
+
+fn set_last_integrated(integrated: Option<bool>) {
+    let encoded = match integrated {
+        Some(true) => 1,
+        Some(false) => 0,
+        None => -1,
+    };
+    LAST_INTEGRATED.store(encoded, Ordering::Relaxed);
+}
+
+/// Быстрая проверка типа выбранного GPU без запуска дочернего процесса на горячих HTTP-путях.
+pub(super) fn cached_integrated_uma() -> Option<bool> {
+    match LAST_INTEGRATED.load(Ordering::Relaxed) {
+        0 => return Some(false),
+        1 => return Some(true),
+        _ => {}
+    }
+    if bundled() {
+        return None;
+    }
+    let pack = pack_for_target()?;
+    if !library_path(pack).is_file() {
+        return None;
+    }
+    let state = read_state()?;
+    state
+        .integrated
+        .or_else(|| state.device.as_deref().map(|name| !is_discrete_name(name)))
 }
 
 fn read_state() -> Option<PackState> {
@@ -219,6 +252,8 @@ pub struct GpuRuntime {
     pub runtime: RuntimeInfo,
     pub backend: Option<PathBuf>,
     pub device_index: Option<u32>,
+    /// Признак встроенной графики с общей памятью (UMA) для выбора батчей Vulkan.
+    pub integrated: Option<bool>,
 }
 
 pub fn installed_runtime() -> Option<GpuRuntime> {
@@ -228,10 +263,14 @@ pub fn installed_runtime() -> Option<GpuRuntime> {
     let info = runtime_locator::locate().ok()?;
     if bundled() {
         let devices = runtime_locator::list_devices(&info.exe, &info.dir).ok()?;
-        return choose_device(&parse_devices(&devices)).map(|_| GpuRuntime {
-            runtime: info.clone(),
-            backend: None,
-            device_index: None,
+        return choose_device(&parse_devices(&devices)).map(|device| {
+            set_last_integrated(device.integrated);
+            GpuRuntime {
+                runtime: info.clone(),
+                backend: None,
+                device_index: None,
+                integrated: device.integrated,
+            }
         });
     }
     let pack = pack_for_target()?;
@@ -249,16 +288,21 @@ pub fn installed_runtime() -> Option<GpuRuntime> {
     let device = choose_device(&devices)?;
     // state.device — только подпись в настройках; держим её в согласии с
     // фактическим выбором, иначе после смены GPU она врёт до переустановки.
-    if state.device.as_deref() != Some(device.name.as_str()) {
+    if state.device.as_deref() != Some(device.name.as_str())
+        || state.integrated != device.integrated
+    {
         state.device = Some(device.name.clone());
+        state.integrated = device.integrated;
         if let Ok(bytes) = serde_json::to_vec_pretty(&state) {
             let _ = crate::fsutil::write_atomic(&state_path(), &bytes);
         }
     }
+    set_last_integrated(device.integrated);
     Some(GpuRuntime {
         runtime: info.clone(),
         backend: Some(library),
         device_index: Some(device.index),
+        integrated: device.integrated,
     })
 }
 
@@ -506,6 +550,7 @@ pub fn remove() -> Result<Value, ApiError> {
         })?;
     }
     *INSTALL.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    LAST_INTEGRATED.store(-1, Ordering::Relaxed);
     Ok(status_json())
 }
 
@@ -610,7 +655,11 @@ fn install_worker(pack: &Pack, cancel: &AtomicBool) -> Result<(), InstallError> 
         .map_err(|e| InstallError::Probe(format!("CPU runtime: {e:?}")))?;
     let devices = runtime_locator::list_devices_with_backend(&info.exe, &info.dir, Some(&library))
         .map_err(|e| InstallError::Probe(format!("--list-devices: {e:?}")))?;
-    let device = choose_device(&parse_devices(&devices)).map(|d| d.name.clone());
+    let parsed_devices = parse_devices(&devices);
+    let chosen = choose_device(&parsed_devices);
+    let device = chosen.map(|d| d.name.clone());
+    let integrated = chosen.and_then(|d| d.integrated);
+    set_last_integrated(integrated);
     stage(97, "Устанавливаю…");
     let state = PackState {
         build: manifest().build.clone(),
@@ -618,6 +667,7 @@ fn install_worker(pack: &Pack, cancel: &AtomicBool) -> Result<(), InstallError> 
         version: manifest().version.clone(),
         backend: pack.backend.clone(),
         device,
+        integrated,
         installed_at: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
     };
     let bytes = serde_json::to_vec_pretty(&state).map_err(|e| InstallError::Io(e.to_string()))?;
@@ -670,6 +720,30 @@ mod tests {
             choose_device(&parse_devices("Available devices:\n  (none)\n")),
             None
         );
+        assert!(devices[0].integrated.is_none());
+        assert!(devices[1].integrated.is_none());
+    }
+
+    #[test]
+    fn pack_state_compat_preserves_integrated_flag() {
+        let legacy: PackState = serde_json::from_str(
+            r#"{"build":"b1","commit":"c1","version":"v1","backend":"vulkan","device":"GPU","installed_at":"2026-01-01T00:00:00Z"}"#,
+        )
+        .unwrap();
+        assert_eq!(legacy.integrated, None);
+
+        let modern = PackState {
+            build: "b1".into(),
+            commit: "c1".into(),
+            version: "v1".into(),
+            backend: "vulkan".into(),
+            device: Some("GPU".into()),
+            integrated: Some(true),
+            installed_at: "2026-01-01T00:00:00Z".into(),
+        };
+        let decoded: PackState =
+            serde_json::from_str(&serde_json::to_string(&modern).unwrap()).unwrap();
+        assert_eq!(decoded.integrated, Some(true));
     }
 
     #[test]

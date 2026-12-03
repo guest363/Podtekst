@@ -110,6 +110,8 @@ pub(crate) fn candidates(transcript: &Transcript, preset: &Preset) -> Vec<Candid
                             role: SectionRole::Task,
                             task: Some(task),
                             source_turns: vec![utterance_index],
+                            confidence: None,
+                            confidence_note: None,
                         },
                     },
                     score,
@@ -228,6 +230,8 @@ fn plain_item(source: &str, role: SectionRole, utterance_index: usize) -> Summar
         role,
         task: None,
         source_turns: vec![utterance_index],
+        confidence: None,
+        confidence_note: None,
     }
 }
 

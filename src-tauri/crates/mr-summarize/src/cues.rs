@@ -250,6 +250,31 @@ fn has_any(text: &str, needles: &[&str]) -> bool {
     needles.iter().any(|needle| text.contains(needle))
 }
 
+pub fn decision_rejected(text: &str) -> bool {
+    let normalized = normalize(text);
+    [
+        "отменили",
+        "отменяем",
+        "отменено",
+        "отменяется",
+        "не будем",
+        "не делаем",
+        "не приняли",
+        "не принято",
+        "не принимаем",
+        "не решили",
+        "не согласовали",
+        "not agreed",
+        "not approved",
+        "not decided",
+        "called off",
+        "cancelled",
+        "canceled",
+    ]
+    .iter()
+    .any(|phrase| text::contains_phrase_normalized(&normalized, phrase))
+}
+
 pub fn decision_cue(text: &str) -> bool {
     let normalized = normalize(text);
     if decision_recap(text) {

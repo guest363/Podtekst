@@ -1,0 +1,396 @@
+use std::collections::{BTreeSet, HashMap, HashSet};
+
+use crate::preset::{Preset, SectionRole};
+use crate::text::{self, Transcript, Utterance};
+use crate::{cues, deadline, extract, noise};
+
+pub use super::parse_map::{EventKind, MapEvent, ReconciledEvent, ReconciledPlan};
+
+pub const MAX_RECONCILED_EVENTS: usize = 96;
+
+fn section_by_role(preset: &Preset, role: SectionRole) -> Option<String> {
+    preset
+        .sections
+        .iter()
+        .find(|s| s.role == role)
+        .map(|s| s.id.as_ref().to_owned())
+}
+
+fn section_by_id(preset: &Preset, ids: &[&str]) -> Option<String> {
+    ids.iter()
+        .find_map(|id| preset.sections.iter().find(|s| s.id == *id))
+        .map(|s| s.id.as_ref().to_owned())
+}
+
+fn default_section_for(kind: EventKind, preset: &Preset) -> String {
+    match kind {
+        EventKind::Agreed | EventKind::ConditionalAgreement => {
+            section_by_role(preset, SectionRole::Decision)
+        }
+        EventKind::Task => section_by_role(preset, SectionRole::Task)
+            .or_else(|| section_by_role(preset, SectionRole::Decision)),
+        EventKind::Question | EventKind::RiskOrBlocker => {
+            section_by_id(preset, &["questions", "open_topics", "blockers"])
+                .or_else(|| section_by_role(preset, SectionRole::Status))
+        }
+        EventKind::Proposal => {
+            section_by_id(preset, &["questions", "open_topics", "main", "brief"])
+        }
+        EventKind::FactOrStatus | EventKind::Cancelled => {
+            section_by_role(preset, SectionRole::Status)
+        }
+    }
+    .unwrap_or_else(|| {
+        preset
+            .sections
+            .first()
+            .map(|s| s.id.as_ref().to_owned())
+            .unwrap_or_else(|| "brief".to_owned())
+    })
+}
+
+fn valid_section_id(raw: Option<&str>, kind: EventKind, preset: &Preset) -> String {
+    if let Some(id) = raw {
+        if let Some(spec) = preset.sections.iter().find(|s| s.id == id) {
+            let mismatch = matches!(
+                (kind, spec.role),
+                (
+                    EventKind::Proposal | EventKind::Question | EventKind::FactOrStatus,
+                    SectionRole::Decision | SectionRole::Task
+                )
+            );
+            if !mismatch {
+                return spec.id.as_ref().to_owned();
+            }
+        }
+    }
+    default_section_for(kind, preset)
+}
+
+fn joined_turn_text(turns: &[usize], utterances: &[Utterance]) -> String {
+    turns
+        .iter()
+        .filter_map(|&i| utterances.get(i).map(|u| u.text.as_str()))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn has_reversal(turns: &[usize], utterances: &[Utterance]) -> bool {
+    turns.iter().filter_map(|&i| utterances.get(i)).any(|u| {
+        let n = text::normalize(&u.text);
+        // Оставляем только однозначные маркеры отмены; «не будем»/«не делаем» бывают в позитивных правилах.
+        [
+            "отменили",
+            "отменяем",
+            "отменено",
+            "передумали",
+            "отказываемся",
+            "не принято",
+            "cancelled",
+            "canceled",
+        ]
+        .iter()
+        .any(|m| text::contains_phrase_normalized(&n, m))
+    })
+}
+
+fn has_conditional_readiness(summary: &str, turn_text: &str) -> bool {
+    for src in [summary, turn_text] {
+        let n = text::normalize(src);
+        if ["только если", "при условии что", "если налад", "only if"]
+            .iter()
+            .any(|p| text::contains_phrase_normalized(&n, p))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn has_explicit_approval(summary: &str, turns: &[usize], utterances: &[Utterance]) -> bool {
+    let Some(&last) = turns.last() else {
+        return false;
+    };
+    for &idx in turns {
+        if let Some(u) = utterances.get(idx) {
+            if cues::decision_cue(&u.text) && !has_reversal(&[idx], utterances) {
+                return true;
+            }
+        }
+    }
+    let speaker_before = utterances
+        .get(last)
+        .map(|u| u.speaker.as_str())
+        .unwrap_or("");
+    let topic_stems = text::stem_set(summary);
+    // Короткая перебивка второго участника не должна отрезать подтверждение через одну реплику.
+    for offset in [1usize, 2] {
+        let Some(next) = utterances.get(last + offset) else {
+            continue;
+        };
+        if next.speaker == speaker_before {
+            continue;
+        }
+        let short_explicit = noise::is_assent(&next.text)
+            && matches!(
+                text::normalize(&next.text).as_str(),
+                "да" | "согласен"
+                    | "согласна"
+                    | "договорились"
+                    | "принято"
+                    | "yes"
+                    | "agreed"
+            );
+        // Следующая полная реплика подтверждает предложение только при совпадении темы.
+        let topical = cues::decision_cue(&next.text)
+            && !has_reversal(&[last + offset], utterances)
+            && !topic_stems.is_disjoint(&text::stem_set(&next.text));
+        if short_explicit || topical {
+            return true;
+        }
+    }
+    false
+}
+
+/// Этап 2: очистка отменённых идей, разделение предложений от договорённостей,
+/// сохранение условий, дедупликация между чанками и балансировка четвертей Q1–Q4.
+pub fn reconcile_map_events(
+    topics: Vec<String>,
+    events: Vec<MapEvent>,
+    transcript: &Transcript,
+    preset: &Preset,
+) -> ReconciledPlan {
+    let utterances = &transcript.utterances;
+    let total_turns = utterances.len().max(1);
+    let known = extract::speaker_names(utterances);
+    let (normalized, cancelled) = gate_and_validate_events(events, utterances, &known);
+
+    let mut deduped: Vec<MapEvent> = Vec::new();
+    for ev in drop_cancelled(normalized, &cancelled) {
+        let ev_stems = text::stem_set(&ev.summary);
+        if let Some(prev) = deduped.iter_mut().find(|prev| {
+            same_role_family(prev.kind, ev.kind)
+                && (prev.chunk_index.abs_diff(ev.chunk_index) <= 1
+                    || !ev.turns.iter().all(|t| !prev.turns.contains(t)))
+                && same_numbers(&prev.summary, &ev.summary)
+                && stems_similar(&prev.summary, &ev_stems)
+        }) {
+            merge_duplicate(prev, ev);
+        } else {
+            deduped.push(ev);
+        }
+    }
+
+    let selected = balance_quarters(deduped, total_turns);
+    let mut events_out = Vec::with_capacity(selected.len());
+    let mut by_id = HashMap::with_capacity(selected.len());
+    for (idx, (quarter, ev)) in selected.into_iter().enumerate() {
+        let event_id = format!("E{idx:02}");
+        let section_id = valid_section_id(ev.section_id.as_deref(), ev.kind, preset);
+        by_id.insert(event_id.clone(), idx);
+        events_out.push(ReconciledEvent {
+            event_id,
+            chunk_index: ev.chunk_index,
+            quarter,
+            kind: ev.kind,
+            section_id,
+            summary: ev.summary,
+            speaker: ev.speaker,
+            assignee: ev.assignee,
+            due: ev.due,
+            condition: ev.condition,
+            turns: ev.turns,
+        });
+    }
+    ReconciledPlan {
+        topics,
+        events: events_out,
+        by_id,
+    }
+}
+
+fn gate_and_validate_events(
+    events: Vec<MapEvent>,
+    utterances: &[Utterance],
+    known: &[String],
+) -> (Vec<MapEvent>, Vec<(usize, HashSet<String>)>) {
+    let mut normalized = Vec::with_capacity(events.len());
+    let mut cancelled = Vec::new();
+    for mut ev in events {
+        if ev.kind == EventKind::Cancelled
+            || (ev.kind != EventKind::FactOrStatus
+                && has_reversal(&ev.turns, utterances)
+                && !has_explicit_approval(&ev.summary, &ev.turns, utterances))
+        {
+            ev.kind = EventKind::Cancelled;
+            let max_turn = ev.turns.iter().copied().max().unwrap_or(0);
+            cancelled.push((max_turn, text::stem_set(&ev.summary)));
+            continue;
+        }
+        if matches!(ev.kind, EventKind::Agreed | EventKind::ConditionalAgreement) {
+            let turn_text = joined_turn_text(&ev.turns, utterances);
+            // Отклонённая идея без явного подтверждения переводится в обсуждаемые предложения.
+            if !turn_text.is_empty()
+                && cues::decision_rejected(&turn_text)
+                && !has_explicit_approval(&ev.summary, &ev.turns, utterances)
+            {
+                ev.kind = EventKind::Proposal;
+                ev.section_id = None;
+            }
+        }
+        if ev.kind == EventKind::Agreed && ev.condition.is_some() {
+            ev.kind = EventKind::ConditionalAgreement;
+        }
+        if ev.kind == EventKind::Proposal
+            && has_explicit_approval(&ev.summary, &ev.turns, utterances)
+        {
+            ev.kind = if ev.condition.is_some() {
+                EventKind::ConditionalAgreement
+            } else {
+                EventKind::Agreed
+            };
+        }
+        if ev.kind == EventKind::Task && !validate_task_event(&mut ev, utterances, known) {
+            continue;
+        }
+        normalized.push(ev);
+    }
+    (normalized, cancelled)
+}
+
+fn validate_task_event(ev: &mut MapEvent, utterances: &[Utterance], known: &[String]) -> bool {
+    let turn_text = joined_turn_text(&ev.turns, utterances);
+    if has_conditional_readiness(&ev.summary, &turn_text) {
+        // Готовность «только если» без принятого обязательства уходит в обсуждение, а не в задачи.
+        ev.kind = EventKind::Proposal;
+        ev.assignee = None;
+        ev.section_id = None;
+        return true;
+    }
+    if !turn_text.is_empty() && cues::task_rejected(&turn_text) && !cues::task_cue(&turn_text) {
+        return false;
+    }
+    if ev.due.as_deref().is_some_and(|due| {
+        deadline::is_filler_deadline(due)
+            || (!turn_text.is_empty() && deadline::is_document_date_in_text(&turn_text, due))
+    }) {
+        ev.due = None;
+    }
+    if let Some(ref assignee) = ev.assignee {
+        let has_known = known.iter().any(|k| extract::person_matches(assignee, k));
+        let in_turns = ev.turns.iter().filter_map(|&i| utterances.get(i)).any(|u| {
+            extract::person_matches(assignee, &u.speaker)
+                || u.text
+                    .split_whitespace()
+                    .any(|w| extract::person_matches(w, assignee))
+        });
+        if !has_known && !in_turns {
+            ev.assignee = None;
+        }
+    }
+    true
+}
+
+fn drop_cancelled(events: Vec<MapEvent>, cancelled: &[(usize, HashSet<String>)]) -> Vec<MapEvent> {
+    events
+        .into_iter()
+        .filter(|ev| {
+            if !matches!(
+                ev.kind,
+                EventKind::Agreed | EventKind::ConditionalAgreement | EventKind::Proposal
+            ) {
+                return true;
+            }
+            let ev_stems = text::stem_set(&ev.summary);
+            let ev_turn = ev.turns.iter().copied().max().unwrap_or(0);
+            !cancelled.iter().any(|(c_turn, c_stems)| {
+                *c_turn >= ev_turn && ev_stems.intersection(c_stems).count() >= 2
+            })
+        })
+        .collect()
+}
+
+fn merge_duplicate(existing: &mut MapEvent, ev: MapEvent) {
+    let mut merged: BTreeSet<usize> = existing.turns.iter().copied().collect();
+    merged.extend(ev.turns);
+    existing.turns = merged.into_iter().take(4).collect();
+    if existing.speaker.is_none() {
+        existing.speaker = ev.speaker;
+    }
+    if existing.assignee.is_none() && existing.kind == EventKind::Task {
+        existing.assignee = ev.assignee;
+    }
+    if existing.due.is_none() {
+        existing.due = ev.due;
+    }
+    if existing.condition.is_none() {
+        existing.condition = ev.condition;
+        if existing.kind == EventKind::Agreed && existing.condition.is_some() {
+            existing.kind = EventKind::ConditionalAgreement;
+        }
+    }
+}
+
+fn balance_quarters(deduped: Vec<MapEvent>, total_turns: usize) -> Vec<(usize, MapEvent)> {
+    let mut by_q: [Vec<MapEvent>; 4] = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
+    for ev in deduped {
+        let first_turn = ev.turns.first().copied().unwrap_or(0);
+        let q = (first_turn.saturating_mul(4) / total_turns).min(3);
+        by_q[q].push(ev);
+    }
+    let mut selected = Vec::with_capacity(MAX_RECONCILED_EVENTS);
+    let mut cursors = [0usize; 4];
+    while selected.len() < MAX_RECONCILED_EVENTS {
+        let mut progressed = false;
+        for (q, q_events) in by_q.iter().enumerate() {
+            if selected.len() >= MAX_RECONCILED_EVENTS {
+                break;
+            }
+            if cursors[q] < q_events.len() {
+                selected.push((q, q_events[cursors[q]].clone()));
+                cursors[q] += 1;
+                progressed = true;
+            }
+        }
+        if !progressed {
+            break;
+        }
+    }
+    selected.sort_by_key(|(_, ev)| ev.turns.first().copied().unwrap_or(0));
+    selected
+}
+
+fn same_role_family(a: EventKind, b: EventKind) -> bool {
+    use EventKind::*;
+    matches!(
+        (a, b),
+        (Task, Task)
+            | (Question, Question)
+            | (RiskOrBlocker, RiskOrBlocker)
+            | (FactOrStatus, FactOrStatus)
+            | (
+                Agreed | ConditionalAgreement | Proposal,
+                Agreed | ConditionalAgreement | Proposal
+            )
+    )
+}
+
+fn same_numbers(a: &str, b: &str) -> bool {
+    let nums = |s: &str| -> Vec<String> {
+        s.split(|c: char| !c.is_ascii_digit())
+            .filter(|t| !t.is_empty())
+            .map(str::to_owned)
+            .collect()
+    };
+    nums(a) == nums(b)
+}
+
+fn stems_similar(a_text: &str, b_stems: &HashSet<String>) -> bool {
+    let a_stems = text::stem_set(a_text);
+    if a_stems.is_empty() || b_stems.is_empty() {
+        return false;
+    }
+    let inter = a_stems.intersection(b_stems).count();
+    let union = a_stems.union(b_stems).count();
+    inter * 100 >= union * 55 || (inter >= 3 && inter * 2 >= a_stems.len().min(b_stems.len()))
+}

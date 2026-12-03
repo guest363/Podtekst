@@ -411,3 +411,25 @@ fn methodology_heading_tail_and_universal_absence_work() {
         Some("Анна")
     );
 }
+
+#[test]
+fn task_parser_cleans_comma_or_duplicate_meta_and_rejects_now_deadline() {
+    let parsed = parse(
+        "## Задачи\n\
+         - Проверить кэш, Кто: Борис, Срок: сейчас\n\
+         - Обновить схему — Кто: Анна; Срок: до пятницы; Кто: Повтор\n",
+        p("meeting"),
+    )
+    .unwrap();
+    let tasks = parsed.sections.iter().find(|s| s.id == "tasks").unwrap();
+    assert_eq!(tasks.items.len(), 2);
+    assert_eq!(tasks.items[0].text, "Проверить кэш");
+    let first = tasks.items[0].task.as_ref().unwrap();
+    assert_eq!(first.assignee.as_deref(), Some("Борис"));
+    assert_eq!(first.deadline, None);
+
+    assert_eq!(tasks.items[1].text, "Обновить схему");
+    let second = tasks.items[1].task.as_ref().unwrap();
+    assert_eq!(second.assignee.as_deref(), Some("Анна"));
+    assert_eq!(second.deadline.as_deref(), Some("до пятницы"));
+}

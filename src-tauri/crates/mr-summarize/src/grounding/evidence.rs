@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 
-use crate::artifact::{DeadlineSource, SummaryItem, TaskMeta, Warning};
+use crate::artifact::{DeadlineSource, ItemConfidence, SummaryItem, TaskMeta, Warning};
 use crate::extract::{self, TaskKind};
 use crate::parse::{ParsedItem, ParsedSummary};
 use crate::preset::{Preset, SectionRole};
@@ -12,8 +12,8 @@ use super::rerank::{
     dialogue_window, ItemEval, MAX_SOURCE_TURNS, NEURAL_ACTION_MIN_PROB, NEURAL_PLAIN_MIN_PROB,
 };
 use super::rules::{
-    confirmed_decision, decision_topic, hard_facts_supported_with_speakers, numbers_supported,
-    verbatim_decision,
+    confirmed_decision, decision_topic, hard_facts_supported_with_speakers,
+    numbers_supported_with_speakers, verbatim_decision,
 };
 use super::verify::{
     audit_verdict, mentions_known_speaker, ClaimVerifier, VerifyCandidate, VerifyKind,
@@ -82,6 +82,8 @@ pub(super) fn verify_all(
                             role: section.role,
                             task: None,
                             source_turns: Vec::new(),
+                            confidence: None,
+                            confidence_note: None,
                         }),
                     );
                 }
@@ -123,8 +125,9 @@ pub(super) fn verify_all(
                     continue;
                 }
                 let window_text = joined_text(&window, utterances);
+                let window_speakers = joined_speakers(&window, utterances);
                 // Явные галлюцинации чисел отсекаются до вызова LLM.
-                if !numbers_supported(&item.text, &window_text) {
+                if !numbers_supported_with_speakers(&item.text, &window_text, &window_speakers) {
                     push_dropped_warning(section.role, warnings);
                     results.insert(key, None);
                     continue;
@@ -182,28 +185,34 @@ pub(super) fn verify_all(
                     }
                 })
                 .collect();
-            let by_id: HashMap<usize, _> = verifier
-                .verify_claims(&batch, ctx.transcript, preset, ctx.language)
-                .map(|v| v.into_iter().map(|row| (row.id, row)).collect())
-                .unwrap_or_default();
+            let by_id = collect_batch_verdicts(verifier, &batch, ctx, preset);
 
             for (id, p) in chunk.iter().enumerate() {
                 let outcome = match by_id.get(&id) {
                     Some(verdict) => audit_verdict(
                         p.item, p.kind, p.eval, &p.window, verdict, utterances, known,
                     ),
-                    // Сбой или пропуск в ответе верификатора откатывается к fast-path.
+                    // Сбой или пропуск в ответе верификатора откатывается к эвристике, но с Low.
                     None => match p.kind {
                         VerifyKind::Decision => {
                             verify_decision(p.item, p.eval, utterances, &stems, known)
+                                .map(|it| mark_missing_verifier(it, ctx.language))
                         }
-                        VerifyKind::Task => verify_task(p.item, p.eval, utterances, &stems, known),
-                        VerifyKind::Question | VerifyKind::AttributedClaim => Some(SummaryItem {
-                            text: p.item.text.clone(),
-                            role: p.item.role,
-                            task: None,
-                            source_turns: p.eval.source_turns.clone(),
-                        }),
+                        VerifyKind::Task => verify_task(p.item, p.eval, utterances, &stems, known)
+                            .map(|it| mark_missing_verifier(it, ctx.language)),
+                        VerifyKind::Question | VerifyKind::AttributedClaim => {
+                            Some(mark_missing_verifier(
+                                SummaryItem {
+                                    text: p.item.text.clone(),
+                                    role: p.item.role,
+                                    task: None,
+                                    source_turns: cap_source_turns(p.eval.source_turns.clone()),
+                                    confidence: None,
+                                    confidence_note: None,
+                                },
+                                ctx.language,
+                            ))
+                        }
                     },
                 };
                 if needs_support(p.item.role) {
@@ -215,6 +224,65 @@ pub(super) fn verify_all(
     }
 
     results
+}
+
+fn cap_source_turns(mut turns: Vec<usize>) -> Vec<usize> {
+    turns.sort_unstable();
+    turns.dedup();
+    turns.truncate(MAX_SOURCE_TURNS);
+    turns
+}
+
+fn mark_missing_verifier(mut item: SummaryItem, language: Language) -> SummaryItem {
+    item.source_turns = cap_source_turns(item.source_turns);
+    item.confidence = Some(ItemConfidence::Low);
+    item.confidence_note = Some(match language {
+        Language::En => "verifier response missing — check cited turns".to_owned(),
+        _ => "ответ сверки пропущен — проверьте опорные реплики".to_owned(),
+    });
+    item
+}
+
+/// Защищает сопоставление вердиктов от сдвига `id` и `assignee` при неполном,
+/// дублированном или сбойном ответе батча: при сбое батча > 1 перепроверяет по одному.
+pub(super) fn collect_batch_verdicts(
+    verifier: &mut dyn ClaimVerifier,
+    batch: &[VerifyCandidate],
+    ctx: &CheckCtx<'_>,
+    preset: &Preset,
+) -> HashMap<usize, super::verify::VerifyVerdict> {
+    let mut by_id = HashMap::new();
+    match verifier.verify_claims(batch, ctx.transcript, preset, ctx.language) {
+        Ok(rows) => {
+            let mut has_conflict = rows.len() != batch.len();
+            for row in &rows {
+                if row.id >= batch.len() || by_id.contains_key(&row.id) {
+                    has_conflict = true;
+                    break;
+                }
+                by_id.insert(row.id, row.clone());
+            }
+            if !has_conflict || batch.len() <= 1 {
+                return by_id;
+            }
+        }
+        Err(_) if batch.len() <= 1 => return by_id,
+        Err(_) => {}
+    }
+
+    // При сдвиге, пропуске или ошибке батча запрашиваем по одному кандидату с id=0,
+    // чтобы сбой или ответ одного пункта не ломал остальные.
+    let mut isolated = HashMap::new();
+    for (idx, cand) in batch.iter().enumerate() {
+        let mut single = cand.clone();
+        single.id = 0;
+        if let Ok(rows) = verifier.verify_claims(&[single], ctx.transcript, preset, ctx.language) {
+            if let Some(row) = rows.into_iter().find(|r| r.id == 0).or(None) {
+                isolated.insert(idx, row);
+            }
+        }
+    }
+    isolated
 }
 
 fn emit_outcome_warnings(
@@ -282,7 +350,7 @@ fn verify_decision(
         let cited_text = joined_text(&cited, utterances);
         let cited_norm = text::normalize(&cited_text);
         let cited_speakers = joined_speakers(&cited, utterances);
-        if !numbers_supported(&item.text, &cited_text)
+        if !numbers_supported_with_speakers(&item.text, &cited_text, &cited_speakers)
             || !hard_facts_supported_with_speakers(&item.text, known, &cited_norm, &cited_speakers)
         {
             continue;
@@ -297,6 +365,8 @@ fn verify_decision(
                 role: item.role,
                 task: None,
                 source_turns,
+                confidence: Some(ItemConfidence::High),
+                confidence_note: None,
             });
         }
     }
@@ -326,7 +396,7 @@ fn verify_decision(
         let cited_text = joined_text(&cited, utterances);
         let cited_norm = text::normalize(&cited_text);
         let cited_speakers = joined_speakers(&cited, utterances);
-        if !numbers_supported(&item.text, &cited_text)
+        if !numbers_supported_with_speakers(&item.text, &cited_text, &cited_speakers)
             || !hard_facts_supported_with_speakers(&item.text, known, &cited_norm, &cited_speakers)
             || topic.is_disjoint(&text::stem_set(&combined))
         {
@@ -339,6 +409,8 @@ fn verify_decision(
                 role: item.role,
                 task: None,
                 source_turns,
+                confidence: Some(ItemConfidence::High),
+                confidence_note: None,
             });
         }
     }
@@ -459,7 +531,7 @@ fn direct_task(
     let cited_norm = text::normalize(&cited_text);
     let cited_speakers = joined_speakers(&cited, utterances);
     if common == 0
-        || !numbers_supported(&item.text, &cited_text)
+        || !numbers_supported_with_speakers(&item.text, &cited_text, &cited_speakers)
         || !hard_facts_supported_with_speakers(&item.text, known, &cited_norm, &cited_speakers)
         || cues::task_rejected(&item.text)
     {
@@ -501,12 +573,19 @@ fn direct_task(
             }
         }
     }
-    let due = deadline::find(utterances, &cited).map(|hit| hit.phrase);
+    let local_due_turns: Vec<usize> = cited
+        .iter()
+        .copied()
+        .filter(|&idx| idx.abs_diff(turn_idx) <= 2)
+        .collect();
+    let due = deadline::find(utterances, &local_due_turns).map(|hit| hit.phrase);
     Some(SummaryItem {
         text: item.text.clone(),
         role: item.role,
         task: Some(task_meta(assignee, due)),
         source_turns: Vec::new(),
+        confidence: Some(ItemConfidence::High),
+        confidence_note: None,
     })
 }
 
@@ -588,5 +667,7 @@ fn merge_source_turns(
         }
     }
     out.sort_unstable();
+    out.dedup();
+    out.truncate(MAX_SOURCE_TURNS);
     out
 }

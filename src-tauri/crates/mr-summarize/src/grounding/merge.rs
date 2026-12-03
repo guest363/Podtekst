@@ -90,17 +90,22 @@ pub(super) fn dedupe(items: &mut Vec<Scored>, role: SectionRole, lexical_shared:
     let mut kept: Vec<Scored> = Vec::new();
     for candidate in items.drain(..) {
         let tokens = text::stem_set(&candidate.item.text);
+        let cand_nums = super::rules::numeric_tokens(&candidate.item.text);
         let duplicate = kept.iter_mut().find(|existing| {
+            let shared_turn = shares_source_turn(&candidate.item, &existing.item);
+            if !shared_turn {
+                // Пункты из разных реплик с разными явными числами (этап 1 vs 2) — не дубли.
+                let ex_nums = super::rules::numeric_tokens(&existing.item.text);
+                if !cand_nums.is_empty() && !ex_nums.is_empty() && cand_nums != ex_nums {
+                    return false;
+                }
+            }
             let other = text::stem_set(&existing.item.text);
             let j = jaccard(&tokens, &other);
             if j >= 0.8 {
                 return true;
             }
-            if !lexical_shared
-                || !shares_source_turn(&candidate.item, &existing.item)
-                || tokens.is_empty()
-                || other.is_empty()
-            {
+            if !lexical_shared || !shared_turn || tokens.is_empty() || other.is_empty() {
                 return false;
             }
             let inter = tokens.intersection(&other).count();
@@ -261,51 +266,81 @@ fn jaccard(a: &HashSet<String>, b: &HashSet<String>) -> f64 {
     }
 }
 
-/// При равенстве оценок распределяет отбор по всей длине встречи,
-/// чтобы итоговые задачи из конца записи не обрезались первыми.
-fn priority_order(items: &[Scored]) -> Vec<usize> {
+fn priority_order(items: &[Scored], utterances_len: usize) -> Vec<usize> {
     let n = items.len();
     if n <= 2 {
         return (0..n).collect();
     }
+    let mut base: Vec<usize> = (0..n).collect();
     let first_ev = items[0].ev;
     let first_meta = metadata_score(&items[0].item);
     let uniform = items
         .iter()
         .all(|s| (s.ev - first_ev).abs() < 1e-6 && metadata_score(&s.item) == first_meta);
     if !uniform {
-        let mut order: Vec<usize> = (0..n).collect();
-        order.sort_by(|&a, &b| {
+        base.sort_by(|&a, &b| {
             items[b]
                 .ev
                 .total_cmp(&items[a].ev)
                 .then_with(|| metadata_score(&items[b].item).cmp(&metadata_score(&items[a].item)))
                 .then_with(|| a.cmp(&b))
         });
+    }
+    if utterances_len < 16 {
+        if !uniform {
+            return base;
+        }
+        let mut order = Vec::with_capacity(n);
+        let mut used = vec![false; n];
+        for idx in [0, n - 1] {
+            order.push(idx);
+            used[idx] = true;
+        }
+        let mut step = n / 2;
+        while step > 0 {
+            let mut idx = step;
+            while idx < n {
+                if !used[idx] {
+                    order.push(idx);
+                    used[idx] = true;
+                }
+                idx += step;
+            }
+            step /= 2;
+        }
+        for (idx, &taken) in used.iter().enumerate() {
+            if !taken {
+                order.push(idx);
+            }
+        }
         return order;
     }
+
+    // Чередуем кандидатов по четвертям Q1..Q4, чтобы длинное начало не съедало всю квоту.
+    let mut by_q: [Vec<usize>; 4] = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
+    for idx in base {
+        let q = items[idx]
+            .item
+            .source_turns
+            .first()
+            .map(|&t| (t.saturating_mul(4) / utterances_len).min(3))
+            .unwrap_or(0);
+        by_q[q].push(idx);
+    }
     let mut order = Vec::with_capacity(n);
-    let mut used = vec![false; n];
-    for idx in [0, n - 1] {
-        order.push(idx);
-        used[idx] = true;
-    }
-    let mut step = n / 2;
-    while step > 0 {
-        let mut idx = step;
-        while idx < n {
-            if !used[idx] {
+    let mut pos = 0usize;
+    while order.len() < n {
+        let mut added = false;
+        for q_list in &by_q {
+            if let Some(&idx) = q_list.get(pos) {
                 order.push(idx);
-                used[idx] = true;
+                added = true;
             }
-            idx += step;
         }
-        step /= 2;
-    }
-    for (idx, &taken) in used.iter().enumerate() {
-        if !taken {
-            order.push(idx);
+        if !added {
+            break;
         }
+        pos += 1;
     }
     order
 }
@@ -315,6 +350,7 @@ pub(super) fn cap(
     specs: &[ParsedSection],
     detail: Detail,
     transcript_chars: usize,
+    utterances_len: usize,
 ) -> usize {
     let before: usize = sections.iter().map(Vec::len).sum();
     let (max, brief_cap, questions_cap) = detail.item_budget(transcript_chars);
@@ -357,6 +393,42 @@ pub(super) fn cap(
             }
         }
     }
+    // В длинных встречах защищаем хотя бы по одному пункту из каждой четверти Q1..Q4,
+    // чтобы середина или конец созвона не выпадали при заполнении квот.
+    if utterances_len >= 16 {
+        let item_quarter = |item: &SummaryItem| {
+            item.source_turns
+                .first()
+                .map(|&t| (t.saturating_mul(4) / utterances_len).min(3))
+        };
+        let mut covered_q = [false; 4];
+        for &(sec, idx) in &selected {
+            if let Some(q) = item_quarter(&sections[sec][idx].item) {
+                covered_q[q] = true;
+            }
+        }
+        for (q, &covered) in covered_q.iter().enumerate() {
+            if covered || selected.len() >= max {
+                continue;
+            }
+            let mut best: Option<(usize, usize, f64)> = None;
+            for (sec, items) in sections.iter().enumerate() {
+                for (idx, scored) in items.iter().enumerate() {
+                    if selected.contains(&(sec, idx)) {
+                        continue;
+                    }
+                    if item_quarter(&scored.item) == Some(q)
+                        && best.is_none_or(|(_, _, prev_ev)| scored.ev > prev_ev)
+                    {
+                        best = Some((sec, idx, scored.ev));
+                    }
+                }
+            }
+            if let Some((sec, idx, _)) = best {
+                selected.insert((sec, idx));
+            }
+        }
+    }
     // Квоты для задач и решений не дают одной секции съесть весь бюджет встречи.
     let task_quota = (max / 3).max(5).min(max);
     let mut tasks_selected: usize = selected
@@ -367,7 +439,7 @@ pub(super) fn cap(
         if !is_task(spec) {
             continue;
         }
-        for item_index in priority_order(&sections[section_index]) {
+        for item_index in priority_order(&sections[section_index], utterances_len) {
             if selected.len() >= max || tasks_selected >= task_quota {
                 break;
             }
@@ -385,7 +457,7 @@ pub(super) fn cap(
         if !is_decision(spec) {
             continue;
         }
-        for item_index in priority_order(&sections[section_index]) {
+        for item_index in priority_order(&sections[section_index], utterances_len) {
             if selected.len() >= max || decisions_selected >= decision_quota {
                 break;
             }

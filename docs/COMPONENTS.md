@@ -47,7 +47,7 @@
 | `asr-whisper-large-v3-turbo-q` | 1.0.0 | `onnx-community/whisper-large-v3-turbo` | `360ebcde2559d60bb474678be3c1de9ef347d01a` |
 | `diar-pyannote-segmentation-3` | 3.0.0 | `onnx-community/pyannote-segmentation-3.0` | `733a93b6473d019a773298e08cefa686894b1854` |
 | `diar-eres2netv2-emb` | 2.0.0 | `protocolvoice/asr-models` | `5c38f63a48b67384745d7abbe02a4e539ac47868` |
-| `sum-ruadapt-qwen3-4b-instruct-q5km` | 2507-q5km-1 | `RefalMachine/RuadaptQwen3-4B-Instruct-GGUF` | `0cf4a934b379b3d070116164aaa6e5db1c7d4198` |
+| `sum-qwen35-9b-ud-q4kxl` | 3.5-9b-ud-q4kxl-1 | `unsloth/Qwen3.5-9B-GGUF` | `3885219b6810b007914f3a7950a8d1b469d598a5` |
 | `sum-bge-reranker-v2-m3-int8` | 1.0-int8 | `onnx-community/bge-reranker-v2-m3-ONNX` | `6f5ff65298512715a1e669753bc754d2bc8f367b` |
 
 `order` растёт при каждой смене версии или файлов. Установленная копия с

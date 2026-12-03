@@ -203,15 +203,13 @@ pub(crate) fn transcript_data<'a>(
     let coalesce = total > 5;
     let mut lines: Vec<String> = Vec::with_capacity(total);
     let mut prev_speaker = String::new();
+    let mut last_seen_speaker = String::new();
     let mut prev_end = 0.0f64;
     let mut prev_closed_sentence = false;
     let mut cur_chars = 0usize;
     let mut cur_turns = 0usize;
 
     for (index, utterance) in non_empty {
-        if ignore_chatter && crate::noise::skip_utterance_in_prompt(&utterance.text, total) {
-            continue;
-        }
         let speaker = sanitize_data(
             &utterance
                 .speaker
@@ -219,6 +217,13 @@ pub(crate) fn transcript_data<'a>(
                 .collect::<Vec<_>>()
                 .join(" "),
         );
+        let same_speaker = !last_seen_speaker.is_empty() && speaker == last_seen_speaker;
+        last_seen_speaker = speaker.clone();
+        if ignore_chatter
+            && crate::noise::skip_utterance_in_prompt_turn(&utterance.text, total, same_speaker)
+        {
+            continue;
+        }
         let text = sanitize_data(
             &utterance
                 .text
@@ -441,8 +446,13 @@ fn build_numbered(
             user.push_str("\nФрагмент записи: зафиксируй конкретные факты, договорённости с условиями, задачи, риски и блокеры этого отрезка.\n");
         }
         (ChunkRole::Single, true) => {
+            if total_chars >= 25_000 {
+                user.push_str("\nCover the entire recording evenly from start to end without focusing only on the opening.\n");
+            }
             if preset.sections.iter().any(|s| s.id == "brief") {
-                if total_chars >= 6_000 {
+                if total_chars >= 45_000 {
+                    user.push_str("\nBrief section: 4-8 bullets covering the main themes and risks across the whole recording; do not repeat tasks or decisions.\n");
+                } else if total_chars >= 6_000 {
                     user.push_str("\nBrief section: 3-6 bullets covering the whole recording; do not repeat tasks or decisions.\n");
                 } else {
                     user.push_str("\nBrief section: 2-4 key bullets; do not retell every turn or repeat tasks/decisions.\n");
@@ -450,8 +460,13 @@ fn build_numbered(
             }
         }
         (ChunkRole::Single, false) => {
+            if total_chars >= 25_000 {
+                user.push_str("\nОхвати всю запись равномерно от начала до конца, не концентрируясь только на начале.\n");
+            }
             if preset.sections.iter().any(|s| s.id == "brief") {
-                if total_chars >= 6_000 {
+                if total_chars >= 45_000 {
+                    user.push_str("\nВ секции Кратко — 4–8 пунктов, охватывающих основные темы и риски всей записи; не дублируй задачи и решения.\n");
+                } else if total_chars >= 6_000 {
                     user.push_str("\nВ секции Кратко — 3–6 пунктов, охватывающих основные темы всей записи; не дублируй задачи и решения.\n");
                 } else {
                     user.push_str("\nВ секции Кратко — 2–4 пункта, только главное; не пересказывай все реплики и не дублируй задачи/решения.\n");

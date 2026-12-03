@@ -2,15 +2,39 @@ use std::collections::BTreeSet;
 
 use crate::text::{Transcript, Utterance};
 
-// 4B-модель стабильно держит авторство спикеров и не теряет середину на эпизодах ~6–8 мин.
+// Базовые пороги привязаны к 16K-контексту; при большем n_ctx `plan_for_context` масштабирует чанк.
 pub const TARGET_CHARS: usize = 7_500;
 const SOFT_TARGET_CHARS: usize = 5_800;
 const PAUSE_SPLIT_SEC: f64 = 2.0;
 pub const MIN_CHARS: usize = 2_500;
 pub const MAX_CHARS: usize = 10_000;
-pub const MAX_CHUNKS: usize = 32;
+// 48 чанков по ~7.5K покрывают ~360K символов (свыше 3 часов речи) без обрезки.
+pub const MAX_CHUNKS: usize = 48;
 pub const MAX_OVERLAP_CHARS: usize = 600;
 const MAX_OVERLAP_TURNS: usize = 6;
+
+#[derive(Debug, Clone, Copy)]
+struct Limits {
+    target_chars: usize,
+    soft_target_chars: usize,
+    min_chars: usize,
+    max_chars: usize,
+}
+
+impl Limits {
+    const BASELINE: Self = Self {
+        target_chars: TARGET_CHARS,
+        soft_target_chars: SOFT_TARGET_CHARS,
+        min_chars: MIN_CHARS,
+        max_chars: MAX_CHARS,
+    };
+
+    fn for_context(_context_tokens: usize) -> Self {
+        // Даже при большом контексте сохраняем 6–10K чанки: крупный чанк ломает
+        // фокус модели по длинной встрече и повышает риск зависания iGPU.
+        Self::BASELINE
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Chunk {
@@ -33,6 +57,18 @@ impl ChunkPlan {
 }
 
 pub fn plan(transcript: &Transcript, max_chunks: usize) -> ChunkPlan {
+    plan_with_limits(transcript, max_chunks, Limits::BASELINE)
+}
+
+pub fn plan_for_context(
+    transcript: &Transcript,
+    max_chunks: usize,
+    context_tokens: usize,
+) -> ChunkPlan {
+    plan_with_limits(transcript, max_chunks, Limits::for_context(context_tokens))
+}
+
+fn plan_with_limits(transcript: &Transcript, max_chunks: usize, limits: Limits) -> ChunkPlan {
     let texts: Vec<&str> = transcript
         .utterances
         .iter()
@@ -48,16 +84,16 @@ pub fn plan(transcript: &Transcript, max_chunks: usize) -> ChunkPlan {
         };
     }
 
-    let mut chunks = greedy(&transcript.utterances, &chars);
-    merge_small(&mut chunks, &chars);
+    let mut chunks = greedy(&transcript.utterances, &chars, limits);
+    merge_small(&mut chunks, &chars, limits);
     if chunks.len() > max_chunks {
-        merge_to_limit(&mut chunks, &chars, max_chunks);
+        merge_to_limit(&mut chunks, &chars, max_chunks, limits.max_chars);
     }
     let truncated = chunks.len() > max_chunks;
     if truncated {
         chunks.truncate(max_chunks);
     }
-    let chunks = with_overlap(&chunks, &chars);
+    let chunks = with_overlap_max(&chunks, &chars, limits.max_chars);
     let coverage = coverage(&chunks, &chars, total);
     ChunkPlan {
         chunks,
@@ -66,21 +102,21 @@ pub fn plan(transcript: &Transcript, max_chunks: usize) -> ChunkPlan {
     }
 }
 
-fn greedy(utterances: &[Utterance], chars: &[usize]) -> Vec<Chunk> {
+fn greedy(utterances: &[Utterance], chars: &[usize], limits: Limits) -> Vec<Chunk> {
     let mut chunks = Vec::new();
     let mut start = 0usize;
     let mut current = 0usize;
     for (i, len) in chars.iter().enumerate() {
-        let pause_break = current >= SOFT_TARGET_CHARS
+        let pause_break = current >= limits.soft_target_chars
             && i > start
             && utterances[i].start - utterances[i - 1].end >= PAUSE_SPLIT_SEC;
-        if current > 0 && (current + len > MAX_CHARS || pause_break) {
+        if current > 0 && (current + len > limits.max_chars || pause_break) {
             chunks.push(Chunk { start, end: i });
             start = i;
             current = 0;
         }
         current += *len;
-        if current >= TARGET_CHARS {
+        if current >= limits.target_chars {
             chunks.push(Chunk { start, end: i + 1 });
             start = i + 1;
             current = 0;
@@ -99,19 +135,21 @@ fn chunk_chars(chunk: Chunk, chars: &[usize]) -> usize {
     chars[chunk.start..chunk.end].iter().sum()
 }
 
-fn merge_small(chunks: &mut Vec<Chunk>, chars: &[usize]) {
+fn merge_small(chunks: &mut Vec<Chunk>, chars: &[usize], limits: Limits) {
     let mut i = 0;
     while i < chunks.len() && chunks.len() > 1 {
-        if chunk_chars(chunks[i], chars) < MIN_CHARS {
+        if chunk_chars(chunks[i], chars) < limits.min_chars {
             if i + 1 < chunks.len()
-                && chunk_chars(chunks[i], chars) + chunk_chars(chunks[i + 1], chars) <= MAX_CHARS
+                && chunk_chars(chunks[i], chars) + chunk_chars(chunks[i + 1], chars)
+                    <= limits.max_chars
             {
                 chunks[i].end = chunks[i + 1].end;
                 chunks.remove(i + 1);
                 continue;
             }
             if i > 0
-                && chunk_chars(chunks[i - 1], chars) + chunk_chars(chunks[i], chars) <= MAX_CHARS
+                && chunk_chars(chunks[i - 1], chars) + chunk_chars(chunks[i], chars)
+                    <= limits.max_chars
             {
                 chunks[i - 1].end = chunks[i].end;
                 chunks.remove(i);
@@ -123,12 +161,12 @@ fn merge_small(chunks: &mut Vec<Chunk>, chars: &[usize]) {
     }
 }
 
-fn merge_to_limit(chunks: &mut Vec<Chunk>, chars: &[usize], limit: usize) {
+fn merge_to_limit(chunks: &mut Vec<Chunk>, chars: &[usize], limit: usize, max_chars: usize) {
     while chunks.len() > limit {
         let mut best: Option<(usize, usize)> = None;
         for i in 0..chunks.len() - 1 {
             let combined = chunk_chars(chunks[i], chars) + chunk_chars(chunks[i + 1], chars);
-            if combined <= MAX_CHARS && best.is_none_or(|(_, size)| combined < size) {
+            if combined <= max_chars && best.is_none_or(|(_, size)| combined < size) {
                 best = Some((i, combined));
             }
         }
@@ -155,6 +193,10 @@ fn coverage(chunks: &[Chunk], chars: &[usize], total: usize) -> f64 {
 }
 
 pub fn with_overlap(chunks: &[Chunk], chars: &[usize]) -> Vec<Chunk> {
+    with_overlap_max(chunks, chars, MAX_CHARS)
+}
+
+fn with_overlap_max(chunks: &[Chunk], chars: &[usize], max_chars: usize) -> Vec<Chunk> {
     let mut out = Vec::with_capacity(chunks.len());
     for (i, chunk) in chunks.iter().enumerate() {
         if i == 0 {
@@ -173,7 +215,7 @@ pub fn with_overlap(chunks: &[Chunk], chars: &[usize]) -> Vec<Chunk> {
                 break;
             };
             if overlap_chars + len > MAX_OVERLAP_CHARS
-                || base_chars + overlap_chars + len > MAX_CHARS
+                || base_chars + overlap_chars + len > max_chars
             {
                 break;
             }
@@ -283,5 +325,15 @@ mod tests {
         let planned = plan(&paused, MAX_CHUNKS);
         assert_eq!(planned.chunks.len(), 2);
         assert_eq!(planned.chunks[0], Chunk { start: 0, end: 1 });
+    }
+
+    #[test]
+    fn large_context_keeps_bounded_chunks_across_meeting() {
+        let long = transcript(&[1_500; 40]);
+        let standard = plan_for_context(&long, MAX_CHUNKS, 16_384);
+        assert!(standard.chunks.len() > 1);
+        let large = plan_for_context(&long, MAX_CHUNKS, 32_768);
+        assert_eq!(large.chunks, standard.chunks);
+        assert_eq!(large.coverage, 1.0);
     }
 }

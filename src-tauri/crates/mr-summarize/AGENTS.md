@@ -6,7 +6,7 @@
 
 ## Инварианты
 
-- **Один канон артефакта:** `podtekst.summary/v1`, `schema_minor=1` (additive `source_turns`). Неизвестные поля
+- **Один канон артефакта:** `podtekst.summary/v1`, `schema_minor=2` (additive `source_turns`, `confidence`, `confidence_note`). Неизвестные поля
   читатель игнорирует; чужая major-версия — `SchemaUnsupported`.
 - **Digest `source_rev`:** `schema=1\n` + для каждой реплики `f64.to_bits()` (LE),
   `u32_le` длины UTF-8 `speaker`, байты, `u32_le` длины UTF-8 `text`, байты. Поля
@@ -56,11 +56,11 @@
   `<<<DATA_<32hex>_BEGIN>>>`; chat-template маркеры в DATA нейтрализуются.
   `CATALOG_VERSION = 2` (10 встроенных: 7 `Builtin` + 3 `Methodology`: SPIN/STAR/SOAP),
   `Cow`-поля для динамических пользовательских шаблонов, вариант — `hybrid-v7`.
-  Для map-reduce есть `build_reduce` / `build_reduce_scoped`: в гибридной свёртке
-  `reduce` объединяет только повествовательные секции (`Plain`/`Status`), а решения
-  и задачи собираются из map без переписывания. Для `llama-server` строятся
-  GBNF-грамматики `markdown_grammar` и `VERIFY_GRAMMAR`. Номера реплик сквозные
-  для всех частей.
+  Для map-reduce используется структурированный конвейер (`structured/`): Stage 1 JSON-карта →
+  Stage 2 сверка/очистка `E00..E95` (Q1–Q4 баланс) → раздельный синтез `Call 3A` (решения/задачи) и
+  `Call 3B` (обзор/статусы), с правофакторизованными GBNF-списками без квантификаторов длины строк;
+  для совместимости также есть `markdown_grammar`, `build_reduce`/`build_reduce_scoped` и `VERIFY_GRAMMAR`.
+  Номера реплик сквозные для всех частей.
 - **Размеры:** JSON <=1 МиБ, MD <=2 МиБ; optional-секции удаляются в фиксированном
   порядке, обязательные — никогда; иначе `OutputCapped`.
 
@@ -74,6 +74,7 @@
 | `src/text.rs` | Транскрипт, нормализация, токены, язык, стиль, окно |
 | `src/chunk.rs` | Границы частей по числу символов, overlap, coverage, `MAX_CHUNKS`; токены запроса считает `mr-app` |
 | `src/prompt.rs` + `prompt/grammar.rs` | Prompt contract, nonce, GBNF-грамматики, компактный DATA |
+| `src/structured/` | Stage 1 JSON-карта, Stage 2 Reconcile (`E00..E95`), Split Call 3A/3B |
 | `src/parse.rs` + `parse/aliases.rs` | Толерантный парсер и alias-таблица |
 | `src/noise.rs` | Детерминированный фильтр шума созвона |
 | `src/grounding.rs` + `grounding/` | BM25 + `PairScorer`, точечный `ClaimVerifier` (`verify.rs`), `source_turns` и сверка |

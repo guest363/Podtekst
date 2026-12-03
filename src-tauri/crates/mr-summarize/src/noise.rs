@@ -82,13 +82,11 @@ const PURE_BACKCHANNELS: &[&str] = &[
     "привет",
     "угу",
     "ага",
-    "да",
+    "хм",
+    "мгм",
+    "ого",
     "да да",
-    "ок",
-    "окей",
-    "ладно",
-    "понял",
-    "понятно",
+    "ну да",
     "ясно",
     "секунду",
     "минуту",
@@ -97,10 +95,63 @@ const PURE_BACKCHANNELS: &[&str] = &[
     "слышно",
     "вижу",
     "раз два три",
+    "oh",
+    "ohh",
+    "aha",
+    "mhm",
+    "uh huh",
+    "hm",
+    "hmm",
 ];
 
-/// Отсеивание оргшума созвона: сохраняет короткие тестовые стенограммы (<= 5 реплик).
+// Короткие реплики согласия на смене спикера фиксируют принятие договорённости;
+// отбрасывать их можно только в продолжении речи того же участника.
+const SPEAKER_CHANGE_ASSENTS: &[&str] = &[
+    "да",
+    "давай",
+    "давайте",
+    "ок",
+    "окей",
+    "ладно",
+    "понял",
+    "поняла",
+    "понятно",
+    "хорошо",
+    "согласен",
+    "согласна",
+    "договорились",
+    "принято",
+    "верно",
+    "точно",
+    "yes",
+    "ok",
+    "okay",
+    "agreed",
+    "sure",
+    "got it",
+];
+
+pub(crate) fn is_assent(raw: &str) -> bool {
+    let norm = text::normalize(raw);
+    !norm.is_empty() && SPEAKER_CHANGE_ASSENTS.iter().any(|a| norm == *a)
+}
+
+pub(crate) fn is_pure_backchannel(raw: &str) -> bool {
+    let norm = text::normalize(raw);
+    !norm.is_empty() && PURE_BACKCHANNELS.iter().any(|b| norm == *b)
+}
+
+#[cfg(test)]
 pub(crate) fn skip_utterance_in_prompt(raw: &str, total_non_empty: usize) -> bool {
+    skip_utterance_in_prompt_turn(raw, total_non_empty, true)
+}
+
+/// Вариант с учётом смены говорящего: реплика согласия после другого спикера остаётся в диалоге.
+pub(crate) fn skip_utterance_in_prompt_turn(
+    raw: &str,
+    total_non_empty: usize,
+    same_speaker: bool,
+) -> bool {
     if total_non_empty <= 5 {
         return false;
     }
@@ -110,6 +161,9 @@ pub(crate) fn skip_utterance_in_prompt(raw: &str, total_non_empty: usize) -> boo
     }
     if has_work_substance(raw, &norm) {
         return false;
+    }
+    if SPEAKER_CHANGE_ASSENTS.iter().any(|a| norm == *a) {
+        return same_speaker;
     }
     if PURE_BACKCHANNELS.iter().any(|b| norm == *b) {
         return true;
@@ -273,5 +327,33 @@ mod tests {
             "Решили перенести релиз на пятницу из-за ошибки сервиса",
             12
         ));
+    }
+
+    #[test]
+    fn speaker_change_preserves_assent_replies() {
+        for assent in [
+            "Да",
+            "Ок",
+            "Хорошо",
+            "Понял",
+            "Давайте",
+            "Согласен",
+            "Yes",
+            "Ok",
+            "Agreed",
+        ] {
+            assert!(
+                !super::skip_utterance_in_prompt_turn(assent, 20, false),
+                "согласие другого спикера должно оставаться: {assent}"
+            );
+        }
+        for filler in ["Да", "Ок", "Хорошо", "Понял", "Давайте", "Yes", "Ok"]
+        {
+            assert!(
+                super::skip_utterance_in_prompt_turn(filler, 20, true),
+                "повтор одного спикера отсеивается как междометие: {filler}"
+            );
+        }
+        assert!(super::skip_utterance_in_prompt_turn("Угу", 20, false));
     }
 }

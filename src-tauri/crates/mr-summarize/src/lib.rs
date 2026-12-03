@@ -10,12 +10,13 @@ mod noise;
 pub mod parse;
 pub mod preset;
 pub mod prompt;
+pub mod structured;
 pub mod text;
 
 pub use artifact::{
-    ArtifactClassification, DeadlineSource, Generator, PresetInfo, Provenance, SourceInfo,
-    SummaryArtifact, SummaryBody, SummaryItem, SummaryRecord, SummarySection, TaskMeta, Timings,
-    Warning,
+    ArtifactClassification, DeadlineSource, Generator, ItemConfidence, PresetInfo, Provenance,
+    SourceInfo, SummaryArtifact, SummaryBody, SummaryItem, SummaryRecord, SummarySection, TaskMeta,
+    Timings, Warning,
 };
 pub use classify::{classify, validate_source, Classification, Confidence, Metrics, Signal};
 pub use error::{Result, SummaryError};

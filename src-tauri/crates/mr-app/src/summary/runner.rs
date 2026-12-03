@@ -147,15 +147,16 @@ fn open_backend(model_sha: String, threads: u32) -> Result<sidecar::SidecarBacke
     } else {
         None
     };
-    let (runtime, gpu_layers, gpu_device, gpu_backend, fallback) = match gpu {
+    let (runtime, gpu_layers, gpu_device, gpu_backend, gpu_integrated, fallback) = match gpu {
         Some(gpu) => (
             gpu.runtime,
             99,
             gpu.device_index,
             gpu.backend,
+            gpu.integrated,
             Some(cpu.clone()),
         ),
-        None => (cpu.clone(), 0, None, None, None),
+        None => (cpu.clone(), 0, None, None, None, None),
     };
     Ok(sidecar::SidecarBackend::new(
         &runtime,
@@ -164,6 +165,7 @@ fn open_backend(model_sha: String, threads: u32) -> Result<sidecar::SidecarBacke
         gpu_layers,
         gpu_device,
         gpu_backend,
+        gpu_integrated,
         fallback,
     ))
 }

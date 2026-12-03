@@ -28,19 +28,53 @@ pub(super) fn hard_facts_supported_with_speakers(
                 && speakers
                     .iter()
                     .any(|spk| crate::extract::person_matches(fact, spk)))
+            || (fact.chars().all(|c| c.is_ascii_digit())
+                && speakers.iter().any(|spk| {
+                    spk.split(|c: char| !c.is_ascii_digit())
+                        .any(|tok| tok == fact)
+                }))
     })
 }
 
+fn scrub_internal_markers(text: &str) -> String {
+    static MARKERS: OnceLock<Regex> = OnceLock::new();
+    // Внутренние теги карты и сегментации не звучат в речи, поэтому не должны
+    // восприниматься сверкой как выдуманные числа или имена.
+    let re = MARKERS.get_or_init(|| {
+        Regex::new(r"(?i)\b(?:Q[1-4](?:\s*[–-]\s*Q?[1-4])?|E\d{2}|SPEAKER_\d+)\b")
+            .expect("marker scrub regex")
+    });
+    re.replace_all(text, " ").into_owned()
+}
+
 fn hard_facts(text: &str, known: &[String]) -> Vec<(String, bool)> {
+    let scrubbed = scrub_internal_markers(text);
     let mut facts = Vec::new();
     for pattern in fact_patterns() {
-        for m in pattern.find_iter(text) {
+        for m in pattern.find_iter(&scrubbed) {
             facts.push((m.as_str().to_owned(), false));
         }
     }
-    let words: Vec<&str> = text.split_whitespace().collect();
+    let words: Vec<&str> = scrubbed.split_whitespace().collect();
     for (index, word) in words.iter().enumerate() {
         let clean = word.trim_matches(|c: char| !c.is_alphanumeric() && c != '-');
+        let at_start = sentence_start(&words, index);
+        if clean.contains('-') {
+            for (part_idx, part) in clean.split('-').enumerate() {
+                let mut chars = part.chars();
+                let Some(first) = chars.next() else {
+                    continue;
+                };
+                if !first.is_uppercase() || !chars.any(|c| c.is_lowercase()) {
+                    continue;
+                }
+                if at_start && part_idx == 0 && !known_speaker(part, known) {
+                    continue;
+                }
+                facts.push((part.to_owned(), at_start && part_idx == 0));
+            }
+            continue;
+        }
         let mut chars = clean.chars();
         let Some(first) = chars.next() else {
             continue;
@@ -48,7 +82,6 @@ fn hard_facts(text: &str, known: &[String]) -> Vec<(String, bool)> {
         if !first.is_uppercase() || !chars.any(|c| c.is_lowercase()) {
             continue;
         }
-        let at_start = sentence_start(&words, index);
         // Заглавная в начале пункта — начало фразы («Обсудили», «Команда»),
         // а не имя; имя в этой позиции подтверждает только список спикеров.
         if at_start && !known_speaker(clean, known) {
@@ -199,12 +232,29 @@ fn collect_word_numbers(norm: &str, out: &mut HashSet<String>) {
     flush(&mut total, &mut group, &mut last_rank, out);
 }
 
+#[cfg(test)]
 pub(super) fn numbers_supported(item: &str, source: &str) -> bool {
+    numbers_supported_with_speakers(item, source, &[])
+}
+
+fn number_regex() -> &'static Regex {
     static NUMBERS: OnceLock<Regex> = OnceLock::new();
+    NUMBERS.get_or_init(|| Regex::new(r"[+-]?\d+(?:[.,:/-]\d+)*").expect("number regex"))
+}
+
+pub(super) fn numeric_tokens(text: &str) -> HashSet<String> {
+    let clean = scrub_internal_markers(text);
+    number_regex()
+        .find_iter(&clean)
+        .map(|m| m.as_str().trim().replace(',', "."))
+        .collect()
+}
+
+pub(super) fn numbers_supported_with_speakers(item: &str, source: &str, speakers: &[&str]) -> bool {
     static GROUPED: OnceLock<Regex> = OnceLock::new();
     static CLOCK_MIN: OnceLock<Regex> = OnceLock::new();
     static CLOCK_HOUR: OnceLock<Regex> = OnceLock::new();
-    let re = NUMBERS.get_or_init(|| Regex::new(r"[+-]?\d+(?:[.,:/-]\d+)*").expect("number regex"));
+    let re = number_regex();
     let re_grouped =
         GROUPED.get_or_init(|| Regex::new(r"\b\d{1,3}(?:\s+\d{3})+\b").expect("grouped regex"));
     let re_clock_min = CLOCK_MIN.get_or_init(|| {
@@ -214,15 +264,23 @@ pub(super) fn numbers_supported(item: &str, source: &str) -> bool {
     let re_clock_hour = CLOCK_HOUR
         .get_or_init(|| Regex::new(r"(?i)\b(\d{1,2})\s*час(?:а|ов)?\b").expect("clock hour regex"));
 
+    let clean_item = scrub_internal_markers(item);
+    let combined_source = if speakers.is_empty() {
+        source.to_owned()
+    } else {
+        format!("{source} {}", speakers.join(" "))
+    };
+    let clean_source = scrub_internal_markers(&combined_source);
+
     let mut numbers: HashSet<String> = re
-        .find_iter(source)
+        .find_iter(&clean_source)
         .map(|m| m.as_str().trim().replace(',', "."))
         .collect();
-    for m in re_grouped.find_iter(source) {
+    for m in re_grouped.find_iter(&clean_source) {
         let collapsed: String = m.as_str().chars().filter(char::is_ascii_digit).collect();
         numbers.insert(collapsed);
     }
-    for cap in re_clock_min.captures_iter(source) {
+    for cap in re_clock_min.captures_iter(&clean_source) {
         if let (Ok(h), Ok(m)) = (cap[1].parse::<u8>(), cap[2].parse::<u8>()) {
             if h <= 23 && m <= 59 {
                 numbers.insert(format!("{h}:{m:02}"));
@@ -230,7 +288,7 @@ pub(super) fn numbers_supported(item: &str, source: &str) -> bool {
             }
         }
     }
-    for cap in re_clock_hour.captures_iter(source) {
+    for cap in re_clock_hour.captures_iter(&clean_source) {
         if let Ok(h) = cap[1].parse::<u8>() {
             if h <= 23 {
                 numbers.insert(format!("{h}:00"));
@@ -238,15 +296,15 @@ pub(super) fn numbers_supported(item: &str, source: &str) -> bool {
             }
         }
     }
-    let norm_source = text::normalize(source);
+    let norm_source = text::normalize(&clean_source);
     collect_word_numbers(&norm_source, &mut numbers);
 
     let grouped_ranges: Vec<(usize, usize)> = re_grouped
-        .find_iter(item)
+        .find_iter(&clean_item)
         .map(|m| (m.start(), m.end()))
         .collect();
     for &(start, end) in &grouped_ranges {
-        let collapsed: String = item[start..end]
+        let collapsed: String = clean_item[start..end]
             .chars()
             .filter(char::is_ascii_digit)
             .collect();
@@ -255,7 +313,7 @@ pub(super) fn numbers_supported(item: &str, source: &str) -> bool {
         }
     }
 
-    re.find_iter(item).all(|m| {
+    re.find_iter(&clean_item).all(|m| {
         if grouped_ranges
             .iter()
             .any(|&(s, e)| m.start() >= s && m.end() <= e)
@@ -371,30 +429,7 @@ pub(super) fn reversal_signal(text: &str) -> bool {
         .any(|phrase| text::contains_phrase_normalized(&normalized, phrase))
 }
 
-pub(super) fn decision_rejected(text: &str) -> bool {
-    let normalized = text::normalize(text);
-    [
-        "отменили",
-        "отменяем",
-        "отменено",
-        "отменяется",
-        "не будем",
-        "не делаем",
-        "не приняли",
-        "не принято",
-        "не принимаем",
-        "не решили",
-        "не согласовали",
-        "not agreed",
-        "not approved",
-        "not decided",
-        "called off",
-        "cancelled",
-        "canceled",
-    ]
-    .iter()
-    .any(|phrase| text::contains_phrase_normalized(&normalized, phrase))
-}
+pub(super) use crate::cues::decision_rejected;
 
 pub(super) fn explicit_decision(clause: &str) -> bool {
     let normalized = text::normalize(clause);

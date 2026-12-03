@@ -1,15 +1,41 @@
 use mr_summarize::chunk::{self, Chunk, MAX_CHUNKS};
 use mr_summarize::prompt::{CitationMode, ReduceScope};
-use mr_summarize::{preset, prompt, Transcript, Utterance};
+use mr_summarize::{preset, prompt, structured, Detail, Transcript, Utterance};
 
 use super::super::SummaryJobError;
+#[cfg(test)]
+use super::{generate_with_retry, Generated};
 use super::{
-    generate_with_retry, map_backend, request, CancelToken, GenCtx, GenerateRequest, Generated,
-    PromptRequest, SummaryBackend,
+    map_backend, request, CancelToken, GenCtx, GenerateRequest, PromptRequest, SummaryBackend,
 };
 
 pub(super) const REPAIR_RESERVE: u32 = 256;
+#[cfg(test)]
 const REDUCE_GROUP_SIZE: usize = 4;
+
+pub(super) fn map_max_tokens(detail: Detail) -> u32 {
+    match detail {
+        Detail::Short => 640,
+        Detail::Normal => 1024,
+        Detail::Long => 1280,
+    }
+}
+
+pub(super) fn synthesis_a_max_tokens(detail: Detail) -> u32 {
+    match detail {
+        Detail::Short => 768,
+        Detail::Normal => 1536,
+        Detail::Long => 2048,
+    }
+}
+
+pub(super) fn synthesis_b_max_tokens(detail: Detail) -> u32 {
+    match detail {
+        Detail::Short => 768,
+        Detail::Normal => 2048,
+        Detail::Long => 3072,
+    }
+}
 
 pub(super) fn fits(
     backend: &mut dyn SummaryBackend,
@@ -38,15 +64,15 @@ pub(super) fn plan(
     chars: usize,
     ctx: &GenCtx<'_>,
 ) -> Result<Plan, SummaryJobError> {
-    // Порог одного прохода совпадает с `chunk::MAX_CHARS` (P1): выше него 4B-модель
-    // теряет середину встречи даже внутри 16k контекста.
-    if chars > super::config::MAX_CHARS || chars > chunk::MAX_CHARS {
-        return Ok(Plan::Map(map_plan(backend, preset, transcript, ctx)?));
+    // Длинные встречи свыше порога 10K символов (и рискованные для iGPU большие
+    // окна) всегда идут в чанковую карту вместо длинного одиночного прогона.
+    let single_char_ceiling = chunk::MAX_CHARS.min((ctx.info.n_ctx as usize).saturating_mul(2));
+    if chars <= single_char_ceiling {
+        if let Some(prompt) = single_pass(backend, preset, transcript, ctx)? {
+            return Ok(Plan::Single(prompt));
+        }
     }
-    match single_pass(backend, preset, transcript, ctx)? {
-        Some(prompt) => Ok(Plan::Single(prompt)),
-        None => Ok(Plan::Map(map_plan(backend, preset, transcript, ctx)?)),
-    }
+    Ok(Plan::Map(map_plan(backend, preset, transcript, ctx)?))
 }
 
 fn single_pass(
@@ -72,7 +98,7 @@ fn single_pass(
 
 pub(super) struct MapPlan {
     pub(super) requests: Vec<PromptRequest>,
-    pub(super) time_spans: Vec<(f64, f64)>,
+    pub(super) chunks: Vec<Chunk>,
     pub(super) coverage: f64,
 }
 
@@ -82,16 +108,18 @@ fn map_plan(
     transcript: &Transcript,
     ctx: &GenCtx<'_>,
 ) -> Result<MapPlan, SummaryJobError> {
-    let grammar = prompt::markdown_grammar(
-        preset,
-        ctx.language,
-        ReduceScope::AllSections,
-        CitationMode::Required,
-    );
-    let mut pending = chunk::plan(transcript, MAX_CHUNKS).chunks;
+    let map_tokens = map_max_tokens(ctx.detail);
+    let max_events = match ctx.detail {
+        Detail::Short => 6,
+        Detail::Normal => 8,
+        Detail::Long => 10,
+    };
+    let nonce = structured::map_nonce(transcript);
+    let mut pending =
+        chunk::plan_for_context(transcript, MAX_CHUNKS, ctx.info.n_ctx as usize).chunks;
     pending.reverse();
     let mut requests = Vec::new();
-    let mut time_spans = Vec::new();
+    let mut chunks = Vec::new();
     let mut covered_end = 0;
     let mut partial_chars = 0;
     while let Some(mut chunk) = pending.pop() {
@@ -100,19 +128,26 @@ fn map_plan(
             covered_end = chunk.end;
             continue;
         }
-        let candidate = request(
+        let min_events = structured::recommended_min_events(&transcript.utterances, chunk);
+        let grammar = structured::json_map_grammar(preset, min_events, max_events);
+        let mut candidate = request(
             ctx.info,
-            prompt::build_map(preset, utterances, ctx.language, chunk.start),
-            ctx.max_tokens,
-            Some(grammar.clone()),
+            structured::build_json_map(
+                preset,
+                transcript,
+                chunk,
+                ctx.language,
+                min_events,
+                max_events,
+                &nonce,
+            ),
+            map_tokens,
+            Some(grammar),
         );
+        candidate.req.temperature = 0.15;
         if fits(backend, &candidate.req, ctx.cancel, REPAIR_RESERVE)? {
-            let span = (
-                utterances.first().map(|u| u.start).unwrap_or(0.0),
-                utterances.last().map(|u| u.end).unwrap_or(0.0),
-            );
             requests.push(candidate);
-            time_spans.push(span);
+            chunks.push(chunk);
             covered_end = chunk.end;
         } else if chunk.start < covered_end {
             chunk.start = covered_end;
@@ -133,14 +168,20 @@ fn map_plan(
             let consumed = split_turn(
                 backend,
                 preset,
+                transcript,
                 chunk.start,
                 turn,
                 ctx,
-                &grammar,
+                map_tokens,
+                max_events,
+                &nonce,
                 &mut requests,
             )?;
             for _ in before..requests.len() {
-                time_spans.push((turn.start, turn.end));
+                chunks.push(Chunk {
+                    start: chunk.start,
+                    end: chunk.start + 1,
+                });
             }
             let text = turn.text.trim();
             if consumed < text.len() {
@@ -163,22 +204,27 @@ fn map_plan(
         + partial_chars;
     Ok(MapPlan {
         requests,
-        time_spans,
+        chunks,
         coverage: covered_chars as f64 / transcript.total_chars() as f64,
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn split_turn(
     backend: &mut dyn SummaryBackend,
     preset: &preset::Preset,
+    transcript: &Transcript,
     index: usize,
     turn: &Utterance,
     ctx: &GenCtx<'_>,
-    grammar: &str,
+    map_tokens: u32,
+    max_events: usize,
+    nonce: &str,
     requests: &mut Vec<PromptRequest>,
 ) -> Result<usize, SummaryJobError> {
     let text = turn.text.trim();
     let mid = split_point(text).ok_or(SummaryJobError::InvalidOutput)?;
+    let grammar = structured::json_map_grammar(preset, 0, max_events);
     let mut pending = vec![mid..text.len(), 0..mid];
     let mut consumed = 0;
     while let Some(range) = pending.pop() {
@@ -193,12 +239,22 @@ fn split_turn(
             speaker: turn.speaker.clone(),
             text: part.to_string(),
         };
-        let candidate = request(
+        let mut candidate = request(
             ctx.info,
-            prompt::build_map(preset, &[slice], ctx.language, index),
-            ctx.max_tokens,
-            Some(grammar.to_owned()),
+            structured::build_json_map_slice(
+                preset,
+                &transcript.utterances,
+                &[slice],
+                index,
+                ctx.language,
+                0,
+                max_events,
+                nonce,
+            ),
+            map_tokens,
+            Some(grammar.clone()),
         );
+        candidate.req.temperature = 0.15;
         if fits(backend, &candidate.req, ctx.cancel, REPAIR_RESERVE)? {
             requests.push(candidate);
             consumed = range.end;
@@ -231,11 +287,14 @@ fn split_point(text: &str) -> Option<usize> {
     )
 }
 
+#[cfg(test)]
+#[allow(dead_code)]
 pub(super) enum Reduction {
     Generated(Generated),
     Merge(Option<PromptRequest>),
 }
 
+#[cfg(test)]
 pub(super) fn reduce(
     backend: &mut dyn SummaryBackend,
     preset: &preset::Preset,
@@ -282,6 +341,7 @@ pub(super) fn reduce(
     finish_reduce(backend, preset, candidate, ctx)
 }
 
+#[cfg(test)]
 fn reduce_request(preset: &preset::Preset, partials: &[String], ctx: &GenCtx<'_>) -> PromptRequest {
     let grammar = prompt::markdown_grammar(
         preset,
@@ -302,6 +362,7 @@ fn reduce_request(preset: &preset::Preset, partials: &[String], ctx: &GenCtx<'_>
     )
 }
 
+#[cfg(test)]
 fn finish_reduce(
     backend: &mut dyn SummaryBackend,
     preset: &preset::Preset,
@@ -328,6 +389,7 @@ mod tests {
         let info = backend.probe().unwrap();
         let ctx = GenCtx {
             info: &info,
+            detail: Detail::Long,
             max_tokens: mr_summarize::Detail::Long.max_tokens(),
             cancel: &CancelToken::new(),
             on_event: &mut |_| {},
@@ -337,7 +399,7 @@ mod tests {
         let mut transcript = Transcript {
             utterances: vec![Utterance {
                 speaker: "S".to_string(),
-                text: "я".repeat(18_000),
+                text: "я".repeat((info.n_ctx as usize / 2).min(9_000)),
                 ..Default::default()
             }],
         };
@@ -346,7 +408,7 @@ mod tests {
             .unwrap()
             .is_some());
 
-        transcript.utterances[0].speaker = "S".repeat(24_000);
+        transcript.utterances[0].speaker = "S".repeat(info.n_ctx as usize * 2 + 4_000);
         assert!(single_pass(&mut backend, preset, &transcript, &ctx)
             .unwrap()
             .is_none());
@@ -358,17 +420,18 @@ mod tests {
         let info = backend.probe().unwrap();
         let ctx = GenCtx {
             info: &info,
+            detail: Detail::Long,
             max_tokens: mr_summarize::Detail::Long.max_tokens(),
             cancel: &CancelToken::new(),
             on_event: &mut |_| {},
             retry: &mut Default::default(),
             language: Language::Other,
         };
-        let speaker = "S".repeat(26_000);
+        let speaker = "S".repeat(info.n_ctx as usize + 4_000);
         let source = Transcript {
             utterances: vec![Utterance {
                 speaker: speaker.clone(),
-                text: "👋".repeat(7_000),
+                text: "👋".repeat(info.n_ctx as usize + 4_000),
                 ..Default::default()
             }],
         };
@@ -394,13 +457,15 @@ mod tests {
         let info = backend.probe().unwrap();
         let mut ctx = GenCtx {
             info: &info,
+            detail: Detail::Long,
             max_tokens: mr_summarize::Detail::Long.max_tokens(),
             cancel: &CancelToken::new(),
             on_event: &mut |_| {},
             retry: &mut Default::default(),
             language: Language::Ru,
         };
-        let partials = vec!["я".repeat(4_000); 9];
+        let partial_len = (info.n_ctx as usize / 4).max(4_000);
+        let partials = vec!["я".repeat(partial_len); 9];
         let preset = preset::require("meeting").unwrap();
         let mut levels = 0;
         let result = reduce(&mut backend, preset, &partials, &mut ctx, &mut levels).unwrap();

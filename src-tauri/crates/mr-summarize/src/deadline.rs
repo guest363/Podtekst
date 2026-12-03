@@ -149,6 +149,35 @@ fn patterns() -> &'static [Regex] {
     })
 }
 
+/// Отсекает размытые наречия времени («сейчас», «потом», «скоро»), которые модель
+/// нередко подставляет в срок задачи вместо фактической даты или дня недели.
+pub(crate) fn is_filler_deadline(raw: &str) -> bool {
+    matches!(
+        normalize(raw).as_str(),
+        "сейчас"
+            | "прямо сейчас"
+            | "тут"
+            | "здесь"
+            | "там"
+            | "теперь"
+            | "уже"
+            | "потом"
+            | "позже"
+            | "попозже"
+            | "скоро"
+            | "тогда"
+            | "сразу"
+            | "в ближайшее время"
+            | "now"
+            | "right now"
+            | "later"
+            | "soon"
+            | "here"
+            | "there"
+            | "asap"
+    )
+}
+
 pub fn reconcile(model: Option<&str>, extracted: Option<&DeadlineMatch>) -> DeadlineOutcome {
     match (model, extracted) {
         (Some(model), Some(found)) => {
@@ -330,5 +359,10 @@ mod tests {
                 .as_deref(),
             Some("к вечеру среды")
         );
+        assert!(find_in_text("Сейчас проверим журнал.").is_none());
+        assert!(is_filler_deadline("сейчас"));
+        assert!(is_filler_deadline("прямо сейчас"));
+        assert!(is_filler_deadline("later"));
+        assert!(!is_filler_deadline("до пятницы"));
     }
 }

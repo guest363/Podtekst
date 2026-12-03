@@ -46,7 +46,12 @@ fn status_value(status: mr_models::ModelStatus) -> Value {
 }
 
 pub(super) fn model_status_json() -> Option<Value> {
-    Some(status_value(model_status()?))
+    let mut status = model_status()?;
+    let n_ctx = config::context_tokens();
+    status.context_tokens = n_ctx;
+    status.ram_mb = config::estimate_peak_mb_for(n_ctx);
+    status.required_free_mb = config::required_free_mb_for(n_ctx);
+    Some(status_value(status))
 }
 
 pub(super) fn reranker_status_json() -> Option<Value> {

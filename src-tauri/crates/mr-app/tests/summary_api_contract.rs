@@ -208,7 +208,16 @@ fn summary_contract_suite() {
     assert_eq!(v["settings"]["auto_suggest"], true);
     assert_eq!(v["settings"]["gpu"], "auto");
     assert_eq!(v["capabilities"]["classifier"], "heuristic");
-    assert_eq!(v["limits"]["min_free_ram_mb"], 6656);
+    assert!(
+        matches!(v["model"]["context_tokens"].as_u64(), Some(16_384 | 32_768)),
+        "context_tokens: {}",
+        v["model"]
+    );
+    assert_eq!(
+        v["limits"]["min_free_ram_mb"],
+        v["model"]["required_free_mb"]
+    );
+    assert!(v["limits"]["min_free_ram_mb"].as_u64().unwrap() >= 6_656);
 
     let (st, v) = json_call(port, "GET", "/api/summary/gpu", json!({}));
     assert_eq!(st, 200, "GET gpu: {v}");
@@ -802,8 +811,8 @@ fn summary_contract_suite() {
         .iter()
         .find(|m| m["kind"] == "summary")
         .expect("summary нет в каталоге");
-    assert_eq!(summary_item["ram_mb"], 5530);
-    assert_eq!(summary_item["required_free_mb"], 6656);
+    assert_eq!(summary_item["ram_mb"], 7168);
+    assert_eq!(summary_item["required_free_mb"], 8192);
     assert!(models["core_total"].as_u64().unwrap() >= 1);
     assert!(!models["missing_core"]
         .as_array()
@@ -989,8 +998,46 @@ fn summary_contract_suite() {
     assert_eq!(artifact["preset"]["confirmed_sensitive"], true);
     assert_eq!(artifact["preset"]["id"], "legal");
 
-    let long: Vec<String> = (0..700)
+    let medium_long: Vec<String> = (0..700)
         .map(|i| format!("Обсудили пункт {i}: решили подготовить отчёт и проверить срок до среды."))
+        .collect();
+    let medium_refs: Vec<&str> = medium_long.iter().map(String::as_str).collect();
+    std::fs::write(
+        rec.join("long.transcript.json"),
+        serde_json::to_vec(&transcript_json(&medium_refs)).unwrap(),
+    )
+    .unwrap();
+    let medium_rev = v_rev(port, "long.wav");
+    let mut sse = open_sse(port);
+    let (st, v) = json_call(
+        port,
+        "POST",
+        "/api/summary/generate",
+        json!({"file": "long.wav", "preset_id": "meeting", "detail": "normal",
+               "source_rev": medium_rev}),
+    );
+    assert_eq!(st, 202, "map-reduce 50k: {v}");
+    assert!(wait_idle(port, std::time::Duration::from_secs(30)));
+    let capture = read_sse_until_terminal(&mut sse, std::time::Duration::from_secs(5));
+    assert!(
+        capture.contains("summary-done"),
+        "map-reduce 50k завершился не done: {capture}"
+    );
+    wait_state(
+        port,
+        "long.wav",
+        "fresh",
+        std::time::Duration::from_secs(10),
+    );
+    let artifact = summary_artifact(&rec, "long");
+    assert_eq!(artifact["provenance"]["mode"], "map_reduce");
+    assert!(artifact["provenance"]["chunks"].as_u64().unwrap() >= 2);
+
+    let pad = "детали ".repeat(65);
+    let long: Vec<String> = (0..650)
+        .map(|i| {
+            format!("Обсудили пункт {i}: решили подготовить отчёт и проверить срок до среды. {pad}")
+        })
         .collect();
     let long_refs: Vec<&str> = long.iter().map(String::as_str).collect();
     std::fs::write(

@@ -9,10 +9,19 @@ use super::SummaryJobError;
 use crate::config::app_data_dir;
 
 pub const RECOMMENDED_RAM_MB: u64 = 16384;
+// На 16 ГБ и на встроенной графике (UMA) держим безопасный 16K контекст:
+// 81K-131K переполняли Vulkan UMA (13.4 GiB) и RSS CPU (12.7 GiB).
+pub const CONTEXT_STANDARD_RAM_TOKENS: u32 = 16_384;
+pub const CONTEXT_HIGH_RAM_TOKENS: u32 = 32_768;
+pub const CPU_FALLBACK_LOW_RAM_TOKENS: u32 = 8_192;
 pub const MAX_CHARS: usize = 180_000;
 pub const MAX_SECONDS: u64 = 7200;
 pub const WARN_CHARS: usize = 400;
 pub const RUNTIME_COMMIT: &str = "fd27b2034";
+// Консервативная оценка KV для гибридной архитектуры Qwen3.5-9B (линейные слои
+// внимания с фиксированным состоянием и 8 слоёв с полным вниманием при q8_0-кэше).
+const KV_BYTES_PER_TOKEN_Q8: u64 = 32_768;
+const PEAK_HEADROOM_MB: u64 = 2048;
 
 fn summary_model() -> &'static mr_models::ModelEntry {
     static ENTRY: OnceLock<&'static mr_models::ModelEntry> = OnceLock::new();
@@ -58,16 +67,78 @@ pub fn model_sha256() -> &'static str {
     summary_file().sha256.as_str()
 }
 
+pub fn context_tokens_for_ram_mb_and_uma(
+    total_mb: Option<u64>,
+    integrated_uma: Option<bool>,
+) -> u32 {
+    if integrated_uma == Some(true) {
+        // На встроенной графике (UMA) память делится с ОС, поэтому ограничиваемся
+        // 16K токенами, чтобы не провоцировать просадку памяти и сбои драйвера.
+        return CONTEXT_STANDARD_RAM_TOKENS;
+    }
+    match total_mb {
+        Some(mb) if mb > RECOMMENDED_RAM_MB => CONTEXT_HIGH_RAM_TOKENS,
+        _ => CONTEXT_STANDARD_RAM_TOKENS,
+    }
+}
+
+#[cfg(test)]
+pub fn context_tokens_for_ram_mb(total_mb: Option<u64>) -> u32 {
+    context_tokens_for_ram_mb_and_uma(total_mb, None)
+}
+
 pub fn context_tokens() -> u32 {
-    summary_model().context_tokens
+    let total_mb = crate::sysmem::total_bytes().map(|b| b / (1024 * 1024));
+    context_tokens_for_ram_mb_and_uma(total_mb, super::gpu::cached_integrated_uma())
+}
+
+pub fn estimate_peak_mb_for(n_ctx: u32) -> u64 {
+    let base = summary_model();
+    let base_ctx = u64::from(base.context_tokens.max(1));
+    let base_kv_mb = (base_ctx * KV_BYTES_PER_TOKEN_Q8).div_ceil(1024 * 1024);
+    let static_mb = base.ram_mb.saturating_sub(base_kv_mb);
+    let target_kv_mb = (u64::from(n_ctx) * KV_BYTES_PER_TOKEN_Q8).div_ceil(1024 * 1024);
+    static_mb + target_kv_mb
+}
+
+pub fn required_free_mb_for(n_ctx: u32) -> u64 {
+    let base = summary_model();
+    // Сохраняем запас вычислительных буферов относительно оценки KV при росте n_ctx.
+    let margin = base.required_free_mb.saturating_sub(base.ram_mb);
+    estimate_peak_mb_for(n_ctx)
+        .saturating_add(margin)
+        .max(base.required_free_mb)
+}
+
+pub fn peak_limit_mb_for(n_ctx: u32) -> u64 {
+    estimate_peak_mb_for(n_ctx)
+        .saturating_add(PEAK_HEADROOM_MB)
+        .max(summary_model().required_free_mb)
+}
+
+pub fn cpu_fallback_context_tokens_for(current_ctx: u32, available_mb: Option<u64>) -> u32 {
+    // После сбоя GPU резервный запуск на CPU нельзя стартовать с раздутым контекстом,
+    // иначе RSS процесса уходит к десяткам гигабайт.
+    let capped = current_ctx.min(CONTEXT_STANDARD_RAM_TOKENS);
+    match available_mb {
+        Some(avail) if avail < required_free_mb_for(capped) => {
+            capped.min(CPU_FALLBACK_LOW_RAM_TOKENS)
+        }
+        _ => capped,
+    }
+}
+
+pub fn cpu_fallback_context_tokens(current_ctx: u32) -> u32 {
+    let available_mb = crate::sysmem::available_bytes().map(|b| b / (1024 * 1024));
+    cpu_fallback_context_tokens_for(current_ctx, available_mb)
 }
 
 pub fn estimate_peak_mb() -> u64 {
-    summary_model().ram_mb
+    estimate_peak_mb_for(context_tokens())
 }
 
 pub fn required_free_mb() -> u64 {
-    summary_model().required_free_mb
+    required_free_mb_for(context_tokens())
 }
 
 fn reranker_model() -> Option<&'static mr_models::ModelEntry> {
@@ -308,25 +379,52 @@ mod tests {
         assert_eq!(GpuMode::parse("cuda"), None);
     }
 
-    /// Пороги памяти откалиброваны замером (VmHWM): менять их можно только
-    /// вместе с новым замером, поэтому они закреплены тестом.
+    /// Базовые факты манифеста (16K) и расчётные профили 16K/32K по ОЗУ.
     #[test]
     fn model_facts_come_from_manifest_and_stay_calibrated() {
         let entry = summary_model();
+        assert_eq!(model_id(), "sum-qwen35-9b-ud-q4kxl");
         assert_eq!(model_id(), entry.id);
-        assert_eq!(model_file(), "Q5_K_M.gguf");
-        assert_eq!(model_quant(), "Q5_K_M");
+        assert_eq!(model_file(), "Qwen3.5-9B-UD-Q4_K_XL.gguf");
+        assert_eq!(model_quant(), "UD-Q4_K_XL");
         assert_eq!(model_sha256(), entry.files[0].sha256);
         assert_eq!(model_sha256().len(), 64);
-        assert_eq!(context_tokens(), 16384);
-        assert_eq!(estimate_peak_mb(), 5530);
-        assert_eq!(required_free_mb(), 6656);
-        assert_eq!(min_system_ram_mb(), 12288);
+        assert_eq!(entry.context_tokens, 16384);
+        assert_eq!(estimate_peak_mb_for(16384), 7168);
+        assert_eq!(required_free_mb_for(16384), 8192);
+        assert_eq!(min_system_ram_mb(), 16384);
         assert_eq!(model_title(), entry.title);
         assert_eq!(model_title_en(), entry.title_en);
         assert_eq!(min_system_ram_mb(), entry.min_system_ram_mb);
         assert!(entry.order > 0, "у модели есть порядок версии");
         assert!(!entry.upstream.revision.is_empty(), "ревизия закреплена");
+    }
+
+    #[test]
+    fn context_and_ram_scale_by_system_memory() {
+        assert_eq!(context_tokens_for_ram_mb(None), 16_384);
+        assert_eq!(context_tokens_for_ram_mb(Some(12_288)), 16_384);
+        assert_eq!(context_tokens_for_ram_mb(Some(16_384)), 16_384);
+        assert_eq!(context_tokens_for_ram_mb(Some(16_385)), 32_768);
+        assert_eq!(context_tokens_for_ram_mb(Some(32_768)), 32_768);
+        assert_eq!(
+            context_tokens_for_ram_mb_and_uma(Some(32_768), Some(true)),
+            16_384
+        );
+        assert_eq!(
+            context_tokens_for_ram_mb_and_uma(Some(32_768), Some(false)),
+            32_768
+        );
+        assert!(estimate_peak_mb_for(32_768) > estimate_peak_mb_for(16_384));
+        assert!(required_free_mb_for(32_768) > required_free_mb_for(16_384));
+        assert!(peak_limit_mb_for(16_384) > estimate_peak_mb_for(16_384));
+        assert!(peak_limit_mb_for(32_768) > estimate_peak_mb_for(32_768));
+        assert_eq!(
+            cpu_fallback_context_tokens_for(32_768, Some(10_000)),
+            16_384
+        );
+        assert_eq!(cpu_fallback_context_tokens_for(32_768, Some(4_000)), 8_192);
+        assert_eq!(cpu_fallback_context_tokens_for(131_072, None), 16_384);
     }
     #[test]
     fn env_override_is_not_persisted_by_settings_update() {

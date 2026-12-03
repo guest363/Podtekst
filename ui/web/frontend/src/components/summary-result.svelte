@@ -3,7 +3,12 @@ import type { SummaryItem, SummaryRecord, Utterance } from '../lib/api'
 import { fmtClockShort } from '../lib/api'
 import { renderInline } from '../lib/markdown'
 import { resolveItemTurns } from '../lib/summary-evidence.ts'
-import { summaryDate, summaryDuration, summaryWarnings } from '../lib/summary-ui.ts'
+import {
+  summaryDate,
+  summaryDuration,
+  summaryItemConfidenceNote,
+  summaryWarnings,
+} from '../lib/summary-ui.ts'
 
 type Props = {
   record: SummaryRecord
@@ -101,14 +106,20 @@ const noDeadline = $derived(english ? 'deadline not stated' : 'срок не н�
             {@const itemKey = `${section.id}:${i}`}
             {@const isActive = activeEvidenceKey === itemKey}
             {@const isPlaying = playingEvidenceKey === itemKey}
+            {@const isLowConfidence = item.confidence === 'low'}
+            {@const confidenceNote = summaryItemConfidenceNote(item)}
             <li
-              class="summary-item {turns.length > 0 ? 'has-evidence' : ''} {isActive ? 'is-active' : ''} {isPlaying ? 'is-playing' : ''}"
+              class="summary-item {turns.length > 0 ? 'has-evidence' : ''} {isLowConfidence ? 'is-low-confidence' : ''} {isActive ? 'is-active' : ''} {isPlaying ? 'is-playing' : ''}"
+              data-confidence={item.confidence ?? undefined}
+              title={confidenceNote}
             >
               {#if turns.length > 0}
                 <button
                   type="button"
                   class="summary-claim"
-                  title="Подсветить реплики в расшифровке"
+                  title={confidenceNote
+                    ? `${confidenceNote} · Подсветить реплики в расшифровке`
+                    : 'Подсветить реплики в расшифровке'}
                   onclick={() => onselectevidence?.(section.id, i, item, turns)}
                 >
                   <span class="summary-bullet" aria-hidden="true">•</span>
@@ -378,14 +389,29 @@ const noDeadline = $derived(english ? 'deadline not stated' : 'срок не н�
     border-radius: 0 6px 6px 0;
     transition: background 140ms ease, border-color 140ms ease;
   }
-  .summary-item.has-evidence:hover {
+  .summary-item.is-low-confidence {
+    border-left: 2px solid #e2c26b;
+    border-radius: 0 6px 6px 0;
+    background: #faf6e9;
+    transition: background 140ms ease, border-color 140ms ease;
+  }
+  .summary-item.is-low-confidence:not(.has-evidence) {
+    padding: 4px 6px;
+  }
+  .summary-item.has-evidence:not(.is-active):not(.is-playing):hover {
     background: rgba(36, 86, 198, 0.045);
   }
-  .summary-item.is-active {
+  .summary-item.has-evidence.is-low-confidence:not(.is-active):not(.is-playing):hover {
+    background: #f5efdd;
+  }
+  /* Пониженная уверенность всегда уступает активному и воспроизводимому состоянию. */
+  .summary-item.is-active,
+  .summary-item.is-low-confidence.is-active {
     background: #f4f7fe;
     border-left-color: var(--accent-blue);
   }
-  .summary-item.is-playing {
+  .summary-item.is-playing,
+  .summary-item.is-low-confidence.is-playing {
     background: #eef4ff;
     border-left-color: var(--accent-blue);
   }

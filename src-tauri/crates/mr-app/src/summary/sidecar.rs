@@ -12,7 +12,7 @@ use super::config;
 use super::runtime_locator::RuntimeInfo;
 use helpers::{
     api_key_path, build_args, hide_window, map_ureq, new_token, prepend_lib_path, reserve_port,
-    sanitize_output, spawn_stderr, token_hash, write_token,
+    sanitize_output, spawn_stderr, token_hash, write_token, GpuArgs,
 };
 
 mod helpers;
@@ -142,10 +142,14 @@ pub struct SidecarBackend {
     gpu_layers: u32,
     gpu_device: Option<u32>,
     gpu_backend: Option<PathBuf>,
+    gpu_integrated: Option<bool>,
+    /// Потолок контекста после аварийного переключения с GPU на CPU.
+    ctx_cap: Option<u32>,
     load_ms: u64,
 }
 
 impl SidecarBackend {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         runtime: &RuntimeInfo,
         model_sha: String,
@@ -153,6 +157,7 @@ impl SidecarBackend {
         gpu_layers: u32,
         gpu_device: Option<u32>,
         gpu_backend: Option<PathBuf>,
+        gpu_integrated: Option<bool>,
         fallback: Option<RuntimeInfo>,
     ) -> Self {
         Self {
@@ -163,8 +168,24 @@ impl SidecarBackend {
             gpu_layers,
             gpu_device,
             gpu_backend,
+            gpu_integrated,
+            ctx_cap: None,
             load_ms: 0,
         }
+    }
+
+    fn effective_n_ctx(&self, requested: u32) -> u32 {
+        self.ctx_cap
+            .map_or(requested, |ceiling| requested.min(ceiling))
+    }
+
+    fn switch_to_cpu(&mut self, requested_ctx: u32) {
+        self.runtime = self.fallback.take().expect("fallback checked");
+        self.gpu_layers = 0;
+        self.gpu_device = None;
+        self.gpu_backend = None;
+        self.gpu_integrated = None;
+        self.ctx_cap = Some(config::cpu_fallback_context_tokens(requested_ctx));
     }
 
     fn ensure_loaded(
@@ -178,10 +199,7 @@ impl SidecarBackend {
                 if self.gpu_layers > 0 && self.fallback.is_some() =>
             {
                 crate::note!("summary: GPU load failed, CPU fallback: {error:?}");
-                self.runtime = self.fallback.take().expect("fallback checked");
-                self.gpu_layers = 0;
-                self.gpu_device = None;
-                self.gpu_backend = None;
+                self.switch_to_cpu(req.n_ctx);
                 self.ensure_loaded_once(req, cancel)
             }
             Err(error) => Err(error),
@@ -194,6 +212,7 @@ impl SidecarBackend {
         cancel: &CancelToken,
     ) -> Result<(), BackendError> {
         cancel.check()?;
+        let n_ctx = self.effective_n_ctx(req.n_ctx);
         let mut cell = sidecar_cell().lock().unwrap_or_else(|e| e.into_inner());
         let reuse = match cell.as_mut() {
             Some(state) => {
@@ -204,7 +223,7 @@ impl SidecarBackend {
                     && state.gpu_device == self.gpu_device
                     && state.gpu_backend == self.gpu_backend
                     && health_ok(state.port, &state.token)
-                    && props_ok(state.port, &state.token, &req.model_path, req.n_ctx)
+                    && props_ok(state.port, &state.token, &req.model_path, n_ctx)
             }
             None => false,
         };
@@ -225,9 +244,12 @@ impl SidecarBackend {
             port,
             &token_path,
             req.threads,
-            req.n_ctx,
-            self.gpu_layers,
-            self.gpu_device,
+            n_ctx,
+            GpuArgs {
+                layers: self.gpu_layers,
+                device: self.gpu_device,
+                integrated: self.gpu_integrated,
+            },
         );
         let mut cmd = Command::new(&self.runtime.exe);
         cmd.args(&args)
@@ -253,7 +275,7 @@ impl SidecarBackend {
             let _ = std::fs::remove_file(&token_path);
             return Err(e);
         }
-        if !props_ok(port, &token, &req.model_path, req.n_ctx) {
+        if !props_ok(port, &token, &req.model_path, n_ctx) {
             let _ = child.kill();
             let _ = child.wait();
             let _ = stderr.join();
@@ -261,7 +283,7 @@ impl SidecarBackend {
             return Err(BackendError::Load("props mismatch".to_string()));
         }
         self.load_ms += load_started.elapsed().as_millis() as u64;
-        if let Err(error) = super::memory::check_peak(pid) {
+        if let Err(error) = super::memory::check_peak(pid, n_ctx) {
             let _ = child.kill();
             let _ = child.wait();
             let _ = stderr.join();
@@ -315,7 +337,7 @@ impl SidecarBackend {
         let (port, token) = self.connection(req, cancel)?;
         let agent = ureq::AgentBuilder::new()
             .timeout_connect(Duration::from_secs(2))
-            .timeout_read(Duration::from_secs(120))
+            .timeout_read(Duration::from_secs(300))
             .build();
         let response = agent
             .post(&format!("http://127.0.0.1:{port}/v1/chat/completions"))
@@ -356,6 +378,8 @@ fn completion_body(req: &GenerateRequest, include_grammar: bool) -> serde_json::
         "seed": req.seed,
         "stop": req.stop,
         "stream": true,
+        // Переиспользование KV-кэша общего системного промпта и списка спикеров между чанками.
+        "cache_prompt": true,
         "return_progress": true,
         "sse_ping_interval": 30,
     });
@@ -449,7 +473,7 @@ impl SummaryBackend for SidecarBackend {
             version: self.runtime.version.clone(),
             commit: self.runtime.commit.clone(),
             model_id: config::model_id().to_string(),
-            n_ctx: config::context_tokens(),
+            n_ctx: self.effective_n_ctx(config::context_tokens()),
             threads: self.threads,
         })
     }
@@ -467,7 +491,7 @@ impl SummaryBackend for SidecarBackend {
         let (port, token) = self.connection(req, cancel)?;
         let response = ureq::AgentBuilder::new()
             .timeout_connect(Duration::from_secs(2))
-            .timeout_read(Duration::from_secs(15))
+            .timeout_read(Duration::from_secs(30))
             .build()
             .post(&format!(
                 "http://127.0.0.1:{port}/v1/chat/completions/input_tokens"
@@ -492,10 +516,7 @@ impl SummaryBackend for SidecarBackend {
             Err(BackendError::Crashed) if self.gpu_layers > 0 && self.fallback.is_some() => {
                 crate::note!("summary: GPU generation crashed, CPU retry");
                 kill_current();
-                self.runtime = self.fallback.take().expect("fallback checked");
-                self.gpu_layers = 0;
-                self.gpu_device = None;
-                self.gpu_backend = None;
+                self.switch_to_cpu(req.n_ctx);
                 self.run_generate(req, cancel, on_event)
             }
             Err(error) => Err(error),
@@ -752,5 +773,61 @@ mod tests {
         )
         .unwrap();
         assert_eq!(text, "ok");
+    }
+
+    #[test]
+    fn completion_body_enables_prompt_cache() {
+        let req = GenerateRequest {
+            model_path: PathBuf::from("/models/q.gguf"),
+            system: "sys".to_string(),
+            prompt: "usr".to_string(),
+            max_tokens: 512,
+            n_ctx: 16_384,
+            threads: 4,
+            temperature: 0.2,
+            top_p: 0.9,
+            repeat_penalty: 1.08,
+            seed: 42,
+            stop: vec![],
+            grammar: Some("root ::= \"ok\"".to_string()),
+        };
+        let with_grammar = completion_body(&req, true);
+        assert_eq!(with_grammar["cache_prompt"], true);
+        assert_eq!(with_grammar["grammar"], "root ::= \"ok\"");
+        let without_grammar = completion_body(&req, false);
+        assert_eq!(without_grammar["cache_prompt"], true);
+        assert!(without_grammar.get("grammar").is_none());
+    }
+
+    #[test]
+    fn switch_to_cpu_caps_context_and_clears_gpu_state() {
+        let gpu_rt = RuntimeInfo {
+            exe: PathBuf::from("/bin/gpu"),
+            dir: PathBuf::from("/bin"),
+            version: "1".to_string(),
+            commit: "abc".to_string(),
+        };
+        let cpu_rt = RuntimeInfo {
+            exe: PathBuf::from("/bin/cpu"),
+            dir: PathBuf::from("/bin"),
+            version: "1".to_string(),
+            commit: "abc".to_string(),
+        };
+        let mut backend = SidecarBackend::new(
+            &gpu_rt,
+            "sha".to_string(),
+            4,
+            99,
+            Some(0),
+            Some(PathBuf::from("/lib/vk.so")),
+            Some(true),
+            Some(cpu_rt),
+        );
+        backend.switch_to_cpu(32_768);
+        assert_eq!(backend.gpu_layers, 0);
+        assert_eq!(backend.gpu_device, None);
+        assert_eq!(backend.gpu_backend, None);
+        assert_eq!(backend.gpu_integrated, None);
+        assert!(backend.effective_n_ctx(32_768) <= config::CONTEXT_STANDARD_RAM_TOKENS);
     }
 }
