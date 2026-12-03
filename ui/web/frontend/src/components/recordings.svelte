@@ -54,32 +54,20 @@ const startOfToday = (): Date => {
   return new Date(now.getFullYear(), now.getMonth(), now.getDate())
 }
 
-// Приложение живёт сутками: «сегодня» пересчитываем, иначе вкладка «Сегодня»
+// Приложение живёт сутками: «сегодня» пересчитываем, иначе группа «Сегодня»
 // после полуночи показывает вчерашний день.
 let today = $state(startOfToday())
-let mainFilter = $state<'today' | 'week' | 'all' | 'range'>('week')
-let mainRangeStart = $state<Date | null>(startOfToday())
-let mainRangeEnd = $state<Date | null>(startOfToday())
+let mainRangeStart = $state<Date | null>(null)
+let mainRangeEnd = $state<Date | null>(null)
 let mainRangeLabel = $state('')
 let mainPickerOpen = $state(false)
 
+const PAGE_SIZE = 25
+let visibleLimit = $state(PAGE_SIZE)
+let sentinelEl = $state<HTMLDivElement | null>(null)
+
 // На телефоне видео не импортируется (нет ffmpeg) и не показывается.
 const items = $derived(isMobile ? recordings.items.filter((r) => !r.is_video) : recordings.items)
-
-const countToday = $derived(
-  items.filter((r) => {
-    const d = parseRecDate(r.date, r.name)
-    return d && d.getTime() === today.getTime()
-  }).length,
-)
-const countWeek = $derived(
-  items.filter((r) => {
-    const d = parseRecDate(r.date, r.name)
-    if (!d) return false
-    const t = d.getTime()
-    return t >= today.getTime() - 6 * 86400000 && t <= today.getTime()
-  }).length,
-)
 
 const filterByRange = (
   list: RecordingItem[],
@@ -98,20 +86,39 @@ const filterByRange = (
 }
 
 const mainFiltered = $derived.by(() => {
-  let list =
+  const list =
     search.trim() === ''
       ? items
       : items.filter((r) => r.name.toLowerCase().includes(search.trim().toLowerCase()))
 
-  if (mainFilter === 'today') {
-    list = filterByRange(list, today, today)
-  } else if (mainFilter === 'week') {
-    const s = new Date(today.getTime() - 6 * 86400000)
-    list = filterByRange(list, s, today)
-  } else if (mainFilter === 'range' && mainRangeStart) {
-    list = filterByRange(list, mainRangeStart, mainRangeEnd ?? mainRangeStart)
+  if (mainRangeStart) {
+    return filterByRange(list, mainRangeStart, mainRangeEnd ?? mainRangeStart)
   }
   return list
+})
+
+const visibleItems = $derived(mainFiltered.slice(0, visibleLimit))
+
+$effect(() => {
+  // Сбрасываем порцию при смене поиска или диапазона дат.
+  void search
+  void mainRangeStart
+  void mainRangeEnd
+  visibleLimit = PAGE_SIZE
+})
+
+$effect(() => {
+  if (!sentinelEl || visibleLimit >= mainFiltered.length) return
+  const obs = new IntersectionObserver(
+    (entries) => {
+      if (entries[0]?.isIntersecting) {
+        visibleLimit += PAGE_SIZE
+      }
+    },
+    { rootMargin: '120px' },
+  )
+  obs.observe(sentinelEl)
+  return () => obs.disconnect()
 })
 
 const mainGroups = $derived.by(() => {
@@ -144,7 +151,7 @@ const mainGroups = $derived.by(() => {
     'Ноябрь',
     'Декабрь',
   ]
-  for (const rec of mainFiltered) {
+  for (const rec of visibleItems) {
     const d = parseRecDate(rec.date, rec.name)
     let key = 'archive'
     let label = 'Архив'
@@ -185,17 +192,7 @@ const mainGroups = $derived.by(() => {
   return Array.from(map.values())
 })
 
-const setMainPreset = (p: 'today' | 'week' | 'all'): void => {
-  mainFilter = p
-  mainRangeStart =
-    p === 'today' ? today : p === 'week' ? new Date(today.getTime() - 6 * 86400000) : null
-  mainRangeEnd = p === 'all' ? null : today
-  mainRangeLabel = ''
-  mainPickerOpen = false
-}
-
 const onMainRangeSelect = (start: Date, end: Date, label: string): void => {
-  mainFilter = 'range'
   mainRangeStart = start
   mainRangeEnd = end
   mainRangeLabel = label
@@ -203,7 +200,10 @@ const onMainRangeSelect = (start: Date, end: Date, label: string): void => {
 }
 
 const clearMainRange = (): void => {
-  setMainPreset('today')
+  mainRangeStart = null
+  mainRangeEnd = null
+  mainRangeLabel = ''
+  mainPickerOpen = false
 }
 
 const hasRecsOnDate = (d: Date): boolean => {
@@ -314,7 +314,21 @@ const saveRename = async (rec: RecordingItem): Promise<void> => {
 
 {#snippet recRow(rec: RecordingItem)}
     {@const dt = formatRecDate(rec.date, rec.name)}
+    {@const isBusy =
+        isQueued(rec.path) ||
+        (engine.running && engine.file === rec.path) ||
+        isActive(rec.path) ||
+        (engine.summaryRunning && engine.summaryFile === rec.path)}
+    {@const isRecPlaying = activeRec?.path === rec.path && isPlaying}
     <div class="rec-item rec-card">
+        {#if renaming !== rec.path}
+            <button
+                type="button"
+                class="rec-row-hit"
+                aria-label={`Открыть текст и спикеры: ${displayRecTitle(rec.name)}`}
+                onclick={() => openTranscript(rec.path, rec.is_video)}
+            ></button>
+        {/if}
         <div class="rec-date-col">
             {#if dt.time}
                 <span class="rec-date-time">{dt.time}</span>
@@ -355,6 +369,7 @@ const saveRename = async (rec: RecordingItem): Promise<void> => {
                         <span class="rec-tag-video">видео</span>
                     {/if}
                     <button
+                        type="button"
                         class="rec-rename"
                         title="Переименовать запись"
                         aria-label={`Переименовать запись ${rec.name}`}
@@ -400,97 +415,145 @@ const saveRename = async (rec: RecordingItem): Promise<void> => {
             </span>
         </div>
 
-        <div class="rec-actions">
-            <button
-                class="slim-play"
-                onclick={() => toggleRecPlay(rec)}
-                aria-label={activeRec?.path === rec.path && isPlaying
-                    ? `Остановить ${rec.name}`
-                    : `Слушать ${rec.name}`}
-                title={activeRec?.path === rec.path && isPlaying
-                    ? "Пауза"
-                    : "Слушать"}
-            >
-                {#if activeRec?.path === rec.path && isPlaying}
-                    <svg
-                        width="11"
-                        height="11"
-                        viewBox="0 0 12 12"
-                        aria-hidden="true"
+        {#if isBusy}
+            <div class="rec-actions rec-actions-busy">
+                {#if isQueued(rec.path)}
+                    <button
+                        class="btn-secondary btn-sm"
+                        onclick={() => void removeFromQueue(rec.path)}
                     >
-                        <rect
-                            x="2.4"
-                            y="2"
-                            width="2.8"
-                            height="8"
-                            rx="1"
-                            fill="currentColor"
-                        />
-                        <rect
-                            x="6.8"
-                            y="2"
-                            width="2.8"
-                            height="8"
-                            rx="1"
-                            fill="currentColor"
-                        />
-                    </svg>
+                        ✕ Снять
+                    </button>
                 {:else}
+                    <button
+                        class="btn-secondary btn-sm"
+                        onclick={() => openTranscript(rec.path, rec.is_video)}
+                    >
+                        {engine.summaryRunning && engine.summaryFile === rec.path
+                            ? `Итоги ${engine.summaryPct}%`
+                            : "Смотреть ход"}
+                    </button>
+                {/if}
+                <button
+                    class="rec-delete-icon rec-delete-hover"
+                    title={rec.owned ? "Удалить запись" : "Убрать из приложения"}
+                    aria-label={rec.owned
+                        ? `Удалить запись ${rec.name}`
+                        : `Убрать запись ${rec.name} из приложения`}
+                    onclick={() => (deleteTarget = rec)}
+                >
                     <svg
-                        class="play-glyph"
-                        width="12"
-                        height="12"
-                        viewBox="0 0 12 12"
+                        width="14"
+                        height="14"
+                        viewBox="0 0 24 24"
+                        fill="none"
+                        stroke="currentColor"
+                        stroke-width="2"
+                        stroke-linecap="round"
+                        stroke-linejoin="round"
                         aria-hidden="true"
                     >
-                        <path d="M3.6 2.1v7.8L10.2 6z" fill="currentColor" />
+                        <path
+                            d="M4 7h16M9 7V4h6v3M7 7l1 13h8l1-13M10 11v6M14 11v6"
+                        />
                     </svg>
+                </button>
+            </div>
+        {:else}
+            <div class="rec-row-anchor" aria-hidden="true">
+                {#if isRecPlaying}
+                    <span class="rec-playing-pill">Играет</span>
                 {/if}
-            </button>
-            {#if isQueued(rec.path)}
-                <button
-                    class="btn-secondary btn-sm"
-                    onclick={() => void removeFromQueue(rec.path)}
-                >
-                    ✕ Снять
-                </button>
-            {:else}
-                <button
-                    class="btn-secondary btn-sm"
-                    onclick={() => openTranscript(rec.path, rec.is_video)}
-                >
-                    {engine.summaryRunning && engine.summaryFile === rec.path
-                        ? `Итоги ${engine.summaryPct}%`
-                        : (engine.running && engine.file === rec.path) || isActive(rec.path)
-                          ? "Смотреть ход"
-                          : "Текст и спикеры"}
-                </button>
-            {/if}
-            <button
-                class="rec-delete-icon"
-                title={rec.owned ? "Удалить запись" : "Убрать из приложения"}
-                aria-label={rec.owned
-                    ? `Удалить запись ${rec.name}`
-                    : `Убрать запись ${rec.name} из приложения`}
-                onclick={() => (deleteTarget = rec)}
-            >
                 <svg
                     width="14"
                     height="14"
                     viewBox="0 0 24 24"
                     fill="none"
                     stroke="currentColor"
-                    stroke-width="2"
+                    stroke-width="1.8"
                     stroke-linecap="round"
                     stroke-linejoin="round"
-                    aria-hidden="true"
                 >
-                    <path
-                        d="M4 7h16M9 7V4h6v3M7 7l1 13h8l1-13M10 11v6M14 11v6"
-                    />
+                    <polyline points="9 18 15 12 9 6" />
                 </svg>
-            </button>
-        </div>
+            </div>
+            <div class="rec-actions rec-actions-overlay">
+                <button
+                    class="slim-play"
+                    onclick={() => toggleRecPlay(rec)}
+                    aria-label={isRecPlaying
+                        ? `Остановить ${rec.name}`
+                        : `Слушать ${rec.name}`}
+                    title={isRecPlaying ? "Пауза" : "Слушать"}
+                >
+                    {#if isRecPlaying}
+                        <svg
+                            width="11"
+                            height="11"
+                            viewBox="0 0 12 12"
+                            aria-hidden="true"
+                        >
+                            <rect
+                                x="2.4"
+                                y="2"
+                                width="2.8"
+                                height="8"
+                                rx="1"
+                                fill="currentColor"
+                            />
+                            <rect
+                                x="6.8"
+                                y="2"
+                                width="2.8"
+                                height="8"
+                                rx="1"
+                                fill="currentColor"
+                            />
+                        </svg>
+                    {:else}
+                        <svg
+                            class="play-glyph"
+                            width="12"
+                            height="12"
+                            viewBox="0 0 12 12"
+                            aria-hidden="true"
+                        >
+                            <path d="M3.6 2.1v7.8L10.2 6z" fill="currentColor" />
+                        </svg>
+                    {/if}
+                </button>
+                <button
+                    class="btn-secondary btn-sm"
+                    onclick={() => openTranscript(rec.path, rec.is_video)}
+                >
+                    Текст и спикеры
+                </button>
+                <button
+                    class="rec-delete-icon"
+                    title={rec.owned ? "Удалить запись" : "Убрать из приложения"}
+                    aria-label={rec.owned
+                        ? `Удалить запись ${rec.name}`
+                        : `Убрать запись ${rec.name} из приложения`}
+                    onclick={() => (deleteTarget = rec)}
+                >
+                    <svg
+                        width="14"
+                        height="14"
+                        viewBox="0 0 24 24"
+                        fill="none"
+                        stroke="currentColor"
+                        stroke-width="2"
+                        stroke-linecap="round"
+                        stroke-linejoin="round"
+                        aria-hidden="true"
+                    >
+                        <path
+                            d="M4 7h16M9 7V4h6v3M7 7l1 13h8l1-13M10 11v6M14 11v6"
+                        />
+                    </svg>
+                </button>
+            </div>
+        {/if}
     </div>
 {/snippet}
 
@@ -520,115 +583,73 @@ const saveRename = async (rec: RecordingItem): Promise<void> => {
             <span class="card-title"
                 >{isMobile ? "Записи" : "Записи и видео"}</span
             >
-            <div
-                class="rec-segmented"
-                role="group"
-                aria-label="Фильтр по дате"
-            >
+            <div class="rec-cal-wrap">
                 <button
                     type="button"
-                    class="rec-seg-btn {mainFilter === 'today' ? 'active' : ''}"
-                    onclick={() => setMainPreset("today")}
-                    aria-pressed={mainFilter === "today"}
+                    class="rec-cal-btn {mainRangeStart ? 'active' : ''}"
+                    onclick={() => (mainPickerOpen = !mainPickerOpen)}
+                    title="Выбрать период в календаре"
+                    aria-label="Выбрать период в календаре"
                 >
-                    <span>Сегодня</span>
-                    {#if countToday > 0}<span class="rec-seg-count"
-                            >{countToday}</span
-                        >{/if}
+                    <svg
+                        width="14"
+                        height="14"
+                        viewBox="0 0 24 24"
+                        fill="none"
+                        stroke="currentColor"
+                        stroke-width="2"
+                        stroke-linecap="round"
+                        stroke-linejoin="round"
+                        aria-hidden="true"
+                    >
+                        <rect
+                            x="3"
+                            y="4"
+                            width="18"
+                            height="18"
+                            rx="2"
+                            ry="2"
+                        />
+                        <line x1="16" y1="2" x2="16" y2="6" />
+                        <line x1="8" y1="2" x2="8" y2="6" />
+                        <line x1="3" y1="10" x2="21" y2="10" />
+                    </svg>
+                    <span>{mainRangeLabel || "Все даты"}</span>
                 </button>
-                <button
-                    type="button"
-                    class="rec-seg-btn {mainFilter === 'week' ? 'active' : ''}"
-                    onclick={() => setMainPreset("week")}
-                    aria-pressed={mainFilter === "week"}
-                >
-                    <span>7 дней</span>
-                    {#if countWeek > 0}<span class="rec-seg-count"
-                            >{countWeek}</span
-                        >{/if}
-                </button>
-                <button
-                    type="button"
-                    class="rec-seg-btn {mainFilter === 'all' ? 'active' : ''}"
-                    onclick={() => setMainPreset("all")}
-                    aria-pressed={mainFilter === "all"}
-                >
-                    <span>Все</span>
-                    <span class="rec-seg-count">{items.length}</span>
-                </button>
-                <div class="rec-seg-sep" aria-hidden="true"></div>
-                <div class="rec-cal-wrap">
+                {#if mainRangeStart}
                     <button
                         type="button"
-                        class="rec-seg-btn rec-seg-cal {mainFilter === 'range'
-                            ? 'active'
-                            : ''}"
-                        onclick={() => (mainPickerOpen = !mainPickerOpen)}
-                        title="Выбрать период в календаре"
-                        aria-label="Выбрать период в календаре"
+                        class="rec-seg-clear-btn"
+                        title="Сбросить диапазон"
+                        aria-label="Сбросить диапазон"
+                        onclick={clearMainRange}
                     >
                         <svg
-                            width="12"
-                            height="12"
+                            width="10"
+                            height="10"
                             viewBox="0 0 24 24"
                             fill="none"
                             stroke="currentColor"
-                            stroke-width="2"
+                            stroke-width="2.5"
                             stroke-linecap="round"
                             stroke-linejoin="round"
                             aria-hidden="true"
                         >
-                            <rect
-                                x="3"
-                                y="4"
-                                width="18"
-                                height="18"
-                                rx="2"
-                                ry="2"
-                            />
-                            <line x1="16" y1="2" x2="16" y2="6" />
-                            <line x1="8" y1="2" x2="8" y2="6" />
-                            <line x1="3" y1="10" x2="21" y2="10" />
+                            <line x1="18" y1="6" x2="6" y2="18" />
+                            <line x1="6" y1="6" x2="18" y2="18" />
                         </svg>
-                        {#if mainFilter === "range" && mainRangeLabel}
-                            <span class="rec-range-text">{mainRangeLabel}</span>
-                        {/if}
                     </button>
-                    {#if mainFilter === "range"}
-                        <button
-                            type="button"
-                            class="rec-seg-clear-btn"
-                            title="Сбросить диапазон"
-                            aria-label="Сбросить диапазон"
-                            onclick={clearMainRange}
-                        >
-                            <svg
-                                width="9"
-                                height="9"
-                                viewBox="0 0 24 24"
-                                fill="none"
-                                stroke="currentColor"
-                                stroke-width="2.5"
-                                stroke-linecap="round"
-                                stroke-linejoin="round"
-                                aria-hidden="true"
-                            >
-                                <line x1="18" y1="6" x2="6" y2="18" />
-                                <line x1="6" y1="6" x2="18" y2="18" />
-                            </svg>
-                        </button>
-                    {/if}
-                    {#if mainPickerOpen}
-                        <DatePickerPopover
-                            start={mainRangeStart}
-                            end={mainRangeEnd}
-                            onSelect={onMainRangeSelect}
-                            onClear={clearMainRange}
-                            onClose={() => (mainPickerOpen = false)}
-                            hasRecordings={hasRecsOnDate}
-                        />
-                    {/if}
-                </div>
+                {/if}
+                {#if mainPickerOpen}
+                    <DatePickerPopover
+                        start={mainRangeStart}
+                        end={mainRangeEnd}
+                        onSelect={onMainRangeSelect}
+                        onClear={clearMainRange}
+                        onClose={() => (mainPickerOpen = false)}
+                        hasRecordings={hasRecsOnDate}
+                    />
+                {/if}
             </div>
         </div>
         <div class="header-actions">
@@ -686,33 +707,13 @@ const saveRename = async (rec: RecordingItem): Promise<void> => {
             <div class="empty-note">
                 {#if search.trim() !== ""}
                     Ничего не найдено
-                {:else if mainFilter === "today"}
-                    За сегодня записей нет
-                    <span class="empty-sub">
-                        <button
-                            type="button"
-                            class="btn-link"
-                            onclick={() => setMainPreset("all")}
-                            >Показать все ({items.length})</button
-                        >
-                    </span>
-                {:else if mainFilter === "week"}
-                    За последние 7 дней записей нет
-                    <span class="empty-sub">
-                        <button
-                            type="button"
-                            class="btn-link"
-                            onclick={() => setMainPreset("all")}
-                            >Показать все ({items.length})</button
-                        >
-                    </span>
                 {:else}
                     За выбранный период записей нет
                     <span class="empty-sub">
                         <button
                             type="button"
                             class="btn-link"
-                            onclick={() => setMainPreset("all")}
+                            onclick={clearMainRange}
                             >Показать все ({items.length})</button
                         >
                     </span>
@@ -743,6 +744,11 @@ const saveRename = async (rec: RecordingItem): Promise<void> => {
                     {/each}
                 </div>
             {/each}
+            {#if visibleLimit < mainFiltered.length}
+                <div class="rec-lazy-sentinel" bind:this={sentinelEl}>
+                    Показано {visibleItems.length} из {mainFiltered.length}…
+                </div>
+            {/if}
         {/if}
     </div>
 </section>
