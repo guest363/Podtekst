@@ -343,7 +343,7 @@ fn calibrate_confidence(item: &mut SummaryItem, eval: &ItemEval, language: Langu
             Language::En => "no direct turn anchor in transcript".to_owned(),
             _ => "нет точной привязки к реплике стенограммы".to_owned(),
         });
-    } else if eval.neural_applied && eval.max_prob < 0.45 {
+    } else if eval.neural_applied && eval.max_prob < 0.22 {
         item.confidence = Some(ItemConfidence::Low);
         item.confidence_note = Some(match language {
             Language::En => "moderate transcript support — worth verifying".to_owned(),

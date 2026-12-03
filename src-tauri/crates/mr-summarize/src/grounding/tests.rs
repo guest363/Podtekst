@@ -1508,7 +1508,8 @@ fn verify_prompt_explicitly_exempts_questions_from_requiring_decisions() {
         Language::Ru,
         "0123456789abcdef0123456789abcdef",
     );
-    assert!(ru.system.contains("question: НЕ требует принятого решения"));
+    assert!(ru.system.contains("НЕ требуется принятого решения"));
+    assert!(!ru.system.contains("assignee"));
 
     let en = crate::prompt::build_verify_with_nonce(
         preset,
@@ -1517,9 +1518,8 @@ fn verify_prompt_explicitly_exempts_questions_from_requiring_decisions() {
         Language::En,
         "0123456789abcdef0123456789abcdef",
     );
-    assert!(en
-        .system
-        .contains("question: does NOT require a finalized decision"));
+    assert!(en.system.contains("does NOT require a finalized decision"));
+    assert!(!en.system.contains("assignee"));
 }
 
 #[test]
@@ -1763,6 +1763,17 @@ fn verify_grammar_bounds_int_list_and_warns_conditional_readiness() {
     assert!(g.contains("ws ::= \" \"?"));
     assert!(g.contains("\"\\\"note\\\":\" ws opt-str ws \"}\""));
 
+    let task_g = crate::prompt::verify_grammar(VerifyKind::Task);
+    assert!(task_g.contains("rejected ::= \"{\\\"status\\\":\\\"rejected\\\"}\""));
+    assert!(task_g.contains("\\\"assignee\\\""));
+    assert!(task_g.contains("\\\"deadline\\\""));
+    assert!(!task_g.contains("ws ::="));
+
+    let dec_g = crate::prompt::verify_grammar(VerifyKind::Decision);
+    assert!(dec_g.contains("rejected ::= \"{\\\"status\\\":\\\"rejected\\\"}\""));
+    assert!(!dec_g.contains("\\\"assignee\\\""));
+    assert!(!dec_g.contains("\\\"deadline\\\""));
+
     let preset = crate::preset::get("meeting").unwrap();
     let utterances = vec![u(0.0, "Анна", "Готова помочь, только если починят стенд.")];
     let cands = vec![VerifyCandidate {
@@ -1781,9 +1792,8 @@ fn verify_grammar_bounds_int_list_and_warns_conditional_readiness() {
         "0123456789abcdef0123456789abcdef",
     );
     assert!(ru.system.contains("один JSON-объект"));
-    assert!(ru.system.contains("условную готовность"));
-    assert!(ru.system.contains("самопоправки о уже действующем статусе"));
-    assert!(ru.system.contains("question: НЕ требует принятого решения"));
+    assert!(ru.system.contains("условной готовности"));
+    assert!(ru.system.contains("самопоправок о уже действующем статусе"));
 
     let en = crate::prompt::build_verify_with_nonce(
         preset,
@@ -1795,9 +1805,79 @@ fn verify_grammar_bounds_int_list_and_warns_conditional_readiness() {
     assert!(en.system.contains("one JSON object"));
     assert!(en.system.contains("conditional readiness"));
     assert!(en.system.contains("already-existing status"));
-    assert!(en
-        .system
-        .contains("question: does NOT require a finalized decision"));
+}
+
+#[test]
+fn llm_verified_full_name_and_negative_rule_survive_while_invented_number_drops() {
+    let transcript = Transcript {
+        utterances: vec![
+            u(
+                0.0,
+                "Анна Смирнова",
+                "Договорились, платформу на финише не меняем и не делаем лишних переключений.",
+            ),
+            u(
+                1.0,
+                "Борис Орлов",
+                "Я проведу разбор инструментов на следующую среду.",
+            ),
+            u(2.0, "Борис Орлов", "Выделим 5 тестовых слотов."),
+        ],
+    };
+    let preset = crate::preset::get("meeting").unwrap();
+    let parsed = parse::parse(
+        "## Решения\n- Не менять платформу на финише [#0]\n- Выделить 99 слотов [#2]\n\
+         ## Задачи\n- Борис Орлов проведёт разбор инструментов; Кто: Борис Орлов; Срок: на следующую среду [#1]\n",
+        preset,
+    )
+    .unwrap();
+    let mut scorer = NoReranker;
+    let mut verifier = MockVerifier::new(vec![
+        VerifyVerdict {
+            id: 0,
+            confirmed: true,
+            uncertain: false,
+            note: None,
+            assignee: None,
+            deadline: None,
+            turns: vec![0],
+        },
+        VerifyVerdict {
+            id: 0,
+            confirmed: true,
+            uncertain: false,
+            note: None,
+            assignee: Some("Борис Орлов".into()),
+            deadline: Some("на следующую среду".into()),
+            turns: vec![1],
+        },
+    ]);
+    let summary = ground_with_verifier(
+        &parsed,
+        &transcript,
+        preset,
+        Detail::Normal,
+        Language::Ru,
+        &mut scorer,
+        &mut verifier,
+    );
+    let decisions = summary
+        .sections
+        .iter()
+        .find(|s| s.id == "decisions")
+        .expect("decisions");
+    assert_eq!(decisions.items.len(), 1);
+    assert!(decisions.items[0].text.contains("Не менять платформу"));
+
+    let tasks = summary
+        .sections
+        .iter()
+        .find(|s| s.id == "tasks")
+        .expect("tasks");
+    assert_eq!(tasks.items.len(), 1);
+    let meta = tasks.items[0].task.as_ref().unwrap();
+    assert_eq!(meta.assignee.as_deref(), Some("Борис Орлов"));
+    assert_eq!(meta.deadline.as_deref(), Some("на следующую среду"));
 }
 
 #[test]

@@ -21,6 +21,7 @@ struct RawCallA {
 
 #[derive(Deserialize)]
 struct RawCallADecision {
+    #[serde(default)]
     section_id: String,
     text: String,
     #[serde(default)]
@@ -31,6 +32,7 @@ struct RawCallADecision {
 
 #[derive(Deserialize)]
 struct RawCallATask {
+    #[serde(default)]
     section_id: String,
     action: String,
     #[serde(default)]
@@ -85,7 +87,7 @@ pub fn merge_synthesis_outputs(
 
     if let Some(a) = call_a {
         for dec in a.decisions {
-            let mut text = clean_event_text(&dec.text);
+            let mut text = normalize_non_task_semicolons(&clean_event_text(&dec.text));
             if text.is_empty() {
                 continue;
             }
@@ -158,7 +160,7 @@ pub fn merge_synthesis_outputs(
     if let Some(b) = call_b {
         for sec in b.sections {
             for item in sec.items {
-                let text = clean_event_text(&item.text);
+                let text = normalize_non_task_semicolons(&clean_event_text(&item.text));
                 if text.is_empty() {
                     continue;
                 }
@@ -321,10 +323,10 @@ fn default_section_for(kind: EventKind, preset: &Preset) -> String {
         }
         EventKind::Task => section_by_role(preset, SectionRole::Task)
             .or_else(|| section_by_role(preset, SectionRole::Decision)),
-        EventKind::Question | EventKind::RiskOrBlocker => {
-            section_by_id(preset, &["questions", "open_topics", "blockers"])
-                .or_else(|| section_by_role(preset, SectionRole::Status))
-        }
+        EventKind::Question => section_by_id(preset, &["questions", "open_topics"])
+            .or_else(|| section_by_role(preset, SectionRole::Status)),
+        EventKind::RiskOrBlocker => section_by_id(preset, &["blockers", "brief", "main"])
+            .or_else(|| section_by_role(preset, SectionRole::Status)),
         EventKind::Proposal => {
             section_by_id(preset, &["questions", "open_topics", "main", "brief"])
         }
@@ -341,6 +343,17 @@ fn default_section_for(kind: EventKind, preset: &Preset) -> String {
             .map(|s| s.id.as_ref().to_owned())
             .unwrap_or_else(|| "brief".to_owned())
     })
+}
+
+fn normalize_non_task_semicolons(text: &str) -> String {
+    if !text.contains(';') {
+        return text.to_owned();
+    }
+    text.split(';')
+        .map(str::trim)
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 pub(super) fn valid_section_id(raw: Option<&str>, kind: EventKind, preset: &Preset) -> String {

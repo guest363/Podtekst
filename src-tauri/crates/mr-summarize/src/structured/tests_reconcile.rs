@@ -44,33 +44,50 @@ fn synthesis_interleaves_quarters_to_prevent_q1_head_starvation() {
     }
     let plan = reconcile_map_events(Vec::new(), events, &transcript, preset);
     let call_a = build_synthesis_call_a(preset, &plan, &utterances, Language::Ru).unwrap();
-    let q_tags_a: Vec<&str> = call_a
+    let q_tags_a: Vec<usize> = call_a
         .user
         .lines()
         .filter(|l| l.starts_with("[E"))
-        .take(4)
         .filter_map(|l| {
-            ["Q1)", "Q2)", "Q3)", "Q4)"]
+            [("Q1)", 1usize), ("Q2)", 2), ("Q3)", 3), ("Q4)", 4)]
                 .into_iter()
-                .find(|q| l.contains(q))
+                .find_map(|(tag, q)| l.contains(tag).then_some(q))
         })
         .collect();
-    assert_eq!(q_tags_a, vec!["Q1)", "Q2)", "Q3)", "Q4)"]);
+    for q in 1..=4 {
+        assert!(
+            q_tags_a.contains(&q),
+            "Call 3A пропустил Q{q}: {q_tags_a:?}"
+        );
+    }
+    assert!(
+        q_tags_a.windows(2).all(|w| w[0] <= w[1]),
+        "Call 3A должен идти хронологически: {q_tags_a:?}"
+    );
 
     let call_b =
         build_synthesis_call_b(preset, &plan, &utterances, Language::Ru, Detail::Normal).unwrap();
-    let q_tags_b: Vec<&str> = call_b
+    assert!(call_b.user.contains("### brief"));
+    let q_tags_b: Vec<usize> = call_b
         .user
         .lines()
         .filter(|l| l.starts_with("[E"))
-        .take(4)
         .filter_map(|l| {
-            ["Q1)", "Q2)", "Q3)", "Q4)"]
+            [("Q1)", 1usize), ("Q2)", 2), ("Q3)", 3), ("Q4)", 4)]
                 .into_iter()
-                .find(|q| l.contains(q))
+                .find_map(|(tag, q)| l.contains(tag).then_some(q))
         })
         .collect();
-    assert_eq!(q_tags_b, vec!["Q1)", "Q2)", "Q3)", "Q4)"]);
+    for q in 1..=4 {
+        assert!(
+            q_tags_b.contains(&q),
+            "Call 3B пропустил Q{q}: {q_tags_b:?}"
+        );
+    }
+    assert!(
+        q_tags_b.windows(2).all(|w| w[0] <= w[1]),
+        "Call 3B должен идти хронологически: {q_tags_b:?}"
+    );
 }
 
 #[test]
@@ -80,19 +97,10 @@ fn bounded_list_uses_right_factored_optionals_without_flat_branches() {
     let exact_1_4 = super::grammar::bounded_list("X", 1, 4);
     let exact_2_4 = super::grammar::bounded_list("X", 2, 4);
 
-    assert_eq!(exact_0_0, "\"[\" ws \"]\"");
-    assert_eq!(
-        exact_0_3,
-        "\"[\" ws (X (\",\" ws X (\",\" ws X)?)?)? ws \"]\""
-    );
-    assert_eq!(
-        exact_1_4,
-        "\"[\" ws X (\",\" ws X (\",\" ws X (\",\" ws X)?)?)? ws \"]\""
-    );
-    assert_eq!(
-        exact_2_4,
-        "\"[\" ws X \",\" ws X (\",\" ws X (\",\" ws X)?)? ws \"]\""
-    );
+    assert_eq!(exact_0_0, "\"[]\"");
+    assert_eq!(exact_0_3, "\"[\" (X (\",\" X (\",\" X)?)?)? \"]\"");
+    assert_eq!(exact_1_4, "\"[\" X (\",\" X (\",\" X (\",\" X)?)?)? \"]\"");
+    assert_eq!(exact_2_4, "\"[\" X \",\" X (\",\" X (\",\" X)?)? \"]\"");
     for g in [&exact_0_0, &exact_0_3, &exact_1_4, &exact_2_4] {
         assert!(!g.contains(" | "), "не должно быть веток перебора: {g}");
     }

@@ -9,10 +9,7 @@ use crate::text::{self, Language, Transcript, Utterance};
 
 use super::evidence::cancelled_after;
 use super::rerank::{ItemEval, MAX_SOURCE_TURNS};
-use super::rules::{
-    decision_rejected, decision_topic, hard_facts_supported_with_speakers,
-    numbers_supported_with_speakers,
-};
+use super::rules::{decision_topic, numbers_supported_with_speakers};
 
 // По одному пункту на вызов: исключает сдвиг id, сокращает контекст в 4 раза и лучше кэшируется.
 pub const MAX_VERIFY_BATCH: usize = 1;
@@ -200,27 +197,24 @@ pub(super) fn audit_verdict(
             confidence_note,
         }),
         VerifyKind::Decision => {
-            let turns_text = join_texts(&turns, utterances);
-            let turns_norm = text::normalize(&turns_text);
-            let turns_speakers: Vec<&str> = turns
+            // После подтверждения LLM-верификатором оставляем только структурный аудит чисел
+            // и последующей отмены по окну: regex-фильтр имён резал валидные перефразы и фамилии.
+            let audit_scope = if window_turns.is_empty() {
+                turns.as_slice()
+            } else {
+                window_turns
+            };
+            let audit_text = join_texts(audit_scope, utterances);
+            let audit_speakers: Vec<&str> = audit_scope
                 .iter()
-                .map(|&i| utterances[i].speaker.as_str())
+                .filter_map(|&i| utterances.get(i).map(|u| u.speaker.as_str()))
                 .collect();
-            if !numbers_supported_with_speakers(&item.text, &turns_text, &turns_speakers)
-                || !hard_facts_supported_with_speakers(
-                    &item.text,
-                    known,
-                    &turns_norm,
-                    &turns_speakers,
-                )
-            {
+            if !numbers_supported_with_speakers(&item.text, &audit_text, &audit_speakers) {
                 return None;
             }
             let topic = decision_topic(&item.text);
             let last = turns.iter().copied().max().unwrap_or(0);
-            if decision_rejected(&turns_text)
-                || cancelled_after(last, &eval.context, &topic, utterances)
-            {
+            if cancelled_after(last, &eval.context, &topic, utterances) {
                 return None;
             }
             Some(SummaryItem {
@@ -233,27 +227,19 @@ pub(super) fn audit_verdict(
             })
         }
         VerifyKind::Task => {
-            let turns_text = join_texts(&turns, utterances);
-            let turns_norm = text::normalize(&turns_text);
-            let turns_speakers: Vec<&str> = turns
-                .iter()
-                .map(|&i| utterances[i].speaker.as_str())
-                .collect();
-            if !numbers_supported_with_speakers(&item.text, &turns_text, &turns_speakers)
-                || !hard_facts_supported_with_speakers(
-                    &item.text,
-                    known,
-                    &turns_norm,
-                    &turns_speakers,
-                )
-            {
-                return None;
-            }
-            let window_text = join_texts(window_turns, utterances);
-            let window_speakers: Vec<&str> = window_turns
+            let audit_scope = if window_turns.is_empty() {
+                turns.as_slice()
+            } else {
+                window_turns
+            };
+            let window_text = join_texts(audit_scope, utterances);
+            let window_speakers: Vec<&str> = audit_scope
                 .iter()
                 .filter_map(|&i| utterances.get(i).map(|u| u.speaker.as_str()))
                 .collect();
+            if !numbers_supported_with_speakers(&item.text, &window_text, &window_speakers) {
+                return None;
+            }
             let assignee = verdict
                 .assignee
                 .as_deref()

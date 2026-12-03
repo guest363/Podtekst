@@ -9,14 +9,14 @@ use crate::text::{self, Transcript, Utterance};
 use super::rules::{decision_topic, reversal_signal};
 use super::PairScorer;
 
-pub(super) const MAX_CANDIDATES_PER_ITEM: usize = 8;
+pub(super) const MAX_CANDIDATES_PER_ITEM: usize = 6;
 pub(super) const MAX_SOURCE_TURNS: usize = 3;
 const MAX_VERIFY_WINDOW_TURNS: usize = 8;
 const MAX_VERIFY_WINDOW_CHARS: usize = 2600;
-const NEURAL_SALIENT_TURN_MIN: f32 = 0.18;
-const NEURAL_FALLBACK_TURN_MIN: f32 = 0.12;
-pub(super) const NEURAL_ACTION_MIN_PROB: f32 = 0.22;
-pub(super) const NEURAL_PLAIN_MIN_PROB: f32 = 0.12;
+const NEURAL_SALIENT_TURN_MIN: f32 = 0.16;
+const NEURAL_FALLBACK_TURN_MIN: f32 = 0.10;
+pub(super) const NEURAL_ACTION_MIN_PROB: f32 = 0.14;
+pub(super) const NEURAL_PLAIN_MIN_PROB: f32 = 0.10;
 
 struct Bm25Index<'a> {
     df: HashMap<&'a str, usize>,
@@ -128,14 +128,8 @@ pub(super) fn evaluate(
             let q_idx = queries.len();
             queries.push(format_query(item));
             for &turn_idx in &eval.candidates {
-                docs.entry(turn_idx).or_insert_with(|| {
-                    let turn = &utterances[turn_idx];
-                    if turn.speaker.trim().is_empty() {
-                        turn.text.clone()
-                    } else {
-                        format!("{}: {}", turn.speaker.trim(), turn.text)
-                    }
-                });
+                docs.entry(turn_idx)
+                    .or_insert_with(|| format_turn_window_3(utterances, turn_idx));
                 jobs.push((sec_idx, item_idx, turn_idx, q_idx));
             }
         }
@@ -186,13 +180,13 @@ pub(super) fn evaluate(
                 ranked.retain(|&(t, _)| !is_short_backchannel_anchor(&utterances[t].text));
             }
 
+            // При 3-репликовом окне соседняя реплика наследует скор цели, поэтому
+            // в якоря берём только реплики с цитатой модели или пересечением стемов.
             let mut selected: Vec<usize> = ranked
                 .iter()
                 .filter(|&&(t, p)| {
                     p >= NEURAL_SALIENT_TURN_MIN
-                        && (item.evidence.contains(&t)
-                            || !item_stems.is_disjoint(&stems[t])
-                            || p >= 0.45)
+                        && (item.evidence.contains(&t) || !item_stems.is_disjoint(&stems[t]))
                 })
                 .take(MAX_SOURCE_TURNS)
                 .map(|&(t, _)| t)
@@ -202,7 +196,8 @@ pub(super) fn evaluate(
                 if let Some(&(best_t, best_p)) = ranked.first() {
                     if best_p >= NEURAL_FALLBACK_TURN_MIN
                         && (item.evidence.contains(&best_t)
-                            || !item_stems.is_disjoint(&stems[best_t]))
+                            || !item_stems.is_disjoint(&stems[best_t])
+                            || best_p >= 0.45)
                     {
                         selected.push(best_t);
                     }
@@ -388,10 +383,10 @@ pub(super) fn dialogue_window(
         return Vec::new();
     }
     let mut anchors: Vec<usize> = Vec::new();
-    for &idx in item
-        .evidence
+    for &idx in eval
+        .source_turns
         .iter()
-        .chain(eval.source_turns.iter())
+        .chain(item.evidence.iter())
         .chain(eval.candidates.iter().take(2))
     {
         if idx < utterances.len()
@@ -442,7 +437,39 @@ pub(super) fn dialogue_window(
             try_add(later);
         }
     }
+    if item.role == SectionRole::Decision {
+        let q_stems = item_tokens(item);
+        if !q_stems.is_empty() {
+            for (later, u) in utterances.iter().enumerate().skip(max_anchor + 1) {
+                let txt = &u.text;
+                if (reversal_signal(txt) || crate::cues::decision_rejected(txt))
+                    && q_stems.intersection(&text::stem_set(txt)).count() >= 2
+                {
+                    try_add(later);
+                }
+            }
+        }
+    }
     picked.into_iter().collect()
+}
+
+fn format_turn_window_3(utterances: &[Utterance], idx: usize) -> String {
+    let start = idx.saturating_sub(1);
+    let end = (idx + 2).min(utterances.len());
+    let mut parts = Vec::with_capacity(3);
+    for u in &utterances[start..end] {
+        let txt = u.text.trim();
+        if txt.is_empty() {
+            continue;
+        }
+        let spk = u.speaker.trim();
+        if spk.is_empty() {
+            parts.push(txt.to_owned());
+        } else {
+            parts.push(format!("{spk}: {txt}"));
+        }
+    }
+    parts.join(" ")
 }
 
 fn is_short_backchannel_anchor(raw: &str) -> bool {

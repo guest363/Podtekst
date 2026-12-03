@@ -25,8 +25,29 @@ fn gbnf_grammars_have_flat_strings_and_support_all_10_presets() {
             p.id
         );
         assert!(!map_g.contains("char?"), "нельзя bounded char?: {}", p.id);
-        for sec in &*p.sections {
-            assert!(map_g.contains(sec.id.as_ref()), "{}: {}", p.id, sec.id);
+        assert!(!map_g.contains("ws ::="), "лишние пробелы в GBNF: {}", p.id);
+        assert!(
+            !map_g.contains("\\\"topics\\\":"),
+            "неиспользуемое корневое поле topics: {}",
+            p.id
+        );
+        let multi_narr = p
+            .sections
+            .iter()
+            .filter(|s| {
+                matches!(s.role, SectionRole::Plain | SectionRole::Status)
+                    && !matches!(s.id.as_ref(), "questions" | "open_topics")
+            })
+            .count()
+            > 1;
+        if multi_narr {
+            for sec in p
+                .sections
+                .iter()
+                .filter(|s| matches!(s.role, SectionRole::Plain | SectionRole::Status))
+            {
+                assert!(map_g.contains(sec.id.as_ref()), "{}: {}", p.id, sec.id);
+            }
         }
 
         let has_action = p
@@ -38,12 +59,15 @@ fn gbnf_grammars_have_flat_strings_and_support_all_10_presets() {
         if let Some(g) = call_a {
             assert!(g.contains("string ::= \"\\\"\" char* \"\\\"\""));
             assert!(!g.contains("char?"));
+            assert!(!g.contains("ws ::="));
             assert!(g.contains("event-ref ::= \"\\\"E\" [0-9] [0-9] \"\\\"\""));
         }
 
         let call_b = synthesis_call_b_grammar(p, 6).expect("call B обязателен");
         assert!(call_b.contains("string ::= \"\\\"\" char* \"\\\"\""));
         assert!(!call_b.contains("char?"));
+        assert!(!call_b.contains("ws ::="));
+        assert!(call_b.contains("ref-list ::= \"[\" event-ref"));
         for sec in p
             .sections
             .iter()

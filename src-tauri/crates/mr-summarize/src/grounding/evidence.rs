@@ -169,6 +169,13 @@ pub(super) fn verify_all(
     }
 
     if !pending.is_empty() && verifier.is_active() {
+        // Группировка по типу пункта даёт попадание в KV-кэш профильного промпта сверки.
+        pending.sort_by_key(|p| match p.kind {
+            VerifyKind::Decision => 0u8,
+            VerifyKind::Task => 1,
+            VerifyKind::Question => 2,
+            VerifyKind::AttributedClaim => 3,
+        });
         for chunk in pending.chunks(MAX_VERIFY_BATCH) {
             let batch: Vec<VerifyCandidate> = chunk
                 .iter()

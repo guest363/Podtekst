@@ -8,8 +8,8 @@ use crate::text::{Language, Utterance};
 
 mod grammar;
 pub use grammar::{
-    build_verify, build_verify_with_nonce, markdown_grammar, CitationMode, ReduceScope,
-    VERIFY_GRAMMAR,
+    build_verify, build_verify_with_nonce, markdown_grammar, verify_grammar, CitationMode,
+    ReduceScope, VERIFY_GRAMMAR,
 };
 
 /// Версия промпта входит в артефакт: по ней видно, каким промптом получены
@@ -307,19 +307,35 @@ pub(crate) fn append_speakers(user: &mut String, utterances: &[Utterance], langu
         total_chars += len + 2;
         speakers.push(name);
     }
-    if speakers.is_empty() {
+    let has_placeholder = utterances
+        .iter()
+        .any(|u| !u.speaker.trim().is_empty() && crate::extract::is_placeholder_name(&u.speaker));
+    if speakers.is_empty() && !has_placeholder {
         return;
     }
-    if language == Language::En {
-        user.push_str(&format!(
-            "Participants: {}. Keep names exact; do not mix first and last names.\n",
-            speakers.join(", ")
-        ));
-    } else {
-        user.push_str(&format!(
-            "Участники: {}. Сохраняй имена и фамилии точно, не смешивай их между разными людьми.\n",
-            speakers.join(", ")
-        ));
+    if !speakers.is_empty() {
+        if language == Language::En {
+            user.push_str(&format!(
+                "Participants: {}. Keep names exact; do not mix first and last names.\n",
+                speakers.join(", ")
+            ));
+        } else {
+            user.push_str(&format!(
+                "Участники: {}. Сохраняй имена и фамилии точно, не смешивай их между разными людьми.\n",
+                speakers.join(", ")
+            ));
+        }
+    }
+    if has_placeholder {
+        if language == Language::En {
+            user.push_str(
+                "Note: anonymous labels like \"Speaker 1\" may refer to different people; distinguish them by context and do not invent surnames.\n",
+            );
+        } else {
+            user.push_str(
+                "Внимание: анонимная метка вроде «Собеседник 1» может относиться к разным участникам — различай их по обращениям в репликах, не смешивай разных людей и не приписывай неподтверждённые фамилии.\n",
+            );
+        }
     }
 }
 

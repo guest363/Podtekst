@@ -61,6 +61,7 @@ pub(super) fn run_structured_map(
         tokens_total: 0,
     });
 
+    let chars = transcript.total_chars();
     let mut synth_injected = 0usize;
     let raw_a = if let (Some(prompt_a), Some(grammar_a)) = (
         structured::build_synthesis_call_a(
@@ -74,7 +75,7 @@ pub(super) fn run_structured_map(
         let mut req = request(
             ctx.info,
             prompt_a,
-            budget::synthesis_a_max_tokens(ctx.detail),
+            budget::synthesis_a_max_tokens(ctx.detail, chars),
             Some(grammar_a),
         );
         req.req.temperature = 0.15;
@@ -103,7 +104,7 @@ pub(super) fn run_structured_map(
         let mut req = request(
             ctx.info,
             prompt_b,
-            budget::synthesis_b_max_tokens(ctx.detail),
+            budget::synthesis_b_max_tokens(ctx.detail, chars),
             Some(grammar_b),
         );
         req.req.temperature = 0.15;

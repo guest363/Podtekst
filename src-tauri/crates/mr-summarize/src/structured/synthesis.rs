@@ -26,16 +26,18 @@ pub fn build_synthesis_call_a(
     let en = language == Language::En;
     let nonce = new_nonce(utterances);
     let system = if en {
-        "Synthesize confirmed decisions and assigned/committed tasks strictly into JSON from the ### decisions and ### tasks E-event groups below. \
-         Cover all parts Q1-Q4 evenly without picking only early events. Keep each item to 1 short sentence (<=25 words) and 1 atomic thought; \
-         NEVER merge two distinct events into one decision or task. Keep proposals out of decisions and conditional readiness out of tasks. \
-         Preserve conditions verbatim in condition. Set who ONLY from assignee (NEVER from speaker), and due ONLY verbatim from due (never \"now\"). \
+        "Synthesize confirmed decisions and assigned/committed tasks strictly into compact JSON from the ### decisions and ### tasks E-event groups below. \
+         Scan ALL parts Q1-Q4 from start to finish without stopping after Q1-Q2. Keep each item to 1 short sentence (<=25 words) and 1 atomic thought; \
+         NEVER merge two distinct events into one item and avoid repeating the exact same item in both decisions and tasks unless the task adds a distinct owner/deadline. \
+         Keep proposals out of decisions and conditional readiness out of tasks. Preserve conditions verbatim in condition. \
+         Set who ONLY from assignee (NEVER from speaker), and due ONLY verbatim from due (never \"now\"). \
          Use exact event_refs like [\"E00\"]. Leave arrays empty if none are grounded."
     } else {
-        "Синтезируй подтверждённые решения и принятые задачи строго в JSON по группам E-событий (### decisions и ### tasks). \
-         Охвати все части встречи Q1–Q4 равномерно, не забирая только начало. Пиши по 1 короткому предложению до 25 слов на пункт (1 мысль на пункт); \
-         НИКОГДА не склеивай два разных события в одно решение или задачу. Непринятые идеи в решения и условную готовность в задачи не включай. \
-         Оговорки и условия переноси в condition. Поле who заполняй ТОЛЬКО из «исполнитель» (НИКОГДА из «автор»), а due — ТОЛЬКО дословно из «срок» (не пиши «сейчас»). \
+        "Синтезируй подтверждённые решения и принятые задачи строго в компактный JSON по группам E-событий (### decisions и ### tasks). \
+         Просмотри ВСЕ части Q1–Q4 от начала до концовки, не останавливаясь на Q1–Q2. Пиши по 1 короткому предложению до 25 слов на пункт (1 мысль на пункт); \
+         НИКОГДА не склеивай два разных события в один пункт и не дублируй один и тот же текст одновременно в решениях и задачах, если задача не добавляет отдельного исполнителя или срок. \
+         Непринятые идеи в решения и условную готовность в задачи не включай. Оговорки и условия переноси в condition. \
+         Поле who заполняй ТОЛЬКО из «исполнитель» (НИКОГДА из «автор»), а due — ТОЛЬКО дословно из «срок» (не пиши «сейчас»). \
          Ссылайся строго через event_refs вроде [\"E00\"]. Если подтверждений нет — оставь массив пустым."
     }
     .to_owned();
@@ -60,16 +62,15 @@ pub fn build_synthesis_call_a(
         .iter()
         .filter(|e| e.kind == EventKind::Task)
         .collect();
-    // Балансируем события по Q1..Q4 внутри каждой группы и делим бюджет 64 поровну с переливом.
-    let mut dec_pool = interleave_by_quarter(&decisions_raw);
-    let mut task_pool = interleave_by_quarter(&tasks_raw);
-    let dec_cap = if task_pool.len() < MAX_STAGE3_EVENTS / 2 {
-        MAX_STAGE3_EVENTS - task_pool.len()
+    // Балансируем события по четвертям Q1..Q4 в хронологическом порядке и делим бюджет 64 с переливом.
+    let dec_budget = if tasks_raw.len() < MAX_STAGE3_EVENTS / 2 {
+        MAX_STAGE3_EVENTS - tasks_raw.len()
     } else {
         MAX_STAGE3_EVENTS / 2
     };
-    dec_pool.truncate(dec_cap);
-    task_pool.truncate(MAX_STAGE3_EVENTS.saturating_sub(dec_pool.len()));
+    let dec_pool = balanced_chronological(&decisions_raw, dec_budget);
+    let task_pool =
+        balanced_chronological(&tasks_raw, MAX_STAGE3_EVENTS.saturating_sub(dec_pool.len()));
 
     let mut events_block = String::new();
     if !dec_pool.is_empty() {
@@ -97,8 +98,7 @@ pub fn build_synthesis_call_a(
                 )
             })
             .collect();
-        let mut fallback = interleave_by_quarter(&all);
-        fallback.truncate(MAX_STAGE3_EVENTS);
+        let fallback = balanced_chronological(&all, MAX_STAGE3_EVENTS);
         events_block.push_str("### events\n");
         events_block.push_str(&format_events_for_prompt(&fallback, en));
     }
@@ -111,7 +111,8 @@ pub fn build_synthesis_call_a(
     })
 }
 
-/// Строит промпт Call 3B (синтез обзорных и статусных разделов) с охватом Q1–Q4.
+/// Строит промпт Call 3B (синтез обзорных и статусных разделов) с группировкой
+/// по секциям и хронологическим балансом четвертей Q1–Q4.
 pub fn build_synthesis_call_b(
     preset: &Preset,
     plan: &ReconciledPlan,
@@ -135,20 +136,22 @@ pub fn build_synthesis_call_b(
         Detail::Long => 9,
     };
     let system = if en {
-        "Synthesize each requested narrative/status section strictly into JSON using the E-events below. \
-         Cover beginning, middle, and end (Q1-Q4) evenly without focusing only on one part. \
-         Keep proposals labeled as proposals (never facts), respect each section's purpose, and cite event_refs like [\"E00\"]. \
+        "Synthesize each requested narrative/status section strictly into compact JSON from the grouped ### section E-events below. \
+         Cover Q1, Q2, Q3, and Q4 evenly (1-2 key items per quarter in summary sections, 3-5 concrete unresolved questions/blockers in questions). \
+         Each bullet MUST be 1 atomic thought (<=25 words, no ';' joining) backed by 1 event (or 2 tightly linked events from the SAME quarter); \
+         NEVER stitch unrelated facts from different quarters into one bullet. Keep proposals labeled as proposals (never facts) and cite exact event_refs like [\"E00\"]. \
          Never output internal labels like \"Part 1\", \"Q1\", or \"[E00]\" inside item text."
     } else {
-        "Синтезируй описательные и статусные разделы строго в JSON по списку E-событий. \
-         Охвати начало, середину и конец записи (Q1–Q4) равномерно. Предложения подавай как предложения (не как решения), \
-         учитывай назначение каждого раздела и указывай event_refs вроде [\"E00\"]. \
+        "Синтезируй описательные и статусные разделы строго в компактный JSON по сгруппированным E-событиям ниже. \
+         Охвати все 4 части (Q1, Q2, Q3, Q4) равномерно: по 1–2 ключевых тезиса на часть в обзоре и 3–5 конкретных нерешённых развилок/блокеров в вопросах. \
+         Каждый пункт — 1 атомарная мысль (до 25 слов, без склейки через «;») по ОДНОМУ событию (или 2 тесно связанным из ОДНОЙ части); \
+         НИКОГДА не склеивай разные факты из разных частей встречи в один пункт. Предложения подавай как предложения (не как решения) и указывай event_refs вроде [\"E00\"]. \
          Никогда не пиши в тексте пунктов «Часть N», «Q1–Q4» или «[E00]»."
     }
     .to_owned();
 
     let mut user = String::new();
-    append_section_list(&mut user, narrative_secs.into_iter(), en);
+    append_section_list(&mut user, narrative_secs.iter().copied(), en);
     if en {
         user.push_str(&format!(
             "Target up to {cap_hint} concise bullets per section from grounded events.\n"
@@ -163,55 +166,52 @@ pub fn build_synthesis_call_b(
         .sections
         .iter()
         .any(|s| matches!(s.role, SectionRole::Decision | SectionRole::Task));
-    let primary_core: Vec<&ReconciledEvent> = plan
-        .events
-        .iter()
-        .filter(|e| {
-            matches!(
-                e.kind,
-                EventKind::RiskOrBlocker
-                    | EventKind::FactOrStatus
-                    | EventKind::Question
-                    | EventKind::Proposal
-            )
-        })
-        .collect();
-    let secondary_narrative: Vec<&ReconciledEvent> = plan
-        .events
-        .iter()
-        .filter(|e| {
-            matches!(
-                e.kind,
-                EventKind::ExistingStatus | EventKind::WishOrComplaint
-            ) || (!has_action_sections && e.kind == EventKind::ExternalExample)
-        })
-        .collect();
-    let outcomes: Vec<&ReconciledEvent> = plan
-        .events
-        .iter()
-        .filter(|e| {
-            matches!(
-                e.kind,
-                EventKind::Agreed | EventKind::ConditionalAgreement | EventKind::Task
-            )
-        })
-        .collect();
-    let mut pool = interleave_by_quarter(&primary_core);
-    let secondary_rem = MAX_STAGE3_EVENTS.saturating_sub(pool.len());
-    if secondary_rem > 0 {
-        let mut sec_events = interleave_by_quarter(&secondary_narrative);
-        sec_events.truncate(secondary_rem);
-        pool.extend(sec_events);
+    let mut events_block = String::new();
+    let mut remaining_budget = MAX_STAGE3_EVENTS;
+    let sec_count = narrative_secs.len().max(1);
+
+    for (idx, sec) in narrative_secs.iter().enumerate() {
+        let is_q = matches!(sec.id.as_ref(), "questions" | "open_topics");
+        let per_sec_cap = if is_q {
+            16.min(remaining_budget)
+        } else {
+            let secs_left = (sec_count - idx).max(1);
+            (remaining_budget / secs_left).max(12).min(remaining_budget)
+        };
+        if per_sec_cap == 0 {
+            break;
+        }
+        let mut pool = select_narrative_events(plan, sec.id.as_ref(), is_q, has_action_sections);
+        if pool.is_empty() && !is_q {
+            // Если чистых обзорных событий нет, используем согласованные итоги как фактуру для обзора.
+            pool = plan
+                .events
+                .iter()
+                .filter(|e| {
+                    matches!(
+                        e.kind,
+                        EventKind::Agreed | EventKind::ConditionalAgreement | EventKind::Task
+                    )
+                })
+                .collect();
+        }
+        let chosen = balanced_chronological(&pool, per_sec_cap);
+        if chosen.is_empty() {
+            continue;
+        }
+        remaining_budget = remaining_budget.saturating_sub(chosen.len());
+        if !events_block.is_empty() {
+            events_block.push('\n');
+        }
+        events_block.push_str(&format!("### {}\n", sec.id));
+        events_block.push_str(&format_events_for_prompt(&chosen, en));
     }
-    let rem = MAX_STAGE3_EVENTS.saturating_sub(pool.len());
-    if rem > 0 {
-        let mut extra = interleave_by_quarter(&outcomes);
-        extra.truncate(rem);
-        pool.extend(extra);
+    if events_block.is_empty() {
+        let fallback: Vec<&ReconciledEvent> = plan.events.iter().collect();
+        let chosen = balanced_chronological(&fallback, MAX_STAGE3_EVENTS);
+        events_block.push_str(&format_events_for_prompt(&chosen, en));
     }
-    pool.truncate(MAX_STAGE3_EVENTS);
-    let events_block = format_events_for_prompt(&pool, en);
-    user.push_str(&data_block(&nonce, &events_block));
+    user.push_str(&data_block(&nonce, events_block.trim_end()));
     Some(Prompt {
         system,
         user,
@@ -220,18 +220,84 @@ pub fn build_synthesis_call_b(
     })
 }
 
-fn interleave_by_quarter<'a>(events: &[&'a ReconciledEvent]) -> Vec<&'a ReconciledEvent> {
+fn select_narrative_events<'a>(
+    plan: &'a ReconciledPlan,
+    sec_id: &str,
+    is_q: bool,
+    has_action_sections: bool,
+) -> Vec<&'a ReconciledEvent> {
+    let mut matched: Vec<&ReconciledEvent> = plan
+        .events
+        .iter()
+        .filter(|e| {
+            if e.kind == EventKind::Cancelled {
+                return false;
+            }
+            if has_action_sections && e.kind == EventKind::ExternalExample {
+                return false;
+            }
+            if is_q {
+                e.section_id == sec_id || e.kind == EventKind::Question
+            } else {
+                e.section_id == sec_id
+            }
+        })
+        .collect();
+    if is_q && matched.len() < 4 {
+        for e in &plan.events {
+            if matches!(e.kind, EventKind::RiskOrBlocker | EventKind::Proposal)
+                && !matched.iter().any(|m| m.event_id == e.event_id)
+            {
+                matched.push(e);
+            }
+        }
+    }
+    // Внутри каждой четверти сначала идут риски/вопросы/факты, затем второстепенный фон.
+    matched.sort_by_key(|e| {
+        let prio = if is_q {
+            match e.kind {
+                EventKind::Question => 0u8,
+                EventKind::RiskOrBlocker => 1,
+                EventKind::Proposal => 2,
+                _ => 3,
+            }
+        } else {
+            match e.kind {
+                EventKind::RiskOrBlocker => 0u8,
+                EventKind::FactOrStatus => 1,
+                EventKind::ExistingStatus => 2,
+                EventKind::Proposal => 3,
+                EventKind::WishOrComplaint => 4,
+                _ => 5,
+            }
+        };
+        (prio, e.turns.first().copied().unwrap_or(0))
+    });
+    matched
+}
+
+// Хронологический порядок после квотирования по четвертям не даёт модели склеивать события из разных частей встречи.
+fn balanced_chronological<'a>(
+    events: &[&'a ReconciledEvent],
+    limit: usize,
+) -> Vec<&'a ReconciledEvent> {
+    if limit == 0 || events.is_empty() {
+        return Vec::new();
+    }
     let mut by_q: [Vec<&'a ReconciledEvent>; 4] = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
     for &ev in events {
         by_q[ev.quarter.min(3)].push(ev);
     }
-    let mut out = Vec::with_capacity(events.len());
+    let mut picked = Vec::with_capacity(events.len().min(limit));
     let mut idx = 0usize;
-    loop {
+    while picked.len() < limit {
         let mut added = false;
         for q_list in &by_q {
+            if picked.len() >= limit {
+                break;
+            }
             if let Some(&ev) = q_list.get(idx) {
-                out.push(ev);
+                picked.push(ev);
                 added = true;
             }
         }
@@ -240,7 +306,8 @@ fn interleave_by_quarter<'a>(events: &[&'a ReconciledEvent]) -> Vec<&'a Reconcil
         }
         idx += 1;
     }
-    out
+    picked.sort_by_key(|ev| (ev.quarter, ev.turns.first().copied().unwrap_or(0)));
+    picked
 }
 
 fn append_section_list<'a>(
@@ -278,10 +345,9 @@ fn format_events_for_prompt(events: &[&ReconciledEvent], en: bool) -> String {
             ev.kind.label_ru()
         };
         out.push_str(&format!(
-            "[{}] ({}, section={}, Q{}) {}",
+            "[{}] ({}, Q{}) {}",
             ev.event_id,
             kind,
-            ev.section_id,
             ev.quarter + 1,
             sanitize_data(&clip_chars(&ev.summary, 220))
         ));

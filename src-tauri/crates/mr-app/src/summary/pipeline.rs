@@ -554,12 +554,12 @@ impl ClaimVerifier for BackendClaimVerifier<'_> {
         self.cancel.check().map_err(|_| "cancelled".to_string())?;
         let verify_prompt =
             prompt::build_verify(preset, &transcript.utterances, candidates, language);
-        let mut req = request(
-            self.info,
-            verify_prompt,
-            320,
-            Some(prompt::VERIFY_GRAMMAR.to_owned()),
-        );
+        let grammar = if candidates.len() == 1 {
+            prompt::verify_grammar(candidates[0].kind)
+        } else {
+            prompt::VERIFY_GRAMMAR.to_owned()
+        };
+        let mut req = request(self.info, verify_prompt, 256, Some(grammar));
         req.req.temperature = 0.0;
         req.req.top_p = 1.0;
         if !budget::fits(self.backend, &req.req, self.cancel, 0).unwrap_or(false) {

@@ -2,12 +2,13 @@ use std::collections::BTreeSet;
 
 use crate::text::{Transcript, Utterance};
 
-// Базовые пороги привязаны к 16K-контексту; при большем n_ctx `plan_for_context` масштабирует чанк.
-pub const TARGET_CHARS: usize = 7_500;
-const SOFT_TARGET_CHARS: usize = 5_800;
+// Базовые пороги привязаны к 16K-контексту: 9.5K символов ≈ 3.3K токенов речи,
+// что держит чанк в быстром режиме префилла и снижает число повторов границ.
+pub const TARGET_CHARS: usize = 9_500;
+const SOFT_TARGET_CHARS: usize = 7_800;
 const PAUSE_SPLIT_SEC: f64 = 2.0;
-pub const MIN_CHARS: usize = 2_500;
-pub const MAX_CHARS: usize = 10_000;
+pub const MIN_CHARS: usize = 3_000;
+pub const MAX_CHARS: usize = 11_500;
 // 48 чанков по ~7.5K покрывают ~360K символов (свыше 3 часов речи) без обрезки.
 pub const MAX_CHUNKS: usize = 48;
 pub const MAX_OVERLAP_CHARS: usize = 600;
@@ -265,7 +266,7 @@ mod tests {
 
     #[test]
     fn greedy_respects_target_and_max() {
-        let lengths = [7_400, 3_500, 1_000, 5_000, 3_000];
+        let lengths = [9_400, 3_500, 1_000, 6_000, 3_500];
         let plan = plan(&transcript(&lengths), MAX_CHUNKS);
         assert!(plan.chunks.len() > 1);
         for chunk in &plan.chunks {
@@ -312,13 +313,13 @@ mod tests {
                     start: 0.0,
                     end: 1.0,
                     speaker: "A".into(),
-                    text: "я".repeat(6_200),
+                    text: "я".repeat(8_000),
                 },
                 Utterance {
                     start: 5.0,
                     end: 6.0,
                     speaker: "B".into(),
-                    text: "я".repeat(3_500),
+                    text: "я".repeat(4_000),
                 },
             ],
         };

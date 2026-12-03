@@ -10,28 +10,47 @@ use super::{
 };
 
 pub(super) const REPAIR_RESERVE: u32 = 256;
+const SINGLE_PASS_MAX_CHARS: usize = 10_000;
 #[cfg(test)]
 const REDUCE_GROUP_SIZE: usize = 4;
 
-pub(super) fn map_max_tokens(detail: Detail) -> u32 {
-    match detail {
-        Detail::Short => 640,
-        Detail::Normal => 1024,
-        Detail::Long => 1280,
-    }
+pub(super) fn map_max_events(detail: Detail, chars: usize, chunk_count: usize) -> usize {
+    // Общий бюджет событий растёт от длины записи, а не фиксируется на чанк:
+    // короткие встречи не голодают, а 2–3-часовые не генерируют лишнее сверх лимита reconcile.
+    let target_total = match detail {
+        Detail::Short => (16 + chars / 10_000).min(28),
+        Detail::Normal => (28 + chars / 4_000).min(56),
+        Detail::Long => (40 + chars / 2_500).min(80),
+    };
+    let min_per_chunk = match detail {
+        Detail::Short => 4,
+        Detail::Normal => 5,
+        Detail::Long => 5,
+    };
+    target_total
+        .div_ceil(chunk_count.max(1))
+        .clamp(min_per_chunk, 12)
 }
 
-pub(super) fn synthesis_a_max_tokens(detail: Detail) -> u32 {
+pub(super) fn map_max_tokens(max_events: usize) -> u32 {
+    // Потолок с запасом на компактный JSON: при раннем EOS лишний запас стоит 0 мс,
+    // а обрыв по max_tokens вызывает повторный прогон чанка.
+    ((max_events as u32) * 110 + 192).clamp(768, 1536)
+}
+
+pub(super) fn synthesis_a_max_tokens(detail: Detail, chars: usize) -> u32 {
     match detail {
         Detail::Short => 768,
+        Detail::Normal if chars >= 45_000 => 1792,
         Detail::Normal => 1536,
         Detail::Long => 2048,
     }
 }
 
-pub(super) fn synthesis_b_max_tokens(detail: Detail) -> u32 {
+pub(super) fn synthesis_b_max_tokens(detail: Detail, chars: usize) -> u32 {
     match detail {
         Detail::Short => 768,
+        Detail::Normal if chars >= 45_000 => 2304,
         Detail::Normal => 2048,
         Detail::Long => 3072,
     }
@@ -66,7 +85,8 @@ pub(super) fn plan(
 ) -> Result<Plan, SummaryJobError> {
     // Длинные встречи свыше порога 10K символов (и рискованные для iGPU большие
     // окна) всегда идут в чанковую карту вместо длинного одиночного прогона.
-    let single_char_ceiling = chunk::MAX_CHARS.min((ctx.info.n_ctx as usize).saturating_mul(2));
+    let single_char_ceiling =
+        SINGLE_PASS_MAX_CHARS.min((ctx.info.n_ctx as usize).saturating_mul(2));
     if chars <= single_char_ceiling {
         if let Some(prompt) = single_pass(backend, preset, transcript, ctx)? {
             return Ok(Plan::Single(prompt));
@@ -108,15 +128,11 @@ fn map_plan(
     transcript: &Transcript,
     ctx: &GenCtx<'_>,
 ) -> Result<MapPlan, SummaryJobError> {
-    let map_tokens = map_max_tokens(ctx.detail);
-    let max_events = match ctx.detail {
-        Detail::Short => 6,
-        Detail::Normal => 8,
-        Detail::Long => 10,
-    };
     let nonce = structured::map_nonce(transcript);
     let mut pending =
         chunk::plan_for_context(transcript, MAX_CHUNKS, ctx.info.n_ctx as usize).chunks;
+    let max_events = map_max_events(ctx.detail, transcript.total_chars(), pending.len());
+    let map_tokens = map_max_tokens(max_events);
     pending.reverse();
     let mut requests = Vec::new();
     let mut chunks = Vec::new();
@@ -472,5 +488,20 @@ mod tests {
         assert!(matches!(result, Reduction::Generated(_)));
         assert_eq!(levels, 2);
         assert_eq!(backend.calls(), 3);
+    }
+
+    #[test]
+    fn map_event_and_token_budgets_scale_with_recording_length() {
+        // Короткая 2-чанковая встреча получает высокий потолок на чанк, а 3-часовая укладывается в reconcile.
+        let short_ev = map_max_events(Detail::Normal, 14_000, 2);
+        let hour_ev = map_max_events(Detail::Long, 57_000, 6);
+        let long_ev = map_max_events(Detail::Long, 150_000, 16);
+        assert_eq!(short_ev, 12);
+        assert!((9..=12).contains(&hour_ev), "hour_ev={hour_ev}");
+        assert_eq!(long_ev, 5);
+        assert!(long_ev * 16 <= mr_summarize::structured::reconcile::MAX_RECONCILED_EVENTS);
+        assert!(map_max_tokens(hour_ev) >= 1024);
+        assert_eq!(synthesis_a_max_tokens(Detail::Long, 57_000), 2048);
+        assert_eq!(synthesis_b_max_tokens(Detail::Long, 57_000), 3072);
     }
 }
