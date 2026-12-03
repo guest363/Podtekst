@@ -1,20 +1,7 @@
 <script lang="ts">
 import { onDestroy, tick } from 'svelte'
-import type {
-  SpeakerCandidate,
-  SpeakerInfo,
-  SpeakerSample,
-  SpeechMetrics,
-  TranscriptData,
-} from '../lib/api'
-import {
-  baseName,
-  encPath,
-  fmtClockShort,
-  readJsonSafe,
-  speakerColor,
-  speakerTint,
-} from '../lib/api'
+import type { SpeakerInfo, SpeakerSample, SpeechMetrics, TranscriptData } from '../lib/api'
+import { baseName, encPath, fmtClockShort, readJsonSafe, speakerColor } from '../lib/api'
 import { errText } from '../lib/guards.ts'
 import { loadPeople, peopleState } from '../lib/people.svelte.ts'
 import { toast, toastConfirm } from '../lib/toast.svelte.ts'
@@ -182,22 +169,22 @@ const bestSample = (list: SpeakerSample[]): SpeakerSample | undefined =>
     ? list.reduce((best, s) => (sampleDur(s) > sampleDur(best) ? s : best))
     : undefined
 
+let savingKey = $state('')
+
 const saveVoiceprint = async (
+  spkKey: string,
   oldName: string,
-  nameOrInput: string | HTMLInputElement | null,
+  rawName: string,
   embedding: number[] | null | undefined,
-  saveBtn: HTMLButtonElement,
   sample?: { start: number; end: number; channel?: number | null },
   targetPackId?: string,
 ): Promise<void> => {
-  const finalName = (
-    typeof nameOrInput === 'string' ? nameOrInput : nameOrInput?.value.trim() || ''
-  ).trim()
+  const finalName = rawName.trim()
   if (!finalName) {
     toast('Выберите человека из списка или впишите имя')
     return
   }
-  saveBtn.disabled = true
+  savingKey = spkKey
   try {
     const hasEmb = Boolean(embedding && embedding.length > 0)
     const r = await fetch('/api/voiceprints/save', {
@@ -218,6 +205,11 @@ const saveVoiceprint = async (
       TranscriptData & { ok?: boolean; error?: string; voiceprint_saved?: boolean }
     >(r)
     if (d.ok) {
+      stopSample()
+      delete expandedCards[spkKey]
+      delete inputValues[spkKey]
+      delete cardPack[spkKey]
+      delete showAltCandidates[spkKey]
       if (d.voiceprint_saved || hasEmb) {
         toast(`Голос спикера «${oldName}» привязан к «${finalName}». Текст обновлён.`)
       } else {
@@ -233,11 +225,11 @@ const saveVoiceprint = async (
   } catch (e) {
     toast(`Сетевая ошибка: ${errText(e)}`, 'error')
   } finally {
-    saveBtn.disabled = false
+    if (savingKey === spkKey) savingKey = ''
   }
 }
 
-const unmatchSpeaker = async (speakerName: string): Promise<void> => {
+const unmatchSpeaker = async (speakerName: string, spkKey: string): Promise<void> => {
   if (!ui.currentTranscriptPath || !speakerName) return
   try {
     const r = await fetch('/api/transcript/edit', {
@@ -252,6 +244,11 @@ const unmatchSpeaker = async (speakerName: string): Promise<void> => {
     })
     const d = await readJsonSafe<TranscriptData & { ok?: boolean; error?: string }>(r)
     if (d.ok) {
+      stopSample()
+      delete expandedCards[spkKey]
+      delete showAltCandidates[spkKey]
+      delete inputValues[spkKey]
+      delete cardPack[spkKey]
       toast(`Опознание спикера «${speakerName}» снято в этой записи`)
       if (Array.isArray(d.utterances)) applyTranscriptState(d, ui.currentTranscriptPath)
       else emit('transcript-reload')
@@ -292,11 +289,11 @@ const detachSample = async (s: {
     await tick()
     const cards = Array.from(document.querySelectorAll<HTMLElement>('.speaker-card'))
     const targetCard =
-      cards.find((c) => c.querySelector('.speaker-name')?.textContent?.includes(newName)) ||
+      cards.find((c) => (c.querySelector('.speaker-name')?.textContent || '').trim() === newName) ||
       document.querySelector<HTMLElement>('.speaker-card:not(.matched)')
+    targetCard?.scrollIntoView({ behavior: 'auto', block: 'nearest' })
     const input = targetCard?.querySelector<HTMLInputElement>('.assign-name-input')
     input?.focus()
-    targetCard?.scrollIntoView({ behavior: 'smooth', block: 'nearest' })
   } catch (e) {
     toast(`Не удалось вынести реплику: ${errText(e)}`, 'error')
   }
@@ -304,14 +301,53 @@ const detachSample = async (s: {
 
 let inputValues = $state<Record<string, string>>({})
 let cardPack = $state<Record<string, string>>({})
+let expandedCards = $state<Record<string, boolean>>({})
+let showAltCandidates = $state<Record<string, boolean>>({})
 
 // Набранное имя не должно переезжать на другую запись: ключ карточки —
 // имя спикера, и в новой встрече он совпадает.
 $effect(() => {
   void ui.currentTranscriptPath
+  stopSample()
   inputValues = {}
   cardPack = {}
+  expandedCards = {}
+  showAltCandidates = {}
 })
+
+const isCardExpanded = (spk: MergedSpeaker): boolean => expandedCards[spk.key] ?? !spk.matched
+
+const toggleCardExpanded = (spk: MergedSpeaker): void => {
+  const next = !isCardExpanded(spk)
+  expandedCards[spk.key] = next
+  if (!next) {
+    if (activeDropdown?.spkKey === spk.key) closeDropdown()
+    if (playingKey.startsWith(`${spk.key}-`)) stopSample()
+  }
+}
+
+const toggleAltCandidates = (key: string): void => {
+  showAltCandidates[key] = !showAltCandidates[key]
+}
+
+type VisibleCandidate = { name: string; packId?: string; label: string }
+
+const getVisibleCandidates = (spk: MergedSpeaker, displayName: string): VisibleCandidate[] => {
+  const list = (spk.candidates ?? []).slice(0, 4).map((c) => {
+    const name = Array.isArray(c) ? String(c[0]) : c.name
+    const sim = Array.isArray(c) ? Number(c[1]) : c.similarity
+    const packId = Array.isArray(c) ? undefined : c.pack_id
+    const pSuffix = !Array.isArray(c) && c.pack_name ? ` (${c.pack_name})` : ''
+    const label =
+      typeof sim === 'number' && !Number.isNaN(sim)
+        ? `${name}${pSuffix} · ${sim.toFixed(2)}`
+        : `${name}${pSuffix}`
+    return { name, packId, label }
+  })
+  if (!spk.matched) return list
+  const cur = displayName.trim().toLowerCase()
+  return list.filter((c) => c.name.trim().toLowerCase() !== cur)
+}
 
 const getCardValue = (key: string, fallback: string): string => {
   return inputValues[key] ?? fallback
@@ -319,6 +355,7 @@ const getCardValue = (key: string, fallback: string): string => {
 
 const setCardValue = (key: string, val: string): void => {
   inputValues[key] = val
+  delete cardPack[key]
 }
 
 const getCardPack = (key: string, currentVal?: string): string => {
@@ -417,18 +454,20 @@ const selectPerson = (name: string, packId?: string): void => {
   } else {
     const match = peopleState.list.find((p) => p.name.toLowerCase() === name.trim().toLowerCase())
     if (match?.pack_id) cardPack[k] = match.pack_id
+    else delete cardPack[k]
   }
   closeDropdown()
 }
 
 const onInputKey = (e: KeyboardEvent, btn: HTMLButtonElement | null): void => {
-  if (e.key === 'Escape') {
+  if (e.key === 'Escape' && activeDropdown) {
     e.preventDefault()
+    e.stopPropagation()
     closeDropdown()
   } else if (e.key === 'Enter') {
     e.preventDefault()
     closeDropdown()
-    btn?.click()
+    if (btn && !btn.disabled) btn.click()
   }
 }
 </script>
@@ -481,38 +520,54 @@ const onInputKey = (e: KeyboardEvent, btn: HTMLButtonElement | null): void => {
     {#if mergedSpeakers.length === 0}
       <div class="empty-note">Спикеры появятся после расшифровки</div>
     {:else}
-      {#each mergedSpeakers as spk, si (spk.key)}
-        {@const samples = [...spk.samples].sort((a, b) => a.start - b.start)}
+      {#each mergedSpeakers as spk (spk.key)}
         {@const matchedName = spk.matched_name || ''}
         {@const displayName = spk.matched_name || spk.name || 'Спикер'}
         {@const cardVal = getCardValue(spk.key, matchedName)}
+        {@const expanded = isCardExpanded(spk)}
+        {@const isSaving = savingKey === spk.key}
+        {@const packChanged = cardPack[spk.key] !== undefined && cardPack[spk.key] !== (spk.matched_pack_id || '')}
+        {@const canSave = !isSaving && cardVal.trim().length > 0 && (!spk.matched || cardVal.trim() !== matchedName.trim() || packChanged)}
         {@const meta = [
           spk.utterances_count ? `реплик: ${spk.utterances_count}` : '',
-          spk.matched_pack_name ? spk.matched_pack_name : '',
-          typeof spk.silhouette === 'number' ? `силуэт: ${spk.silhouette.toFixed(2)}` : '',
+          expanded && spk.matched_pack_name ? spk.matched_pack_name : '',
         ].filter(Boolean).join(' • ')}
         {@const share = speechShare(spk, displayName)}
         {@const sharePct = share === null ? null : sharePercent(share)}
         <div
           class="speaker-card {spk.matched ? 'matched' : ''}"
-          style={`--spk: ${speakerColor(displayName)}; --spk-bg: ${speakerTint(displayName)}`}
+          style={`--spk: ${speakerColor(displayName)}`}
         >
           <div class="speaker-header">
             <div class="speaker-top">
               <span class="speaker-name">{displayName}</span>
-              {#if spk.matched}
-                <span class="speaker-status ok">
-                  узнан{typeof spk.similarity === 'number' ? ` · ${spk.similarity.toFixed(2)}` : ''}
-                  <button
-                    type="button"
-                    class="btn-unmatch-speaker"
-                    title="Снять опознание в этой записи"
-                    onclick={() => void unmatchSpeaker(spk.name || displayName)}
-                  >✕</button>
-                </span>
-              {/if}
+              <div class="speaker-top-actions">
+                {#if !expanded && spk.utterances_count}
+                  <span class="speaker-count" title={`Реплик: ${spk.utterances_count}`}>
+                    {spk.utterances_count}
+                  </span>
+                {/if}
+                {#if spk.matched}
+                  <span
+                    class="speaker-status ok"
+                    title={typeof spk.similarity === 'number' ? `Сходство: ${spk.similarity.toFixed(2)}` : 'Опознан по голосу'}
+                  >узнан</span>
+                {/if}
+                <button
+                  type="button"
+                  class="speaker-expand-btn"
+                  aria-expanded={expanded}
+                  title={expanded ? 'Свернуть карточку' : 'Развернуть карточку'}
+                  aria-label={expanded ? `Свернуть ${displayName}` : `Развернуть ${displayName}`}
+                  onclick={() => toggleCardExpanded(spk)}
+                >
+                  <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <polyline points="6 9 12 15 18 9"></polyline>
+                  </svg>
+                </button>
+              </div>
             </div>
-            {#if meta}
+            {#if expanded && meta}
               <div class="speaker-meta">{meta}</div>
             {/if}
           </div>
@@ -526,116 +581,134 @@ const onInputKey = (e: KeyboardEvent, btn: HTMLButtonElement | null): void => {
             </div>
           {/if}
 
-          {#if spk.candidates && spk.candidates.length > 0}
-            {@const names = spk.candidates
-              .slice(0, 4)
-              .map((c) => {
-                if (Array.isArray(c)) return `${String(c[0])} · ${Number(c[1]).toFixed(2)}`
-                const cand = c
-                const pSuffix = cand.pack_name ? ` (${cand.pack_name})` : ''
-                const sim = cand.similarity
-                return typeof sim === 'number' ? `${cand.name}${pSuffix} · ${sim.toFixed(2)}` : `${cand.name}${pSuffix}`
-              })}
-            {@const fullNames = spk.candidates
-              .slice(0, 4)
-              .map((c) => (Array.isArray(c) ? String(c[0]) : c.name))}
-            {@const candPacks = spk.candidates
-              .slice(0, 4)
-              .map((c) => (Array.isArray(c) ? undefined : c.pack_id))}
-            <div class="assign-label">Похожие голоса:</div>
-            <div class="candidates">
-              {#each names as label, i (fullNames[i])}
+          {#if expanded}
+            {@const samples = [...spk.samples].sort((a, b) => a.start - b.start)}
+            {@const visibleCandidates = getVisibleCandidates(spk, displayName)}
+            {#if visibleCandidates.length > 0}
+              {#if !spk.matched}
+                <div class="assign-label">Похожие голоса:</div>
+              {:else}
                 <button
-                  class="candidate"
-                  title="Подставить это имя"
-                  onclick={() => {
-                    setCardValue(spk.key, fullNames[i])
-                    if (candPacks[i]) cardPack[spk.key] = candPacks[i]!
-                    closeDropdown()
+                  type="button"
+                  class="btn-alt-candidates"
+                  aria-expanded={Boolean(showAltCandidates[spk.key])}
+                  onclick={() => toggleAltCandidates(spk.key)}
+                >
+                  {showAltCandidates[spk.key] ? 'Скрыть похожие голоса' : `Похожие голоса (${visibleCandidates.length})`}
+                </button>
+              {/if}
+              {#if !spk.matched || showAltCandidates[spk.key]}
+                <div class="candidates">
+                  {#each visibleCandidates as c (`${c.name}\0${c.packId ?? ''}`)}
+                    <button
+                      type="button"
+                      class="candidate"
+                      title="Подставить это имя"
+                      onclick={() => {
+                        setCardValue(spk.key, c.name)
+                        if (c.packId) cardPack[spk.key] = c.packId
+                        closeDropdown()
+                      }}
+                    >
+                      {c.label}
+                    </button>
+                  {/each}
+                </div>
+              {/if}
+            {/if}
+
+            {#if samples.length > 0}
+              <div class="speaker-samples">
+                {#each samples.slice(0, 3) as s, i (`${s.start}-${i}`)}
+                  {@render sampleRow(s, `${spk.key}-${i}-${s.start}`)}
+                {/each}
+              </div>
+            {/if}
+
+            <div class="assign-row">
+              <div class="assign-input-wrap">
+                <input
+                  class="assign-name-input"
+                  role="combobox"
+                  aria-expanded={activeDropdown?.spkKey === spk.key}
+                  aria-controls="speaker-select-listbox"
+                  aria-haspopup="listbox"
+                  placeholder="Имя участника"
+                  value={cardVal}
+                  autocomplete="off"
+                  aria-label="Имя человека"
+                  oninput={(e) => {
+                    setCardValue(spk.key, e.currentTarget.value)
+                    const wrap = e.currentTarget.closest<HTMLElement>('.assign-input-wrap')
+                    if (wrap) void openDropdownFor(spk.key, wrap)
+                  }}
+                  onfocus={(e) => {
+                    const wrap = e.currentTarget.closest<HTMLElement>('.assign-input-wrap')
+                    if (wrap) void openDropdownFor(spk.key, wrap)
+                  }}
+                  onclick={(e) => {
+                    const wrap = e.currentTarget.closest<HTMLElement>('.assign-input-wrap')
+                    if (wrap) void openDropdownFor(spk.key, wrap)
+                  }}
+                  onkeydown={(e) => {
+                    const card = e.currentTarget.closest('.speaker-card')
+                    const btn = card?.querySelector<HTMLButtonElement>('.btn-save-voiceprint') ?? null
+                    onInputKey(e, btn)
+                  }}
+                />
+                <button
+                  type="button"
+                  class="assign-chevron-btn"
+                  title="Показать список участников"
+                  aria-label="Показать список участников"
+                  tabindex="-1"
+                  onclick={(e) => {
+                    e.stopPropagation()
+                    const wrap = e.currentTarget.closest<HTMLElement>('.assign-input-wrap')
+                    if (activeDropdown?.spkKey === spk.key) {
+                      closeDropdown()
+                    } else if (wrap) {
+                      void openDropdownFor(spk.key, wrap)
+                    }
                   }}
                 >
-                  {label}
+                  <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <polyline points="6 9 12 15 18 9"></polyline>
+                  </svg>
                 </button>
-              {/each}
-            </div>
-          {/if}
-
-          {#if samples.length > 0}
-            <div class="speaker-samples">
-              {#each samples.slice(0, 3) as s, i (`${s.start}-${i}`)}
-                {@render sampleRow(s, `${si}-${i}-${s.start}`)}
-              {/each}
-            </div>
-          {/if}
-
-          <div class="assign-row">
-            <div class="assign-input-wrap">
-              <input
-                class="assign-name-input"
-                placeholder="Имя участника"
-                value={cardVal}
-                autocomplete="off"
-                aria-label="Имя человека"
-                oninput={(e) => {
-                  setCardValue(spk.key, e.currentTarget.value)
-                  const wrap = e.currentTarget.closest<HTMLElement>('.assign-input-wrap')
-                  if (wrap) void openDropdownFor(spk.key, wrap)
-                }}
-                onfocus={(e) => {
-                  const wrap = e.currentTarget.closest<HTMLElement>('.assign-input-wrap')
-                  if (wrap) void openDropdownFor(spk.key, wrap)
-                }}
-                onclick={(e) => {
-                  const wrap = e.currentTarget.closest<HTMLElement>('.assign-input-wrap')
-                  if (wrap) void openDropdownFor(spk.key, wrap)
-                }}
-                onkeydown={(e) => {
-                  const card = e.currentTarget.closest('.speaker-card')
-                  const btn = card?.querySelector<HTMLButtonElement>('.btn-save-voiceprint') ?? null
-                  onInputKey(e, btn)
-                }}
-              />
+              </div>
               <button
                 type="button"
-                class="assign-chevron-btn"
-                title="Показать список участников"
-                aria-label="Показать список участников"
-                tabindex="-1"
-                onclick={(e) => {
-                  e.stopPropagation()
-                  const wrap = e.currentTarget.closest<HTMLElement>('.assign-input-wrap')
-                  if (activeDropdown?.spkKey === spk.key) {
-                    closeDropdown()
-                  } else if (wrap) {
-                    void openDropdownFor(spk.key, wrap)
-                  }
+                class="btn-primary btn-sm btn-save-voiceprint"
+                disabled={!canSave}
+                title={canSave ? 'Сохранить голос за этим человеком и обновить текст' : 'Выберите или введите имя'}
+                onclick={() => {
+                  const best = bestSample(spk.samples)
+                  void saveVoiceprint(
+                    spk.key,
+                    spk.name,
+                    cardVal,
+                    spk.embedding ?? null,
+                    best
+                      ? { start: best.start, end: best.end, channel: best.channel }
+                      : undefined,
+                    getCardPack(spk.key, cardVal),
+                  )
                 }}
               >
-                <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                  <polyline points="6 9 12 15 18 9"></polyline>
-                </svg>
+                {spk.matched ? 'Обновить' : 'Запомнить'}
               </button>
             </div>
-            <button
-              class="btn-primary btn-sm btn-save-voiceprint"
-              title="Сохранить голос за этим человеком и обновить текст"
-              onclick={(e) => {
-                const best = bestSample(spk.samples)
-                void saveVoiceprint(
-                  spk.name,
-                  cardVal,
-                  spk.embedding ?? null,
-                  e.currentTarget,
-                  best
-                    ? { start: best.start, end: best.end, channel: best.channel }
-                    : undefined,
-                  getCardPack(spk.key, cardVal),
-                )
-              }}
-            >
-              Запомнить
-            </button>
-          </div>
+            {#if spk.matched}
+              <button
+                type="button"
+                class="btn-unmatch-link"
+                onclick={() => void unmatchSpeaker(spk.name || displayName, spk.key)}
+              >
+                Снять опознание в этой записи
+              </button>
+            {/if}
+          {/if}
         </div>
       {/each}
     {/if}
@@ -649,6 +722,7 @@ const onInputKey = (e: KeyboardEvent, btn: HTMLButtonElement | null): void => {
       onclick={closeDropdown}
     ></button>
     <div
+      id="speaker-select-listbox"
       class="speaker-select-popover"
       role="listbox"
       aria-label="Выбор участника"
@@ -674,7 +748,7 @@ const onInputKey = (e: KeyboardEvent, btn: HTMLButtonElement | null): void => {
 
       {#if filteredPeople.length > 0}
         <div class="speaker-select-section-title">Участники из базы</div>
-        {#each filteredPeople as p (p.name)}
+        {#each filteredPeople as p (`${p.name}\0${p.pack_id ?? ''}`)}
           <button
             type="button"
             class="speaker-select-item"
@@ -749,5 +823,81 @@ const onInputKey = (e: KeyboardEvent, btn: HTMLButtonElement | null): void => {
     line-height: 1.3;
     color: var(--text-faint);
     font-variant-numeric: tabular-nums;
+  }
+
+  .speaker-top-actions {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    flex-shrink: 0;
+  }
+
+  .speaker-count {
+    font-size: 11px;
+    color: var(--text-faint);
+    font-variant-numeric: tabular-nums;
+  }
+
+  .speaker-expand-btn {
+    width: 22px;
+    height: 22px;
+    border: none;
+    border-radius: 6px;
+    background: transparent;
+    color: var(--text-faint);
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    transition:
+      background 120ms ease,
+      color 120ms ease;
+  }
+
+  .speaker-expand-btn:hover {
+    background: rgba(15, 30, 51, 0.06);
+    color: var(--text-primary);
+  }
+
+  .speaker-expand-btn:focus-visible,
+  .btn-alt-candidates:focus-visible,
+  .btn-unmatch-link:focus-visible {
+    outline: 2px solid var(--accent-blue);
+    outline-offset: 2px;
+  }
+
+  .speaker-expand-btn svg {
+    transition: transform 160ms var(--ease-spring);
+  }
+
+  .speaker-expand-btn[aria-expanded='true'] svg {
+    transform: rotate(180deg);
+  }
+
+  .btn-alt-candidates,
+  .btn-unmatch-link {
+    align-self: flex-start;
+    border: none;
+    background: transparent;
+    padding: 3px 0;
+    min-height: 24px;
+    border-radius: 4px;
+    font-size: 11px;
+    font-weight: 600;
+    color: var(--accent-blue);
+    cursor: pointer;
+  }
+
+  .btn-unmatch-link {
+    font-weight: 500;
+    color: var(--text-faint);
+  }
+
+  .btn-alt-candidates:hover {
+    text-decoration: underline;
+  }
+
+  .btn-unmatch-link:hover {
+    color: var(--accent-rec);
   }
 </style>
