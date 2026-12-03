@@ -240,18 +240,11 @@ pub(super) fn audit_verdict(
             if !numbers_supported_with_speakers(&item.text, &window_text, &window_speakers) {
                 return None;
             }
+            // Отказ верификатора назвать исполнителя (null) не перекрывается черновиком модели.
             let assignee = verdict
                 .assignee
                 .as_deref()
-                .and_then(|raw| validate_assignee(raw, &window_text, &window_speakers, known))
-                .or_else(|| {
-                    item.task
-                        .as_ref()
-                        .and_then(|t| t.assignee.as_deref())
-                        .and_then(|raw| {
-                            validate_assignee(raw, &window_text, &window_speakers, known)
-                        })
-                });
+                .and_then(|raw| validate_assignee(raw, &window_text, &window_speakers, known));
             // Срок берём только в +-2 репликах вокруг первичного кластера: широкое
             // окно верификации может содержать чужую дату из другого квартала встречи.
             let deadline_scope = local_deadline_turns(&turns, window_turns);

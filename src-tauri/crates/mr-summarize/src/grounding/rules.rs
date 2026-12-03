@@ -58,7 +58,7 @@ fn hard_facts(text: &str, known: &[String]) -> Vec<(String, bool)> {
     let words: Vec<&str> = scrubbed.split_whitespace().collect();
     for (index, word) in words.iter().enumerate() {
         let clean = word.trim_matches(|c: char| !c.is_alphanumeric() && c != '-');
-        let at_start = sentence_start(&words, index);
+        let at_start = at_speaker_subject(&words, index, clean, known);
         if clean.contains('-') {
             for (part_idx, part) in clean.split('-').enumerate() {
                 let mut chars = part.chars();
@@ -90,6 +90,22 @@ fn hard_facts(text: &str, known: &[String]) -> Vec<(String, bool)> {
         facts.push((clean.to_owned(), at_start));
     }
     facts
+}
+
+fn at_speaker_subject(words: &[&str], index: usize, clean: &str, known: &[String]) -> bool {
+    if sentence_start(words, index) {
+        return true;
+    }
+    if index == 0 || !sentence_start(words, index - 1) {
+        return false;
+    }
+    // Фамилия во втором слове подлежащего «Имя Фамилия» не произносится в речи, но подтверждается спикером окна.
+    let prev = words[index - 1].trim_matches(|c: char| !c.is_alphanumeric() && c != '-');
+    known.iter().any(|name| {
+        name.split_whitespace().count() >= 2
+            && crate::extract::person_matches(prev, name)
+            && crate::extract::person_matches(clean, name)
+    })
 }
 
 fn known_speaker(word: &str, known: &[String]) -> bool {
@@ -125,23 +141,58 @@ fn fact_patterns() -> &'static [Regex] {
     })
 }
 
+fn russian_ordinal_ge2(token: &str) -> Option<u32> {
+    // «первый» и вводные «во-вторых/в-третьих» исключены, чтобы не ломать идиомы вроде «в первую очередь».
+    match token {
+        "второй" | "вторая" | "второе" | "вторую" | "второго" | "второму" | "вторым" => {
+            Some(2)
+        }
+        "третий" | "третья" | "третье" | "третью" | "третьего" | "третьему" | "третьим"
+        | "третьей" => Some(3),
+        "четвертый"
+        | "четвертая"
+        | "четвертое"
+        | "четвертую"
+        | "четвертого"
+        | "четвертому"
+        | "четвертым"
+        | "четвертой" => Some(4),
+        "пятый" | "пятая" | "пятое" | "пятую" | "пятого" | "пятому" | "пятым" | "пятой" => {
+            Some(5)
+        }
+        "шестой" | "шестая" | "шестое" | "шестую" | "шестого" | "шестому" | "шестым" => {
+            Some(6)
+        }
+        "седьмой" | "седьмая" | "седьмое" | "седьмую" | "седьмого" | "седьмому" | "седьмым" => {
+            Some(7)
+        }
+        "восьмой" | "восьмая" | "восьмое" | "восьмую" | "восьмого" | "восьмому" | "восьмым" => {
+            Some(8)
+        }
+        "девятый" | "девятая" | "девятое" | "девятую" | "девятого" | "девятому" | "девятым"
+        | "девятой" => Some(9),
+        "десятый" | "десятая" | "десятое" | "десятую" | "десятого" | "десятому" | "десятым"
+        | "десятой" => Some(10),
+        _ => None,
+    }
+}
+
 fn russian_word_number(token: &str) -> Option<u32> {
+    if let Some(ord) = russian_ordinal_ge2(token) {
+        return Some(ord);
+    }
     match token {
         "один" | "одна" | "одно" | "одну" | "одним" | "одного" | "одной" | "первый" | "первая"
         | "первое" | "первую" | "первого" => Some(1),
-        "два" | "две" | "двух" | "двумя" | "второй" | "вторая" | "второе" | "вторую" => {
-            Some(2)
-        }
-        "три" | "трех" | "третий" | "третья" | "третье" => Some(3),
-        "четыре" | "четырех" | "четвертый" | "четвертая" | "четвертое" => {
-            Some(4)
-        }
-        "пять" | "пяти" | "пятый" | "пятая" | "пятое" => Some(5),
-        "шесть" | "шести" | "шестой" | "шестая" => Some(6),
-        "семь" | "семи" | "седьмой" | "седьмая" => Some(7),
-        "восемь" | "восьми" | "восьмой" | "восьмая" => Some(8),
-        "девять" | "девяти" | "девятый" | "девятая" => Some(9),
-        "десять" | "десяти" | "десятый" | "десятая" => Some(10),
+        "два" | "две" | "двух" | "двумя" => Some(2),
+        "три" | "трех" => Some(3),
+        "четыре" | "четырех" => Some(4),
+        "пять" | "пяти" => Some(5),
+        "шесть" | "шести" => Some(6),
+        "семь" | "семи" => Some(7),
+        "восемь" | "восьми" => Some(8),
+        "девять" | "девяти" => Some(9),
+        "десять" | "десяти" => Some(10),
         "одиннадцать" | "одиннадцати" => Some(11),
         "двенадцать" | "двенадцати" => Some(12),
         "тринадцать" | "тринадцати" => Some(13),
@@ -313,7 +364,7 @@ pub(super) fn numbers_supported_with_speakers(item: &str, source: &str, speakers
         }
     }
 
-    re.find_iter(&clean_item).all(|m| {
+    let digits_ok = re.find_iter(&clean_item).all(|m| {
         if grouped_ranges
             .iter()
             .any(|&(s, e)| m.start() >= s && m.end() <= e)
@@ -322,7 +373,14 @@ pub(super) fn numbers_supported_with_speakers(item: &str, source: &str, speakers
         }
         let token = m.as_str().trim().replace(',', ".");
         numbers.contains(&token) || time_token_supported_as_words(&token, &norm_source)
-    })
+    });
+    if !digits_ok {
+        return false;
+    }
+    let norm_item = text::normalize(&clean_item);
+    norm_item
+        .split_whitespace()
+        .all(|tok| russian_ordinal_ge2(tok).is_none_or(|n| numbers.contains(&n.to_string())))
 }
 
 fn time_token_supported_as_words(token: &str, norm_source: &str) -> bool {

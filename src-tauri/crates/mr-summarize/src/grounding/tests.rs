@@ -1954,3 +1954,202 @@ fn source_turns_capped_to_three_without_duplicates() {
         }
     }
 }
+
+#[test]
+fn full_name_subject_and_llm_verified_plain_avoid_spurious_low_while_catching_ordinals() {
+    assert!(!rules::numbers_supported(
+        "Нанять третьего инженера.",
+        "Нужен ещё один инженер, чтобы было 2 стабильных."
+    ));
+    assert!(rules::numbers_supported(
+        "Нанять второго инженера.",
+        "Нужен ещё один инженер, чтобы было 2 стабильных."
+    ));
+    assert!(rules::numbers_supported(
+        "В первую очередь закрыть технический долг.",
+        "Закрыть технический долг."
+    ));
+    assert!(rules::numbers_supported(
+        "Объединить два сервиса в один контур.",
+        "Объединить сервис А и сервис Б."
+    ));
+
+    let transcript = Transcript {
+        utterances: vec![
+            u(0.0, "Анна Смирнова", "Нам нужен мониторинг очередей."),
+            u(
+                1.0,
+                "Борис Орлов",
+                "Предлагаю выделить роль владельца продукта для защиты скоупа.",
+            ),
+            u(
+                2.0,
+                "Борис Орлов",
+                "Нужен ещё один разработчик, чтобы было 2 стабильных.",
+            ),
+        ],
+    };
+    let preset = crate::preset::get("meeting").unwrap();
+
+    // Без LLM-верификатора полное «Имя Фамилия» в начале фразы подтверждается спикером окна.
+    let plain_parsed = parse::parse(
+        "## Кратко\n- Анна Смирнова отметила нехватку мониторинга очередей [#0]\n",
+        preset,
+    )
+    .unwrap();
+    let plain_grounded = ground(
+        &plain_parsed,
+        &transcript,
+        preset,
+        Detail::Normal,
+        Language::Ru,
+    );
+    assert!(
+        !plain_grounded.warnings.contains(&Warning::FactUnverified),
+        "{:?}",
+        plain_grounded
+    );
+
+    // С LLM-верификатором валидный перефраз с англицизмами сохраняет High,
+    // а искажённый порядковый счёт («третьего» вместо 2) получает FactUnverified + Low.
+    let verified_parsed = parse::parse(
+        "## Открытые вопросы\n\
+         - Борис Орлов предлагает роль Product Owner для защиты MVP [#1]\n\
+         - Борис Орлов предлагает нанять третьего разработчика [#2]\n",
+        preset,
+    )
+    .unwrap();
+    let mut scorer = NoReranker;
+    let mut verifier = MockVerifier::new(vec![
+        VerifyVerdict {
+            id: 0,
+            confirmed: true,
+            uncertain: false,
+            note: None,
+            assignee: None,
+            deadline: None,
+            turns: vec![1],
+        },
+        VerifyVerdict {
+            id: 0,
+            confirmed: true,
+            uncertain: false,
+            note: None,
+            assignee: None,
+            deadline: None,
+            turns: vec![2],
+        },
+    ]);
+    let summary = ground_with_verifier(
+        &verified_parsed,
+        &transcript,
+        preset,
+        Detail::Normal,
+        Language::Ru,
+        &mut scorer,
+        &mut verifier,
+    );
+    let qs = summary
+        .sections
+        .iter()
+        .find(|s| s.id == "questions")
+        .expect("questions");
+    assert_eq!(qs.items.len(), 2);
+    assert_eq!(qs.items[0].confidence, Some(ItemConfidence::High));
+    assert_eq!(qs.items[1].confidence, Some(ItemConfidence::Low));
+    assert!(summary.warnings.contains(&Warning::FactUnverified));
+}
+
+#[test]
+fn one_word_echo_turn_is_demoted_and_verifier_null_assignee_is_respected() {
+    struct MiddleBridgeBiasReranker;
+    impl PairScorer for MiddleBridgeBiasReranker {
+        fn score_pairs(&mut self, pairs: &[(&str, &str)]) -> Result<Vec<f32>, String> {
+            Ok(pairs
+                .iter()
+                .map(|(_, doc)| {
+                    if doc.contains("Позову.") && doc.contains("архитектуру") {
+                        5.0
+                    } else {
+                        1.2
+                    }
+                })
+                .collect())
+        }
+    }
+
+    let utterances = vec![
+        u(
+            0.0,
+            "Анна Смирнова",
+            "Я позову эксперта в следующую среду обсудить переход.",
+        ),
+        u(1.0, "Борис Орлов", "Позову."),
+        u(
+            2.0,
+            "Анна Смирнова",
+            "Он расскажет про их архитектуру и компромиссы.",
+        ),
+    ];
+    let transcript = Transcript {
+        utterances: utterances.clone(),
+    };
+    let preset = crate::preset::get("meeting").unwrap();
+    let parsed = parse::parse(
+        "## Задачи\n- Позвать эксперта обсудить архитектуру; Кто: Борис Орлов [#0,#1,#2]\n",
+        preset,
+    )
+    .unwrap();
+
+    let mut scorer = MiddleBridgeBiasReranker;
+    let mut verifier = MockVerifier::new(vec![VerifyVerdict {
+        id: 0,
+        confirmed: true,
+        uncertain: false,
+        note: None,
+        assignee: None,
+        deadline: None,
+        turns: vec![],
+    }]);
+    let summary = ground_with_verifier(
+        &parsed,
+        &transcript,
+        preset,
+        Detail::Normal,
+        Language::Ru,
+        &mut scorer,
+        &mut verifier,
+    );
+    let tasks = summary
+        .sections
+        .iter()
+        .find(|s| s.id == "tasks")
+        .expect("tasks");
+    assert_eq!(tasks.items.len(), 1);
+    assert!(
+        !tasks.items[0].source_turns.contains(&1),
+        "однословная вставка #1 не должна вытеснять содержательные реплики: {:?}",
+        tasks.items[0].source_turns
+    );
+    assert_eq!(
+        tasks.items[0].task.as_ref().unwrap().assignee,
+        None,
+        "null от верификатора не должен подменяться черновиком модели"
+    );
+
+    let prompt = crate::prompt::build_verify_with_nonce(
+        preset,
+        &utterances,
+        &[VerifyCandidate {
+            id: 0,
+            kind: VerifyKind::Task,
+            text: "Позвать эксперта обсудить архитектуру".into(),
+            model_assignee: Some("Борис Орлов".into()),
+            model_deadline: None,
+            window_turns: vec![0, 1, 2],
+        }],
+        Language::Ru,
+        "0123456789abcdef0123456789abcdef",
+    );
+    assert!(!prompt.user.contains("MODEL_META"));
+}

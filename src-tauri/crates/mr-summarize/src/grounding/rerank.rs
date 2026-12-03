@@ -473,9 +473,14 @@ fn format_turn_window_3(utterances: &[Utterance], idx: usize) -> String {
 }
 
 fn is_short_backchannel_anchor(raw: &str) -> bool {
-    raw.split_whitespace().count() <= 2
-        && !raw.chars().any(|c| c.is_ascii_digit())
-        && (noise::is_pure_backchannel(raw) || noise::is_assent(raw))
+    let words = raw.split_whitespace().count();
+    let has_digit = raw.chars().any(|c| c.is_ascii_digit());
+    if has_digit {
+        return false;
+    }
+    // Однословные вставки и обрывки диаризации в 3-репликовом окне собирают скор соседей,
+    // поэтому не должны вытеснять содержательные реплики из якорей.
+    words <= 1 || (words <= 2 && (noise::is_pure_backchannel(raw) || noise::is_assent(raw)))
 }
 
 fn item_tokens(item: &ParsedItem) -> HashSet<String> {

@@ -529,3 +529,84 @@ fn eleven_modalities_grammar_routing_and_synthesis_filtering() {
     .unwrap();
     assert!(call_b_lecture.user.contains("Внешний учебный кейс"));
 }
+
+#[test]
+fn self_correction_inside_cited_turns_and_positive_prohibition_rules_work() {
+    let preset = preset::get("meeting").unwrap();
+    let transcript = Transcript {
+        utterances: vec![
+            utt(0.0, "Анна", "Давай поставим срок до пятницы по карточке."),
+            utt(1.0, "Анна", "А, она и стоит до пятницы, всё уже есть."),
+            utt(
+                2.0,
+                "Борис",
+                "Договорились, платформу сейчас не меняем и переписывать не будем.",
+            ),
+            utt(
+                3.0,
+                "Анна",
+                "Мелкие правки напрямую не принимаем, всё идёт через дежурного.",
+            ),
+        ],
+    };
+    let plan = reconcile_map_events(
+        Vec::new(),
+        vec![
+            MapEvent {
+                chunk_index: 0,
+                kind: EventKind::Task,
+                section_id: Some("tasks".into()),
+                summary: "Поставить срок до пятницы по карточке".into(),
+                speaker: Some("Анна".into()),
+                assignee: Some("Анна".into()),
+                due: Some("до пятницы".into()),
+                condition: None,
+                turns: vec![0, 1],
+            },
+            MapEvent {
+                chunk_index: 0,
+                kind: EventKind::Agreed,
+                section_id: Some("decisions".into()),
+                summary: "Не менять и не переписывать платформу сейчас".into(),
+                speaker: Some("Борис".into()),
+                assignee: None,
+                due: None,
+                condition: None,
+                turns: vec![2],
+            },
+            MapEvent {
+                chunk_index: 0,
+                kind: EventKind::Agreed,
+                section_id: Some("decisions".into()),
+                summary: "Направлять запросы через дежурного без прямых мелких правок".into(),
+                speaker: Some("Анна".into()),
+                assignee: None,
+                due: None,
+                condition: None,
+                turns: vec![3],
+            },
+        ],
+        &transcript,
+        preset,
+    );
+    let self_corr = plan
+        .events
+        .iter()
+        .find(|e| e.turns == vec![0, 1])
+        .expect("самопоправка");
+    assert_eq!(self_corr.kind, EventKind::ExistingStatus);
+    assert_eq!(self_corr.assignee, None);
+    assert_eq!(self_corr.due, None);
+
+    let neg_rules: Vec<_> = plan
+        .events
+        .iter()
+        .filter(|e| e.kind == EventKind::Agreed)
+        .collect();
+    assert_eq!(
+        neg_rules.len(),
+        2,
+        "позитивные запреты не должны сбрасываться в proposal: {:?}",
+        plan.events
+    );
+}

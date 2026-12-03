@@ -44,22 +44,46 @@ fn has_reversal(turns: &[usize], utterances: &[Utterance]) -> bool {
     )
 }
 
+fn has_unagreed_marker(turns: &[usize], utterances: &[Utterance]) -> bool {
+    // «не будем»/«не делаем»/«не принимаем» встречаются в согласованных правилах и запретах,
+    // поэтому здесь отсекаем только явные маркеры отсутствия согласия или отмены.
+    any_turn_has_phrase(
+        turns,
+        utterances,
+        &[
+            "отменили",
+            "отменяем",
+            "отменено",
+            "отменяется",
+            "не приняли",
+            "не принято",
+            "не решили",
+            "не согласовали",
+            "not agreed",
+            "not approved",
+            "not decided",
+            "called off",
+            "cancelled",
+            "canceled",
+        ],
+    )
+}
+
 fn has_already_active_followup(turns: &[usize], utterances: &[Utterance]) -> bool {
     let Some(&last) = turns.last() else {
         return false;
     };
-    any_turn_has_phrase(
-        &[last + 1, last + 2],
-        utterances,
-        &[
-            "она и так",
-            "она и стоит",
-            "уже стоит",
-            "и так стоит",
-            "already set",
-            "already in place",
-        ],
-    )
+    const PHRASES: &[&str] = &[
+        "она и так",
+        "она и стоит",
+        "уже стоит",
+        "и так стоит",
+        "already set",
+        "already in place",
+    ];
+    // Самопоправка бывает уже внутри turns, поэтому одного хвоста [last + 1, last + 2] недостаточно.
+    any_turn_has_phrase(turns, utterances, PHRASES)
+        || any_turn_has_phrase(&[last + 1, last + 2], utterances, PHRASES)
 }
 
 fn has_conditional_readiness(summary: &str, turn_text: &str) -> bool {
@@ -200,12 +224,14 @@ fn gate_and_validate_events(
             continue;
         }
         if matches!(ev.kind, EventKind::Agreed | EventKind::ConditionalAgreement) {
-            let turn_text = joined_turn_text(&ev.turns, utterances);
-            // Отклонённая идея без явного подтверждения переводится в обсуждаемые предложения.
-            if !turn_text.is_empty()
-                && cues::decision_rejected(&turn_text)
+            if has_already_active_followup(&ev.turns, utterances) {
+                ev.kind = EventKind::ExistingStatus;
+                ev.condition = None;
+                ev.section_id = None;
+            } else if has_unagreed_marker(&ev.turns, utterances)
                 && !has_explicit_approval(&ev.summary, &ev.turns, utterances)
             {
+                // Отклонённая идея без явного подтверждения переводится в обсуждаемые предложения.
                 ev.kind = EventKind::Proposal;
                 ev.section_id = None;
             }

@@ -88,21 +88,21 @@ pub fn build_json_map_slice(
     append_speakers(&mut user, all_utterances, language);
     if en {
         user.push_str(&format!(
-            "\nExtract {min_events}-{max_events} key events from the target chunk turns into compact JSON. \
-             Priority order: (1) every confirmed rule, restriction, or conditional agreement (\"agreed\" / \"conditional_agreement\" with the caveat in condition — if a policy/condition is proposed and another speaker assents, capture it!); \
-             (2) every unconditional personal commitment or accepted assignment (\"task\" with assignee and verbatim due or null — never use \"task\" for conditional readiness \"ready only if...\"); \
+            "\nExtract {min_events}-{max_events} key events from the target chunk turns into compact JSON, covering the ENTIRE chunk from start to end (including its tail) without stopping after the first half. \
+             Priority order: (1) every confirmed team rule, workflow/routing policy, ban, group schedule, or conditional deal (\"agreed\" / \"conditional_agreement\" with the caveat in condition — classify policies, group events, and conditional deals here even when a person or day is named!); \
+             (2) every unconditional one-off personal commitment or accepted assignment (\"task\" with assignee strictly from the full commitment turn, never a 1-word echo, never when a speaker only says others could do it, and never for conditional readiness \"ready only if...\"); \
              (3) 2-3 major facts, risks, blockers, or voiced open questions. \
              Keep each summary concise (50-100 chars, 1 atomic topic from 1-3 adjacent turns; never stitch unrelated topics). \
-             Normalize obvious ASR slips and metaphors into neutral business prose. Preceding context block is read-only.\n"
+             Keep numbers, counts, roles, and causal reasons literal from the speech — do not do mental arithmetic or invent unstated motives. Preceding context block is read-only.\n"
         ));
     } else {
         user.push_str(&format!(
-            "\nИзвлеки {min_events}–{max_events} главных событий из целевых реплик чанка в компактный JSON. \
-             Приоритет: (1) все принятые правила, запреты и условные договорённости («agreed» / «conditional_agreement» с оговоркой в condition — если правило/условие предложено и собеседник согласился, фиксируй его!); \
-             (2) все безусловные личные обязательства и принятые поручения («task» с assignee и дословным due или null — НЕ ставь «task» для условной готовности «готов, только если...»); \
+            "\nИзвлеки {min_events}–{max_events} главных событий из целевых реплик чанка в компактный JSON, охватывая ВЕСЬ чанк от начала до конца (включая концовку), не останавливаясь на первой половине. \
+             Приоритет: (1) все принятые командные правила, порядок маршрутизации/работы, запреты, общие мероприятия и условные договорённости («agreed» / «conditional_agreement» с оговоркой в condition — относи правила, общие встречи и условные сделки сюда, даже если назван человек или день!); \
+             (2) все безусловные разовые личные обязательства и принятые поручения («task» с assignee строго из полной реплики обязательства, без однословных эхо-вставок, без «могут сделать другие» и без условной готовности «готов, только если...»); \
              (3) 2–3 ключевых факта, риска, блокера или реально озвученных открытых вопроса. \
              Пиши summary телеграфно (50–100 символов, 1 событие = 1 атомарная мысль из 1–3 смежных реплик; не склеивай разные темы). \
-             Поправляй явные оговорки ASR по контексту и передавай метафоры нейтральным деловым языком. Контекст до чанка служит только для связности — из него события не дублируй.\n"
+             Сохраняй числа, количество, роли и причины близко к словам спикера — не пересчитывай числа в уме и не додумывай несказанные мотивы. Контекст до чанка служит только для связности — из него события не дублируй.\n"
         ));
     }
 

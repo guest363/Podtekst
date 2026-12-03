@@ -28,15 +28,17 @@ pub fn build_synthesis_call_a(
     let system = if en {
         "Synthesize confirmed decisions and assigned/committed tasks strictly into compact JSON from the ### decisions and ### tasks E-event groups below. \
          Scan ALL parts Q1-Q4 from start to finish without stopping after Q1-Q2. Keep each item to 1 short sentence (<=25 words) and 1 atomic thought; \
-         NEVER merge two distinct events into one item and avoid repeating the exact same item in both decisions and tasks unless the task adds a distinct owner/deadline. \
-         Keep proposals out of decisions and conditional readiness out of tasks. Preserve conditions verbatim in condition. \
+         NEVER merge two distinct events into one item. Put confirmed team rules, routing policies, bans, group schedules, and conditional deals into decisions (preserving caveats verbatim in condition); \
+         put concrete one-off personal commitments/assignments with an explicit owner into tasks (a team rule/conditional deal in decisions and a distinct personal action executing it in tasks may each appear in their own section without repeating identical wording). \
+         Keep proposals out of decisions and conditional readiness out of tasks. Keep numbers, roles, and conditions literal from events. \
          Set who ONLY from assignee (NEVER from speaker), and due ONLY verbatim from due (never \"now\"). \
          Use exact event_refs like [\"E00\"]. Leave arrays empty if none are grounded."
     } else {
         "Синтезируй подтверждённые решения и принятые задачи строго в компактный JSON по группам E-событий (### decisions и ### tasks). \
          Просмотри ВСЕ части Q1–Q4 от начала до концовки, не останавливаясь на Q1–Q2. Пиши по 1 короткому предложению до 25 слов на пункт (1 мысль на пункт); \
-         НИКОГДА не склеивай два разных события в один пункт и не дублируй один и тот же текст одновременно в решениях и задачах, если задача не добавляет отдельного исполнителя или срок. \
-         Непринятые идеи в решения и условную готовность в задачи не включай. Оговорки и условия переноси в condition. \
+         НИКОГДА не склеивай два разных события в один пункт. Относи командные правила, порядок маршрутизации, запреты, общие планы и условные сделки в decisions (оговорку переноси дословно в condition); \
+         разовые личные обязательства и поручения с явным исполнителем — в tasks (договорённость в decisions и отдельное личное действие по ней в tasks могут быть в своих разделах без повторения одинаковой фразы). \
+         Непринятые идеи в решения и условную готовность в задачи не включай. Сохраняй числа, роли и условия точно по событиям. \
          Поле who заполняй ТОЛЬКО из «исполнитель» (НИКОГДА из «автор»), а due — ТОЛЬКО дословно из «срок» (не пиши «сейчас»). \
          Ссылайся строго через event_refs вроде [\"E00\"]. Если подтверждений нет — оставь массив пустым."
     }
@@ -139,13 +141,15 @@ pub fn build_synthesis_call_b(
         "Synthesize each requested narrative/status section strictly into compact JSON from the grouped ### section E-events below. \
          Cover Q1, Q2, Q3, and Q4 evenly (1-2 key items per quarter in summary sections, 3-5 concrete unresolved questions/blockers in questions). \
          Each bullet MUST be 1 atomic thought (<=25 words, no ';' joining) backed by 1 event (or 2 tightly linked events from the SAME quarter); \
-         NEVER stitch unrelated facts from different quarters into one bullet. Keep proposals labeled as proposals (never facts) and cite exact event_refs like [\"E00\"]. \
+         NEVER stitch unrelated facts from different quarters into one bullet. Keep numbers, counts, roles, and causal reasons literal from the events (no mental arithmetic or invented motives). \
+         Keep proposals labeled as proposals (never facts) and cite exact event_refs like [\"E00\"]. \
          Never output internal labels like \"Part 1\", \"Q1\", or \"[E00]\" inside item text."
     } else {
         "Синтезируй описательные и статусные разделы строго в компактный JSON по сгруппированным E-событиям ниже. \
          Охвати все 4 части (Q1, Q2, Q3, Q4) равномерно: по 1–2 ключевых тезиса на часть в обзоре и 3–5 конкретных нерешённых развилок/блокеров в вопросах. \
          Каждый пункт — 1 атомарная мысль (до 25 слов, без склейки через «;») по ОДНОМУ событию (или 2 тесно связанным из ОДНОЙ части); \
-         НИКОГДА не склеивай разные факты из разных частей встречи в один пункт. Предложения подавай как предложения (не как решения) и указывай event_refs вроде [\"E00\"]. \
+         НИКОГДА не склеивай разные факты из разных частей встречи в один пункт. Сохраняй числа, количество, роли и причины точно по событиям (не пересчитывай в уме и не додумывай мотивы). \
+         Предложения подавай как предложения (не как решения) и указывай event_refs вроде [\"E00\"]. \
          Никогда не пиши в тексте пунктов «Часть N», «Q1–Q4» или «[E00]»."
     }
     .to_owned();

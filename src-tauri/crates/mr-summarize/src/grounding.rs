@@ -11,7 +11,10 @@ mod rerank;
 mod rules;
 mod verify;
 use rerank::{dialogue_window, ItemEval, NEURAL_PLAIN_MIN_PROB};
-use rules::{decision_cue, hard_facts_supported, hard_facts_supported_with_speakers};
+use rules::{
+    decision_cue, hard_facts_supported, hard_facts_supported_with_speakers,
+    numbers_supported_with_speakers,
+};
 pub use verify::{
     parse_verdicts_json, ClaimVerifier, NoVerifier, VerifyCandidate, VerifyKind, VerifyVerdict,
 };
@@ -192,22 +195,26 @@ pub fn ground_with_verifier(
                         rejected += 1;
                         continue;
                     }
-                    let mut checked_item = if let Some(entry) = verified_map.remove(&key) {
-                        let Some(ok) = entry else {
-                            rejected += 1;
-                            continue;
+                    let (mut checked_item, llm_verified) =
+                        if let Some(entry) = verified_map.remove(&key) {
+                            let Some(ok) = entry else {
+                                rejected += 1;
+                                continue;
+                            };
+                            (ok, true)
+                        } else {
+                            (
+                                SummaryItem {
+                                    text: item.text.clone(),
+                                    role: section.role,
+                                    task: None,
+                                    source_turns: eval.source_turns.clone(),
+                                    confidence: None,
+                                    confidence_note: None,
+                                },
+                                false,
+                            )
                         };
-                        ok
-                    } else {
-                        SummaryItem {
-                            text: item.text.clone(),
-                            role: section.role,
-                            task: None,
-                            source_turns: eval.source_turns.clone(),
-                            confidence: None,
-                            confidence_note: None,
-                        }
-                    };
                     let window = dialogue_window(eval, item, &transcript.utterances);
                     let facts_ok = if window.is_empty() {
                         hard_facts_supported(&checked_item.text, &known, &normalized_support)
@@ -218,17 +225,27 @@ pub fn ground_with_verifier(
                             .map(|&i| transcript.utterances[i].text.as_str())
                             .collect::<Vec<_>>()
                             .join(" ");
-                        let local_norm = text::normalize(&local_text);
                         let local_speakers: Vec<&str> = window
                             .iter()
                             .map(|&i| transcript.utterances[i].speaker.as_str())
                             .collect();
-                        hard_facts_supported_with_speakers(
-                            &checked_item.text,
-                            &known,
-                            &local_norm,
-                            &local_speakers,
-                        )
+                        if llm_verified {
+                            // После LLM-сверки оставляем только структурную проверку чисел,
+                            // чтобы валидные перефразы и англицизмы не забивали отчёт флагом Low.
+                            numbers_supported_with_speakers(
+                                &checked_item.text,
+                                &local_text,
+                                &local_speakers,
+                            )
+                        } else {
+                            let local_norm = text::normalize(&local_text);
+                            hard_facts_supported_with_speakers(
+                                &checked_item.text,
+                                &known,
+                                &local_norm,
+                                &local_speakers,
+                            )
+                        }
                     };
                     if !facts_ok {
                         unverified += 1;
