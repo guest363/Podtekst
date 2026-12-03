@@ -604,6 +604,10 @@ pub(crate) fn run_http_server(state: Arc<Mutex<RecordingState>>, port: u16) -> b
                 (tiny_http::Method::Get, "/api/recordings") => {
                     json_response(request, json!({"recordings": recordings_list()}), 200);
                 }
+                (tiny_http::Method::Get, "/api/recordings/search") => {
+                    let q = query_param(&query, "q").unwrap_or_default();
+                    json_response(request, json!({"paths": media::search_recordings(&q)}), 200);
+                }
                 (tiny_http::Method::Post, "/api/recordings/rename") => {
                     let body = read_body_to_json(&mut request);
                     let path = body.get("path").and_then(|x| x.as_str()).unwrap_or("");

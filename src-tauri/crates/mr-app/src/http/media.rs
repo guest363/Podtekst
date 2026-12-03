@@ -236,6 +236,118 @@ pub(super) fn recordings_list() -> Vec<serde_json::Value> {
     out
 }
 
+fn file_stamp(path: &Path) -> (u64, u64) {
+    path.metadata()
+        .ok()
+        .map(|m| {
+            let mt = m
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            (m.len(), mt)
+        })
+        .unwrap_or((0, 0))
+}
+
+fn build_search_text(jp: &Path, jp_len: u64, sp: &Path, sp_len: u64) -> String {
+    let mut buf = String::new();
+    if jp_len > 0 {
+        if let Ok(raw) = std::fs::read_to_string(jp) {
+            if let Ok(data) = serde_json::from_str::<serde_json::Value>(&raw) {
+                if let Some(arr) = data.get("utterances").and_then(|u| u.as_array()) {
+                    for u in arr {
+                        if let Some(s) = u.get("speaker").and_then(|v| v.as_str()) {
+                            if !s.is_empty() {
+                                buf.push_str(s);
+                                buf.push(' ');
+                            }
+                        }
+                        if let Some(t) = u.get("text").and_then(|v| v.as_str()) {
+                            if !t.is_empty() {
+                                buf.push_str(t);
+                                buf.push('\n');
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if sp_len > 0 {
+        if let Ok(summary) = std::fs::read_to_string(sp) {
+            buf.push_str(&summary);
+        }
+    }
+    buf.to_lowercase()
+}
+
+fn search_text_matches(dir: &Path, stem: &str, q_lower: &str) -> bool {
+    type SearchCache =
+        std::collections::HashMap<String, ((u64, u64), (u64, u64), String)>;
+    static CACHE: OnceLock<Mutex<SearchCache>> = OnceLock::new();
+
+    let jp = dir.join(format!("{stem}.transcript.json"));
+    let sp = dir.join(format!("{stem}.summary.md"));
+    let jp_stamp = file_stamp(&jp);
+    let sp_stamp = file_stamp(&sp);
+    if jp_stamp.0 == 0 && sp_stamp.0 == 0 {
+        return false;
+    }
+
+    let key = jp.to_string_lossy().to_string();
+    let cache = CACHE.get_or_init(|| Mutex::new(std::collections::HashMap::new()));
+    if let Ok(guard) = cache.lock() {
+        if let Some((j, s, text)) = guard.get(&key) {
+            if *j == jp_stamp && *s == sp_stamp {
+                return text.contains(q_lower);
+            }
+        }
+    }
+
+    let text = build_search_text(&jp, jp_stamp.0, &sp, sp_stamp.0);
+    let matched = text.contains(q_lower);
+    if let Ok(mut guard) = cache.lock() {
+        if guard.len() >= CACHE_LIMIT {
+            guard.clear();
+        }
+        guard.insert(key, (jp_stamp, sp_stamp, text));
+    }
+    matched
+}
+
+pub(super) fn search_recordings(query: &str) -> Vec<String> {
+    let q = query.trim().to_lowercase();
+    if q.is_empty() {
+        return Vec::new();
+    }
+    let dir = save_dir();
+    let Ok(rd) = std::fs::read_dir(&dir) else {
+        return Vec::new();
+    };
+    let registry = crate::media_registry::load_registry();
+    let mut paths = Vec::new();
+    for entry in rd.flatten() {
+        let p = entry.path();
+        let ext = p
+            .extension()
+            .map(|e| e.to_string_lossy().to_lowercase())
+            .unwrap_or_default();
+        if !is_media_ext(&ext) || registry.is_hidden(&p) {
+            continue;
+        }
+        let stem = p
+            .file_stem()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_default();
+        if search_text_matches(&dir, &stem, &q) {
+            paths.push(p.to_string_lossy().to_string());
+        }
+    }
+    paths
+}
+
 /// Имя из заголовка `X-Filename`: только последний сегмент, без `..` и пустых имён.
 pub(super) fn safe_file_name(raw: &str) -> String {
     let decoded = percent_decode(raw);

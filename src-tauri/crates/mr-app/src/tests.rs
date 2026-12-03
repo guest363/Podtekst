@@ -1404,4 +1404,53 @@ mod live_api_tests {
         std::env::remove_var("MEETING_RECORDER_DATA_DIR");
         let _ = std::fs::remove_dir_all(&base);
     }
+
+    #[test]
+    fn recordings_search_matches_transcript_and_summary() {
+        let _guard = super::TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let base =
+            std::env::temp_dir().join(format!("mr-search-{}-{}", std::process::id(), now_secs()));
+        std::env::set_var("MEETING_RECORDER_DATA_DIR", &base);
+        std::fs::create_dir_all(&base).unwrap();
+        let cfg = serde_json::json!({"save_dir": base.to_string_lossy()});
+        std::fs::write(base.join("config.json"), serde_json::to_vec(&cfg).unwrap()).unwrap();
+
+        let rec = base.join("rec_01.wav");
+        std::fs::write(&rec, b"RIFF").unwrap();
+        std::fs::write(
+            base.join("rec_01.transcript.json"),
+            r#"{"utterances":[{"speaker":"Speaker_01","text":"TokenAlpha check"}]}"#,
+        )
+        .unwrap();
+        std::fs::write(base.join("rec_01.summary.md"), "## Summary\nTokenBeta\n").unwrap();
+
+        let port = free_port();
+        let state = Arc::new(Mutex::new(recording::RecordingState::default()));
+        std::thread::spawn(move || {
+            run_http_server(state, port);
+        });
+
+        let expected = rec.to_string_lossy().to_string();
+        for q in ["tokenalpha", "speaker_01", "tokenbeta"] {
+            let (st, v) = json(http(
+                port,
+                "GET",
+                &format!("/api/recordings/search?q={q}"),
+                &[],
+                &[],
+            ));
+            assert_eq!(st, 200);
+            let paths = v["paths"].as_array().unwrap();
+            assert_eq!(paths, &[serde_json::json!(expected)], "query={q}");
+        }
+
+        let (st, v) = json(http(port, "GET", "/api/recordings/search?q=", &[], &[]));
+        assert_eq!(st, 200);
+        assert!(v["paths"].as_array().unwrap().is_empty());
+
+        std::env::remove_var("MEETING_RECORDER_DATA_DIR");
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }

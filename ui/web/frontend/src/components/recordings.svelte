@@ -85,11 +85,47 @@ const filterByRange = (
   })
 }
 
+let contentMatches = $state<Set<string>>(new Set())
+
+$effect(() => {
+  const q = search.trim()
+  void items
+  if (!q) {
+    contentMatches = new Set()
+    return
+  }
+  const controller = new AbortController()
+  const timer = setTimeout(async () => {
+    try {
+      const r = await fetch(`/api/recordings/search?q=${encodeURIComponent(q)}`, {
+        signal: controller.signal,
+      })
+      const d = await readJsonSafe<{ paths?: string[] }>(r)
+      if (!controller.signal.aborted) {
+        contentMatches = new Set(d.paths || [])
+      }
+    } catch {
+      // При отмене или сетевом сбое продолжает работать локальный фильтр по названию.
+    }
+  }, 200)
+  return () => {
+    clearTimeout(timer)
+    controller.abort()
+  }
+})
+
 const mainFiltered = $derived.by(() => {
+  const q = search.trim().toLowerCase()
   const list =
-    search.trim() === ''
+    q === ''
       ? items
-      : items.filter((r) => r.name.toLowerCase().includes(search.trim().toLowerCase()))
+      : items.filter(
+          (r) =>
+            r.name.toLowerCase().includes(q) ||
+            displayRecTitle(r.name).toLowerCase().includes(q) ||
+            (r.date ?? '').toLowerCase().includes(q) ||
+            contentMatches.has(r.path),
+        )
 
   if (mainRangeStart) {
     return filterByRange(list, mainRangeStart, mainRangeEnd ?? mainRangeStart)
