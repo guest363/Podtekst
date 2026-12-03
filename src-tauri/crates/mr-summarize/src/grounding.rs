@@ -11,6 +11,8 @@ mod rerank;
 mod rules;
 mod verify;
 use rerank::{dialogue_window, ItemEval, NEURAL_PLAIN_MIN_PROB};
+pub(crate) use rules::condition_supported;
+pub(crate) use rules::numeric_tokens;
 use rules::{
     decision_cue, hard_facts_supported, hard_facts_supported_with_speakers,
     numbers_supported_with_speakers,
@@ -110,10 +112,6 @@ pub fn ground_with_verifier(
         .collect();
 
     let evals = rerank::evaluate(parsed, transcript, preset, &stems, scorer);
-    let neural_active = evals
-        .iter()
-        .flat_map(|sec| sec.iter())
-        .any(|eval| eval.neural_applied);
 
     let check_ctx = evidence::CheckCtx {
         transcript,
@@ -123,21 +121,25 @@ pub fn ground_with_verifier(
     };
     let mut verified_map =
         evidence::verify_all(parsed, &evals, &check_ctx, verifier, &mut warnings);
-    let rejected_claims: HashSet<_> = parsed
-        .sections
-        .iter()
-        .enumerate()
-        .filter(|(_, section)| evidence::needs_support(section.role))
-        .flat_map(|(sec_idx, section)| {
-            section
-                .items
-                .iter()
-                .enumerate()
-                .map(move |(item_idx, item)| ((sec_idx, item_idx), item))
-        })
-        .filter(|(key, _)| verified_map.get(key).is_none_or(Option::is_none))
-        .map(|(_, item)| text::normalize(&item.text))
-        .collect();
+    let rejected_claims: HashSet<_> = if verifier.is_active() {
+        HashSet::new()
+    } else {
+        parsed
+            .sections
+            .iter()
+            .enumerate()
+            .filter(|(_, section)| evidence::needs_support(section.role))
+            .flat_map(|(sec_idx, section)| {
+                section
+                    .items
+                    .iter()
+                    .enumerate()
+                    .map(move |(item_idx, item)| ((sec_idx, item_idx), item))
+            })
+            .filter(|(key, _)| verified_map.get(key).is_none_or(Option::is_none))
+            .map(|(_, item)| text::normalize(&item.text))
+            .collect()
+    };
 
     let mut rejected = 0;
 
@@ -169,13 +171,34 @@ pub fn ground_with_verifier(
                         confidence_note: None,
                     }
                 } else {
-                    if eval.neural_applied
-                        && !transcript.utterances.is_empty()
-                        && eval.max_prob < NEURAL_PLAIN_MIN_PROB
-                    {
-                        rejected += 1;
-                        continue;
-                    }
+                    let (mut checked_item, llm_verified) =
+                        if let Some(entry) = verified_map.remove(&key) {
+                            let Some(ok) = entry else {
+                                rejected += 1;
+                                continue;
+                            };
+                            (ok, true)
+                        } else {
+                            if eval.neural_applied
+                                && !transcript.utterances.is_empty()
+                                && eval.max_prob < NEURAL_PLAIN_MIN_PROB
+                                && !eval.has_lexical_evidence
+                            {
+                                rejected += 1;
+                                continue;
+                            }
+                            (
+                                SummaryItem {
+                                    text: item.text.clone(),
+                                    role: section.role,
+                                    task: None,
+                                    source_turns: eval.source_turns.clone(),
+                                    confidence: None,
+                                    confidence_note: None,
+                                },
+                                false,
+                            )
+                        };
                     let claim = text::normalize(&item.text);
                     if rejected_claims.contains(&claim)
                         && !rules::reversal_signal(&claim)
@@ -195,26 +218,6 @@ pub fn ground_with_verifier(
                         rejected += 1;
                         continue;
                     }
-                    let (mut checked_item, llm_verified) =
-                        if let Some(entry) = verified_map.remove(&key) {
-                            let Some(ok) = entry else {
-                                rejected += 1;
-                                continue;
-                            };
-                            (ok, true)
-                        } else {
-                            (
-                                SummaryItem {
-                                    text: item.text.clone(),
-                                    role: section.role,
-                                    task: None,
-                                    source_turns: eval.source_turns.clone(),
-                                    confidence: None,
-                                    confidence_note: None,
-                                },
-                                false,
-                            )
-                        };
                     let window = dialogue_window(eval, item, &transcript.utterances);
                     let facts_ok = if window.is_empty() {
                         hard_facts_supported(&checked_item.text, &known, &normalized_support)
@@ -284,12 +287,14 @@ pub fn ground_with_verifier(
     let lexical_shared = !scorer.is_neural();
     for (section, group) in parsed.sections.iter().zip(&mut sections) {
         merge::dedupe(group, section.role, lexical_shared);
-        if neural_active && matches!(section.role, SectionRole::Plain | SectionRole::Status) {
-            group.sort_by(|a, b| b.ev.total_cmp(&a.ev));
+        if matches!(section.role, SectionRole::Plain | SectionRole::Status) {
+            // В обзорных и статусных разделах сохраняем ход беседы по первой опорной реплике.
+            group.sort_by_key(|s| s.item.source_turns.first().copied().unwrap_or(usize::MAX));
         }
     }
     merge::dedupe_status_sections(&mut sections, &parsed.sections, lexical_shared);
     merge::dedupe_neural(&mut sections, &parsed.sections, scorer);
+    merge::dedupe_cross_section(&mut sections, &parsed.sections);
 
     let model_items: usize = parsed.sections.iter().map(|s| s.items.len()).sum();
     if model_items == 0 {

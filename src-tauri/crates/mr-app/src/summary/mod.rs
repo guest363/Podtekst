@@ -181,6 +181,7 @@ pub fn init() {
 pub fn shutdown() {
     #[cfg(not(target_os = "android"))]
     sidecar::kill_current();
+    pipeline::clear_reranker_cache();
 }
 
 pub fn invalidate_model_cache() {

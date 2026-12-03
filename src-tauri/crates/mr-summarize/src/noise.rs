@@ -168,7 +168,7 @@ pub(crate) fn skip_utterance_in_prompt_turn(
     {
         return true;
     }
-    matches_any(&norm, CHATTER_MARKERS)
+    words <= 8 && norm.chars().count() <= 60 && matches_any(&norm, CHATTER_MARKERS)
 }
 
 /// Отсеивание технических оргпунктов созвона (звук, перекличка, закрытый доступ, ссылка на звонок).

@@ -43,50 +43,46 @@ fn synthesis_interleaves_quarters_to_prevent_q1_head_starvation() {
         });
     }
     let plan = reconcile_map_events(Vec::new(), events, &transcript, preset);
-    let call_a = build_synthesis_call_a(preset, &plan, &utterances, Language::Ru).unwrap();
-    let q_tags_a: Vec<usize> = call_a
-        .user
-        .lines()
-        .filter(|l| l.starts_with("[E"))
-        .filter_map(|l| {
-            [("Q1)", 1usize), ("Q2)", 2), ("Q3)", 3), ("Q4)", 4)]
-                .into_iter()
-                .find_map(|(tag, q)| l.contains(tag).then_some(q))
-        })
-        .collect();
-    for q in 1..=4 {
+    let synth = build_synthesis(preset, &plan, &utterances, Language::Ru, Detail::Normal).unwrap();
+    assert!(!synth.user.contains("Q1)") && !synth.user.contains("Q4)"));
+    assert!(synth.user.contains("### decisions"));
+    assert!(synth.user.contains("### brief"));
+    let turn_tags = |section_header: &str| -> Vec<usize> {
+        let sec = synth.user.split(section_header).nth(1).unwrap();
+        let body = sec.split("### ").next().unwrap();
+        body.lines()
+            .filter(|l| l.starts_with("[E"))
+            .filter_map(|l| {
+                let meta = l.split(") ").next()?;
+                meta.rsplit('#').next()?.parse::<usize>().ok()
+            })
+            .collect()
+    };
+    let dec_turns = turn_tags("### decisions\n");
+    for q in 0..4 {
+        let lo = q * 10;
+        let hi = lo + 10;
         assert!(
-            q_tags_a.contains(&q),
-            "Call 3A пропустил Q{q}: {q_tags_a:?}"
+            dec_turns.iter().any(|&t| t >= lo && t < hi),
+            "decisions пропустил четверть {q}: {dec_turns:?}"
         );
     }
     assert!(
-        q_tags_a.windows(2).all(|w| w[0] <= w[1]),
-        "Call 3A должен идти хронологически: {q_tags_a:?}"
+        dec_turns.windows(2).all(|w| w[0] <= w[1]),
+        "decisions должны идти хронологически: {dec_turns:?}"
     );
-
-    let call_b =
-        build_synthesis_call_b(preset, &plan, &utterances, Language::Ru, Detail::Normal).unwrap();
-    assert!(call_b.user.contains("### brief"));
-    let q_tags_b: Vec<usize> = call_b
-        .user
-        .lines()
-        .filter(|l| l.starts_with("[E"))
-        .filter_map(|l| {
-            [("Q1)", 1usize), ("Q2)", 2), ("Q3)", 3), ("Q4)", 4)]
-                .into_iter()
-                .find_map(|(tag, q)| l.contains(tag).then_some(q))
-        })
-        .collect();
-    for q in 1..=4 {
+    let brief_turns = turn_tags("### brief\n");
+    for q in 0..4 {
+        let lo = q * 10;
+        let hi = lo + 10;
         assert!(
-            q_tags_b.contains(&q),
-            "Call 3B пропустил Q{q}: {q_tags_b:?}"
+            brief_turns.iter().any(|&t| t >= lo && t < hi),
+            "brief пропустил четверть {q}: {brief_turns:?}"
         );
     }
     assert!(
-        q_tags_b.windows(2).all(|w| w[0] <= w[1]),
-        "Call 3B должен идти хронологически: {q_tags_b:?}"
+        brief_turns.windows(2).all(|w| w[0] <= w[1]),
+        "brief должен идти хронологически: {brief_turns:?}"
     );
 }
 
@@ -237,38 +233,49 @@ fn action_and_narrative_only_presets_pass_structured_pipeline_and_grounding() {
         let parsed_map = parse_map_response_salvaged(&raw_map, 0, 0, 3, 3).unwrap();
         let plan = reconcile_map_events(parsed_map.topics, parsed_map.events, &transcript, p);
 
-        let call_a = build_synthesis_call_a(p, &plan, &transcript.utterances, Language::Ru);
-        assert_eq!(call_a.is_some(), expect_action);
-        let raw_a = call_a.map(|_| {
-            let dec = plan.events.iter().find(|e| e.kind == EventKind::Agreed).unwrap();
-            let task = plan.events.iter().find(|e| e.kind == EventKind::Task).unwrap();
-            serde_json::json!({
-                "decisions": [{"section_id": "decisions", "text": dec.summary, "condition": null, "event_refs": [dec.event_id]}],
-                "tasks": [{"section_id": "tasks", "action": task.summary, "who": task.assignee, "due": task.due, "event_refs": [task.event_id]}]
-            })
-            .to_string()
-        });
-        let call_b = build_synthesis_call_b(
+        let active_narr = active_narrative_sections(p, &plan);
+        let synth_g = synthesis_grammar(p, &active_narr, 6).unwrap();
+        assert_eq!(synth_g.contains("\\\"decisions\\\":"), expect_action);
+        let _synth_p = build_synthesis(
             p,
             &plan,
             &transcript.utterances,
             Language::Ru,
             Detail::Normal,
-        );
-        let raw_b = call_b.map(|_| {
-            let fact = plan
+        )
+        .unwrap();
+        let fact = plan
+            .events
+            .iter()
+            .find(|e| e.kind == EventKind::FactOrStatus)
+            .unwrap();
+        let mut root = serde_json::Map::new();
+        if expect_action {
+            let dec = plan
                 .events
                 .iter()
-                .find(|e| e.kind == EventKind::FactOrStatus)
+                .find(|e| e.kind == EventKind::Agreed)
                 .unwrap();
-            serde_json::json!({
-                "sections": [{"section_id": status_sec, "items": [{"text": fact.summary, "event_refs": [fact.event_id]}]}]
-            })
-            .to_string()
-        });
-        let merged =
-            merge_synthesis_outputs(p, Language::Ru, &plan, raw_a.as_deref(), raw_b.as_deref())
+            let task = plan
+                .events
+                .iter()
+                .find(|e| e.kind == EventKind::Task)
                 .unwrap();
+            root.insert(
+                "decisions".into(),
+                serde_json::json!([{"section_id": "decisions", "text": dec.summary, "condition": null, "event_refs": [dec.event_id]}]),
+            );
+            root.insert(
+                "tasks".into(),
+                serde_json::json!([{"section_id": "tasks", "action": task.summary, "who": task.assignee, "due": task.due, "event_refs": [task.event_id]}]),
+            );
+        }
+        root.insert(
+            "sections".into(),
+            serde_json::json!([{"section_id": status_sec, "items": [{"text": fact.summary, "event_refs": [fact.event_id]}]}]),
+        );
+        let raw_synth = serde_json::Value::Object(root).to_string();
+        let merged = merge_synthesis(p, Language::Ru, &plan, &raw_synth).unwrap();
         let grounded = crate::grounding::ground(
             &merged,
             &transcript,
@@ -390,15 +397,16 @@ fn eleven_modalities_grammar_routing_and_synthesis_filtering() {
         assert_ne!(ev.section_id, "tasks");
     }
 
-    let call_a = build_synthesis_call_a(meeting, &plan, &utterances, Language::Ru).unwrap();
-    assert!(!call_a.user.contains("Чужой кейс"));
-    assert!(!call_a.user.contains("Мониторинг уже включён"));
-
-    let call_b_meeting =
-        build_synthesis_call_b(meeting, &plan, &utterances, Language::Ru, Detail::Normal).unwrap();
-    assert!(!call_b_meeting.user.contains("Чужой кейс"));
-    assert!(call_b_meeting.user.contains("Мониторинг уже включён"));
-    assert!(call_b_meeting.user.contains("Хорошо бы ускорить"));
+    let synth_meeting =
+        build_synthesis(meeting, &plan, &utterances, Language::Ru, Detail::Normal).unwrap();
+    let dec_part = synth_meeting
+        .user
+        .split("### brief")
+        .next()
+        .unwrap_or(&synth_meeting.user);
+    assert!(!dec_part.contains("Чужой кейс"));
+    assert!(synth_meeting.user.contains("Мониторинг уже включён"));
+    assert!(synth_meeting.user.contains("Хорошо бы ускорить"));
 
     let plan_lecture = reconcile_map_events(
         Vec::new(),
@@ -416,7 +424,7 @@ fn eleven_modalities_grammar_routing_and_synthesis_filtering() {
         &transcript,
         lecture,
     );
-    let call_b_lecture = build_synthesis_call_b(
+    let synth_lecture = build_synthesis(
         lecture,
         &plan_lecture,
         &utterances,
@@ -424,7 +432,7 @@ fn eleven_modalities_grammar_routing_and_synthesis_filtering() {
         Detail::Normal,
     )
     .unwrap();
-    assert!(call_b_lecture.user.contains("Внешний учебный кейс"));
+    assert!(synth_lecture.user.contains("Внешний учебный кейс"));
 }
 
 #[test]
@@ -506,4 +514,74 @@ fn self_correction_inside_cited_turns_and_positive_prohibition_rules_work() {
         "позитивные запреты не должны сбрасываться в proposal: {:?}",
         plan.events
     );
+}
+
+#[test]
+fn reconcile_preserves_question_and_task_gates_strictly_by_turn_scope() {
+    let preset = preset::get("meeting").unwrap();
+    let utterances = vec![
+        utt(0.0, "Анна", "Предлагаю перенести демо на четверг."),
+        utt(1.0, "Борис", "Да."),
+        utt(2.0, "Борис", "Но лучше оставим на пятницу."),
+        utt(3.0, "Вера", "Почему отменили миграцию сервиса?"),
+        utt(4.0, "Спикер 1", "Коллеги, я сверстаю отчёт для Ивана."),
+        utt(5.0, "Дмитрий", "Дмитрий проверит логи."),
+    ];
+    let transcript = Transcript { utterances };
+    let events = vec![
+        MapEvent {
+            chunk_index: 0,
+            kind: EventKind::Proposal,
+            section_id: Some("decisions".into()),
+            summary: "Перенести демо на четверг".into(),
+            speaker: Some("Анна".into()),
+            assignee: None,
+            due: None,
+            condition: None,
+            turns: vec![0],
+        },
+        MapEvent {
+            chunk_index: 0,
+            kind: EventKind::Question,
+            section_id: Some("questions".into()),
+            summary: "Почему отменили миграцию сервиса?".into(),
+            speaker: Some("Вера".into()),
+            assignee: None,
+            due: None,
+            condition: None,
+            turns: vec![3],
+        },
+        MapEvent {
+            chunk_index: 0,
+            kind: EventKind::Task,
+            section_id: Some("tasks".into()),
+            summary: "Сверстать отчёт".into(),
+            speaker: Some("Спикер 1".into()),
+            assignee: Some("Дмитрий".into()),
+            due: None,
+            condition: None,
+            turns: vec![4],
+        },
+        MapEvent {
+            chunk_index: 0,
+            kind: EventKind::Task,
+            section_id: Some("tasks".into()),
+            summary: "Проверить логи".into(),
+            speaker: Some("Дмитрий".into()),
+            assignee: Some("Команда".into()),
+            due: None,
+            condition: None,
+            turns: vec![5],
+        },
+    ];
+    let plan = reconcile_map_events(Vec::new(), events, &transcript, preset);
+    let prop = plan.events.iter().find(|e| e.turns == vec![0]).unwrap();
+    assert_eq!(prop.kind, EventKind::Proposal);
+    let q = plan.events.iter().find(|e| e.turns == vec![3]).unwrap();
+    assert_eq!(q.kind, EventKind::Question);
+    let task_roster_leak = plan.events.iter().find(|e| e.turns == vec![4]).unwrap();
+    assert_eq!(task_roster_leak.kind, EventKind::Task);
+    assert_eq!(task_roster_leak.assignee, None);
+    let task_generic = plan.events.iter().find(|e| e.turns == vec![5]).unwrap();
+    assert_eq!(task_generic.assignee, None);
 }

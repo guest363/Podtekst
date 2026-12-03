@@ -89,6 +89,7 @@ pub struct ReconciledEvent {
 pub struct ReconciledPlan {
     pub topics: Vec<String>,
     pub events: Vec<ReconciledEvent>,
+    pub cancelled: Vec<ReconciledEvent>,
     pub by_id: HashMap<String, usize>,
 }
 
@@ -172,7 +173,7 @@ pub fn parse_map_response_salvaged(
         });
     }
 
-    let raw_events = salvage_event_objects(slice);
+    let raw_events: Vec<RawMapEvent> = salvage_array_objects(slice, "\"events\"");
     if raw_events.is_empty() {
         return Err(SummaryError::InvalidOutput(
             "оборванный JSON карты не содержит событий".into(),
@@ -187,14 +188,17 @@ pub fn parse_map_response_salvaged(
     })
 }
 
-fn salvage_event_objects(json_prefix: &str) -> Vec<RawMapEvent> {
-    let Some(events_pos) = json_prefix.find("\"events\"") else {
+pub(super) fn salvage_array_objects<T: serde::de::DeserializeOwned>(
+    json: &str,
+    key: &str,
+) -> Vec<T> {
+    let Some(pos) = json.find(key) else {
         return Vec::new();
     };
-    let Some(arr_rel) = json_prefix[events_pos..].find('[') else {
+    let Some(arr_rel) = json[pos + key.len()..].find('[') else {
         return Vec::new();
     };
-    let rest = &json_prefix[events_pos + arr_rel + 1..];
+    let rest = &json[pos + key.len() + arr_rel + 1..];
     let mut out = Vec::new();
     let mut in_string = false;
     let mut escaped = false;
@@ -227,8 +231,8 @@ fn salvage_event_objects(json_prefix: &str) -> Vec<RawMapEvent> {
                     depth -= 1;
                     if depth == 0 {
                         if let Some(s) = obj_start.take() {
-                            if let Ok(ev) = serde_json::from_str::<RawMapEvent>(&rest[s..=idx]) {
-                                out.push(ev);
+                            if let Ok(item) = serde_json::from_str::<T>(&rest[s..=idx]) {
+                                out.push(item);
                             }
                         }
                     }
@@ -278,7 +282,13 @@ fn convert_raw_events(
         let assignee = (item.kind == EventKind::Task)
             .then(|| clean_opt(item.assignee).filter(|w| !extract::is_placeholder_name(w)))
             .flatten();
-        let due = clean_opt(item.due).filter(|d| !deadline::is_filler_deadline(d));
+        if item.kind == EventKind::Task {
+            let spks: Vec<&str> = speaker.as_deref().into_iter().collect();
+            if extract::is_degenerate_task_text(&summary, assignee.as_deref(), &spks) {
+                continue;
+            }
+        }
+        let due = clean_opt(item.due).filter(|d| deadline::is_temporal_deadline(d));
         let condition = clean_opt(item.condition);
         out.push(MapEvent {
             chunk_index,
@@ -301,8 +311,6 @@ pub fn clean_event_text(raw: &str) -> String {
         [
             r"\(\s*(?:спикер|кто|speaker|who)\s*=[^)]*\)",
             r"\[(?:#?\d+(?:\s*,\s*#?\d+)*|E\d{2})\]",
-            r"(?i)\bЧасть\s+\d+\b\s*[:.—-]?\s*",
-            r"(?i)\bQ[1-4](?:\s*[–-]\s*Q?[1-4])?\b\s*[:.—-]?\s*",
         ]
         .iter()
         .map(|p| Regex::new(p).expect("artifact scrub regex"))
@@ -314,6 +322,76 @@ pub fn clean_event_text(raw: &str) -> String {
     }
     let compact = work.split_whitespace().collect::<Vec<_>>().join(" ");
     clip_chars(&compact, 260)
+}
+
+pub(crate) fn is_open_uncertainty(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.ends_with('?') {
+        return true;
+    }
+    let norm = crate::text::normalize(trimmed);
+    [
+        "неясно",
+        "неизвестно",
+        "остается открытым",
+        "вопрос о",
+        "вопрос кто",
+        "unclear",
+        "unknown",
+        "open question",
+    ]
+    .iter()
+    .any(|m| crate::text::contains_phrase_normalized(&norm, m))
+}
+
+/// Отсекает из решений одиночные заявления сторон, статусы отсутствия доказательств
+/// и открытые неопределённости без принятого сторонами или судом решения.
+pub(crate) fn is_non_decision_statement(raw: &str) -> bool {
+    if is_open_uncertainty(raw) {
+        return true;
+    }
+    let norm = crate::text::normalize(raw);
+    let single_party_or_missing = [
+        "утверждает что",
+        "считает что",
+        "заявляет что",
+        "полагает что",
+        "настаивает на",
+        "ссылается на",
+        "просит суд",
+        "возражает против",
+        "не предоставил",
+        "не представил",
+        "claims that",
+        "argues that",
+        "requests the court",
+        "failed to provide",
+    ]
+    .iter()
+    .any(|m| crate::text::contains_phrase_normalized(&norm, m));
+    if !single_party_or_missing {
+        return false;
+    }
+    let has_agreement_or_ruling = [
+        "решили",
+        "договорились",
+        "постановили",
+        "определил",
+        "назначил",
+        "отказал",
+        "удовлетворил",
+        "утвердили",
+        "согласовали",
+        "фиксируем",
+        "agreed",
+        "decided",
+        "ordered",
+        "scheduled",
+        "ruled",
+    ]
+    .iter()
+    .any(|m| crate::text::contains_phrase_normalized(&norm, m));
+    !has_agreement_or_ruling
 }
 
 pub(crate) fn clip_chars(text: &str, max_chars: usize) -> String {

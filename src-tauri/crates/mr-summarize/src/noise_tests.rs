@@ -42,6 +42,14 @@ fn keeps_short_transcripts_untouched_and_drops_call_setup_on_larger_ones() {
         "Решили перенести релиз на пятницу из-за ошибки сервиса",
         12
     ));
+    assert!(!skip_same_speaker(
+        "Добрый день, мы переходим к обсуждению бюджета и договоров на следующий год",
+        12
+    ));
+    assert!(!skip_same_speaker(
+        "Все собрали необходимые справки и выписки по счёту для передачи судье",
+        12
+    ));
 }
 
 #[test]

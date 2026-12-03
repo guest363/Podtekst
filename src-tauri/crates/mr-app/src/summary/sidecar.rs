@@ -55,11 +55,14 @@ pub fn touch() {
     *last_used().lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
 }
 
-fn agent() -> ureq::Agent {
-    ureq::AgentBuilder::new()
-        .timeout_connect(Duration::from_millis(300))
-        .timeout_read(Duration::from_millis(1000))
-        .build()
+fn probe_agent() -> &'static ureq::Agent {
+    static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
+    AGENT.get_or_init(|| {
+        ureq::AgentBuilder::new()
+            .timeout_connect(Duration::from_millis(300))
+            .timeout_read(Duration::from_millis(1000))
+            .build()
+    })
 }
 
 fn auth(token: &str) -> String {
@@ -67,7 +70,7 @@ fn auth(token: &str) -> String {
 }
 
 fn health_ok(port: u16, token: &str) -> bool {
-    agent()
+    probe_agent()
         .get(&format!("http://127.0.0.1:{port}/health"))
         .set("Authorization", &auth(token))
         .call()
@@ -78,7 +81,7 @@ fn health_ok(port: u16, token: &str) -> bool {
 /// `/props` подтверждает, что на порту именно наш alias, файл модели и
 /// контекст; одного 200 от чужого локального слушателя недостаточно.
 fn props_ok(port: u16, token: &str, model_path: &Path, n_ctx: u32) -> bool {
-    let Ok(response) = agent()
+    let Ok(response) = probe_agent()
         .get(&format!("http://127.0.0.1:{port}/props"))
         .set("Authorization", &auth(token))
         .call()
@@ -146,6 +149,9 @@ pub struct SidecarBackend {
     /// Потолок контекста после аварийного переключения с GPU на CPU.
     ctx_cap: Option<u32>,
     load_ms: u64,
+    http_tokens: ureq::Agent,
+    http_generate: ureq::Agent,
+    probed: Option<(u16, PathBuf, u32)>,
 }
 
 impl SidecarBackend {
@@ -171,6 +177,15 @@ impl SidecarBackend {
             gpu_integrated,
             ctx_cap: None,
             load_ms: 0,
+            http_tokens: ureq::AgentBuilder::new()
+                .timeout_connect(Duration::from_secs(2))
+                .timeout_read(Duration::from_secs(30))
+                .build(),
+            http_generate: ureq::AgentBuilder::new()
+                .timeout_connect(Duration::from_secs(2))
+                .timeout_read(Duration::from_secs(300))
+                .build(),
+            probed: None,
         }
     }
 
@@ -186,6 +201,7 @@ impl SidecarBackend {
         self.gpu_backend = None;
         self.gpu_integrated = None;
         self.ctx_cap = Some(config::cpu_fallback_context_tokens(requested_ctx));
+        self.probed = None;
     }
 
     fn ensure_loaded(
@@ -217,13 +233,25 @@ impl SidecarBackend {
         let reuse = match cell.as_mut() {
             Some(state) => {
                 let alive = state.child.try_wait().ok().flatten().is_none();
-                alive
-                    && state.model_sha == self.model_sha
-                    && state.gpu_layers == self.gpu_layers
-                    && state.gpu_device == self.gpu_device
-                    && state.gpu_backend == self.gpu_backend
-                    && health_ok(state.port, &state.token)
+                if !alive
+                    || state.model_sha != self.model_sha
+                    || state.gpu_layers != self.gpu_layers
+                    || state.gpu_device != self.gpu_device
+                    || state.gpu_backend != self.gpu_backend
+                {
+                    false
+                } else if self.probed.as_ref().is_some_and(|(p, m, c)| {
+                    *p == state.port && *m == req.model_path && *c == n_ctx
+                }) {
+                    true
+                } else if health_ok(state.port, &state.token)
                     && props_ok(state.port, &state.token, &req.model_path, n_ctx)
+                {
+                    self.probed = Some((state.port, req.model_path.clone(), n_ctx));
+                    true
+                } else {
+                    false
+                }
             }
             None => false,
         };
@@ -232,6 +260,7 @@ impl SidecarBackend {
             touch();
             return Ok(());
         }
+        self.probed = None;
         kill_state(cell.take());
         drop(cell);
         let port_guard = reserve_port()?;
@@ -313,6 +342,7 @@ impl SidecarBackend {
             stderr: Some(stderr),
         });
         drop(cell);
+        self.probed = Some((port, req.model_path.clone(), n_ctx));
         touch();
         Ok(())
     }
@@ -335,16 +365,16 @@ impl SidecarBackend {
         on_event: &mut dyn FnMut(BackendEvent),
     ) -> Result<String, BackendError> {
         let (port, token) = self.connection(req, cancel)?;
-        let agent = ureq::AgentBuilder::new()
-            .timeout_connect(Duration::from_secs(2))
-            .timeout_read(Duration::from_secs(300))
-            .build();
-        let response = agent
+        let response = self
+            .http_generate
             .post(&format!("http://127.0.0.1:{port}/v1/chat/completions"))
             .set("Content-Type", "application/json")
             .set("Authorization", &auth(&token))
             .send_string(&completion_body(req, true).to_string())
-            .map_err(map_ureq)?;
+            .map_err(|e| {
+                self.probed = None;
+                map_ureq(e)
+            })?;
         on_event(BackendEvent {
             phase: Phase::Generate,
             tokens_done: 0,
@@ -489,17 +519,18 @@ impl SummaryBackend for SidecarBackend {
         }
 
         let (port, token) = self.connection(req, cancel)?;
-        let response = ureq::AgentBuilder::new()
-            .timeout_connect(Duration::from_secs(2))
-            .timeout_read(Duration::from_secs(30))
-            .build()
+        let response = self
+            .http_tokens
             .post(&format!(
                 "http://127.0.0.1:{port}/v1/chat/completions/input_tokens"
             ))
             .set("Content-Type", "application/json")
             .set("Authorization", &auth(&token))
             .send_string(&completion_body(req, false).to_string())
-            .map_err(map_ureq)?;
+            .map_err(|e| {
+                self.probed = None;
+                map_ureq(e)
+            })?;
         let count: TokenCount = serde_json::from_reader(response.into_reader().take(1024))
             .map_err(|_| BackendError::Http("invalid input token count".to_string()))?;
         Ok(count.input_tokens)
@@ -586,6 +617,7 @@ pub fn arm_idle_monitor() {
             .elapsed();
         if elapsed >= IDLE_KILL && loaded_model_sha().is_some() {
             kill_current();
+            super::pipeline::clear_reranker_cache();
             touch();
         }
     });

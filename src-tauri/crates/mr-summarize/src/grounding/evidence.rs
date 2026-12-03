@@ -3,7 +3,7 @@ use std::collections::{HashMap, HashSet};
 use crate::artifact::{DeadlineSource, ItemConfidence, SummaryItem, TaskMeta, Warning};
 use crate::extract::{self, TaskKind};
 use crate::parse::{ParsedItem, ParsedSummary};
-use crate::preset::{Preset, ProtocolMode, SectionRole};
+use crate::preset::{Preset, SectionRole};
 use crate::text::{self, Language, Transcript, Utterance};
 use crate::{cues, deadline};
 
@@ -15,10 +15,7 @@ use super::rules::{
     confirmed_decision, decision_topic, hard_facts_supported_with_speakers,
     numbers_supported_with_speakers, verbatim_decision,
 };
-use super::verify::{
-    audit_verdict, mentions_known_speaker, ClaimVerifier, VerifyCandidate, VerifyKind,
-    MAX_VERIFY_BATCH,
-};
+use super::verify::{audit_verdict, ClaimVerifier, VerifyCandidate, VerifyKind, MAX_VERIFY_BATCH};
 
 pub(super) fn needs_support(role: SectionRole) -> bool {
     matches!(role, SectionRole::Decision | SectionRole::Task)
@@ -90,8 +87,11 @@ pub(super) fn verify_all(
                 continue;
             }
 
-            if needs_support(section.role) {
-                if eval.neural_applied && eval.max_prob < NEURAL_ACTION_MIN_PROB {
+            let kind = if needs_support(section.role) {
+                if eval.neural_applied
+                    && eval.max_prob < NEURAL_ACTION_MIN_PROB
+                    && !(verifier.is_active() && eval.has_lexical_evidence)
+                {
                     push_dropped_warning(section.role, warnings);
                     results.insert(key, None);
                     continue;
@@ -108,131 +108,266 @@ pub(super) fn verify_all(
                     results.insert(key, verified);
                     continue;
                 }
-                let kind = if section.role == SectionRole::Decision {
+                if section.role == SectionRole::Decision {
                     VerifyKind::Decision
                 } else {
                     VerifyKind::Task
-                };
-                let norm_key = text::normalize(&item.text);
-                if !seen_pending.insert((sec_idx, norm_key)) {
-                    results.insert(key, None);
-                    continue;
                 }
-                let window = dialogue_window(eval, item, utterances);
-                if window.is_empty() {
-                    push_dropped_warning(section.role, warnings);
-                    results.insert(key, None);
-                    continue;
-                }
-                let window_text = joined_text(&window, utterances);
-                let window_speakers = joined_speakers(&window, utterances);
-                // Явные галлюцинации чисел отсекаются до вызова LLM.
-                if !numbers_supported_with_speakers(&item.text, &window_text, &window_speakers) {
-                    push_dropped_warning(section.role, warnings);
-                    results.insert(key, None);
-                    continue;
-                }
-                pending.push(PendingReview {
-                    key,
-                    kind,
-                    item,
-                    eval,
-                    window,
-                });
             } else if verifier.is_active()
                 && !utterances.is_empty()
-                && (!eval.neural_applied || eval.max_prob >= NEURAL_PLAIN_MIN_PROB)
-                && (is_question_sec
-                    || preset.protocol_mode == ProtocolMode::Strict
-                    || mentions_known_speaker(&item.text, known))
+                && (!eval.neural_applied
+                    || eval.max_prob >= NEURAL_PLAIN_MIN_PROB
+                    || eval.has_lexical_evidence)
+                && (is_question_sec || plain_needs_verification(item, eval, utterances, known))
             {
-                let kind = if is_question_sec {
+                if is_question_sec {
                     VerifyKind::Question
                 } else {
                     VerifyKind::AttributedClaim
-                };
-                let norm_key = text::normalize(&item.text);
-                if !seen_pending.insert((sec_idx, norm_key)) {
-                    results.insert(key, None);
-                    continue;
                 }
-                let window = dialogue_window(eval, item, utterances);
-                if !window.is_empty() {
-                    pending.push(PendingReview {
-                        key,
-                        kind,
-                        item,
-                        eval,
-                        window,
-                    });
-                }
+            } else {
+                continue;
+            };
+
+            let norm_key = text::normalize(&item.text);
+            if !seen_pending.insert((sec_idx, norm_key)) {
+                results.insert(key, None);
+                continue;
             }
+            let window = dialogue_window(eval, item, utterances);
+            if window.is_empty() {
+                if needs_support(section.role) {
+                    push_dropped_warning(section.role, warnings);
+                }
+                results.insert(key, None);
+                continue;
+            }
+            let window_text = joined_text(&window, utterances);
+            let window_speakers = joined_speakers(&window, utterances);
+            // Явные галлюцинации чисел отсекаются до вызова LLM.
+            if !numbers_supported_with_speakers(&item.text, &window_text, &window_speakers) {
+                if needs_support(section.role) {
+                    push_dropped_warning(section.role, warnings);
+                }
+                results.insert(key, None);
+                continue;
+            }
+            pending.push(PendingReview {
+                key,
+                kind,
+                item,
+                eval,
+                window,
+            });
         }
     }
 
     if !pending.is_empty() && verifier.is_active() {
-        // Группировка по типу пункта даёт попадание в KV-кэш профильного промпта сверки.
-        pending.sort_by_key(|p| match p.kind {
+        // Разделяем пакеты по роли для MODE-инструкции над DATA, сохраняя общий system и KV-кэш.
+        let kind_rank = |kind: VerifyKind| match kind {
             VerifyKind::Decision => 0u8,
             VerifyKind::Task => 1,
             VerifyKind::Question => 2,
             VerifyKind::AttributedClaim => 3,
-        });
-        for chunk in pending.chunks(MAX_VERIFY_BATCH) {
-            let batch: Vec<VerifyCandidate> = chunk
-                .iter()
-                .enumerate()
-                .map(|(id, p)| {
-                    let (who, due) = p.item.task.as_ref().map(fields).unwrap_or_default();
-                    VerifyCandidate {
-                        id,
-                        kind: p.kind,
-                        text: p.item.text.clone(),
-                        model_assignee: who.map(str::to_owned),
-                        model_deadline: due.map(str::to_owned),
-                        window_turns: p.window.clone(),
-                    }
-                })
-                .collect();
-            let by_id = collect_batch_verdicts(verifier, &batch, ctx, preset);
+        };
+        pending.sort_by_key(|p| (kind_rank(p.kind), p.window.first().copied().unwrap_or(0)));
+        for group in pending.chunk_by(|a, b| a.kind == b.kind) {
+            let batch_size = if matches!(
+                group[0].kind,
+                VerifyKind::Question | VerifyKind::AttributedClaim
+            ) {
+                4
+            } else {
+                MAX_VERIFY_BATCH
+            };
+            for chunk in group.chunks(batch_size) {
+                let batch: Vec<VerifyCandidate> = chunk
+                    .iter()
+                    .enumerate()
+                    .map(|(id, p)| {
+                        let (who, due) = p.item.task.as_ref().map(fields).unwrap_or_default();
+                        VerifyCandidate {
+                            id,
+                            kind: p.kind,
+                            text: p.item.text.clone(),
+                            model_assignee: who.map(str::to_owned),
+                            model_deadline: due.map(str::to_owned),
+                            window_turns: p.window.clone(),
+                        }
+                    })
+                    .collect();
+                let by_id = collect_batch_verdicts(verifier, &batch, ctx, preset);
 
-            for (id, p) in chunk.iter().enumerate() {
-                let outcome = match by_id.get(&id) {
-                    Some(verdict) => audit_verdict(
-                        p.item, p.kind, p.eval, &p.window, verdict, utterances, known,
-                    ),
-                    // Сбой или пропуск в ответе верификатора откатывается к эвристике, но с Low.
-                    None => match p.kind {
-                        VerifyKind::Decision => {
-                            verify_decision(p.item, p.eval, utterances, &stems, known)
-                                .map(|it| mark_missing_verifier(it, ctx.language))
-                        }
-                        VerifyKind::Task => verify_task(p.item, p.eval, utterances, &stems, known)
-                            .map(|it| mark_missing_verifier(it, ctx.language)),
-                        VerifyKind::Question | VerifyKind::AttributedClaim => {
-                            Some(mark_missing_verifier(
-                                SummaryItem {
-                                    text: p.item.text.clone(),
-                                    role: p.item.role,
-                                    task: None,
-                                    source_turns: cap_source_turns(p.eval.source_turns.clone()),
-                                    confidence: None,
-                                    confidence_note: None,
-                                },
-                                ctx.language,
-                            ))
-                        }
-                    },
-                };
-                if needs_support(p.item.role) {
-                    emit_outcome_warnings(p.item.role, p.item, &outcome, warnings);
+                for (id, p) in chunk.iter().enumerate() {
+                    let outcome = match by_id.get(&id) {
+                        Some(verdict) => audit_verdict(
+                            p.item, p.kind, p.eval, &p.window, verdict, utterances, known,
+                        ),
+                        // Сбой или пропуск в ответе верификатора откатывается к эвристике, но с Low.
+                        None => match p.kind {
+                            VerifyKind::Decision => {
+                                verify_decision(p.item, p.eval, utterances, &stems, known)
+                                    .map(|it| mark_missing_verifier(it, ctx.language))
+                            }
+                            VerifyKind::Task => {
+                                verify_task(p.item, p.eval, utterances, &stems, known)
+                                    .map(|it| mark_missing_verifier(it, ctx.language))
+                            }
+                            VerifyKind::Question | VerifyKind::AttributedClaim => {
+                                Some(mark_missing_verifier(
+                                    SummaryItem {
+                                        text: p.item.text.clone(),
+                                        role: p.item.role,
+                                        task: None,
+                                        source_turns: cap_source_turns(p.eval.source_turns.clone()),
+                                        confidence: None,
+                                        confidence_note: None,
+                                    },
+                                    ctx.language,
+                                ))
+                            }
+                        },
+                    };
+                    if needs_support(p.item.role) {
+                        emit_outcome_warnings(p.item.role, p.item, &outcome, warnings);
+                    }
+                    results.insert(p.key, outcome);
                 }
-                results.insert(p.key, outcome);
             }
         }
     }
 
     results
+}
+
+fn has_negation_or_exception(norm: &str) -> bool {
+    const MARKERS: &[&str] = &[
+        "не",
+        "нет",
+        "ни",
+        "без",
+        "кроме",
+        "за исключением",
+        "однако",
+        "но",
+        "если",
+        "только",
+        "при условии",
+        "отказ",
+        "отмен",
+        "not",
+        "no",
+        "without",
+        "except",
+        "unless",
+        "however",
+        "never",
+    ];
+    MARKERS
+        .iter()
+        .any(|m| text::contains_phrase_normalized(norm, m))
+}
+
+fn plain_needs_verification(
+    item: &ParsedItem,
+    eval: &ItemEval,
+    utterances: &[Utterance],
+    known: &[String],
+) -> bool {
+    if (eval.neural_applied && eval.max_prob < 0.30)
+        || item.text.chars().any(|c| c.is_ascii_digit())
+    {
+        return true;
+    }
+    let norm = text::normalize(&item.text);
+    if has_negation_or_exception(&norm)
+        || [
+            "потому",
+            "так как",
+            "из за",
+            "поскольку",
+            "поэтому",
+            "чтобы",
+            "причин",
+            "вследств",
+            "истец",
+            "истц",
+            "истиц",
+            "ответчик",
+            "ответчиц",
+            "заявител",
+            "суд",
+            "считает",
+            "заявляет",
+            "утверждает",
+            "возражает",
+            "предложил",
+            "попросил",
+            "я",
+            "plaintiff",
+            "defendant",
+            "applicant",
+            "court",
+            "because",
+            "due to",
+            "since",
+            "therefore",
+        ]
+        .iter()
+        .any(|m| text::contains_phrase_normalized(&norm, m))
+    {
+        return true;
+    }
+    let source_stems: HashSet<String> = eval
+        .source_turns
+        .iter()
+        .filter_map(|&i| utterances.get(i))
+        .flat_map(|u| text::stem_set(&u.text))
+        .collect();
+    let cited_speakers: Vec<&str> = eval
+        .source_turns
+        .iter()
+        .chain(item.evidence.iter())
+        .filter_map(|&i| utterances.get(i))
+        .map(|u| u.speaker.as_str())
+        .filter(|s| !extract::is_placeholder_name(s) && text::normalize(s) != "я")
+        .collect();
+    for word in item.text.split_whitespace() {
+        let clean = word.trim_matches(|c: char| !c.is_alphanumeric() && c != '-');
+        if clean.is_empty() {
+            continue;
+        }
+        let wnorm = text::normalize(clean);
+        if extract::is_singular_addressed_party(&wnorm)
+            || known.iter().any(|k| extract::person_matches(clean, k))
+            || cited_speakers
+                .iter()
+                .any(|s| extract::person_matches(clean, s))
+            || super::rules::russian_ordinal_ge2(&wnorm).is_some()
+        {
+            return true;
+        }
+        let check_novel = clean.chars().count() >= 5
+            || clean.contains('-')
+            || clean.chars().any(|c| c.is_ascii_alphabetic());
+        if check_novel && !source_stems.is_empty() {
+            for part in clean.split('-') {
+                let pnorm = text::normalize(part);
+                if pnorm.chars().count() < 2 || text::is_stopword(&pnorm) {
+                    continue;
+                }
+                let pstem = text::stem_token(&pnorm);
+                if !source_stems.contains(&pstem) {
+                    return true;
+                }
+            }
+        }
+    }
+    eval.source_turns
+        .iter()
+        .chain(item.evidence.iter())
+        .filter_map(|&i| utterances.get(i))
+        .any(|u| has_negation_or_exception(&text::normalize(&u.text)))
 }
 
 fn cap_source_turns(mut turns: Vec<usize>) -> Vec<usize> {

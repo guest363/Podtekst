@@ -96,4 +96,9 @@ fn large_context_keeps_bounded_chunks_across_meeting() {
     let large = plan_for_context(&long, MAX_CHUNKS, 32_768);
     assert_eq!(large.chunks, standard.chunks);
     assert_eq!(large.coverage, 1.0);
+    for pair in large.chunks.windows(2) {
+        assert_eq!(pair[0].end, pair[1].start);
+    }
+    let small_ctx = plan_for_context(&long, MAX_CHUNKS, 8_192);
+    assert!(large.chunks.len() < small_ctx.chunks.len());
 }

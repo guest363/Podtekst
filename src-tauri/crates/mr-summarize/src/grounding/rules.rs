@@ -40,10 +40,8 @@ fn scrub_internal_markers(text: &str) -> String {
     static MARKERS: OnceLock<Regex> = OnceLock::new();
     // Внутренние теги карты и сегментации не звучат в речи, поэтому не должны
     // восприниматься сверкой как выдуманные числа или имена.
-    let re = MARKERS.get_or_init(|| {
-        Regex::new(r"(?i)\b(?:Q[1-4](?:\s*[–-]\s*Q?[1-4])?|E\d{2}|SPEAKER_\d+)\b")
-            .expect("marker scrub regex")
-    });
+    let re = MARKERS
+        .get_or_init(|| Regex::new(r"(?i)\b(?:E\d{2}|SPEAKER_\d+)\b").expect("marker scrub regex"));
     re.replace_all(text, " ").into_owned()
 }
 
@@ -141,7 +139,7 @@ fn fact_patterns() -> &'static [Regex] {
     })
 }
 
-fn russian_ordinal_ge2(token: &str) -> Option<u32> {
+pub(super) fn russian_ordinal_ge2(token: &str) -> Option<u32> {
     // «первый» и вводные «во-вторых/в-третьих» исключены, чтобы не ломать идиомы вроде «в первую очередь».
     match token {
         "второй" | "вторая" | "второе" | "вторую" | "второго" | "второму" | "вторым" => {
@@ -177,40 +175,42 @@ fn russian_ordinal_ge2(token: &str) -> Option<u32> {
     }
 }
 
-fn russian_word_number(token: &str) -> Option<u32> {
+fn russian_word_number(token: &str) -> Option<u64> {
     if let Some(ord) = russian_ordinal_ge2(token) {
-        return Some(ord);
+        return Some(u64::from(ord));
     }
     match token {
         "один" | "одна" | "одно" | "одну" | "одним" | "одного" | "одной" | "первый" | "первая"
-        | "первое" | "первую" | "первого" => Some(1),
-        "два" | "две" | "двух" | "двумя" => Some(2),
-        "три" | "трех" => Some(3),
-        "четыре" | "четырех" => Some(4),
-        "пять" | "пяти" => Some(5),
-        "шесть" | "шести" => Some(6),
-        "семь" | "семи" => Some(7),
-        "восемь" | "восьми" => Some(8),
-        "девять" | "девяти" => Some(9),
-        "десять" | "десяти" => Some(10),
-        "одиннадцать" | "одиннадцати" => Some(11),
-        "двенадцать" | "двенадцати" => Some(12),
-        "тринадцать" | "тринадцати" => Some(13),
-        "четырнадцать" | "четырнадцати" => Some(14),
-        "пятнадцать" | "пятнадцати" => Some(15),
-        "шестнадцать" | "шестнадцати" => Some(16),
-        "семнадцать" | "семнадцати" => Some(17),
-        "восемнадцать" | "восемнадцати" => Some(18),
-        "девятнадцать" | "девятнадцати" => Some(19),
-        "двадцать" | "двадцати" => Some(20),
-        "тридцать" | "тридцати" => Some(30),
-        "сорок" | "сорока" => Some(40),
-        "пятьдесят" | "пятидесяти" => Some(50),
-        "шестьдесят" | "шестидесяти" => Some(60),
-        "семьдесят" | "семидесяти" => Some(70),
-        "восемьдесят" | "восьмидесяти" => Some(80),
-        "девяносто" | "девяноста" => Some(90),
-        "сто" | "ста" | "сотня" | "сотни" => Some(100),
+        | "первое" | "первую" | "первого" | "one" | "first" => Some(1),
+        "два" | "две" | "двух" | "двумя" | "дважды" | "two" | "second" | "twice" => {
+            Some(2)
+        }
+        "три" | "трех" | "трижды" | "three" | "third" => Some(3),
+        "четыре" | "четырех" | "four" | "fourth" => Some(4),
+        "пять" | "пяти" | "five" | "fifth" => Some(5),
+        "шесть" | "шести" | "six" | "sixth" => Some(6),
+        "семь" | "семи" | "seven" | "seventh" => Some(7),
+        "восемь" | "восьми" | "eight" | "eighth" => Some(8),
+        "девять" | "девяти" | "nine" | "ninth" => Some(9),
+        "десять" | "десяти" | "ten" | "tenth" => Some(10),
+        "одиннадцать" | "одиннадцати" | "eleven" => Some(11),
+        "двенадцать" | "двенадцати" | "twelve" => Some(12),
+        "тринадцать" | "тринадцати" | "thirteen" => Some(13),
+        "четырнадцать" | "четырнадцати" | "fourteen" => Some(14),
+        "пятнадцать" | "пятнадцати" | "fifteen" => Some(15),
+        "шестнадцать" | "шестнадцати" | "sixteen" => Some(16),
+        "семнадцать" | "семнадцати" | "seventeen" => Some(17),
+        "восемнадцать" | "восемнадцати" | "eighteen" => Some(18),
+        "девятнадцать" | "девятнадцати" | "nineteen" => Some(19),
+        "двадцать" | "двадцати" | "twenty" => Some(20),
+        "тридцать" | "тридцати" | "thirty" => Some(30),
+        "сорок" | "сорока" | "forty" => Some(40),
+        "пятьдесят" | "пятидесяти" | "fifty" => Some(50),
+        "шестьдесят" | "шестидесяти" | "sixty" => Some(60),
+        "семьдесят" | "семидесяти" | "seventy" => Some(70),
+        "восемьдесят" | "восьмидесяти" | "eighty" => Some(80),
+        "девяносто" | "девяноста" | "ninety" => Some(90),
+        "сто" | "ста" | "сотня" | "сотни" | "hundred" => Some(100),
         "двести" | "двухсот" => Some(200),
         "триста" | "трехсот" => Some(300),
         "четыреста" | "четырехсот" => Some(400),
@@ -219,49 +219,132 @@ fn russian_word_number(token: &str) -> Option<u32> {
         "семьсот" | "семисот" => Some(700),
         "восемьсот" | "восьмисот" => Some(800),
         "девятьсот" | "девятисот" => Some(900),
-        "тысяча" | "тысячи" | "тысяч" | "тыс" => Some(1000),
+        "тысяча" | "тысячи" | "тысяч" | "тыс" | "thousand" => Some(1_000),
+        "миллион" | "миллиона" | "миллионов" | "млн" | "million" => {
+            Some(1_000_000)
+        }
+        "миллиард" | "миллиарда" | "миллиардов" | "млрд" | "billion" => {
+            Some(1_000_000_000)
+        }
         _ => None,
     }
 }
 
+fn is_half_word(token: &str) -> bool {
+    matches!(token, "полтора" | "полторы" | "полутора")
+}
+
+fn magnitude_rank(val: u64) -> u8 {
+    match val {
+        1_000_000_000 => 3,
+        1_000_000 => 2,
+        1_000 => 1,
+        _ => 0,
+    }
+}
+
 fn collect_word_numbers(norm: &str, out: &mut HashSet<String>) {
-    let mut group: u32 = 0;
-    let mut total: u32 = 0;
+    let mut group: u64 = 0;
+    let mut total: u64 = 0;
     let mut last_rank: u8 = u8::MAX;
-    let mut prev_digits: Option<u32> = None;
-    let flush =
-        |total: &mut u32, group: &mut u32, last_rank: &mut u8, out: &mut HashSet<String>| {
-            let sum = total.saturating_add(*group);
-            if sum > 0 {
-                out.insert(sum.to_string());
-            }
-            *total = 0;
-            *group = 0;
-            *last_rank = u8::MAX;
-        };
+    let mut last_mag: u8 = u8::MAX;
+    let mut prev_digits: Option<u64> = None;
+    let mut half_pending = false;
+    let flush = |total: &mut u64,
+                 group: &mut u64,
+                 last_rank: &mut u8,
+                 last_mag: &mut u8,
+                 half_pending: &mut bool,
+                 out: &mut HashSet<String>| {
+        if *half_pending {
+            out.insert("1.5".to_owned());
+            *half_pending = false;
+        }
+        let sum = total.saturating_add(*group);
+        if sum > 0 {
+            out.insert(sum.to_string());
+        }
+        *total = 0;
+        *group = 0;
+        *last_rank = u8::MAX;
+        *last_mag = u8::MAX;
+    };
     for token in norm.split_whitespace() {
+        if is_half_word(token) {
+            flush(
+                &mut total,
+                &mut group,
+                &mut last_rank,
+                &mut last_mag,
+                &mut half_pending,
+                out,
+            );
+            prev_digits = None;
+            half_pending = true;
+            continue;
+        }
         let Some(val) = russian_word_number(token) else {
-            flush(&mut total, &mut group, &mut last_rank, out);
+            flush(
+                &mut total,
+                &mut group,
+                &mut last_rank,
+                &mut last_mag,
+                &mut half_pending,
+                out,
+            );
             prev_digits = token
                 .chars()
                 .all(|c| c.is_ascii_digit())
-                .then(|| token.parse::<u32>().ok())
+                .then(|| token.parse::<u64>().ok())
                 .flatten();
             continue;
         };
-        // Вставляем только итоговое собранное число на flush, чтобы «сто пятьдесят тысяч»
-        // не подтверждало выдуманные «50» или «100».
-        if val == 1000 {
-            let mult = if group > 0 {
-                group
-            } else {
-                prev_digits.unwrap_or(1)
-            };
-            total = total.saturating_add(mult.saturating_mul(1000));
-            group = 0;
-            last_rank = 3;
+        if token == "hundred" && group > 0 && group < 10 {
+            group = group.saturating_mul(100);
+            last_rank = 2;
             prev_digits = None;
             continue;
+        }
+        // Вставляем только итоговое собранное число на flush, чтобы «сто пятьдесят тысяч»
+        // не подтверждало выдуманные «50» или «100».
+        if val >= 1_000 {
+            let mag = magnitude_rank(val);
+            if mag >= last_mag {
+                flush(
+                    &mut total,
+                    &mut group,
+                    &mut last_rank,
+                    &mut last_mag,
+                    &mut half_pending,
+                    out,
+                );
+            }
+            if half_pending {
+                total = total.saturating_add(val + val / 2);
+                half_pending = false;
+            } else {
+                let mult = if group > 0 {
+                    group
+                } else {
+                    prev_digits.unwrap_or(1)
+                };
+                total = total.saturating_add(mult.saturating_mul(val));
+                group = 0;
+            }
+            last_rank = 3;
+            last_mag = mag;
+            prev_digits = None;
+            continue;
+        }
+        if half_pending {
+            flush(
+                &mut total,
+                &mut group,
+                &mut last_rank,
+                &mut last_mag,
+                &mut half_pending,
+                out,
+            );
         }
         prev_digits = None;
         let rank = if val >= 100 {
@@ -275,12 +358,26 @@ fn collect_word_numbers(norm: &str, out: &mut HashSet<String>) {
             group = group.saturating_add(val);
             last_rank = rank;
         } else {
-            flush(&mut total, &mut group, &mut last_rank, out);
+            flush(
+                &mut total,
+                &mut group,
+                &mut last_rank,
+                &mut last_mag,
+                &mut half_pending,
+                out,
+            );
             group = val;
             last_rank = rank;
         }
     }
-    flush(&mut total, &mut group, &mut last_rank, out);
+    flush(
+        &mut total,
+        &mut group,
+        &mut last_rank,
+        &mut last_mag,
+        &mut half_pending,
+        out,
+    );
 }
 
 fn number_regex() -> &'static Regex {
@@ -288,8 +385,70 @@ fn number_regex() -> &'static Regex {
     NUMBERS.get_or_init(|| Regex::new(r"[+-]?\d+(?:[.,:/-]\d+)*").expect("number regex"))
 }
 
-pub(super) fn numeric_tokens(text: &str) -> HashSet<String> {
-    let clean = scrub_internal_markers(text);
+fn scaled_magnitude_regex() -> &'static Regex {
+    static SCALED: OnceLock<Regex> = OnceLock::new();
+    SCALED.get_or_init(|| {
+        Regex::new(
+            r"(?i)\b(\d+(?:[.,]\d+)?)\s*(тыс\.?|тысяч[аи]?|млн|миллион(?:а|ов)?|млрд|миллиард(?:а|ов)?|thousand|million|billion)\b",
+        )
+        .expect("scaled magnitude regex")
+    })
+}
+
+fn magnitude_multiplier(unit: &str) -> Option<f64> {
+    let low = unit.trim().trim_end_matches('.').to_lowercase();
+    if low.starts_with("тыс") || low == "thousand" {
+        Some(1_000.0)
+    } else if low == "млн" || low.starts_with("миллион") || low == "million" {
+        Some(1_000_000.0)
+    } else if low == "млрд" || low.starts_with("миллиард") || low == "billion" {
+        Some(1_000_000_000.0)
+    } else {
+        None
+    }
+}
+
+fn parse_scaled_value(num_str: &str, unit: &str) -> Option<String> {
+    let mult = magnitude_multiplier(unit)?;
+    let num: f64 = num_str.replace(',', ".").parse().ok()?;
+    let val = (num * mult).round();
+    if val.is_finite() && val >= 0.0 && val <= u64::MAX as f64 {
+        Some((val as u64).to_string())
+    } else {
+        None
+    }
+}
+
+fn normalize_digit_dashes(text: &str) -> String {
+    static DASHES: OnceLock<Regex> = OnceLock::new();
+    let re = DASHES.get_or_init(|| Regex::new(r"(\d)\s*[–—]\s*(\d)").expect("digit dash regex"));
+    re.replace_all(text, "$1-$2").into_owned()
+}
+
+fn insert_range_parts(token: &str, numbers: &mut HashSet<String>) {
+    for sep in ['-', '/'] {
+        if let Some((a, b)) = token.split_once(sep) {
+            if !b.contains(sep) && !a.is_empty() && !b.is_empty() {
+                numbers.insert(a.to_owned());
+                numbers.insert(b.to_owned());
+            }
+        }
+    }
+}
+
+fn range_parts_supported(token: &str, numbers: &HashSet<String>) -> bool {
+    for sep in ['-', '/'] {
+        if let Some((a, b)) = token.split_once(sep) {
+            if !b.contains(sep) && !a.is_empty() && !b.is_empty() {
+                return numbers.contains(a) && numbers.contains(b);
+            }
+        }
+    }
+    false
+}
+
+pub(crate) fn numeric_tokens(text: &str) -> HashSet<String> {
+    let clean = normalize_digit_dashes(&scrub_internal_markers(text));
     number_regex()
         .find_iter(&clean)
         .map(|m| m.as_str().trim().replace(',', "."))
@@ -301,6 +460,7 @@ pub(super) fn numbers_supported_with_speakers(item: &str, source: &str, speakers
     static CLOCK_MIN: OnceLock<Regex> = OnceLock::new();
     static CLOCK_HOUR: OnceLock<Regex> = OnceLock::new();
     let re = number_regex();
+    let re_scaled = scaled_magnitude_regex();
     let re_grouped =
         GROUPED.get_or_init(|| Regex::new(r"\b\d{1,3}(?:\s+\d{3})+\b").expect("grouped regex"));
     let re_clock_min = CLOCK_MIN.get_or_init(|| {
@@ -310,18 +470,25 @@ pub(super) fn numbers_supported_with_speakers(item: &str, source: &str, speakers
     let re_clock_hour = CLOCK_HOUR
         .get_or_init(|| Regex::new(r"(?i)\b(\d{1,2})\s*час(?:а|ов)?\b").expect("clock hour regex"));
 
-    let clean_item = scrub_internal_markers(item);
+    let clean_item = normalize_digit_dashes(&scrub_internal_markers(item));
     let combined_source = if speakers.is_empty() {
         source.to_owned()
     } else {
         format!("{source} {}", speakers.join(" "))
     };
-    let clean_source = scrub_internal_markers(&combined_source);
+    let clean_source = normalize_digit_dashes(&scrub_internal_markers(&combined_source));
 
-    let mut numbers: HashSet<String> = re
-        .find_iter(&clean_source)
-        .map(|m| m.as_str().trim().replace(',', "."))
-        .collect();
+    let mut numbers: HashSet<String> = HashSet::new();
+    for m in re.find_iter(&clean_source) {
+        let tok = m.as_str().trim().replace(',', ".");
+        insert_range_parts(&tok, &mut numbers);
+        numbers.insert(tok);
+    }
+    for cap in re_scaled.captures_iter(&clean_source) {
+        if let Some(scaled) = parse_scaled_value(&cap[1], &cap[2]) {
+            numbers.insert(scaled);
+        }
+    }
     for m in re_grouped.find_iter(&clean_source) {
         let collapsed: String = m.as_str().chars().filter(char::is_ascii_digit).collect();
         numbers.insert(collapsed);
@@ -359,15 +526,32 @@ pub(super) fn numbers_supported_with_speakers(item: &str, source: &str, speakers
         }
     }
 
+    let mut scaled_ranges: Vec<(usize, usize)> = Vec::new();
+    for cap in re_scaled.captures_iter(&clean_item) {
+        let m = cap.get(0).expect("full match");
+        let num_m = cap.get(1).expect("num match");
+        if let Some(scaled) = parse_scaled_value(num_m.as_str(), &cap[2]) {
+            if !numbers.contains(&scaled) {
+                return false;
+            }
+            scaled_ranges.push((m.start(), m.end()));
+        }
+    }
+
     let digits_ok = re.find_iter(&clean_item).all(|m| {
         if grouped_ranges
             .iter()
             .any(|&(s, e)| m.start() >= s && m.end() <= e)
+            || scaled_ranges
+                .iter()
+                .any(|&(s, e)| m.start() >= s && m.end() <= e)
         {
             return true;
         }
         let token = m.as_str().trim().replace(',', ".");
-        numbers.contains(&token) || time_token_supported_as_words(&token, &norm_source)
+        numbers.contains(&token)
+            || range_parts_supported(&token, &numbers)
+            || time_token_supported_as_words(&token, &norm_source)
     });
     if !digits_ok {
         return false;
@@ -589,6 +773,88 @@ pub(super) fn confirmed_decision(
                             )))
             })
     })
+}
+
+fn has_explicit_condition_cue(clean: &str) -> bool {
+    let norm = text::normalize(clean);
+    if norm.is_empty() || norm.starts_with("если что") {
+        return false;
+    }
+    let words: Vec<&str> = norm.split_whitespace().collect();
+    if [
+        "при условии",
+        "пока не",
+        "до тех пор",
+        "в обмен",
+        "при наличии",
+        "при подтверждении",
+        "если",
+        "кроме",
+        "только",
+        "после",
+        "без",
+        "if",
+        "unless",
+        "except",
+        "until",
+        "provided",
+        "closed",
+        "limit",
+    ]
+    .iter()
+    .any(|cue| text::contains_phrase_normalized(&norm, cue))
+    {
+        return true;
+    }
+    let has_pri_clause = words.windows(2).any(|w| {
+        w[0] == "при" && !matches!(w[1], "чем" | "том" | "этом") && w[1].chars().count() >= 3
+    });
+    has_pri_clause
+        || words
+            .iter()
+            .any(|w| w.starts_with("закрыт") || w.starts_with("лимит") || w.starts_with("огранич"))
+}
+
+pub(crate) fn condition_supported(cond: &str, source_text: &str, speakers: &[&str]) -> bool {
+    let clean = cond.trim();
+    if clean.is_empty()
+        || clean.contains('?')
+        || clean.chars().count() > 100
+        || clean.split_whitespace().count() > 15
+        || !has_explicit_condition_cue(clean)
+        || !numbers_supported_with_speakers(clean, source_text, speakers)
+    {
+        return false;
+    }
+    let cond_stems = text::stem_set(clean);
+    if cond_stems.is_empty() {
+        return false;
+    }
+    let src_stems = text::stem_set(source_text);
+    let hits = cond_stems.intersection(&src_stems).count();
+    if cond_stems.len() <= 2 {
+        hits == cond_stems.len()
+    } else {
+        hits * 3 >= cond_stems.len() * 2
+    }
+}
+
+pub(crate) fn strip_ungrounded_condition(
+    text: &str,
+    window_text: &str,
+    window_speakers: &[&str],
+) -> String {
+    let trimmed = text.trim();
+    for tag in [" (условие: ", " (condition: "] {
+        if let Some(pos) = trimmed.rfind(tag) {
+            if let Some(cond) = trimmed[pos + tag.len()..].strip_suffix(')') {
+                if !condition_supported(cond, window_text, window_speakers) {
+                    return trimmed[..pos].trim_end().to_owned();
+                }
+            }
+        }
+    }
+    text.to_owned()
 }
 
 #[cfg(test)]

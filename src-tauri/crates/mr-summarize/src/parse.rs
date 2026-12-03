@@ -728,7 +728,7 @@ fn is_no_assignee(value: &str) -> bool {
             | "unassigned"
             | "no assignee"
             | "none"
-    )
+    ) || crate::extract::is_placeholder_name(value)
 }
 
 fn normalize_placeholder(value: &str) -> String {

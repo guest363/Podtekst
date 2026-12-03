@@ -75,30 +75,28 @@ impl SummaryBackend for FakeBackend {
             let out = format!("## Кратко\n- Утечка {nonce}\n- Нормальный пункт из источника.\n");
             return self.finish(cancel, on_event, out);
         }
+        let is_synth = req.system.contains("один компактный JSON по схеме")
+            || req.system.contains("one compact JSON matching the schema");
         let is_json_map =
             req.system.contains("JSON по схеме") || req.system.contains("JSON matching the schema");
-        let is_synth_a = req.system.contains("подтверждённые решения")
-            || req.system.contains("confirmed decisions");
-        let is_synth_b = req.system.contains("описательные и статусные разделы")
-            || req.system.contains("narrative/status section");
         let repair = req.prompt.contains("Перепиши текст из DATA")
             || req.prompt.contains("Rewrite the text from DATA");
-        if self.mode == "reduce_invalid" && (repair || is_synth_a || is_synth_b) {
+        if self.mode == "reduce_invalid" && (repair || is_synth) {
             return self.finish(cancel, on_event, String::new());
         }
         if self.mode == "gate" {
             self.wait_gate(cancel, on_event)?;
         }
+        if is_synth {
+            let out = if data_text(&req.prompt).is_some_and(|b| b.contains("[#")) {
+                fake_single_pass_json_response(req, self.mode == "no_decisions" && call == 0)
+            } else {
+                fake_synth_response(&req.prompt)
+            };
+            return self.finish(cancel, on_event, out);
+        }
         if is_json_map {
             let out = fake_json_map_response(req, self.mode == "map_injection" && call == 0);
-            return self.finish(cancel, on_event, out);
-        }
-        if is_synth_a {
-            let out = fake_synth_a_response(&req.prompt);
-            return self.finish(cancel, on_event, out);
-        }
-        if is_synth_b {
-            let out = fake_synth_b_response(&req.prompt);
             return self.finish(cancel, on_event, out);
         }
         let texts = utterance_texts(&req.prompt);
@@ -347,10 +345,10 @@ fn parse_reconciled_lines(prompt: &str) -> Vec<(String, String, String)> {
     let body = data_text(prompt).unwrap_or_default();
     let mut out = Vec::new();
     for line in body.lines() {
-        let Some(rest) = line.strip_prefix('[') else {
+        let Some(rest) = line.strip_prefix("[E") else {
             continue;
         };
-        let Some((eid, tail)) = rest.split_once("] (") else {
+        let Some((eid_tail, tail)) = rest.split_once("] (") else {
             continue;
         };
         let Some((meta, summary)) = tail.split_once(") ") else {
@@ -358,7 +356,7 @@ fn parse_reconciled_lines(prompt: &str) -> Vec<(String, String, String)> {
         };
         let summary = summary.split(" | ").next().unwrap_or(summary).trim();
         out.push((
-            eid.trim().to_owned(),
+            format!("E{}", eid_tail.trim()),
             meta.trim().to_owned(),
             summary.to_owned(),
         ));
@@ -366,51 +364,55 @@ fn parse_reconciled_lines(prompt: &str) -> Vec<(String, String, String)> {
     out
 }
 
-fn fake_synth_a_response(prompt: &str) -> String {
+fn fake_synth_response(prompt: &str) -> String {
     let secs = target_section_ids(prompt);
     let dec_id = secs
         .iter()
         .find(|(_, role)| *role == "decision")
-        .map(|(id, _)| *id)
-        .unwrap_or("decisions");
+        .map(|(id, _)| *id);
     let task_id = secs
         .iter()
         .find(|(_, role)| *role == "task")
+        .map(|(id, _)| *id);
+    let narr_secs: Vec<&str> = secs
+        .iter()
+        .filter(|(_, role)| *role != "decision" && *role != "task")
         .map(|(id, _)| *id)
-        .unwrap_or("tasks");
+        .collect();
+    let events = parse_reconciled_lines(prompt);
+
     let mut decisions = Vec::new();
     let mut tasks = Vec::new();
-    for (eid, meta, summary) in parse_reconciled_lines(prompt) {
-        if (meta.starts_with("согласовано")
-            || meta.starts_with("agreed")
-            || meta.starts_with("условно"))
-            && decisions.len() < 3
-        {
-            decisions.push(serde_json::json!({
-                "section_id": dec_id,
-                "text": summary,
-                "condition": serde_json::Value::Null,
-                "event_refs": [eid],
-            }));
-        } else if (meta.starts_with("задача") || meta.starts_with("task")) && tasks.len() < 3
-        {
-            tasks.push(serde_json::json!({
-                "section_id": task_id,
-                "action": summary,
-                "who": serde_json::Value::Null,
-                "due": serde_json::Value::Null,
-                "event_refs": [eid],
-            }));
+    for (eid, meta, summary) in &events {
+        if let Some(d_id) = dec_id {
+            if (meta.starts_with("согласовано")
+                || meta.starts_with("agreed")
+                || meta.starts_with("условно"))
+                && decisions.len() < 3
+            {
+                decisions.push(serde_json::json!({
+                    "section_id": d_id,
+                    "text": summary,
+                    "condition": serde_json::Value::Null,
+                    "event_refs": [eid],
+                }));
+            }
+        }
+        if let Some(t_id) = task_id {
+            if (meta.starts_with("задача") || meta.starts_with("task")) && tasks.len() < 3 {
+                tasks.push(serde_json::json!({
+                    "section_id": t_id,
+                    "action": summary,
+                    "who": serde_json::Value::Null,
+                    "due": serde_json::Value::Null,
+                    "event_refs": [eid],
+                }));
+            }
         }
     }
-    serde_json::json!({"decisions": decisions, "tasks": tasks}).to_string()
-}
 
-fn fake_synth_b_response(prompt: &str) -> String {
-    let secs = target_section_ids(prompt);
-    let events = parse_reconciled_lines(prompt);
     let mut out_secs = Vec::new();
-    for (idx, (sec_id, _)) in secs.iter().enumerate() {
+    for (idx, sec_id) in narr_secs.iter().enumerate() {
         let mut items = Vec::new();
         if !events.is_empty() {
             if idx == 0 && events.len() >= 2 {
@@ -443,7 +445,108 @@ fn fake_synth_b_response(prompt: &str) -> String {
             "items": items,
         }));
     }
-    serde_json::json!({"sections": out_secs}).to_string()
+
+    let mut root = serde_json::Map::new();
+    if dec_id.is_some() {
+        root.insert("decisions".into(), serde_json::Value::Array(decisions));
+    }
+    if task_id.is_some() {
+        root.insert("tasks".into(), serde_json::Value::Array(tasks));
+    }
+    if !narr_secs.is_empty() {
+        root.insert("sections".into(), serde_json::Value::Array(out_secs));
+    }
+    serde_json::Value::Object(root).to_string()
+}
+
+fn fake_single_pass_json_response(req: &GenerateRequest, skip_decisions: bool) -> String {
+    let secs = target_section_ids(&req.prompt);
+    let dec_id = secs
+        .iter()
+        .find(|(_, role)| *role == "decision")
+        .map(|(id, _)| *id);
+    let task_id = secs
+        .iter()
+        .find(|(_, role)| *role == "task")
+        .map(|(id, _)| *id);
+    let narr_secs: Vec<&str> = secs
+        .iter()
+        .filter(|(_, role)| *role != "decision" && *role != "task")
+        .map(|(id, _)| *id)
+        .collect();
+    let turns = indexed_turns(&req.prompt);
+
+    let mut decisions = Vec::new();
+    let mut tasks = Vec::new();
+    let mut questions = Vec::new();
+    let mut brief = Vec::new();
+    for (idx, text) in &turns {
+        let lower = text.to_lowercase();
+        if (lower.contains("решил") || lower.contains("decided") || lower.contains("согласован"))
+            && !skip_decisions
+        {
+            decisions.push(serde_json::json!({
+                "section_id": dec_id.unwrap_or("decisions"),
+                "text": text,
+                "condition": serde_json::Value::Null,
+                "turns": [idx],
+            }));
+        } else if lower.contains("додела")
+            || lower.contains("подготов")
+            || lower.contains("update the report")
+        {
+            tasks.push(serde_json::json!({
+                "section_id": task_id.unwrap_or("tasks"),
+                "action": text,
+                "who": serde_json::Value::Null,
+                "due": serde_json::Value::Null,
+                "turns": [idx],
+            }));
+        } else if text.contains('?') {
+            questions.push(serde_json::json!({
+                "text": text,
+                "turns": [idx],
+            }));
+        } else if brief.len() < 4 {
+            brief.push(serde_json::json!({
+                "text": text,
+                "turns": [idx],
+            }));
+        }
+    }
+    if brief.is_empty() {
+        for (idx, text) in turns.iter().take(2) {
+            brief.push(serde_json::json!({
+                "text": text,
+                "turns": [idx],
+            }));
+        }
+    }
+
+    let mut out_secs = Vec::new();
+    for &sec_id in &narr_secs {
+        let items = if sec_id == "questions" || sec_id == "open_topics" {
+            questions.clone()
+        } else {
+            brief.clone()
+        };
+        out_secs.push(serde_json::json!({
+            "section_id": sec_id,
+            "items": items,
+        }));
+    }
+
+    let mut root = serde_json::Map::new();
+    if dec_id.is_some() {
+        root.insert("decisions".into(), serde_json::Value::Array(decisions));
+    }
+    if task_id.is_some() {
+        root.insert("tasks".into(), serde_json::Value::Array(tasks));
+    }
+    if !narr_secs.is_empty() {
+        root.insert("sections".into(), serde_json::Value::Array(out_secs));
+    }
+    serde_json::Value::Object(root).to_string()
 }
 
 #[cfg(test)]

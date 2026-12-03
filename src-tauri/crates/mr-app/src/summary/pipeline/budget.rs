@@ -1,6 +1,5 @@
 use mr_summarize::chunk::{self, Chunk, MAX_CHUNKS};
-use mr_summarize::prompt::CitationMode;
-use mr_summarize::{preset, prompt, structured, Detail, Transcript, Utterance};
+use mr_summarize::{preset, structured, Detail, Transcript, Utterance};
 
 use super::super::SummaryJobError;
 use super::{
@@ -8,24 +7,27 @@ use super::{
 };
 
 pub(super) const REPAIR_RESERVE: u32 = 256;
-const SINGLE_PASS_MAX_CHARS: usize = 10_000;
+
+fn single_pass_max_chars(n_ctx: u32) -> usize {
+    14_000.min((n_ctx as usize).saturating_mul(2))
+}
 
 pub(super) fn map_max_events(detail: Detail, chars: usize, chunk_count: usize) -> usize {
     // Общий бюджет событий растёт от длины записи, а не фиксируется на чанк:
     // короткие встречи не голодают, а 2–3-часовые не генерируют лишнее сверх лимита reconcile.
     let target_total = match detail {
         Detail::Short => (16 + chars / 10_000).min(28),
-        Detail::Normal => (28 + chars / 4_000).min(56),
+        Detail::Normal => (24 + chars / 4_500).min(48),
         Detail::Long => (40 + chars / 2_500).min(80),
     };
-    let min_per_chunk = match detail {
-        Detail::Short => 4,
-        Detail::Normal => 5,
-        Detail::Long => 5,
+    let (min_per_chunk, max_per_chunk) = match detail {
+        Detail::Short => (4, 8),
+        Detail::Normal => (5, 9),
+        Detail::Long => (5, 12),
     };
     target_total
         .div_ceil(chunk_count.max(1))
-        .clamp(min_per_chunk, 12)
+        .clamp(min_per_chunk, max_per_chunk)
 }
 
 pub(super) fn map_max_tokens(max_events: usize) -> u32 {
@@ -34,21 +36,12 @@ pub(super) fn map_max_tokens(max_events: usize) -> u32 {
     ((max_events as u32) * 110 + 192).clamp(768, 1536)
 }
 
-pub(super) fn synthesis_a_max_tokens(detail: Detail, chars: usize) -> u32 {
+pub(super) fn synthesis_max_tokens(detail: Detail, chars: usize) -> u32 {
     match detail {
-        Detail::Short => 768,
-        Detail::Normal if chars >= 45_000 => 1792,
-        Detail::Normal => 1536,
-        Detail::Long => 2048,
-    }
-}
-
-pub(super) fn synthesis_b_max_tokens(detail: Detail, chars: usize) -> u32 {
-    match detail {
-        Detail::Short => 768,
-        Detail::Normal if chars >= 45_000 => 2304,
-        Detail::Normal => 2048,
-        Detail::Long => 3072,
+        Detail::Short => 1280,
+        Detail::Normal if chars >= 45_000 => 2816,
+        Detail::Normal => 2304,
+        Detail::Long => 3584,
     }
 }
 
@@ -79,10 +72,7 @@ pub(super) fn plan(
     chars: usize,
     ctx: &GenCtx<'_>,
 ) -> Result<Plan, SummaryJobError> {
-    // Длинные встречи свыше порога 10K символов (и рискованные для iGPU большие
-    // окна) всегда идут в чанковую карту вместо длинного одиночного прогона.
-    let single_char_ceiling =
-        SINGLE_PASS_MAX_CHARS.min((ctx.info.n_ctx as usize).saturating_mul(2));
+    let single_char_ceiling = single_pass_max_chars(ctx.info.n_ctx);
     if chars <= single_char_ceiling {
         if let Some(prompt) = single_pass(backend, preset, transcript, ctx)? {
             return Ok(Plan::Single(prompt));
@@ -97,13 +87,19 @@ fn single_pass(
     transcript: &Transcript,
     ctx: &GenCtx<'_>,
 ) -> Result<Option<PromptRequest>, SummaryJobError> {
-    let grammar = prompt::markdown_grammar(preset, ctx.language, CitationMode::Required);
-    let candidate = request(
-        ctx.info,
-        prompt::build(preset, &transcript.utterances, ctx.language),
-        ctx.max_tokens,
-        Some(grammar),
-    );
+    let Some(prompt) =
+        structured::build_single_pass(preset, &transcript.utterances, ctx.language, ctx.detail)
+    else {
+        return Ok(None);
+    };
+    let grammar = structured::single_pass_grammar(preset, ctx.detail);
+    let max_tokens = match ctx.detail {
+        Detail::Short => 1024,
+        Detail::Normal => ctx.max_tokens.min(1792),
+        Detail::Long => ctx.max_tokens.max(2048),
+    };
+    let mut candidate = request(ctx.info, prompt, max_tokens, grammar);
+    candidate.req.temperature = 0.15;
     Ok(fits(backend, &candidate.req, ctx.cancel, REPAIR_RESERVE)?.then_some(candidate))
 }
 

@@ -1,4 +1,4 @@
-use crate::preset::{Preset, SectionRole};
+use crate::preset::{Detail, Preset, SectionRole};
 use crate::prompt::grammar::{escape_gbnf, push_json_string_and_int};
 
 fn optional_chain(item_rule: &str, count: usize, sep: &str) -> String {
@@ -169,9 +169,80 @@ pub fn json_map_grammar(preset: &Preset, min_events: usize, max_events: usize) -
     out
 }
 
-/// GBNF-грамматика Call 3A (решения и задачи). Возвращает `None`, если пресет
-/// содержит только описательные разделы (`lecture`, `star`, `soap`).
-pub fn synthesis_call_a_grammar(preset: &Preset) -> Option<String> {
+/// Единая GBNF-грамматика Stage 3 синтеза (решения, задачи и непустые описательные разделы):
+/// `min_items = 0` и пропуск пустых секций не вынуждают модель придумывать лишние пункты.
+pub fn synthesis_grammar(
+    preset: &Preset,
+    active_narr_ids: &[&str],
+    max_per_section: usize,
+) -> Option<String> {
+    let cap = max_per_section.clamp(1, 10);
+    build_synthesis_grammar(preset, active_narr_ids, 14, 16, &|_| cap, false)
+}
+
+/// Ограниченная по `Detail` схема Stage 3 для короткого, обычного и подробного режимов.
+pub fn synthesis_grammar_for(
+    preset: &Preset,
+    detail: Detail,
+    active_narr_ids: &[&str],
+) -> Option<String> {
+    let (max_dec, max_task) = detail_action_caps(detail);
+    build_synthesis_grammar(
+        preset,
+        active_narr_ids,
+        max_dec,
+        max_task,
+        &|sec_id| detail_narr_cap(detail, sec_id),
+        false,
+    )
+}
+
+/// Единая JSON-схема однопроходного прогона со ссылками на номера реплик вместо кодов событий.
+pub fn single_pass_grammar(preset: &Preset, detail: Detail) -> Option<String> {
+    let (max_dec, max_task) = detail_action_caps(detail);
+    let narr_ids: Vec<&str> = preset
+        .sections
+        .iter()
+        .filter(|s| matches!(s.role, SectionRole::Plain | SectionRole::Status))
+        .map(|s| s.id.as_ref())
+        .collect();
+    build_synthesis_grammar(
+        preset,
+        &narr_ids,
+        max_dec,
+        max_task,
+        &|sec_id| detail_narr_cap(detail, sec_id),
+        true,
+    )
+}
+
+fn detail_action_caps(detail: Detail) -> (usize, usize) {
+    match detail {
+        Detail::Short => (3, 4),
+        Detail::Normal => (10, 12),
+        Detail::Long => (14, 16),
+    }
+}
+
+fn detail_narr_cap(detail: Detail, sec_id: &str) -> usize {
+    let is_q = matches!(sec_id, "questions" | "open_topics");
+    match detail {
+        Detail::Short if is_q => 2,
+        Detail::Short => 3,
+        Detail::Normal if is_q => 5,
+        Detail::Normal => 6,
+        Detail::Long => 9,
+    }
+}
+
+fn build_synthesis_grammar(
+    preset: &Preset,
+    active_narr_ids: &[&str],
+    max_dec: usize,
+    max_task: usize,
+    narr_cap: &dyn Fn(&str) -> usize,
+    single_pass: bool,
+) -> Option<String> {
     let dec_ids: Vec<&str> = preset
         .sections
         .iter()
@@ -184,41 +255,55 @@ pub fn synthesis_call_a_grammar(preset: &Preset) -> Option<String> {
         .filter(|s| s.role == SectionRole::Task)
         .map(|s| s.id.as_ref())
         .collect();
-    if dec_ids.is_empty() && task_ids.is_empty() {
+    if dec_ids.is_empty() && task_ids.is_empty() && active_narr_ids.is_empty() {
         return None;
     }
 
-    let dec_list = if dec_ids.is_empty() {
-        "\"[]\"".to_owned()
-    } else {
-        bounded_block_list("dec-item", 0, 12)
-    };
-    let task_list = if task_ids.is_empty() {
-        "\"[]\"".to_owned()
-    } else {
-        bounded_block_list("task-item", 0, 14)
-    };
-    let refs_list = bounded_list_with("event-ref", 1, 3, "\",\" sp", "");
+    let ref_rule = if single_pass { "int-list" } else { "ref-list" };
+    let ref_key = if single_pass { "turns" } else { "event_refs" };
+    let mut root_fields = Vec::new();
+    if !dec_ids.is_empty() {
+        root_fields.push(format!(
+            "\"\\\"decisions\\\":\" sp {}",
+            bounded_block_list("dec-item", 0, max_dec)
+        ));
+    }
+    if !task_ids.is_empty() {
+        root_fields.push(format!(
+            "\"\\\"tasks\\\":\" sp {}",
+            bounded_block_list("task-item", 0, max_task)
+        ));
+    }
+    if !active_narr_ids.is_empty() {
+        let mut secs = String::from("\"[\" nl ");
+        for idx in 0..active_narr_ids.len() {
+            if idx > 0 {
+                secs.push_str(" \",\" nl ");
+            }
+            secs.push_str(&format!("sec{idx}"));
+        }
+        secs.push_str(" nl \"]\"");
+        root_fields.push(format!("\"\\\"sections\\\":\" sp {secs}"));
+    }
 
-    let mut out = String::with_capacity(1024);
-    out.push_str("root ::= \"{\" nl \"\\\"decisions\\\":\" sp ");
-    out.push_str(&dec_list);
-    out.push_str(" \",\" nl \"\\\"tasks\\\":\" sp ");
-    out.push_str(&task_list);
+    let mut out = String::with_capacity(1536);
+    out.push_str("root ::= \"{\" nl ");
+    out.push_str(&root_fields.join(" \",\" nl "));
     out.push_str(" nl \"}\"\n");
+
     if !dec_ids.is_empty() {
         if dec_ids.len() > 1 {
             out.push_str(&format!(
                 "dec-sec ::= {}\n",
                 enum_literals(dec_ids.into_iter())
             ));
-            out.push_str(
-                "dec-item ::= \"{\\\"section_id\\\":\" sp dec-sec \",\" sp \"\\\"text\\\":\" sp string \",\" sp \"\\\"condition\\\":\" sp opt-str \",\" sp \"\\\"event_refs\\\":\" sp ref-list \"}\"\n",
-            );
+            out.push_str(&format!(
+                "dec-item ::= \"{{\\\"section_id\\\":\" sp dec-sec \",\" sp \"\\\"text\\\":\" sp string \",\" sp \"\\\"condition\\\":\" sp opt-str \",\" sp \"\\\"{ref_key}\\\":\" sp {ref_rule} \"}}\"\n"
+            ));
         } else {
-            out.push_str(
-                "dec-item ::= \"{\\\"text\\\":\" sp string \",\" sp \"\\\"condition\\\":\" sp opt-str \",\" sp \"\\\"event_refs\\\":\" sp ref-list \"}\"\n",
-            );
+            out.push_str(&format!(
+                "dec-item ::= \"{{\\\"text\\\":\" sp string \",\" sp \"\\\"condition\\\":\" sp opt-str \",\" sp \"\\\"{ref_key}\\\":\" sp {ref_rule} \"}}\"\n"
+            ));
         }
     }
     if !task_ids.is_empty() {
@@ -227,59 +312,34 @@ pub fn synthesis_call_a_grammar(preset: &Preset) -> Option<String> {
                 "task-sec ::= {}\n",
                 enum_literals(task_ids.into_iter())
             ));
-            out.push_str(
-                "task-item ::= \"{\\\"section_id\\\":\" sp task-sec \",\" sp \"\\\"action\\\":\" sp string \",\" sp \"\\\"who\\\":\" sp opt-str \",\" sp \"\\\"due\\\":\" sp opt-str \",\" sp \"\\\"event_refs\\\":\" sp ref-list \"}\"\n",
-            );
+            out.push_str(&format!(
+                "task-item ::= \"{{\\\"section_id\\\":\" sp task-sec \",\" sp \"\\\"action\\\":\" sp string \",\" sp \"\\\"who\\\":\" sp opt-str \",\" sp \"\\\"due\\\":\" sp opt-str \",\" sp \"\\\"{ref_key}\\\":\" sp {ref_rule} \"}}\"\n"
+            ));
         } else {
-            out.push_str(
-                "task-item ::= \"{\\\"action\\\":\" sp string \",\" sp \"\\\"who\\\":\" sp opt-str \",\" sp \"\\\"due\\\":\" sp opt-str \",\" sp \"\\\"event_refs\\\":\" sp ref-list \"}\"\n",
-            );
+            out.push_str(&format!(
+                "task-item ::= \"{{\\\"action\\\":\" sp string \",\" sp \"\\\"who\\\":\" sp opt-str \",\" sp \"\\\"due\\\":\" sp opt-str \",\" sp \"\\\"{ref_key}\\\":\" sp {ref_rule} \"}}\"\n"
+            ));
         }
     }
-    out.push_str(&format!("ref-list ::= {refs_list}\n"));
-    out.push_str("event-ref ::= \"\\\"E\" [0-9] [0-9] \"\\\"\"\n");
-    push_common_json_primitives(&mut out);
-    Some(out)
-}
-
-/// GBNF-грамматика Call 3B (описательные разделы и статусы в порядке каталога).
-pub fn synthesis_call_b_grammar(preset: &Preset, max_per_section: usize) -> Option<String> {
-    let narrative_ids: Vec<&str> = preset
-        .sections
-        .iter()
-        .filter(|s| matches!(s.role, SectionRole::Plain | SectionRole::Status))
-        .map(|s| s.id.as_ref())
-        .collect();
-    if narrative_ids.is_empty() {
-        return None;
-    }
-
-    let min_items = usize::from(!preset.hide_empty);
-    let max_items = max_per_section.clamp(min_items.max(1), 10);
-    let items_list = bounded_block_list("narr-item", min_items, max_items);
-    let refs_list = bounded_list_with("event-ref", 1, 3, "\",\" sp", "");
-
-    let mut out = String::with_capacity(1024);
-    out.push_str("root ::= \"{\" nl \"\\\"sections\\\":\" sp \"[\" nl ");
-    for (idx, _) in narrative_ids.iter().enumerate() {
-        if idx > 0 {
-            out.push_str(" \",\" nl ");
+    if !active_narr_ids.is_empty() {
+        for (idx, sec_id) in active_narr_ids.iter().enumerate() {
+            let escaped = escape_gbnf(sec_id);
+            let max_items = narr_cap(sec_id).clamp(1, 10);
+            let items_list = bounded_block_list("narr-item", 0, max_items);
+            out.push_str(&format!(
+                "sec{idx} ::= \"{{\\\"section_id\\\":\" sp \"\\\"{escaped}\\\",\" sp \"\\\"items\\\":\" sp items{idx} \"}}\"\n"
+            ));
+            out.push_str(&format!("items{idx} ::= {items_list}\n"));
         }
-        out.push_str(&format!("sec{idx}"));
-    }
-    out.push_str(" nl \"]\" nl \"}\"\n");
-    for (idx, sec_id) in narrative_ids.iter().enumerate() {
-        let escaped = escape_gbnf(sec_id);
         out.push_str(&format!(
-            "sec{idx} ::= \"{{\\\"section_id\\\":\" sp \"\\\"{escaped}\\\",\" sp \"\\\"items\\\":\" sp item-list \"}}\"\n"
+            "narr-item ::= \"{{\\\"text\\\":\" sp string \",\" sp \"\\\"{ref_key}\\\":\" sp {ref_rule} \"}}\"\n"
         ));
     }
-    out.push_str(&format!("item-list ::= {items_list}\n"));
-    out.push_str(
-        "narr-item ::= \"{\\\"text\\\":\" sp string \",\" sp \"\\\"event_refs\\\":\" sp ref-list \"}\"\n",
-    );
-    out.push_str(&format!("ref-list ::= {refs_list}\n"));
-    out.push_str("event-ref ::= \"\\\"E\" [0-9] [0-9] \"\\\"\"\n");
+    if !single_pass {
+        let refs_list = bounded_list_with("event-ref", 1, 3, "\",\" sp", "");
+        out.push_str(&format!("ref-list ::= {refs_list}\n"));
+        out.push_str("event-ref ::= \"\\\"E\" [0-9] [0-9] \"\\\"\"\n");
+    }
     push_common_json_primitives(&mut out);
     Some(out)
 }

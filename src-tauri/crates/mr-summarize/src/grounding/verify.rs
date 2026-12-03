@@ -9,10 +9,10 @@ use crate::text::{self, Language, Transcript, Utterance};
 
 use super::evidence::cancelled_after;
 use super::rerank::{ItemEval, MAX_SOURCE_TURNS};
-use super::rules::{decision_topic, numbers_supported_with_speakers};
+use super::rules::{decision_topic, numbers_supported_with_speakers, strip_ungrounded_condition};
 
-// По одному пункту на вызов: исключает сдвиг id, сокращает контекст в 4 раза и лучше кэшируется.
-pub const MAX_VERIFY_BATCH: usize = 1;
+// Двухсемейная сверка (действия и обзор/вопросы) ограничивает окно 3 смежными пунктами.
+pub const MAX_VERIFY_BATCH: usize = 3;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VerifyKind {
@@ -174,9 +174,7 @@ pub(super) fn audit_verdict(
     if turns.is_empty() {
         turns = window_turns.to_vec();
     }
-    turns.sort_unstable();
-    turns.dedup();
-    turns.truncate(MAX_SOURCE_TURNS);
+    text::top_relevant_turns(&mut turns, &item.text, utterances, MAX_SOURCE_TURNS);
     if turns.is_empty() {
         return None;
     }
@@ -187,9 +185,30 @@ pub(super) fn audit_verdict(
         (Some(ItemConfidence::High), None)
     };
 
+    // После подтверждения оставляем структурный аудит чисел и отмен:
+    // жёсткий фильтр имён до него резал валидные перефразы и фамилии.
+    let audit_scope = if window_turns.is_empty() {
+        turns.as_slice()
+    } else {
+        window_turns
+    };
+    let window_text = join_texts(audit_scope, utterances);
+    let window_speakers: Vec<&str> = audit_scope
+        .iter()
+        .filter_map(|&i| utterances.get(i).map(|u| u.speaker.as_str()))
+        .collect();
+    let final_text = if kind == VerifyKind::Decision {
+        strip_ungrounded_condition(&item.text, &window_text, &window_speakers)
+    } else {
+        item.text.clone()
+    };
+    if !numbers_supported_with_speakers(&final_text, &window_text, &window_speakers) {
+        return None;
+    }
+
     match kind {
         VerifyKind::Question | VerifyKind::AttributedClaim => Some(SummaryItem {
-            text: item.text.clone(),
+            text: final_text,
             role: item.role,
             task: None,
             source_turns: turns,
@@ -197,28 +216,13 @@ pub(super) fn audit_verdict(
             confidence_note,
         }),
         VerifyKind::Decision => {
-            // После подтверждения LLM-верификатором оставляем только структурный аудит чисел
-            // и последующей отмены по окну: regex-фильтр имён резал валидные перефразы и фамилии.
-            let audit_scope = if window_turns.is_empty() {
-                turns.as_slice()
-            } else {
-                window_turns
-            };
-            let audit_text = join_texts(audit_scope, utterances);
-            let audit_speakers: Vec<&str> = audit_scope
-                .iter()
-                .filter_map(|&i| utterances.get(i).map(|u| u.speaker.as_str()))
-                .collect();
-            if !numbers_supported_with_speakers(&item.text, &audit_text, &audit_speakers) {
-                return None;
-            }
-            let topic = decision_topic(&item.text);
+            let topic = decision_topic(&final_text);
             let last = turns.iter().copied().max().unwrap_or(0);
             if cancelled_after(last, &eval.context, &topic, utterances) {
                 return None;
             }
             Some(SummaryItem {
-                text: item.text.clone(),
+                text: final_text,
                 role: SectionRole::Decision,
                 task: None,
                 source_turns: turns,
@@ -227,26 +231,82 @@ pub(super) fn audit_verdict(
             })
         }
         VerifyKind::Task => {
-            let audit_scope = if window_turns.is_empty() {
-                turns.as_slice()
-            } else {
-                window_turns
-            };
-            let window_text = join_texts(audit_scope, utterances);
-            let window_speakers: Vec<&str> = audit_scope
+            let turns_text = join_texts(&turns, utterances);
+            let turns_speakers: Vec<&str> = turns
                 .iter()
                 .filter_map(|&i| utterances.get(i).map(|u| u.speaker.as_str()))
                 .collect();
-            if !numbers_supported_with_speakers(&item.text, &window_text, &window_speakers) {
-                return None;
+            let mut named_fallback = extract::assignee_from_task_text(
+                &final_text,
+                &window_text,
+                &window_speakers,
+                known,
+            )
+            .or_else(|| legal_party_from_text(&final_text, &window_text, utterances))
+            .or_else(|| extract::vocative_assignee_in_turns(&turns, utterances, known));
+            if named_fallback
+                .as_deref()
+                .is_some_and(|a| text::normalize(a) == "я")
+            {
+                named_fallback = None;
             }
-            // Отказ верификатора назвать исполнителя (null) не перекрывается черновиком модели.
+            let ya_valid =
+                || named_fallback.is_none() && ya_self_committed(&turns, window_turns, utterances);
+            let validate_candidate = |raw: &str, txt: &str, spk: &[&str]| -> Option<String> {
+                let clean =
+                    strip_turn_prefix(raw.trim().trim_matches(['*', '"', '«', '»', '.']).trim());
+                if text::normalize(clean) == "я" {
+                    return ya_valid().then(|| "Я".to_owned());
+                }
+                validate_assignee(raw, txt, spk, known)
+                    .or_else(|| legal_party_from_text(clean, &window_text, utterances))
+            };
+            let mut neighbor_vocatives = turns.clone();
+            let task_stems = text::stem_set(&format!("{final_text} {turns_text}"));
+            for &w in window_turns {
+                if neighbor_vocatives.contains(&w) {
+                    continue;
+                }
+                let Some(u) = utterances.get(w) else {
+                    continue;
+                };
+                if turns.iter().any(|&t| {
+                    w < t
+                        && t - w <= 2
+                        && ((t - w == 1 && u.text.split_whitespace().count() <= 3)
+                            || task_stems
+                                .intersection(&text::stem_set(&u.text))
+                                .any(|s| s.chars().count() >= 4))
+                }) {
+                    neighbor_vocatives.push(w);
+                }
+            }
             let assignee = verdict
                 .assignee
                 .as_deref()
-                .and_then(|raw| validate_assignee(raw, &window_text, &window_speakers, known));
-            // Срок берём только в +-2 репликах вокруг первичного кластера: широкое
-            // окно верификации может содержать чужую дату из другого квартала встречи.
+                .and_then(|raw| validate_candidate(raw, &window_text, &window_speakers))
+                .or_else(|| {
+                    item.task
+                        .as_ref()
+                        .and_then(|t| t.assignee.as_deref())
+                        .and_then(|raw| validate_candidate(raw, &turns_text, &turns_speakers))
+                })
+                .or_else(|| named_fallback.clone())
+                .or_else(|| {
+                    extract::vocative_assignee_in_turns(&neighbor_vocatives, utterances, known)
+                        .filter(|a| text::normalize(a) != "я" && !extract::is_placeholder_name(a))
+                })
+                .or_else(|| {
+                    extract::assignee_from_task_text(
+                        &final_text,
+                        &window_text,
+                        &window_speakers,
+                        known,
+                    )
+                    .filter(|a| text::normalize(a) != "я" || ya_valid())
+                });
+            // Срок берём только в +-2 репликах вокруг подтверждённых реплик,
+            // не отбрасывая дальние опорные реплики одной задачи.
             let deadline_scope = local_deadline_turns(&turns, window_turns);
             let deadline_text = join_texts(&deadline_scope, utterances);
             // При автоматическом доборе срока берём только подтверждённые реплики внутри
@@ -261,18 +321,26 @@ pub(super) fn audit_verdict(
             } else {
                 &scoped_turns
             };
+            let preferred_due_turns =
+                topical_deadline_turns(&final_text, fallback_turns, utterances);
             let deadline = verdict
                 .deadline
                 .as_deref()
                 .and_then(|raw| validate_deadline(raw, &deadline_text))
-                .or_else(|| deadline::find(utterances, fallback_turns).map(|h| h.phrase));
+                .or_else(|| {
+                    item.task
+                        .as_ref()
+                        .and_then(|t| t.deadline.as_deref())
+                        .and_then(|raw| validate_deadline(raw, &deadline_text))
+                })
+                .or_else(|| deadline::find(utterances, &preferred_due_turns).map(|h| h.phrase));
             let deadline_source = if deadline.is_some() {
                 DeadlineSource::Extracted
             } else {
                 DeadlineSource::Model
             };
             Some(SummaryItem {
-                text: item.text.clone(),
+                text: final_text,
                 role: SectionRole::Task,
                 task: Some(TaskMeta {
                     assignee,
@@ -287,38 +355,107 @@ pub(super) fn audit_verdict(
     }
 }
 
-fn local_deadline_turns(turns: &[usize], window_turns: &[usize]) -> Vec<usize> {
-    let Some(&first) = turns.first() else {
-        return Vec::new();
+fn ya_self_committed(turns: &[usize], window_turns: &[usize], utterances: &[Utterance]) -> bool {
+    let scope = if turns.is_empty() {
+        window_turns
+    } else {
+        turns
     };
-    let mut primary = vec![first];
-    for &t in turns.iter().skip(1) {
-        if t.abs_diff(first) <= 8 {
-            primary.push(t);
-        }
+    scope
+        .iter()
+        .filter_map(|&idx| utterances.get(idx))
+        .filter(|u| text::normalize(&u.speaker) == "я")
+        .any(|u| extract::has_first_person_commitment(&u.text))
+}
+
+fn legal_party_from_text(
+    text_or_assignee: &str,
+    window_text: &str,
+    utterances: &[Utterance],
+) -> Option<String> {
+    let first_word = text_or_assignee
+        .split_whitespace()
+        .next()?
+        .trim_matches(|c: char| !c.is_alphanumeric() && c != '-');
+    let norm = text::normalize(first_word);
+    if !extract::is_singular_addressed_party(&norm) {
+        return None;
     }
-    let mut scope: Vec<usize> = window_turns
+    let norm_win = text::normalize(window_text);
+    let has_direct = norm_win
+        .split_whitespace()
+        .any(|w| extract::person_matches(w, first_word));
+    let opposite_in_win = (norm.starts_with("ист") && norm_win.contains("ответчик"))
+        || (norm.starts_with("ответ") && norm_win.contains("истц"));
+    let second_person_addr = ["вы", "вам", "вас", "ваш"]
+        .iter()
+        .any(|m| text::contains_phrase_normalized(&norm_win, m));
+    let in_transcript = utterances.iter().any(|u| {
+        u.speaker
+            .split_whitespace()
+            .chain(u.text.split_whitespace())
+            .any(|w| extract::person_matches(w, first_word))
+    });
+    (has_direct || (!opposite_in_win && second_person_addr && in_transcript))
+        .then(|| first_word.to_owned())
+}
+
+fn topical_deadline_turns(
+    item_text: &str,
+    turns: &[usize],
+    utterances: &[Utterance],
+) -> Vec<usize> {
+    let item_stems = text::stem_set(item_text);
+    if item_stems.is_empty() || turns.len() <= 1 {
+        return turns.to_vec();
+    }
+    let topical: Vec<usize> = turns
         .iter()
         .copied()
-        .filter(|&w| primary.iter().any(|&p| p.abs_diff(w) <= 2))
+        .filter(|&idx| {
+            utterances
+                .get(idx)
+                .is_some_and(|u| !item_stems.is_disjoint(&text::stem_set(&u.text)))
+        })
         .collect();
-    if scope.is_empty() {
-        scope = primary;
+    let Some(&first_topical) = topical.first() else {
+        return turns.to_vec();
+    };
+    let out: Vec<usize> = turns
+        .iter()
+        .copied()
+        .filter(|&idx| {
+            topical.contains(&idx)
+                || (idx > first_topical
+                    && utterances
+                        .get(idx)
+                        .is_some_and(|u| text::stem_set(&u.text).len() <= 4))
+        })
+        .collect();
+    if out.is_empty() {
+        turns.to_vec()
+    } else {
+        out
     }
+}
+
+fn local_deadline_turns(turns: &[usize], window_turns: &[usize]) -> Vec<usize> {
+    if turns.is_empty() {
+        return Vec::new();
+    }
+    let mut scope: Vec<usize> = turns
+        .iter()
+        .copied()
+        .chain(
+            window_turns
+                .iter()
+                .copied()
+                .filter(|&w| turns.iter().any(|&p| p.abs_diff(w) <= 2)),
+        )
+        .collect();
     scope.sort_unstable();
     scope.dedup();
     scope
-}
-
-pub(super) fn mentions_known_speaker(item_text: &str, known: &[String]) -> bool {
-    if known.is_empty() {
-        return false;
-    }
-    item_text.split_whitespace().any(|word| {
-        let clean = word.trim_matches(|c: char| !c.is_alphanumeric() && c != '-');
-        clean.chars().next().is_some_and(char::is_uppercase)
-            && known.iter().any(|k| extract::person_matches(clean, k))
-    })
 }
 
 fn join_texts(indices: &[usize], utterances: &[Utterance]) -> String {
@@ -354,39 +491,13 @@ fn validate_assignee(
     if clean.is_empty() || is_absent_assignee(clean) || extract::is_placeholder_name(clean) {
         return None;
     }
-    let norm = text::normalize(clean);
-    if norm.is_empty() {
-        return None;
-    }
-    if let Some(exact) = known.iter().find(|k| text::normalize(k) == norm) {
-        if window_speakers
-            .iter()
-            .any(|s| extract::person_matches(exact, s))
-            || window_text
-                .split_whitespace()
-                .any(|w| extract::person_matches(w, exact))
-        {
-            return Some(exact.clone());
-        }
-    }
-    if let Some(&spk) = window_speakers
-        .iter()
-        .find(|&&s| !extract::is_placeholder_name(s) && extract::person_matches(clean, s))
-    {
-        return Some(spk.to_owned());
-    }
-    if window_text
-        .split_whitespace()
-        .any(|w| extract::person_matches(w, clean))
-    {
-        return Some(clean.to_owned());
-    }
-    None
+    extract::validate_assignee_in_window(clean, window_text, window_speakers, known)
+        .filter(|resolved| !extract::is_placeholder_name(resolved))
 }
 
 fn validate_deadline(raw: &str, window_text: &str) -> Option<String> {
     let clean = raw.trim().trim_matches(['*', '"', '«', '»', '.']).trim();
-    if clean.is_empty() || is_absent_deadline(clean) || deadline::is_filler_deadline(clean) {
+    if clean.is_empty() || is_absent_deadline(clean) || !deadline::is_temporal_deadline(clean) {
         return None;
     }
     let norm_due = text::normalize(clean);

@@ -25,9 +25,30 @@ fn numbers_support_grouped_clock_and_russian_words() {
     assert!(!numbers_supported("Срок 3 дня.", "Выделили треть бюджета."));
     assert!(!numbers_supported("Срок 5 дней.", "На два три дня."));
     assert!(numbers_supported(
-        "Сводка по этапам Q1–Q4 и событию E03 выполнена на 100%.",
+        "Сводка для события E03 от SPEAKER_01 выполнена на 100%.",
         "Сводка выполнена на 100 процентов."
     ));
+    assert!(!numbers_supported(
+        "План на Q3 выполнен на 100%.",
+        "План на Q2 выполнен на 100 процентов."
+    ));
+    assert!(numbers_supported(
+        "План на Q2 выполнен на 100%.",
+        "План на Q2 выполнен на 100 процентов."
+    ));
+    assert!(numbers_supported(
+        "Занять 3-4 часа на три задачи и 1,5 недели.",
+        "Потратим три-четыре часа, 3 задачи, полторы недели."
+    ));
+    assert!(numbers_supported(
+        "Лимит 2 млн рублей (2 000 000) и оценка 1,5 млн.",
+        "Два миллиона рублей и полтора миллиона сверху."
+    ));
+    assert!(numbers_supported(
+        "Оценка 1,5 млн и five tasks.",
+        "Оценка полтора миллиона и 5 tasks."
+    ));
+    assert!(!numbers_supported("Лимит 2 млн.", "Лимит 2 рубля."));
     assert!(numbers_supported_with_speakers(
         "Спикер 2 предложил перенос.",
         "Предлагаю перенести релиз.",
@@ -52,5 +73,34 @@ fn ordinals_and_idioms_are_checked_accurately() {
     assert!(numbers_supported(
         "Объединить два сервиса в один контур.",
         "Объединить сервис А и сервис Б."
+    ));
+}
+
+#[test]
+fn condition_supported_requires_explicit_caveat_and_rejects_questions() {
+    assert!(!condition_supported(
+        "Что здесь произошло?",
+        "Что здесь произошло?",
+        &[]
+    ));
+    assert!(!condition_supported(
+        "Если что, выделить Бориса в резерв",
+        "Если что, выделить Бориса в резерв",
+        &[]
+    ));
+    assert!(!condition_supported(
+        "Так, аналитический шлюз готов к проверке",
+        "Так, аналитический шлюз готов к проверке",
+        &[]
+    ));
+    assert!(condition_supported(
+        "если успеем до пятницы",
+        "Перенесём релиз, если успеем до пятницы",
+        &[]
+    ));
+    assert!(condition_supported(
+        "закрытое заседание",
+        "Назначено закрытое заседание на вторник",
+        &[]
     ));
 }

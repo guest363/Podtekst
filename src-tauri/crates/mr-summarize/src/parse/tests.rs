@@ -432,4 +432,13 @@ fn task_parser_cleans_comma_or_duplicate_meta_and_rejects_now_deadline() {
     let second = tasks.items[1].task.as_ref().unwrap();
     assert_eq!(second.assignee.as_deref(), Some("Анна"));
     assert_eq!(second.deadline.as_deref(), Some("до пятницы"));
+
+    let anon = parse(
+        "## Задачи\n- Проверить отчёт; Кто: Спикер 1; Срок: завтра\n- Отправить акт; Кто: Собеседник 2\n",
+        p("meeting"),
+    )
+    .unwrap();
+    let anon_tasks = anon.sections.iter().find(|s| s.id == "tasks").unwrap();
+    assert_eq!(anon_tasks.items[0].task.as_ref().unwrap().assignee, None);
+    assert_eq!(anon_tasks.items[1].task.as_ref().unwrap().assignee, None);
 }

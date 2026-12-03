@@ -54,9 +54,20 @@ impl BgeReranker {
             return Ok(Vec::new());
         }
 
+        let mut q_cache: HashMap<&str, Vec<i64>> = HashMap::new();
+        let mut d_cache: HashMap<&str, Vec<i64>> = HashMap::new();
         let encoded: Vec<Vec<i64>> = pairs
             .iter()
-            .map(|(q, d)| self.tokenizer.encode_pair(q, d, MAX_RERANK_TOKENS))
+            .map(|&(q, d)| {
+                if !q_cache.contains_key(q) {
+                    q_cache.insert(q, self.tokenizer.encode_text(q));
+                }
+                if !d_cache.contains_key(d) {
+                    d_cache.insert(d, self.tokenizer.encode_text(d));
+                }
+                self.tokenizer
+                    .pack_pair(&q_cache[q], &d_cache[d], MAX_RERANK_TOKENS)
+            })
             .collect();
         // Сортировка по длине убирает лишний паддинг в CPU-батчах с разбросом длин реплик.
         let mut order: Vec<usize> = (0..encoded.len()).collect();

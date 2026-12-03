@@ -118,6 +118,10 @@ fn stopwords() -> &'static HashSet<&'static str> {
     })
 }
 
+pub fn is_stopword(norm: &str) -> bool {
+    stopwords().contains(norm)
+}
+
 pub fn tokens(input: &str) -> Vec<String> {
     normalize(input)
         .split_whitespace()
@@ -251,6 +255,152 @@ impl Style {
             Self::MultiParty => "multi-party",
         }
     }
+}
+
+/// Убирает разрозненные ссылки шире 40 реплик от основного плотного кластера,
+/// если они не несут недостающие числа тезиса или >= 2 значимых общих стема длиной >= 4.
+pub(crate) fn prune_far_turn_cluster<F>(
+    mut turns: Vec<usize>,
+    item_text: &str,
+    text_for: F,
+) -> Vec<usize>
+where
+    F: Fn(usize) -> String,
+{
+    turns.sort_unstable();
+    turns.dedup();
+    if turns.len() <= 1 || turns[turns.len() - 1] - turns[0] <= 40 {
+        return turns;
+    }
+    let item_stems: std::collections::HashSet<String> = stem_set(item_text)
+        .into_iter()
+        .filter(|s| s.chars().count() >= 4)
+        .collect();
+    let item_nums = crate::grounding::numeric_tokens(item_text);
+    let turn_data: Vec<(
+        std::collections::HashSet<String>,
+        std::collections::HashSet<String>,
+    )> = turns
+        .iter()
+        .map(|&t| {
+            let txt = text_for(t);
+            let st = stem_set(&txt);
+            let nm = crate::grounding::numeric_tokens(&txt);
+            (st, nm)
+        })
+        .collect();
+    // Приоритет — кластер с точными числами и темой пункта, а размер кластера лишь тай-брейкер,
+    // чтобы длинное раннее обсуждение без нужных дат не вытесняло позднюю реплику-источник.
+    let mut best = (0usize, 0usize, 0usize, turns[0]);
+    for (i, &start) in turns.iter().enumerate() {
+        let end = start + 40;
+        let mut count = 0usize;
+        let mut overlap = 0usize;
+        let mut hit_nums: std::collections::HashSet<&str> = std::collections::HashSet::new();
+        for (offset, &t) in turns[i..].iter().enumerate() {
+            if t > end {
+                break;
+            }
+            let (st, nm) = &turn_data[i + offset];
+            count += 1;
+            overlap += st.intersection(&item_stems).count();
+            for n in &item_nums {
+                if nm.contains(n) {
+                    hit_nums.insert(n.as_str());
+                }
+            }
+        }
+        let num_hits = hit_nums.len();
+        let cand = (num_hits * 3 + overlap, count, usize::MAX - i, start);
+        if cand > best {
+            best = cand;
+        }
+    }
+    let w_start = best.3;
+    let w_end = w_start + 40;
+    let mut core_stems = item_stems;
+    let mut core_nums: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    for (idx, &t) in turns.iter().enumerate() {
+        if (w_start..=w_end).contains(&t) {
+            core_stems.extend(
+                turn_data[idx]
+                    .0
+                    .iter()
+                    .filter(|s| s.chars().count() >= 4)
+                    .cloned(),
+            );
+            for n in &turn_data[idx].1 {
+                core_nums.insert(n.as_str());
+            }
+        }
+    }
+    let missing_nums: std::collections::HashSet<&str> = item_nums
+        .iter()
+        .map(String::as_str)
+        .filter(|n| !core_nums.contains(*n))
+        .collect();
+    turns
+        .into_iter()
+        .enumerate()
+        .filter(|&(idx, t)| {
+            if (w_start..=w_end).contains(&t) {
+                return true;
+            }
+            let t_nums = &turn_data[idx].1;
+            if !missing_nums.is_empty() && t_nums.iter().any(|n| missing_nums.contains(n.as_str()))
+            {
+                return true;
+            }
+            // Если ядро уже покрывает все числа тезиса, далёкие реплики с чужими датами/числами не склеиваем.
+            let has_item_num =
+                !item_nums.is_empty() && t_nums.iter().any(|n| item_nums.contains(n));
+            let conflicting_nums = !item_nums.is_empty()
+                && missing_nums.is_empty()
+                && !has_item_num
+                && !t_nums.is_empty();
+            !conflicting_nums
+                && turn_data[idx]
+                    .0
+                    .iter()
+                    .filter(|s| s.chars().count() >= 4 && core_stems.contains(*s))
+                    .count()
+                    >= 2
+        })
+        .map(|(_, t)| t)
+        .collect()
+}
+
+/// Усекает опорные реплики до `cap`, отдавая приоритет совпадениям чисел и стемов пункта,
+/// а затем восстанавливает хронологический порядок.
+pub(crate) fn top_relevant_turns(
+    turns: &mut Vec<usize>,
+    item_text: &str,
+    utterances: &[Utterance],
+    cap: usize,
+) {
+    turns.sort_unstable();
+    turns.dedup();
+    if turns.len() <= cap {
+        return;
+    }
+    let item_nums = crate::grounding::numeric_tokens(item_text);
+    let item_stems = stem_set(item_text);
+    let mut scored: Vec<(usize, usize)> = turns
+        .iter()
+        .map(|&t| {
+            let txt = utterances
+                .get(t)
+                .map(|u| u.text.as_str())
+                .unwrap_or_default();
+            let t_nums = crate::grounding::numeric_tokens(txt);
+            let num_hits = item_nums.iter().filter(|n| t_nums.contains(*n)).count();
+            let stem_hits = item_stems.intersection(&stem_set(txt)).count();
+            (num_hits * 3 + stem_hits, t)
+        })
+        .collect();
+    scored.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    *turns = scored.into_iter().take(cap).map(|(_, t)| t).collect();
+    turns.sort_unstable();
 }
 
 #[cfg(test)]

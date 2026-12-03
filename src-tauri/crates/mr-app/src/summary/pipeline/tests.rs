@@ -92,7 +92,7 @@ fn fake_meeting_above_10k_routes_to_bounded_map_reduce() {
     assert!(output.artifact.provenance.chunks >= 2);
     assert_eq!(output.artifact.provenance.reduce_levels, 1);
     assert_eq!(output.artifact.summary.coverage, 1.0);
-    assert_eq!(calls, output.artifact.provenance.chunks + 2);
+    assert_eq!(calls, output.artifact.provenance.chunks + 1);
     assert!(!output.artifact.summary.sections.is_empty());
 }
 
@@ -225,7 +225,7 @@ fn model_load_failure_writes_no_artifact() {
 
 #[test]
 fn structured_map_preserves_quarter_coverage_and_confidence() {
-    let pad = "контекст ".repeat(24);
+    let pad = "контекст ".repeat(34);
     let utterances: Vec<serde_json::Value> = (0..120)
         .map(|i| {
             let text = match i {
@@ -288,4 +288,44 @@ fn reduce_invalid_synthesis_falls_back_to_reconciled_events() {
         Some("reduce_invalid")
     );
     assert!(output.artifact.provenance.parser_recovered >= 1);
+}
+
+#[test]
+fn short_single_pass_skips_decision_missed_double_generation() {
+    let dir = std::env::temp_dir().join(format!(
+        "mr-pipeline-short-sp-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let paths = super::super::store::summary_paths(&dir, "shortsp", "shortsp.wav".to_string());
+    let utterances = vec![
+        serde_json::json!({"start":0.0,"end":1.0,"speaker":"Анна","text":"Решили перенести запуск."}),
+        serde_json::json!({"start":1.0,"end":2.0,"speaker":"Борис","text":"Борис подготовит отчёт до среды."}),
+        serde_json::json!({"start":2.0,"end":3.0,"speaker":"Анна","text":"Что по срокам релизного цикла?"}),
+    ];
+    std::fs::write(
+        &paths.transcript,
+        serde_json::to_vec(&serde_json::json!({"utterances": utterances})).unwrap(),
+    )
+    .unwrap();
+    let spec = JobSpec {
+        paths: paths.clone(),
+        preset_id: "meeting".to_string(),
+        detail: Detail::Short,
+        confirmed_sensitive: false,
+        allow_downgrade: false,
+        force: false,
+        model_sha: config::model_sha256().to_string(),
+    };
+    let mut backend = FakeBackend::new("no_decisions");
+    let cancel = CancelToken::new();
+    let mut on_event = |_event: BackendEvent| {};
+    let res = super::run(&spec, &mut backend, &cancel, &mut on_event).unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(backend.calls(), 1);
+    assert_eq!(res.artifact.provenance.parser_retries, 0);
 }

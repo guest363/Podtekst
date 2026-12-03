@@ -30,10 +30,17 @@ impl Limits {
         max_chars: MAX_CHARS,
     };
 
-    fn for_context(_context_tokens: usize) -> Self {
-        // Даже при большом контексте сохраняем 6–10K чанки: крупный чанк ломает
-        // фокус модели по длинной встрече и повышает риск зависания iGPU.
-        Self::BASELINE
+    fn for_context(context_tokens: usize) -> Self {
+        if context_tokens >= 16_384 {
+            Self {
+                target_chars: 16_800,
+                soft_target_chars: 14_500,
+                min_chars: MIN_CHARS,
+                max_chars: 19_500,
+            }
+        } else {
+            Self::BASELINE
+        }
     }
 }
 
@@ -58,7 +65,7 @@ impl ChunkPlan {
 }
 
 pub fn plan(transcript: &Transcript, max_chunks: usize) -> ChunkPlan {
-    plan_with_limits(transcript, max_chunks, Limits::BASELINE)
+    plan_with_limits(transcript, max_chunks, Limits::BASELINE, true)
 }
 
 pub fn plan_for_context(
@@ -66,10 +73,21 @@ pub fn plan_for_context(
     max_chunks: usize,
     context_tokens: usize,
 ) -> ChunkPlan {
-    plan_with_limits(transcript, max_chunks, Limits::for_context(context_tokens))
+    // Stage 1 уже добавляет read-only контекст до чанка, поэтому перекрытие диапазонов давало бы дубли.
+    plan_with_limits(
+        transcript,
+        max_chunks,
+        Limits::for_context(context_tokens),
+        false,
+    )
 }
 
-fn plan_with_limits(transcript: &Transcript, max_chunks: usize, limits: Limits) -> ChunkPlan {
+fn plan_with_limits(
+    transcript: &Transcript,
+    max_chunks: usize,
+    limits: Limits,
+    overlap: bool,
+) -> ChunkPlan {
     let texts: Vec<&str> = transcript
         .utterances
         .iter()
@@ -94,7 +112,11 @@ fn plan_with_limits(transcript: &Transcript, max_chunks: usize, limits: Limits) 
     if truncated {
         chunks.truncate(max_chunks);
     }
-    let chunks = with_overlap_max(&chunks, &chars, limits.max_chars);
+    let chunks = if overlap {
+        with_overlap_max(&chunks, &chars, limits.max_chars)
+    } else {
+        chunks
+    };
     let coverage = coverage(&chunks, &chars, total);
     ChunkPlan {
         chunks,

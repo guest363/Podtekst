@@ -8,7 +8,10 @@ use crate::text::{self, Transcript, Utterance};
 
 mod assignee;
 mod clean;
-pub(crate) use assignee::assignee_for;
+pub(crate) use assignee::{
+    assignee_for, assignee_from_task_text, has_first_person_commitment, is_degenerate_task_text,
+    is_singular_addressed_party, validate_assignee_in_window, vocative_assignee_in_turns,
+};
 pub(crate) use clean::{clean_task_text, task_object_key};
 
 pub(crate) struct Candidate {
@@ -37,7 +40,6 @@ const FIRST_PERSON: &[&str] = &[
     "я проведу",
     "я заполню",
     "я перенесу",
-    "я уточню",
     "я соберу",
     "я оформлю",
     "я загружу",
@@ -164,15 +166,56 @@ pub(crate) fn person_matches(a: &str, b: &str) -> bool {
     }
 }
 
-fn person_tokens(raw: &str) -> Vec<String> {
+pub(super) fn person_tokens(raw: &str) -> Vec<String> {
     raw.split(|c: char| !c.is_alphanumeric() && c != '-')
         .map(text::normalize)
-        .filter(|norm| norm.chars().count() > 1)
+        .filter(|norm| norm.chars().count() > 1 || norm == "я")
         .collect()
 }
 
-fn person_token_matches(a: &str, b: &str) -> bool {
+fn diminutive_prefix_match(short: &str, long: &str) -> bool {
+    let short_len = short.chars().count();
+    if short_len < 3 || !long.starts_with(short) {
+        return false;
+    }
+    let rest = &long[short.len()..];
+    if rest.is_empty() || rest.chars().count() > 4 {
+        return false;
+    }
+    // Отчество или фамилия от мужского имени («Иванов») не считаются уменьшительной формой.
+    !matches!(
+        rest,
+        "ов" | "ова"
+            | "овы"
+            | "ову"
+            | "овым"
+            | "овой"
+            | "ове"
+            | "ев"
+            | "ева"
+            | "евы"
+            | "еву"
+            | "евым"
+            | "евой"
+            | "еве"
+            | "ин"
+            | "ина"
+            | "ины"
+            | "ину"
+            | "иным"
+            | "иной"
+            | "ине"
+            | "ич"
+            | "ича"
+            | "ичу"
+    )
+}
+
+pub(super) fn person_token_matches(a: &str, b: &str) -> bool {
     if a == b || fleeting_vowel_match(a, b) || fleeting_vowel_match(b, a) {
+        return true;
+    }
+    if diminutive_prefix_match(a, b) || diminutive_prefix_match(b, a) {
         return true;
     }
     let common = a
@@ -203,6 +246,16 @@ fn fleeting_vowel_match(nom: &str, inflected: &str) -> bool {
                 .and_then(|s| s.strip_prefix('л'))
             {
                 return ENDINGS.contains(&rest);
+            }
+        }
+    }
+    if let Some(stem) = nom.strip_suffix("ец") {
+        if stem.chars().count() >= 2 {
+            if let Some(rest) = inflected
+                .strip_prefix(stem)
+                .and_then(|s| s.strip_prefix('ц'))
+            {
+                return matches!(rest, "" | "а" | "у" | "ом" | "ем" | "е");
             }
         }
     }
@@ -414,12 +467,36 @@ fn task_overlap(a: &SummaryItem, b: &SummaryItem) -> bool {
 
 pub(crate) fn is_placeholder_name(name: &str) -> bool {
     let normalized = text::normalize(name);
-    normalized.starts_with("спикер")
-        || normalized.starts_with("speaker")
-        || normalized.starts_with("участник")
-        || normalized.starts_with("собеседник")
-        || normalized.starts_with("гость")
-        || normalized.starts_with("participant")
+    let words: Vec<&str> = normalized.split_whitespace().collect();
+    if words.is_empty() {
+        return false;
+    }
+    let has_placeholder_tok = words.iter().any(|tok| {
+        tok.starts_with("спикер")
+            || tok.starts_with("speaker")
+            || tok.starts_with("участник")
+            || tok.starts_with("собеседник")
+            || matches!(
+                *tok,
+                "гость" | "гостя" | "гостю" | "гостем" | "guest" | "guests"
+            )
+            || tok.starts_with("participant")
+            || tok.starts_with("неизвестн")
+            || tok.starts_with("unknown")
+            || tok.starts_with("аноним")
+            || tok.starts_with("anon")
+            || tok.starts_with("spk")
+    });
+    if has_placeholder_tok {
+        return true;
+    }
+    words.len() >= 2
+        && words
+            .iter()
+            .any(|tok| matches!(*tok, "человек" | "person" | "user"))
+        && words
+            .iter()
+            .any(|tok| tok.chars().all(|c| c.is_ascii_digit()) || tok.chars().count() == 1)
 }
 
 #[cfg(test)]

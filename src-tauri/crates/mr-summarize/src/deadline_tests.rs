@@ -140,4 +140,24 @@ fn document_dates_and_compound_ids_are_not_deadlines() {
     assert!(is_filler_deadline("прямо сейчас"));
     assert!(is_filler_deadline("later"));
     assert!(!is_filler_deadline("до пятницы"));
+    assert!(find_in_text("Сделать отчёт за Q2.").is_none());
+    assert!(find_in_text("Закрыть этап Q2.").is_none());
+    assert_eq!(
+        find_in_text("Перенести запуск к Q3.")
+            .map(|m| m.phrase)
+            .as_deref(),
+        Some("к Q3")
+    );
+    assert_eq!(
+        find_in_text("Созвонимся в первой половине дня завтра.")
+            .map(|m| m.phrase)
+            .as_deref(),
+        Some("в первой половине дня завтра")
+    );
+    assert_eq!(
+        find_in_text("Отправлю ближе к вечеру.")
+            .map(|m| m.phrase)
+            .as_deref(),
+        Some("ближе к вечеру")
+    );
 }

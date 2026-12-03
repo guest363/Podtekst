@@ -6,21 +6,23 @@ use crate::artifact::{DeadlineSource, TaskMeta, Warning};
 use crate::error::SummaryError;
 use crate::parse::{ParsedItem, ParsedSection, ParsedSummary};
 use crate::preset::{Preset, SectionRole};
-use crate::text::Language;
+use crate::text::{Language, Utterance};
 use crate::{deadline, extract};
 
-use super::parse_map::{clean_event_text, EventKind, ReconciledPlan};
+use super::parse_map::{clean_event_text, salvage_array_objects, EventKind, ReconciledPlan};
 
 #[derive(Deserialize)]
-struct RawCallA {
+struct RawSynthesis {
     #[serde(default)]
-    decisions: Vec<RawCallADecision>,
+    decisions: Vec<RawDecision>,
     #[serde(default)]
-    tasks: Vec<RawCallATask>,
+    tasks: Vec<RawTask>,
+    #[serde(default)]
+    sections: Vec<RawSection>,
 }
 
 #[derive(Deserialize)]
-struct RawCallADecision {
+struct RawDecision {
     #[serde(default)]
     section_id: String,
     text: String,
@@ -28,10 +30,12 @@ struct RawCallADecision {
     condition: Option<String>,
     #[serde(default)]
     event_refs: Vec<String>,
+    #[serde(default)]
+    turns: Vec<usize>,
 }
 
 #[derive(Deserialize)]
-struct RawCallATask {
+struct RawTask {
     #[serde(default)]
     section_id: String,
     action: String,
@@ -41,53 +45,203 @@ struct RawCallATask {
     due: Option<String>,
     #[serde(default)]
     event_refs: Vec<String>,
-}
-
-#[derive(Deserialize)]
-struct RawCallB {
     #[serde(default)]
-    sections: Vec<RawCallBSection>,
+    turns: Vec<usize>,
 }
 
 #[derive(Deserialize)]
-struct RawCallBSection {
+struct RawSection {
     section_id: String,
     #[serde(default)]
-    items: Vec<RawCallBItem>,
+    items: Vec<RawNarrItem>,
 }
 
 #[derive(Deserialize)]
-struct RawCallBItem {
+struct RawNarrItem {
     text: String,
     #[serde(default)]
     event_refs: Vec<String>,
+    #[serde(default)]
+    turns: Vec<usize>,
 }
 
-/// Собирает итоговый `ParsedSummary` из ответов Call 3A и Call 3B, переводя
-/// строковые ссылки `"E00"` в индексы реплик `evidence` для модуля заземления.
-pub fn merge_synthesis_outputs(
+pub fn has_salvageable_synthesis(raw: &str) -> bool {
+    parse_synthesis_json(raw).is_ok()
+}
+
+/// Разбирает единый ответ Stage 3 (со спасением завершённых элементов при обрыве по `max_tokens`)
+/// и переводит ссылки `"E00"` в индексы реплик `evidence` для модуля заземления.
+pub fn merge_synthesis(
     preset: &Preset,
     language: Language,
     plan: &ReconciledPlan,
-    raw_a: Option<&str>,
-    raw_b: Option<&str>,
+    raw: &str,
+) -> Result<ParsedSummary, SummaryError> {
+    build_summary_from_json(
+        preset,
+        language,
+        raw,
+        false,
+        |refs, _turns, item_text, allow_far| {
+            let mut evidence = resolve_event_refs(refs, item_text, allow_far, plan);
+            if !allow_far {
+                evidence = crate::text::prune_far_turn_cluster(evidence, item_text, |t| {
+                    plan.events
+                        .iter()
+                        .filter(|ev| ev.turns.contains(&t))
+                        .map(|ev| ev.summary.as_str())
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                });
+            }
+            (evidence, String::new(), Vec::new())
+        },
+    )
+}
+
+/// Разбирает структурированный JSON однопроходного прогона и привязывает номера реплик.
+pub fn parse_single_pass_json(
+    preset: &Preset,
+    language: Language,
+    utterances: &[Utterance],
+    raw: &str,
+) -> Result<ParsedSummary, SummaryError> {
+    build_summary_from_json(
+        preset,
+        language,
+        raw,
+        true,
+        |_refs, turns, item_text, allow_far| {
+            let mut evidence: Vec<usize> = turns
+                .iter()
+                .copied()
+                .filter(|&i| i < utterances.len() && !utterances[i].text.trim().is_empty())
+                .collect();
+            evidence.sort_unstable();
+            evidence.dedup();
+            if !allow_far {
+                evidence = crate::text::prune_far_turn_cluster(evidence, item_text, |t| {
+                    utterances
+                        .get(t)
+                        .map(|u| u.text.as_str())
+                        .unwrap_or_default()
+                        .to_owned()
+                });
+            }
+            crate::text::top_relevant_turns(&mut evidence, item_text, utterances, 6);
+            let support = evidence
+                .iter()
+                .map(|&i| utterances[i].text.as_str())
+                .collect::<Vec<_>>()
+                .join(" ");
+            let speakers = evidence
+                .iter()
+                .map(|&i| utterances[i].speaker.as_str())
+                .collect();
+            (evidence, support, speakers)
+        },
+    )
+}
+
+fn build_summary_from_json<'a>(
+    preset: &Preset,
+    language: Language,
+    raw: &str,
+    ground_conditions: bool,
+    resolve: impl Fn(&[String], &[usize], &str, bool) -> (Vec<usize>, String, Vec<&'a str>),
 ) -> Result<ParsedSummary, SummaryError> {
     let en = language == Language::En;
-    let call_a: Option<RawCallA> = match raw_a {
-        Some(raw) => Some(parse_json_object(raw)?),
-        None => None,
-    };
-    let call_b: Option<RawCallB> = match raw_b {
-        Some(raw) => Some(parse_json_object(raw)?),
-        None => None,
-    };
+    let parsed = parse_synthesis_json(raw)?;
 
     let mut sections: Vec<ParsedSection> = empty_sections(preset, en);
     let mut injection_flagged = 0usize;
 
-    if let Some(a) = call_a {
-        for dec in a.decisions {
-            let mut text = normalize_non_task_semicolons(&clean_event_text(&dec.text));
+    for dec in parsed.decisions {
+        let mut text = normalize_non_task_semicolons(&clean_event_text(&dec.text));
+        if text.is_empty() || super::parse_map::is_non_decision_statement(&text) {
+            continue;
+        }
+        if crate::parse::contains_injection(&text) {
+            injection_flagged += 1;
+            continue;
+        }
+        let (evidence, support_text, support_speakers) =
+            resolve(&dec.event_refs, &dec.turns, &text, false);
+        if let Some(cond) = dec
+            .condition
+            .as_deref()
+            .map(clean_event_text)
+            .filter(|c| !c.is_empty())
+        {
+            let ok = !condition_already_covered(&text, &cond)
+                && (!ground_conditions
+                    || crate::grounding::condition_supported(
+                        &cond,
+                        &support_text,
+                        &support_speakers,
+                    ));
+            if ok {
+                let prefix = if en { "condition" } else { "условие" };
+                text = format!("{text} ({prefix}: {cond})");
+            }
+        }
+        push_to_section(
+            &mut sections,
+            &dec.section_id,
+            SectionRole::Decision,
+            ParsedItem {
+                text,
+                role: SectionRole::Decision,
+                task: None,
+                evidence,
+            },
+        );
+    }
+
+    for task in parsed.tasks {
+        let action = clean_event_text(&task.action);
+        if action.is_empty() {
+            continue;
+        }
+        if crate::parse::contains_injection(&action) {
+            injection_flagged += 1;
+            continue;
+        }
+        let (evidence, _, support_speakers) =
+            resolve(&task.event_refs, &task.turns, &action, false);
+        let assignee = task
+            .who
+            .as_deref()
+            .map(clean_event_text)
+            .filter(|w| !w.is_empty() && !extract::is_placeholder_name(w));
+        if extract::is_degenerate_task_text(&action, assignee.as_deref(), &support_speakers) {
+            continue;
+        }
+        let due = task
+            .due
+            .as_deref()
+            .map(clean_event_text)
+            .filter(|d| deadline::is_temporal_deadline(d));
+        push_to_section(
+            &mut sections,
+            &task.section_id,
+            SectionRole::Task,
+            ParsedItem {
+                text: action,
+                role: SectionRole::Task,
+                task: Some(TaskMeta {
+                    assignee,
+                    deadline: due,
+                    deadline_source: DeadlineSource::Model,
+                }),
+                evidence,
+            },
+        );
+    }
+
+    for sec in parsed.sections {
+        for item in sec.items {
+            let text = normalize_non_task_semicolons(&clean_event_text(&item.text));
             if text.is_empty() {
                 continue;
             }
@@ -95,89 +249,20 @@ pub fn merge_synthesis_outputs(
                 injection_flagged += 1;
                 continue;
             }
-            if let Some(cond) = dec
-                .condition
-                .as_deref()
-                .map(clean_event_text)
-                .filter(|c| !c.is_empty())
-            {
-                if !condition_already_covered(&text, &cond) {
-                    let prefix = if en { "condition" } else { "условие" };
-                    text = format!("{text} ({prefix}: {cond})");
-                }
-            }
-            let evidence = resolve_event_refs(&dec.event_refs, plan);
-            push_to_section(
-                &mut sections,
-                &dec.section_id,
-                SectionRole::Decision,
-                ParsedItem {
+            let allow_far = !matches!(sec.section_id.as_str(), "questions" | "open_topics")
+                && sections
+                    .iter()
+                    .find(|s| s.id == sec.section_id)
+                    .is_some_and(|s| s.role == SectionRole::Plain);
+            let (evidence, _, _) = resolve(&item.event_refs, &item.turns, &text, allow_far);
+            if let Some(target) = sections.iter_mut().find(|s| s.id == sec.section_id) {
+                let role = target.role;
+                target.items.push(ParsedItem {
                     text,
-                    role: SectionRole::Decision,
+                    role,
                     task: None,
                     evidence,
-                },
-            );
-        }
-        for task in a.tasks {
-            let action = clean_event_text(&task.action);
-            if action.is_empty() {
-                continue;
-            }
-            if crate::parse::contains_injection(&action) {
-                injection_flagged += 1;
-                continue;
-            }
-            let evidence = resolve_event_refs(&task.event_refs, plan);
-            let assignee = task
-                .who
-                .as_deref()
-                .map(clean_event_text)
-                .filter(|w| !w.is_empty() && !extract::is_placeholder_name(w));
-            let due = task
-                .due
-                .as_deref()
-                .map(clean_event_text)
-                .filter(|d| !d.is_empty() && !deadline::is_filler_deadline(d));
-            push_to_section(
-                &mut sections,
-                &task.section_id,
-                SectionRole::Task,
-                ParsedItem {
-                    text: action,
-                    role: SectionRole::Task,
-                    task: Some(TaskMeta {
-                        assignee,
-                        deadline: due,
-                        deadline_source: DeadlineSource::Model,
-                    }),
-                    evidence,
-                },
-            );
-        }
-    }
-
-    if let Some(b) = call_b {
-        for sec in b.sections {
-            for item in sec.items {
-                let text = normalize_non_task_semicolons(&clean_event_text(&item.text));
-                if text.is_empty() {
-                    continue;
-                }
-                if crate::parse::contains_injection(&text) {
-                    injection_flagged += 1;
-                    continue;
-                }
-                let evidence = resolve_event_refs(&item.event_refs, plan);
-                if let Some(target) = sections.iter_mut().find(|s| s.id == sec.section_id) {
-                    let role = target.role;
-                    target.items.push(ParsedItem {
-                        text,
-                        role,
-                        task: None,
-                        evidence,
-                    });
-                }
+                });
             }
         }
     }
@@ -186,6 +271,24 @@ pub fn merge_synthesis_outputs(
         return Err(SummaryError::InvalidOutput(
             "синтез не вернул ни одного пункта".into(),
         ));
+    }
+
+    if !preset.hide_empty {
+        let absent = if en {
+            "not discussed"
+        } else {
+            "не обсуждалось"
+        };
+        for section in &mut sections {
+            if section.items.is_empty() {
+                section.items.push(ParsedItem {
+                    text: absent.to_owned(),
+                    role: section.role,
+                    task: None,
+                    evidence: Vec::new(),
+                });
+            }
+        }
     }
 
     Ok(ParsedSummary {
@@ -201,7 +304,7 @@ pub fn merge_synthesis_outputs(
 }
 
 /// Резервный заземлённый перевод событий Stage 2 напрямую в `ParsedSummary`,
-/// если финальный синтез Call 3A/3B вернул невалидный ответ.
+/// если финальный синтез вернул невалидный ответ.
 pub fn fallback_parsed_from_events(
     preset: &Preset,
     language: Language,
@@ -211,6 +314,9 @@ pub fn fallback_parsed_from_events(
     let mut sections = empty_sections(preset, en);
 
     for ev in &plan.events {
+        if ev.kind == EventKind::Cancelled {
+            continue;
+        }
         if let Some(target) = sections.iter_mut().find(|s| s.id == ev.section_id) {
             let role = target.role;
             let mut text = ev.summary.clone();
@@ -261,28 +367,139 @@ fn empty_sections(preset: &Preset, en: bool) -> Vec<ParsedSection> {
         .collect()
 }
 
-fn parse_json_object<T: for<'de> Deserialize<'de>>(raw: &str) -> Result<T, SummaryError> {
+fn parse_synthesis_json(raw: &str) -> Result<RawSynthesis, SummaryError> {
     let trimmed = raw.trim();
-    let (Some(start), Some(end)) = (trimmed.find('{'), trimmed.rfind('}')) else {
+    let Some(start) = trimmed.find('{') else {
         return Err(SummaryError::InvalidOutput(
             "в ответе синтеза нет JSON".into(),
         ));
     };
-    if start > end {
-        return Err(SummaryError::InvalidOutput("повреждён JSON синтеза".into()));
+    let slice = &trimmed[start..];
+    if let Some(end) = slice.rfind('}') {
+        if let Ok(parsed) = serde_json::from_str::<RawSynthesis>(&slice[..=end]) {
+            return Ok(parsed);
+        }
     }
-    serde_json::from_str(&trimmed[start..=end])
-        .map_err(|e| SummaryError::InvalidOutput(format!("ошибка JSON синтеза: {e}")))
+    let decisions: Vec<RawDecision> = salvage_array_objects(slice, "\"decisions\"");
+    let tasks: Vec<RawTask> = salvage_array_objects(slice, "\"tasks\"");
+    let mut sections: Vec<RawSection> = salvage_array_objects(slice, "\"sections\"");
+    if let Some(partial) = salvage_trailing_section(slice) {
+        if !sections.iter().any(|s| s.section_id == partial.section_id) {
+            sections.push(partial);
+        }
+    }
+    if decisions.is_empty() && tasks.is_empty() && sections.iter().all(|s| s.items.is_empty()) {
+        return Err(SummaryError::InvalidOutput(
+            "ошибка JSON синтеза: нет завершённых элементов".into(),
+        ));
+    }
+    Ok(RawSynthesis {
+        decisions,
+        tasks,
+        sections,
+    })
 }
 
-fn resolve_event_refs(refs: &[String], plan: &ReconciledPlan) -> Vec<usize> {
-    let mut turns = BTreeSet::new();
+fn salvage_trailing_section(json: &str) -> Option<RawSection> {
+    let sec_pos = json.find("\"sections\"")?;
+    let tail = &json[sec_pos..];
+    let last_id_pos = tail.rfind("\"section_id\"")?;
+    let after_key = &tail[last_id_pos + "\"section_id\"".len()..];
+    let colon = after_key.find(':')?;
+    let q1 = after_key[colon + 1..].find('"')? + colon + 2;
+    let q2 = after_key[q1..].find('"')? + q1;
+    let section_id = after_key[q1..q2].to_owned();
+    let items: Vec<RawNarrItem> = salvage_array_objects(&after_key[q2..], "\"items\"");
+    if items.is_empty() {
+        None
+    } else {
+        Some(RawSection { section_id, items })
+    }
+}
+
+fn resolve_event_refs(
+    refs: &[String],
+    item_text: &str,
+    allow_far: bool,
+    plan: &ReconciledPlan,
+) -> Vec<usize> {
+    let mut events = Vec::new();
+    let mut seen_idx = std::collections::HashSet::new();
     for r in refs {
         if let Some(&idx) = plan.by_id.get(r.trim()) {
-            if let Some(ev) = plan.events.get(idx) {
-                turns.extend(ev.turns.iter().copied());
+            if seen_idx.insert(idx) {
+                if let Some(ev) = plan.events.get(idx) {
+                    events.push(ev);
+                }
             }
         }
+    }
+    if !allow_far && events.len() >= 2 {
+        let min_t = events.iter().flat_map(|ev| ev.turns.iter().copied()).min();
+        let max_t = events.iter().flat_map(|ev| ev.turns.iter().copied()).max();
+        if let (Some(lo), Some(hi)) = (min_t, max_t) {
+            if hi - lo > 40 {
+                let item_stems: std::collections::HashSet<String> =
+                    crate::text::stem_set(item_text)
+                        .into_iter()
+                        .filter(|s| s.chars().count() >= 4)
+                        .collect();
+                let item_nums = crate::grounding::numeric_tokens(item_text);
+                let mut best_pos = 0usize;
+                let mut best_score = (0usize, 0usize, 0usize, 0usize);
+                for (pos, ev) in events.iter().enumerate() {
+                    let ev_stems: std::collections::HashSet<String> =
+                        crate::text::stem_set(&ev.summary)
+                            .into_iter()
+                            .filter(|s| s.chars().count() >= 4)
+                            .collect();
+                    let ev_nums = crate::grounding::numeric_tokens(&ev.summary);
+                    let num_hits = ev_nums.intersection(&item_nums).count();
+                    let stem_hits = ev_stems.intersection(&item_stems).count();
+                    let near_turns: usize = events
+                        .iter()
+                        .filter(|other| {
+                            ev.turns
+                                .iter()
+                                .any(|&a| other.turns.iter().any(|&b| a.abs_diff(b) <= 40))
+                        })
+                        .map(|other| other.turns.len())
+                        .sum();
+                    let cand = (
+                        num_hits * 3 + stem_hits,
+                        near_turns,
+                        ev.turns.len(),
+                        usize::MAX - pos,
+                    );
+                    if cand > best_score {
+                        best_score = cand;
+                        best_pos = pos;
+                    }
+                }
+                let pri = events[best_pos];
+                let pri_stems: std::collections::HashSet<String> =
+                    crate::text::stem_set(&pri.summary)
+                        .into_iter()
+                        .filter(|s| s.chars().count() >= 4)
+                        .collect();
+                events.retain(|ev| {
+                    let within_cluster = ev
+                        .turns
+                        .iter()
+                        .any(|&a| pri.turns.iter().any(|&b| a.abs_diff(b) <= 40));
+                    within_cluster
+                        || crate::text::stem_set(&ev.summary)
+                            .iter()
+                            .filter(|s| s.chars().count() >= 4 && pri_stems.contains(*s))
+                            .count()
+                            >= 2
+                });
+            }
+        }
+    }
+    let mut turns = BTreeSet::new();
+    for ev in events {
+        turns.extend(ev.turns.iter().copied());
     }
     turns.into_iter().take(6).collect()
 }

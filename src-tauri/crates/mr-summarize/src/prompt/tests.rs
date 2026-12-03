@@ -264,3 +264,152 @@ fn coalesces_consecutive_same_speaker_turns_preserving_indices() {
     assert!(body.contains("[#0 | Анна]: Первая часть. [#1] Вторая часть."));
     assert!(body.contains("[#4 | Борис]: Решили так. [#5] Сделаю завтра."));
 }
+
+#[test]
+fn markdown_grammar_bounds_sections_without_unbounded_plus() {
+    let g = markdown_grammar(
+        preset::get("meeting").unwrap(),
+        Language::Ru,
+        CitationMode::Required,
+    );
+    assert!(g.contains("plain-items ::= plain-item (plain-item"));
+    assert!(g.contains("task-items ::= task-item (task-item"));
+    assert!(!g.contains("plain-item+"));
+    assert!(!g.contains("task-item+"));
+}
+
+#[test]
+fn verify_batch_grammar_pins_ids_and_task_fields() {
+    use crate::grounding::{VerifyCandidate, VerifyKind};
+    let tasks = vec![
+        VerifyCandidate {
+            id: 0,
+            kind: VerifyKind::Task,
+            text: "Обновить схему".into(),
+            model_assignee: None,
+            model_deadline: None,
+            window_turns: vec![0],
+        },
+        VerifyCandidate {
+            id: 1,
+            kind: VerifyKind::Task,
+            text: "Подготовить отчёт".into(),
+            model_assignee: None,
+            model_deadline: None,
+            window_turns: vec![1],
+        },
+    ];
+    let g = verify_batch_grammar(&tasks);
+    assert!(g.contains("root ::= \"[\" r0 \",\" r1 \"]\""));
+    assert!(g.contains("\\\"id\\\":0"));
+    assert!(g.contains("\\\"id\\\":1"));
+    assert!(g.contains("\\\"assignee\\\":"));
+
+    let single = verify_batch_grammar(&tasks[..1]);
+    assert_eq!(single, verify_grammar(VerifyKind::Task));
+}
+
+#[test]
+fn verify_prompt_unifies_system_and_deduplicates_excerpts_first() {
+    use crate::grounding::{VerifyCandidate, VerifyKind};
+    let preset = preset::get("meeting").unwrap();
+    let turns = utterances();
+    let batch = vec![
+        VerifyCandidate {
+            id: 0,
+            kind: VerifyKind::Decision,
+            text: "Начнём вовремя".into(),
+            model_assignee: None,
+            model_deadline: None,
+            window_turns: vec![0, 1],
+        },
+        VerifyCandidate {
+            id: 1,
+            kind: VerifyKind::Task,
+            text: "Обновить конфиг".into(),
+            model_assignee: None,
+            model_deadline: None,
+            window_turns: vec![0, 1],
+        },
+    ];
+    let p_dec = build_verify_with_nonce(preset, &turns, &batch[..1], Language::Ru, "abcd");
+    let p_mix = build_verify_with_nonce(preset, &turns, &batch, Language::Ru, "abcd");
+    assert_eq!(p_dec.system, p_mix.system);
+    let data_marker = "<<<DATA_abcd_BEGIN>>>";
+    let mode_pos = p_dec.user.find("MODE: decision").unwrap();
+    let data_pos = p_dec.user.find(data_marker).unwrap();
+    assert!(mode_pos < data_pos);
+    let data_body = p_mix.user.split(data_marker).nth(1).unwrap();
+    assert!(!data_body.contains("MODE:"));
+    let item0_pos = data_body.find("ITEM 0 (decision):").unwrap();
+    let ex0_pos = data_body.find("[#0 | Анна]:").unwrap();
+    let item1_pos = data_body.find("ITEM 1 (task):").unwrap();
+    assert!(item0_pos < ex0_pos && ex0_pos < item1_pos);
+
+    let q_cand = VerifyCandidate {
+        id: 0,
+        kind: VerifyKind::Question,
+        text: "Остался вопрос?".into(),
+        model_assignee: None,
+        model_deadline: None,
+        window_turns: vec![0],
+    };
+    let c_cand = VerifyCandidate {
+        id: 1,
+        kind: VerifyKind::AttributedClaim,
+        text: "Обсудили формат.".into(),
+        model_assignee: None,
+        model_deadline: None,
+        window_turns: vec![1],
+    };
+    let p_q = build_verify_with_nonce(preset, &turns, &[q_cand], Language::Ru, "abcd");
+    let p_c = build_verify_with_nonce(
+        preset,
+        &turns,
+        std::slice::from_ref(&c_cand),
+        Language::Ru,
+        "abcd",
+    );
+    assert_eq!(p_q.system, p_c.system);
+    assert_eq!(p_dec.system, p_q.system);
+    assert!(p_q.user.find("MODE: question").unwrap() < p_q.user.find(data_marker).unwrap());
+    assert!(p_c.user.find("MODE: claim").unwrap() < p_c.user.find(data_marker).unwrap());
+
+    let legal_turns = vec![
+        Utterance {
+            start: 0.0,
+            end: 1.0,
+            speaker: "Собеседник 1".into(),
+            text: "Истец возражает против приобщения.".into(),
+        },
+        Utterance {
+            start: 1.0,
+            end: 2.0,
+            speaker: "Собеседник 2".into(),
+            text: "Ответчик просит суд отказать.".into(),
+        },
+    ];
+    let p_non_strict = build_verify_with_nonce(
+        preset,
+        &legal_turns,
+        std::slice::from_ref(&c_cand),
+        Language::Ru,
+        "abcd",
+    );
+    assert_eq!(p_non_strict.system, p_c.system);
+    assert!(!p_non_strict.system.contains("Строгий юридический режим"));
+    let note_pos = p_non_strict
+        .user
+        .find("При судебных/спорных ролях")
+        .unwrap();
+    assert!(note_pos < p_non_strict.user.find(data_marker).unwrap());
+    assert!(p_non_strict.user.contains("указания суда"));
+    assert!(p_dec
+        .user
+        .contains("односторонних доводов спорящей стороны без решения"));
+    assert!(p_mix.user.contains("assignee: null"));
+    assert!(p_c.user.contains("ОБЯЗАНЫ получать"));
+    assert!(p_c
+        .user
+        .contains("не хватает лишь уточнения/атрибуции стороны"));
+}

@@ -147,22 +147,29 @@ impl UnigramTokenizer {
     }
 
     pub fn encode_pair(&self, query: &str, document: &str, max_len: usize) -> Vec<i64> {
-        let mut q_ids = self.encode_text(query);
-        let mut d_ids = self.encode_text(document);
+        let q_ids = self.encode_text(query);
+        let d_ids = self.encode_text(document);
+        self.pack_pair(&q_ids, &d_ids, max_len)
+    }
+
+    pub fn pack_pair(&self, q_ids: &[i64], d_ids: &[i64], max_len: usize) -> Vec<i64> {
         let budget = max_len.saturating_sub(4);
+        let (q_len, d_len) = if q_ids.len() + d_ids.len() > budget {
+            let max_q = (budget / 2)
+                .max(budget.saturating_sub(d_ids.len()))
+                .min(q_ids.len());
+            let max_d = budget.saturating_sub(max_q).min(d_ids.len());
+            (max_q, max_d)
+        } else {
+            (q_ids.len(), d_ids.len())
+        };
 
-        if q_ids.len() + d_ids.len() > budget {
-            let max_q = (budget / 2).max(budget.saturating_sub(d_ids.len()));
-            q_ids.truncate(max_q);
-            d_ids.truncate(budget.saturating_sub(q_ids.len()));
-        }
-
-        let mut out = Vec::with_capacity(q_ids.len() + d_ids.len() + 4);
+        let mut out = Vec::with_capacity(q_len + d_len + 4);
         out.push(self.bos_id);
-        out.extend(q_ids);
+        out.extend_from_slice(&q_ids[..q_len]);
         out.push(self.eos_id);
         out.push(self.eos_id);
-        out.extend(d_ids);
+        out.extend_from_slice(&d_ids[..d_len]);
         out.push(self.eos_id);
         out
     }

@@ -8,7 +8,7 @@ use super::{map_backend, request, request_seed, screen_output, GenCtx, PromptReq
 use super::{BackendEvent, Phase, SummaryBackend};
 
 /// Выполняет структурированный конвейер Stage 1 JSON-карты, Stage 2 очистки
-/// и раздельного синтеза (часть А — решения/задачи, часть Б — обзор и статусы).
+/// и единого Stage 3 синтеза.
 pub(super) fn run_structured_map(
     backend: &mut dyn SummaryBackend,
     preset: &preset::Preset,
@@ -62,57 +62,27 @@ pub(super) fn run_structured_map(
     });
 
     let chars = transcript.total_chars();
-    let mut synth_injected = 0usize;
-    let raw_a = if let (Some(prompt_a), Some(grammar_a)) = (
-        structured::build_synthesis_call_a(
-            preset,
-            &reconciled,
-            &transcript.utterances,
-            output_language,
-        ),
-        structured::synthesis_call_a_grammar(preset),
-    ) {
-        let mut req = request(
-            ctx.info,
-            prompt_a,
-            budget::synthesis_a_max_tokens(ctx.detail, chars),
-            Some(grammar_a),
-        );
-        req.req.temperature = 0.15;
-        let (raw, inj) = generate_json_call(backend, req, ctx)?;
-        synth_injected += inj;
-        raw
-    } else {
-        None
-    };
-
-    let max_per_sec = match ctx.detail {
-        Detail::Short => 4,
-        Detail::Normal => 6,
-        Detail::Long => 9,
-    };
-    let raw_b = if let (Some(prompt_b), Some(grammar_b)) = (
-        structured::build_synthesis_call_b(
+    let active_narr = structured::active_narrative_sections(preset, &reconciled);
+    let (raw_synth, synth_injected) = if let (Some(prompt_s), Some(grammar_s)) = (
+        structured::build_synthesis(
             preset,
             &reconciled,
             &transcript.utterances,
             output_language,
             ctx.detail,
         ),
-        structured::synthesis_call_b_grammar(preset, max_per_sec),
+        structured::synthesis_grammar_for(preset, ctx.detail, &active_narr),
     ) {
         let mut req = request(
             ctx.info,
-            prompt_b,
-            budget::synthesis_b_max_tokens(ctx.detail, chars),
-            Some(grammar_b),
+            prompt_s,
+            budget::synthesis_max_tokens(ctx.detail, chars),
+            Some(grammar_s),
         );
         req.req.temperature = 0.15;
-        let (raw, inj) = generate_json_call(backend, req, ctx)?;
-        synth_injected += inj;
-        raw
+        generate_json_call(backend, req, ctx, ctx.detail == Detail::Short)?
     } else {
-        None
+        (None, 0)
     };
 
     let total_inj = map_injection + synth_injected;
@@ -120,14 +90,12 @@ pub(super) fn run_structured_map(
         warnings.push(Warning::InjectionSuspected);
     }
 
-    match structured::merge_synthesis_outputs(
-        preset,
-        output_language,
-        &reconciled,
-        raw_a.as_deref(),
-        raw_b.as_deref(),
-    ) {
-        Ok(mut parsed) => {
+    let merged = raw_synth
+        .as_deref()
+        .map(|raw| structured::merge_synthesis(preset, output_language, &reconciled, raw));
+
+    match merged {
+        Some(Ok(mut parsed)) => {
             parsed.parser_recovered += parser_recovered;
             parsed.injection_flagged += total_inj;
             if parsed.parser_recovered > 0 && !warnings.contains(&Warning::ParserRecovered) {
@@ -138,7 +106,7 @@ pub(super) fn run_structured_map(
             }
             Ok(parsed)
         }
-        Err(_) => {
+        _ => {
             // При сбое итогового синтеза не роняем задачу: переводим проверенные
             // события второго этапа напрямую в секции шаблона.
             let mut fallback =
@@ -216,10 +184,16 @@ fn run_map_chunk(
     })
 }
 
+fn is_complete_json_object(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    trimmed.starts_with('{') && trimmed.ends_with('}')
+}
+
 fn generate_json_call(
     backend: &mut dyn SummaryBackend,
     prompt_req: PromptRequest,
     ctx: &mut GenCtx<'_>,
+    allow_salvage_without_retry: bool,
 ) -> Result<(Option<String>, usize), SummaryJobError> {
     if !budget::fits(backend, &prompt_req.req, ctx.cancel, budget::REPAIR_RESERVE)? {
         return Ok((None, 0));
@@ -229,20 +203,33 @@ fn generate_json_call(
         .map_err(map_backend)?;
     let (clean, leaked) = screen_output(raw, &prompt_req.nonce);
     let mut injected = usize::from(leaked);
-    if clean.contains('{') && clean.contains('}') {
+    if is_complete_json_object(&clean)
+        || (allow_salvage_without_retry && structured::has_salvageable_synthesis(&clean))
+    {
         return Ok((Some(clean), injected));
     }
 
     let retry_req = request_seed(&prompt_req.req, 43);
     if budget::fits(backend, &retry_req, ctx.cancel, 0).unwrap_or(false) {
+        ctx.retry.retries += 1;
         let raw2 = backend
             .generate(&retry_req, ctx.cancel, ctx.on_event)
             .map_err(map_backend)?;
         let (clean2, leaked2) = screen_output(raw2, &prompt_req.nonce);
         injected += usize::from(leaked2);
-        if clean2.contains('{') && clean2.contains('}') {
+        if is_complete_json_object(&clean2) {
             return Ok((Some(clean2), injected));
         }
+        let best = if clean2.len() > clean.len() {
+            clean2
+        } else {
+            clean
+        };
+        if best.contains('{') {
+            return Ok((Some(best), injected));
+        }
+    } else if clean.contains('{') {
+        return Ok((Some(clean), injected));
     }
     Ok((None, injected))
 }
