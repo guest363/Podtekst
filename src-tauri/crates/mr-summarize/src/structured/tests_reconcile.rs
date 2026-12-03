@@ -375,3 +375,75 @@ fn all_10_presets_pass_structured_pipeline_and_grounding() {
         );
     }
 }
+
+#[test]
+fn proposal_with_internal_decision_cue_does_not_self_promote() {
+    let preset = preset::get("meeting").unwrap();
+    let transcript = Transcript {
+        utterances: vec![
+            utt(
+                0.0,
+                "Иван",
+                "Мы раньше это согласовали, но лучше завести ещё один шаблон согласования.",
+            ),
+            utt(1.0, "Борис", "Посмотрим позже, пока не ясно."),
+        ],
+    };
+    let plan = reconcile_map_events(
+        Vec::new(),
+        vec![MapEvent {
+            chunk_index: 0,
+            kind: EventKind::Proposal,
+            section_id: Some("brief".into()),
+            summary: "Ввести дополнительный шаблон согласования".into(),
+            speaker: Some("Иван".into()),
+            assignee: None,
+            due: None,
+            condition: None,
+            turns: vec![0],
+        }],
+        &transcript,
+        preset,
+    );
+    assert_eq!(plan.events[0].kind, EventKind::Proposal);
+    assert_ne!(plan.events[0].section_id, "decisions");
+}
+
+#[test]
+fn task_with_already_active_status_followup_demotes_to_fact() {
+    let preset = preset::get("meeting").unwrap();
+    let transcript = Transcript {
+        utterances: vec![
+            utt(
+                0.0,
+                "Сергей",
+                "Нужно поставить карточку по задаче до пятницы.",
+            ),
+            utt(
+                1.0,
+                "Сергей",
+                "А, она и стоит в плане до пятницы, всё уже работает.",
+            ),
+        ],
+    };
+    let plan = reconcile_map_events(
+        Vec::new(),
+        vec![MapEvent {
+            chunk_index: 0,
+            kind: EventKind::Task,
+            section_id: Some("tasks".into()),
+            summary: "Поставить карточку по задаче".into(),
+            speaker: Some("Сергей".into()),
+            assignee: Some("Сергей".into()),
+            due: Some("до пятницы".into()),
+            condition: None,
+            turns: vec![0],
+        }],
+        &transcript,
+        preset,
+    );
+    assert_eq!(plan.events[0].kind, EventKind::FactOrStatus);
+    assert_eq!(plan.events[0].assignee, None);
+    assert_eq!(plan.events[0].due, None);
+    assert_ne!(plan.events[0].section_id, "tasks");
+}

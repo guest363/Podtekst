@@ -165,7 +165,6 @@ pub fn synthesis_call_a_grammar(preset: &Preset) -> Option<String> {
 }
 
 /// GBNF-грамматика Call 3B (описательные разделы и статусы в порядке каталога).
-/// Возвращает `None`, если в пресете нет разделов ролей `Plain`/`Status`.
 pub fn synthesis_call_b_grammar(preset: &Preset, max_per_section: usize) -> Option<String> {
     let narrative_ids: Vec<&str> = preset
         .sections

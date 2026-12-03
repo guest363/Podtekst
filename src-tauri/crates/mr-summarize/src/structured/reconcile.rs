@@ -1,71 +1,13 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 
-use crate::preset::{Preset, SectionRole};
+use crate::preset::Preset;
 use crate::text::{self, Transcript, Utterance};
 use crate::{cues, deadline, extract, noise};
 
+use super::parse_map::valid_section_id;
 pub use super::parse_map::{EventKind, MapEvent, ReconciledEvent, ReconciledPlan};
 
 pub const MAX_RECONCILED_EVENTS: usize = 96;
-
-fn section_by_role(preset: &Preset, role: SectionRole) -> Option<String> {
-    preset
-        .sections
-        .iter()
-        .find(|s| s.role == role)
-        .map(|s| s.id.as_ref().to_owned())
-}
-
-fn section_by_id(preset: &Preset, ids: &[&str]) -> Option<String> {
-    ids.iter()
-        .find_map(|id| preset.sections.iter().find(|s| s.id == *id))
-        .map(|s| s.id.as_ref().to_owned())
-}
-
-fn default_section_for(kind: EventKind, preset: &Preset) -> String {
-    match kind {
-        EventKind::Agreed | EventKind::ConditionalAgreement => {
-            section_by_role(preset, SectionRole::Decision)
-        }
-        EventKind::Task => section_by_role(preset, SectionRole::Task)
-            .or_else(|| section_by_role(preset, SectionRole::Decision)),
-        EventKind::Question | EventKind::RiskOrBlocker => {
-            section_by_id(preset, &["questions", "open_topics", "blockers"])
-                .or_else(|| section_by_role(preset, SectionRole::Status))
-        }
-        EventKind::Proposal => {
-            section_by_id(preset, &["questions", "open_topics", "main", "brief"])
-        }
-        EventKind::FactOrStatus | EventKind::Cancelled => {
-            section_by_role(preset, SectionRole::Status)
-        }
-    }
-    .unwrap_or_else(|| {
-        preset
-            .sections
-            .first()
-            .map(|s| s.id.as_ref().to_owned())
-            .unwrap_or_else(|| "brief".to_owned())
-    })
-}
-
-fn valid_section_id(raw: Option<&str>, kind: EventKind, preset: &Preset) -> String {
-    if let Some(id) = raw {
-        if let Some(spec) = preset.sections.iter().find(|s| s.id == id) {
-            let mismatch = matches!(
-                (kind, spec.role),
-                (
-                    EventKind::Proposal | EventKind::Question | EventKind::FactOrStatus,
-                    SectionRole::Decision | SectionRole::Task
-                )
-            );
-            if !mismatch {
-                return spec.id.as_ref().to_owned();
-            }
-        }
-    }
-    default_section_for(kind, preset)
-}
 
 fn joined_turn_text(turns: &[usize], utterances: &[Utterance]) -> String {
     turns
@@ -75,11 +17,21 @@ fn joined_turn_text(turns: &[usize], utterances: &[Utterance]) -> String {
         .join(" ")
 }
 
-fn has_reversal(turns: &[usize], utterances: &[Utterance]) -> bool {
+fn any_turn_has_phrase(turns: &[usize], utterances: &[Utterance], phrases: &[&str]) -> bool {
     turns.iter().filter_map(|&i| utterances.get(i)).any(|u| {
         let n = text::normalize(&u.text);
-        // Оставляем только однозначные маркеры отмены; «не будем»/«не делаем» бывают в позитивных правилах.
-        [
+        phrases
+            .iter()
+            .any(|p| text::contains_phrase_normalized(&n, p))
+    })
+}
+
+fn has_reversal(turns: &[usize], utterances: &[Utterance]) -> bool {
+    // Оставляем только однозначные маркеры отмены; «не будем»/«не делаем» бывают в позитивных правилах.
+    any_turn_has_phrase(
+        turns,
+        utterances,
+        &[
             "отменили",
             "отменяем",
             "отменено",
@@ -88,10 +40,26 @@ fn has_reversal(turns: &[usize], utterances: &[Utterance]) -> bool {
             "не принято",
             "cancelled",
             "canceled",
-        ]
-        .iter()
-        .any(|m| text::contains_phrase_normalized(&n, m))
-    })
+        ],
+    )
+}
+
+fn has_already_active_followup(turns: &[usize], utterances: &[Utterance]) -> bool {
+    let Some(&last) = turns.last() else {
+        return false;
+    };
+    any_turn_has_phrase(
+        &[last + 1, last + 2],
+        utterances,
+        &[
+            "она и так",
+            "она и стоит",
+            "уже стоит",
+            "и так стоит",
+            "already set",
+            "already in place",
+        ],
+    )
 }
 
 fn has_conditional_readiness(summary: &str, turn_text: &str) -> bool {
@@ -108,16 +76,18 @@ fn has_conditional_readiness(summary: &str, turn_text: &str) -> bool {
 }
 
 fn has_explicit_approval(summary: &str, turns: &[usize], utterances: &[Utterance]) -> bool {
+    let in_turns = turns.iter().any(|&idx| {
+        utterances
+            .get(idx)
+            .is_some_and(|u| cues::decision_cue(&u.text) && !has_reversal(&[idx], utterances))
+    });
+    in_turns || has_followup_approval(summary, turns, utterances)
+}
+
+fn has_followup_approval(summary: &str, turns: &[usize], utterances: &[Utterance]) -> bool {
     let Some(&last) = turns.last() else {
         return false;
     };
-    for &idx in turns {
-        if let Some(u) = utterances.get(idx) {
-            if cues::decision_cue(&u.text) && !has_reversal(&[idx], utterances) {
-                return true;
-            }
-        }
-    }
     let speaker_before = utterances
         .get(last)
         .map(|u| u.speaker.as_str())
@@ -242,7 +212,7 @@ fn gate_and_validate_events(
             ev.kind = EventKind::ConditionalAgreement;
         }
         if ev.kind == EventKind::Proposal
-            && has_explicit_approval(&ev.summary, &ev.turns, utterances)
+            && has_followup_approval(&ev.summary, &ev.turns, utterances)
         {
             ev.kind = if ev.condition.is_some() {
                 EventKind::ConditionalAgreement
@@ -260,6 +230,14 @@ fn gate_and_validate_events(
 
 fn validate_task_event(ev: &mut MapEvent, utterances: &[Utterance], known: &[String]) -> bool {
     let turn_text = joined_turn_text(&ev.turns, utterances);
+    if has_already_active_followup(&ev.turns, utterances) {
+        // Самопоправка в следующей реплике («она и стоит») переводит мнимую задачу в текущий статус.
+        ev.kind = EventKind::FactOrStatus;
+        ev.assignee = None;
+        ev.due = None;
+        ev.section_id = None;
+        return true;
+    }
     if has_conditional_readiness(&ev.summary, &turn_text) {
         // Готовность «только если» без принятого обязательства уходит в обсуждение, а не в задачи.
         ev.kind = EventKind::Proposal;

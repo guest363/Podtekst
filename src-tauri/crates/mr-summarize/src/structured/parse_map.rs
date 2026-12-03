@@ -5,6 +5,7 @@ use regex::Regex;
 use serde::Deserialize;
 
 use crate::error::SummaryError;
+use crate::preset::{Preset, SectionRole};
 use crate::{deadline, extract};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize)]
@@ -322,4 +323,63 @@ pub(crate) fn clip_chars(text: &str, max_chars: usize) -> String {
         }
     }
     text[..byte_end].trim_end().to_owned()
+}
+
+fn section_by_role(preset: &Preset, role: SectionRole) -> Option<String> {
+    preset
+        .sections
+        .iter()
+        .find(|s| s.role == role)
+        .map(|s| s.id.as_ref().to_owned())
+}
+
+fn section_by_id(preset: &Preset, ids: &[&str]) -> Option<String> {
+    ids.iter()
+        .find_map(|id| preset.sections.iter().find(|s| s.id == *id))
+        .map(|s| s.id.as_ref().to_owned())
+}
+
+fn default_section_for(kind: EventKind, preset: &Preset) -> String {
+    match kind {
+        EventKind::Agreed | EventKind::ConditionalAgreement => {
+            section_by_role(preset, SectionRole::Decision)
+        }
+        EventKind::Task => section_by_role(preset, SectionRole::Task)
+            .or_else(|| section_by_role(preset, SectionRole::Decision)),
+        EventKind::Question | EventKind::RiskOrBlocker => {
+            section_by_id(preset, &["questions", "open_topics", "blockers"])
+                .or_else(|| section_by_role(preset, SectionRole::Status))
+        }
+        EventKind::Proposal => {
+            section_by_id(preset, &["questions", "open_topics", "main", "brief"])
+        }
+        EventKind::FactOrStatus | EventKind::Cancelled => {
+            section_by_role(preset, SectionRole::Status)
+        }
+    }
+    .unwrap_or_else(|| {
+        preset
+            .sections
+            .first()
+            .map(|s| s.id.as_ref().to_owned())
+            .unwrap_or_else(|| "brief".to_owned())
+    })
+}
+
+pub(super) fn valid_section_id(raw: Option<&str>, kind: EventKind, preset: &Preset) -> String {
+    if let Some(id) = raw {
+        if let Some(spec) = preset.sections.iter().find(|s| s.id == id) {
+            let mismatch = matches!(
+                (kind, spec.role),
+                (
+                    EventKind::Proposal | EventKind::Question | EventKind::FactOrStatus,
+                    SectionRole::Decision | SectionRole::Task
+                )
+            );
+            if !mismatch {
+                return spec.id.as_ref().to_owned();
+            }
+        }
+    }
+    default_section_for(kind, preset)
 }

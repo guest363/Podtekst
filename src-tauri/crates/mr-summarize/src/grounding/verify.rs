@@ -82,6 +82,7 @@ impl ClaimVerifier for NoVerifier {
 
 #[derive(Deserialize)]
 struct RawVerdict {
+    #[serde(default)]
     id: usize,
     status: String,
     #[serde(default)]
@@ -106,29 +107,41 @@ fn clean_note(raw: Option<&str>) -> Option<String> {
     (!out.is_empty()).then_some(out)
 }
 
+fn to_verdict(row: RawVerdict) -> VerifyVerdict {
+    let uncertain = row.status.eq_ignore_ascii_case("uncertain");
+    VerifyVerdict {
+        id: row.id,
+        confirmed: row.status.eq_ignore_ascii_case("confirmed"),
+        uncertain,
+        note: clean_note(row.note.as_deref()),
+        assignee: row.assignee.filter(|s| !s.trim().is_empty()),
+        deadline: row.deadline.filter(|s| !s.trim().is_empty()),
+        turns: row.turns,
+    }
+}
+
 pub fn parse_verdicts_json(raw: &str) -> Result<Vec<VerifyVerdict>, String> {
     let trimmed = raw.trim();
+    if let Some(obj_start) = trimmed.find('{') {
+        if trimmed.find('[').is_none_or(|arr| obj_start < arr) {
+            let Some(obj_end) = trimmed.rfind('}') else {
+                return Err("в ответе сверки нет закрытого JSON-объекта".to_owned());
+            };
+            if obj_start > obj_end {
+                return Err("в ответе сверки повреждён JSON-объект".to_owned());
+            }
+            let row: RawVerdict = serde_json::from_str(&trimmed[obj_start..=obj_end])
+                .map_err(|e| format!("невалидный JSON сверки: {e}"))?;
+            return Ok(vec![to_verdict(row)]);
+        }
+    }
     let slice = match (trimmed.find('['), trimmed.rfind(']')) {
         (Some(start), Some(end)) if start <= end => &trimmed[start..=end],
-        _ => return Err("в ответе сверки нет JSON-массива".to_owned()),
+        _ => return Err("в ответе сверки нет JSON-ответа".to_owned()),
     };
     let parsed: Vec<RawVerdict> =
         serde_json::from_str(slice).map_err(|e| format!("невалидный JSON сверки: {e}"))?;
-    Ok(parsed
-        .into_iter()
-        .map(|row| {
-            let uncertain = row.status.eq_ignore_ascii_case("uncertain");
-            VerifyVerdict {
-                id: row.id,
-                confirmed: row.status.eq_ignore_ascii_case("confirmed"),
-                uncertain,
-                note: clean_note(row.note.as_deref()),
-                assignee: row.assignee.filter(|s| !s.trim().is_empty()),
-                deadline: row.deadline.filter(|s| !s.trim().is_empty()),
-                turns: row.turns,
-            }
-        })
-        .collect())
+    Ok(parsed.into_iter().map(to_verdict).collect())
 }
 
 /// Пост-аудит вердикта LLM: отказ верификатора окончателен (не перекрывается

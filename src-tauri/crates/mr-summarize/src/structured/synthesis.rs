@@ -10,7 +10,6 @@ use super::reconcile::{EventKind, ReconciledEvent, ReconciledPlan};
 const MAX_STAGE3_EVENTS: usize = 64;
 
 /// Строит промпт Call 3A (синтез решений и задач) со ссылками `"E00".."E95"`.
-/// Возвращает `None`, если пресет не содержит секций `Decision` или `Task`.
 pub fn build_synthesis_call_a(
     preset: &Preset,
     plan: &ReconciledPlan,
@@ -101,7 +100,6 @@ pub fn build_synthesis_call_a(
 }
 
 /// Строит промпт Call 3B (синтез обзорных и статусных разделов) с охватом Q1–Q4.
-/// Возвращает `None`, если пресет не содержит секций `Plain` или `Status`.
 pub fn build_synthesis_call_b(
     preset: &Preset,
     plan: &ReconciledPlan,

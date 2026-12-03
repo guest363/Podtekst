@@ -759,7 +759,6 @@ impl Detail {
         }
     }
 
-    /// Возвращает `(всего_пунктов, лимит_кратко, лимит_вопросов)` с учётом длины записи.
     pub fn item_budget(self, transcript_chars: usize) -> (usize, usize, usize) {
         match self {
             Self::Short => (5, 4, 3),

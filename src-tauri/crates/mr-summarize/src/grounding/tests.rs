@@ -1305,6 +1305,16 @@ fn parse_verdicts_json_handles_compact_and_wrapped_arrays() {
     assert!(!unc[0].confirmed);
     assert!(unc[0].uncertain);
     assert_eq!(unc[0].note.as_deref(), Some("пограничное согласие"));
+
+    let single = parse_verdicts_json(
+        r#"{"status":"confirmed","assignee":null,"deadline":"до среды","turns":[4],"note":null}"#,
+    )
+    .unwrap();
+    assert_eq!(single.len(), 1);
+    assert_eq!(single[0].id, 0);
+    assert!(single[0].confirmed);
+    assert_eq!(single[0].deadline.as_deref(), Some("до среды"));
+    assert_eq!(single[0].turns, vec![4]);
 }
 
 #[test]
@@ -1747,8 +1757,10 @@ fn collect_batch_verdicts_retries_on_err_and_marks_decision_task_low_on_miss() {
 #[test]
 fn verify_grammar_bounds_int_list_and_warns_conditional_readiness() {
     let g = crate::prompt::VERIFY_GRAMMAR;
+    assert!(g.starts_with("root ::= \"{\""));
+    assert!(!g.contains("\\\"id\\\""));
     assert!(g.contains("int-list ::= \"[\" ws (int (\",\" ws int (\",\" ws int)?)?)? ws \"]\""));
-    assert!(g.contains("ws ::= [ \\t\\n]*"));
+    assert!(g.contains("ws ::= \" \"?"));
     assert!(g.contains("\"\\\"note\\\":\" ws opt-str ws \"}\""));
 
     let preset = crate::preset::get("meeting").unwrap();
@@ -1768,7 +1780,9 @@ fn verify_grammar_bounds_int_list_and_warns_conditional_readiness() {
         Language::Ru,
         "0123456789abcdef0123456789abcdef",
     );
+    assert!(ru.system.contains("один JSON-объект"));
     assert!(ru.system.contains("условную готовность"));
+    assert!(ru.system.contains("самопоправки о уже действующем статусе"));
     assert!(ru.system.contains("question: НЕ требует принятого решения"));
 
     let en = crate::prompt::build_verify_with_nonce(
@@ -1778,7 +1792,9 @@ fn verify_grammar_bounds_int_list_and_warns_conditional_readiness() {
         Language::En,
         "0123456789abcdef0123456789abcdef",
     );
+    assert!(en.system.contains("one JSON object"));
     assert!(en.system.contains("conditional readiness"));
+    assert!(en.system.contains("already-existing status"));
     assert!(en
         .system
         .contains("question: does NOT require a finalized decision"));

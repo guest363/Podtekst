@@ -212,7 +212,7 @@ pub fn ground_with_verifier(
                     let facts_ok = if window.is_empty() {
                         hard_facts_supported(&checked_item.text, &known, &normalized_support)
                     } else {
-                        // Проверяем факты по окну опорных реплик, а не по всей 80-минутной встрече.
+                        // Локальное окно исключает ложные совпадения имён и чисел из других частей длинной встречи.
                         let local_text = window
                             .iter()
                             .map(|&i| transcript.utterances[i].text.as_str())
