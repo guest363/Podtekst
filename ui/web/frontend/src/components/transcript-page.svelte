@@ -276,7 +276,13 @@ $effect(() => {
     metricsOpen = false
     selectedEvidence = null
     snippetQueue.stop()
-    void openTranscriptFile(ui.currentTranscriptPath)
+    void openTranscriptFile(ui.currentTranscriptPath).then(() => {
+      if (ui.pendingSeekSec !== null) {
+        const target = ui.pendingSeekSec
+        ui.pendingSeekSec = null
+        seekTo(target)
+      }
+    })
   }
 })
 

@@ -85,13 +85,35 @@ const filterByRange = (
   })
 }
 
-let contentMatches = $state<Set<string>>(new Set())
+type SearchMatch = {
+  path: string
+  source: 'transcript' | 'summary'
+  time_sec: number | null
+  speaker: string
+  snippet: string
+  count: number
+}
+
+let contentMatches = $state<Map<string, SearchMatch>>(new Map())
+
+const splitHighlight = (text: string, query: string): { text: string; hit: boolean }[] => {
+  const q = query.trim().toLowerCase()
+  if (!q) return [{ text, hit: false }]
+  const lower = text.toLowerCase()
+  const idx = lower.indexOf(q)
+  if (idx === -1) return [{ text, hit: false }]
+  return [
+    ...(idx > 0 ? [{ text: text.slice(0, idx), hit: false }] : []),
+    { text: text.slice(idx, idx + q.length), hit: true },
+    ...(idx + q.length < text.length ? [{ text: text.slice(idx + q.length), hit: false }] : []),
+  ]
+}
 
 $effect(() => {
   const q = search.trim()
   void items
   if (!q) {
-    contentMatches = new Set()
+    contentMatches = new Map()
     return
   }
   const controller = new AbortController()
@@ -100,9 +122,9 @@ $effect(() => {
       const r = await fetch(`/api/recordings/search?q=${encodeURIComponent(q)}`, {
         signal: controller.signal,
       })
-      const d = await readJsonSafe<{ paths?: string[] }>(r)
+      const d = await readJsonSafe<{ matches?: SearchMatch[] }>(r)
       if (!controller.signal.aborted) {
-        contentMatches = new Set(d.paths || [])
+        contentMatches = new Map((d.matches || []).map((m) => [m.path, m]))
       }
     } catch {
       // При отмене или сетевом сбое продолжает работать локальный фильтр по названию.
@@ -356,6 +378,7 @@ const saveRename = async (rec: RecordingItem): Promise<void> => {
         isActive(rec.path) ||
         (engine.summaryRunning && engine.summaryFile === rec.path)}
     {@const isRecPlaying = activeRec?.path === rec.path && isPlaying}
+    {@const hit = search.trim() ? contentMatches.get(rec.path) : undefined}
     <div class="rec-item rec-card">
         {#if renaming !== rec.path}
             <button
@@ -449,6 +472,40 @@ const saveRename = async (rec: RecordingItem): Promise<void> => {
                 {/if}
                 • {rec.size_mb} МБ
             </span>
+            {#if hit}
+                <div class="rec-snippet">
+                    {#if hit.time_sec !== null}
+                        <button
+                            type="button"
+                            class="rec-snippet-time"
+                            title="Открыть расшифровку на этом моменте"
+                            onclick={() =>
+                                openTranscript(
+                                    rec.path,
+                                    rec.is_video,
+                                    hit.time_sec ?? undefined,
+                                )}
+                        >
+                            {fmtClock(hit.time_sec)}
+                        </button>
+                    {:else}
+                        <span class="rec-snippet-badge">Итог</span>
+                    {/if}
+                    {#if hit.speaker}
+                        <span class="rec-snippet-speaker">{hit.speaker}:</span>
+                    {/if}
+                    <span class="rec-snippet-text">
+                        {#each splitHighlight(hit.snippet, search) as part}
+                            {#if part.hit}<mark class="rec-snippet-mark"
+                                    >{part.text}</mark
+                                >{:else}{part.text}{/if}
+                        {/each}
+                    </span>
+                    {#if hit.count > 1}
+                        <span class="rec-snippet-more">+{hit.count - 1}</span>
+                    {/if}
+                </div>
+            {/if}
         </div>
 
         {#if isBusy}
@@ -495,7 +552,7 @@ const saveRename = async (rec: RecordingItem): Promise<void> => {
                     </svg>
                 </button>
             </div>
-        {:else}
+        {:else if renaming !== rec.path}
             <div class="rec-row-anchor" aria-hidden="true">
                 {#if isRecPlaying}
                     <span class="rec-playing-pill">Играет</span>
@@ -936,5 +993,67 @@ const saveRename = async (rec: RecordingItem): Promise<void> => {
     }
     .btn-danger:hover {
         background: var(--accent-rec-hover);
+    }
+    .rec-snippet {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        margin-top: 4px;
+        font-size: 12px;
+        color: var(--text-muted);
+        min-width: 0;
+        pointer-events: none;
+    }
+    .rec-snippet-time {
+        position: relative;
+        z-index: 2;
+        pointer-events: auto;
+        flex-shrink: 0;
+        padding: 1px 6px;
+        border: none;
+        border-radius: 5px;
+        background: #eff6ff;
+        color: var(--accent-blue);
+        font-family: var(--font-mono);
+        font-size: 11px;
+        cursor: pointer;
+    }
+    .rec-snippet-time:hover {
+        background: #dbeafe;
+    }
+    .rec-snippet-badge {
+        flex-shrink: 0;
+        padding: 1px 6px;
+        border-radius: 5px;
+        background: var(--accent-ok-bg);
+        color: var(--accent-ok);
+        font-size: 11px;
+    }
+    .rec-snippet-speaker {
+        flex-shrink: 0;
+        font-weight: 500;
+        color: var(--text-primary);
+    }
+    .rec-snippet-text {
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+        min-width: 0;
+    }
+    .rec-snippet-mark {
+        background: #dbeafe;
+        color: var(--text-primary);
+        border-radius: 3px;
+        padding: 0 2px;
+    }
+    .rec-snippet-more {
+        flex-shrink: 0;
+        margin-left: auto;
+        padding: 1px 6px;
+        border-radius: var(--radius-pill);
+        background: var(--bg-inset);
+        border: 1px solid var(--border-card);
+        color: var(--text-faint);
+        font-size: 11px;
     }
 </style>

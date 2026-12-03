@@ -251,25 +251,54 @@ fn file_stamp(path: &Path) -> (u64, u64) {
         .unwrap_or((0, 0))
 }
 
-fn build_search_text(jp: &Path, jp_len: u64, sp: &Path, sp_len: u64) -> String {
-    let mut buf = String::new();
+struct SearchEntry {
+    source: &'static str,
+    time_sec: Option<f64>,
+    speaker: String,
+    text: String,
+    lower: String,
+}
+
+#[derive(serde::Serialize)]
+pub(super) struct SearchMatch {
+    pub(super) path: String,
+    pub(super) source: &'static str,
+    pub(super) time_sec: Option<f64>,
+    pub(super) speaker: String,
+    pub(super) snippet: String,
+    pub(super) count: usize,
+}
+
+fn build_search_entries(jp: &Path, jp_len: u64, sp: &Path, sp_len: u64) -> Vec<SearchEntry> {
+    let mut entries = Vec::new();
     if jp_len > 0 {
         if let Ok(raw) = std::fs::read_to_string(jp) {
             if let Ok(data) = serde_json::from_str::<serde_json::Value>(&raw) {
                 if let Some(arr) = data.get("utterances").and_then(|u| u.as_array()) {
                     for u in arr {
-                        if let Some(s) = u.get("speaker").and_then(|v| v.as_str()) {
-                            if !s.is_empty() {
-                                buf.push_str(s);
-                                buf.push(' ');
-                            }
+                        let speaker = u
+                            .get("speaker")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .trim()
+                            .to_string();
+                        let text = u
+                            .get("text")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .trim()
+                            .to_string();
+                        if speaker.is_empty() && text.is_empty() {
+                            continue;
                         }
-                        if let Some(t) = u.get("text").and_then(|v| v.as_str()) {
-                            if !t.is_empty() {
-                                buf.push_str(t);
-                                buf.push('\n');
-                            }
-                        }
+                        let lower = format!("{speaker}\n{text}").to_lowercase();
+                        entries.push(SearchEntry {
+                            source: "transcript",
+                            time_sec: u.get("start").and_then(|v| v.as_f64()),
+                            speaker,
+                            text,
+                            lower,
+                        });
                     }
                 }
             }
@@ -277,15 +306,78 @@ fn build_search_text(jp: &Path, jp_len: u64, sp: &Path, sp_len: u64) -> String {
     }
     if sp_len > 0 {
         if let Ok(summary) = std::fs::read_to_string(sp) {
-            buf.push_str(&summary);
+            for line in summary.lines().map(str::trim).filter(|l| !l.is_empty()) {
+                entries.push(SearchEntry {
+                    source: "summary",
+                    time_sec: None,
+                    speaker: String::new(),
+                    text: line.to_string(),
+                    lower: line.to_lowercase(),
+                });
+            }
         }
     }
-    buf.to_lowercase()
+    entries
 }
 
-fn search_text_matches(dir: &Path, stem: &str, q_lower: &str) -> bool {
+fn make_snippet(text: &str, q_lower: &str) -> String {
+    const MAX_CHARS: usize = 100;
+    let clean = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let chars: Vec<char> = clean.chars().collect();
+    if chars.len() <= MAX_CHARS {
+        return clean;
+    }
+    let lower = clean.to_lowercase();
+    let match_char = lower
+        .find(q_lower)
+        .map(|byte_idx| lower[..byte_idx].chars().count())
+        .unwrap_or(0);
+    let start = match_char.saturating_sub(32);
+    let end = (start + MAX_CHARS).min(chars.len());
+    let start = if end == chars.len() {
+        end.saturating_sub(MAX_CHARS)
+    } else {
+        start
+    };
+    let slice: String = chars[start..end].iter().collect();
+    match (start > 0, end < chars.len()) {
+        (true, true) => format!("…{slice}…"),
+        (true, false) => format!("…{slice}"),
+        (false, true) => format!("{slice}…"),
+        (false, false) => slice,
+    }
+}
+
+fn match_entries(entries: &[SearchEntry], path: &Path, q_lower: &str) -> Option<SearchMatch> {
+    let mut count = 0usize;
+    let mut first: Option<&SearchEntry> = None;
+    for entry in entries {
+        if entry.lower.contains(q_lower) {
+            if first.is_none() {
+                first = Some(entry);
+            }
+            count += 1;
+        }
+    }
+    let hit = first?;
+    let snippet = if hit.text.is_empty() {
+        hit.speaker.clone()
+    } else {
+        make_snippet(&hit.text, q_lower)
+    };
+    Some(SearchMatch {
+        path: path.to_string_lossy().to_string(),
+        source: hit.source,
+        time_sec: hit.time_sec,
+        speaker: hit.speaker.clone(),
+        snippet,
+        count,
+    })
+}
+
+fn search_recording_match(dir: &Path, path: &Path, stem: &str, q_lower: &str) -> Option<SearchMatch> {
     type SearchCache =
-        std::collections::HashMap<String, ((u64, u64), (u64, u64), String)>;
+        std::collections::HashMap<String, ((u64, u64), (u64, u64), Vec<SearchEntry>)>;
     static CACHE: OnceLock<Mutex<SearchCache>> = OnceLock::new();
 
     let jp = dir.join(format!("{stem}.transcript.json"));
@@ -293,31 +385,31 @@ fn search_text_matches(dir: &Path, stem: &str, q_lower: &str) -> bool {
     let jp_stamp = file_stamp(&jp);
     let sp_stamp = file_stamp(&sp);
     if jp_stamp.0 == 0 && sp_stamp.0 == 0 {
-        return false;
+        return None;
     }
 
     let key = jp.to_string_lossy().to_string();
     let cache = CACHE.get_or_init(|| Mutex::new(std::collections::HashMap::new()));
     if let Ok(guard) = cache.lock() {
-        if let Some((j, s, text)) = guard.get(&key) {
+        if let Some((j, s, entries)) = guard.get(&key) {
             if *j == jp_stamp && *s == sp_stamp {
-                return text.contains(q_lower);
+                return match_entries(entries, path, q_lower);
             }
         }
     }
 
-    let text = build_search_text(&jp, jp_stamp.0, &sp, sp_stamp.0);
-    let matched = text.contains(q_lower);
+    let entries = build_search_entries(&jp, jp_stamp.0, &sp, sp_stamp.0);
+    let result = match_entries(&entries, path, q_lower);
     if let Ok(mut guard) = cache.lock() {
         if guard.len() >= CACHE_LIMIT {
             guard.clear();
         }
-        guard.insert(key, (jp_stamp, sp_stamp, text));
+        guard.insert(key, (jp_stamp, sp_stamp, entries));
     }
-    matched
+    result
 }
 
-pub(super) fn search_recordings(query: &str) -> Vec<String> {
+pub(super) fn search_recordings(query: &str) -> Vec<SearchMatch> {
     let q = query.trim().to_lowercase();
     if q.is_empty() {
         return Vec::new();
@@ -327,7 +419,7 @@ pub(super) fn search_recordings(query: &str) -> Vec<String> {
         return Vec::new();
     };
     let registry = crate::media_registry::load_registry();
-    let mut paths = Vec::new();
+    let mut matches = Vec::new();
     for entry in rd.flatten() {
         let p = entry.path();
         let ext = p
@@ -341,11 +433,11 @@ pub(super) fn search_recordings(query: &str) -> Vec<String> {
             .file_stem()
             .map(|s| s.to_string_lossy().to_string())
             .unwrap_or_default();
-        if search_text_matches(&dir, &stem, &q) {
-            paths.push(p.to_string_lossy().to_string());
+        if let Some(m) = search_recording_match(&dir, &p, &stem, &q) {
+            matches.push(m);
         }
     }
-    paths
+    matches
 }
 
 /// Имя из заголовка `X-Filename`: только последний сегмент, без `..` и пустых имён.

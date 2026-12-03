@@ -1421,7 +1421,7 @@ mod live_api_tests {
         std::fs::write(&rec, b"RIFF").unwrap();
         std::fs::write(
             base.join("rec_01.transcript.json"),
-            r#"{"utterances":[{"speaker":"Speaker_01","text":"TokenAlpha check"}]}"#,
+            r#"{"utterances":[{"start":12.5,"speaker":"Speaker_01","text":"TokenAlpha check"},{"start":30.0,"speaker":"Speaker_02","text":"Second TokenAlpha"}]}"#,
         )
         .unwrap();
         std::fs::write(base.join("rec_01.summary.md"), "## Summary\nTokenBeta\n").unwrap();
@@ -1433,7 +1433,23 @@ mod live_api_tests {
         });
 
         let expected = rec.to_string_lossy().to_string();
-        for q in ["tokenalpha", "speaker_01", "tokenbeta"] {
+        let (st, v) = json(http(
+            port,
+            "GET",
+            "/api/recordings/search?q=tokenalpha",
+            &[],
+            &[],
+        ));
+        assert_eq!(st, 200);
+        let m = &v["matches"].as_array().unwrap()[0];
+        assert_eq!(m["path"], expected);
+        assert_eq!(m["source"], "transcript");
+        assert_eq!(m["time_sec"], 12.5);
+        assert_eq!(m["speaker"], "Speaker_01");
+        assert_eq!(m["count"], 2);
+        assert!(m["snippet"].as_str().unwrap().contains("TokenAlpha"));
+
+        for (q, src) in [("speaker_01", "transcript"), ("tokenbeta", "summary")] {
             let (st, v) = json(http(
                 port,
                 "GET",
@@ -1442,13 +1458,15 @@ mod live_api_tests {
                 &[],
             ));
             assert_eq!(st, 200);
-            let paths = v["paths"].as_array().unwrap();
-            assert_eq!(paths, &[serde_json::json!(expected)], "query={q}");
+            let arr = v["matches"].as_array().unwrap();
+            assert_eq!(arr.len(), 1, "query={q}");
+            assert_eq!(arr[0]["path"], expected);
+            assert_eq!(arr[0]["source"], src);
         }
 
         let (st, v) = json(http(port, "GET", "/api/recordings/search?q=", &[], &[]));
         assert_eq!(st, 200);
-        assert!(v["paths"].as_array().unwrap().is_empty());
+        assert!(v["matches"].as_array().unwrap().is_empty());
 
         std::env::remove_var("MEETING_RECORDER_DATA_DIR");
         let _ = std::fs::remove_dir_all(&base);
