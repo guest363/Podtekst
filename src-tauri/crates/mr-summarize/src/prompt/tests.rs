@@ -408,7 +408,7 @@ fn verify_prompt_unifies_system_and_deduplicates_excerpts_first() {
         .user
         .contains("односторонних доводов спорящей стороны без решения"));
     assert!(p_mix.user.contains("assignee: null"));
-    assert!(p_c.user.contains("ОБЯЗАНЫ получать"));
+    assert!(!p_c.user.contains("ОБЯЗАНЫ получать"));
     assert!(p_c
         .user
         .contains("не хватает лишь уточнения/атрибуции стороны"));

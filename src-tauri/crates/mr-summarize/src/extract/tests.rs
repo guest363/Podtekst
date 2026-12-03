@@ -390,9 +390,9 @@ fn person_matches_handles_inflections_without_false_collisions() {
     ] {
         assert!(!person_matches(a, b), "ложное совпадение {a} == {b}");
     }
-    assert!(person_matches("Ден", "Денис"));
+    assert!(person_matches("Макс", "Максим"));
     assert!(person_matches("Анна", "Анну"));
-    assert!(person_matches("Павел", "Павлу"));
+    assert!(person_matches("Роман", "Роману"));
     assert!(person_matches("Истец", "Истцу"));
     assert!(person_matches("Я", "Я"));
 }
@@ -400,8 +400,8 @@ fn person_matches_handles_inflections_without_false_collisions() {
 #[test]
 fn validate_assignee_handles_diminutive_lowercase_party_and_speaker_ya() {
     assert_eq!(
-        validate_assignee_in_window("Ден", "ден обновит конфиг сборки", &["Я"], &[]).as_deref(),
-        Some("Ден")
+        validate_assignee_in_window("Макс", "макс обновит конфиг сборки", &["Я"], &[]).as_deref(),
+        Some("Макс")
     );
     assert_eq!(
         validate_assignee_in_window("Анна", "Анне подготовить дизайн", &[], &[]).as_deref(),
@@ -465,9 +465,14 @@ fn validate_assignee_handles_diminutive_lowercase_party_and_speaker_ya() {
 #[test]
 fn assignee_from_task_text_recovers_subject_without_catching_verbs() {
     assert_eq!(
-        assignee_from_task_text("Ден исправляет сборку", "ден исправит сборку", &["Я"], &[])
-            .as_deref(),
-        Some("Ден")
+        assignee_from_task_text(
+            "Макс исправляет сборку",
+            "макс исправит сборку",
+            &["Я"],
+            &[]
+        )
+        .as_deref(),
+        Some("Макс")
     );
     assert_eq!(
         assignee_from_task_text(
@@ -552,12 +557,12 @@ fn diminutive_and_degenerate_task_guards_work() {
                 start: 0.0,
                 end: 1.0,
                 speaker: "Я".into(),
-                text: "Так, Катя, по шаблонам доделай макет".into(),
+                text: "Так, Алиса, подготовь схему модуля".into(),
             }],
             &[],
         )
         .as_deref(),
-        Some("Катя")
+        Some("Алиса")
     );
     assert_eq!(
         vocative_assignee_in_turns(
@@ -566,11 +571,11 @@ fn diminutive_and_degenerate_task_guards_work() {
                 start: 0.0,
                 end: 1.0,
                 speaker: "Я".into(),
-                text: "Вань, проверь доступ на стенд".into(),
+                text: "Саш, проверь доступ на стенд".into(),
             }],
             &[],
         )
         .as_deref(),
-        Some("Вань")
+        Some("Саш")
     );
 }

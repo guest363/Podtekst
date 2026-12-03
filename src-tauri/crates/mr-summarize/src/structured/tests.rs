@@ -527,7 +527,7 @@ fn strict_legal_prompts_carry_domain_and_tautological_condition_is_skipped() {
 }
 
 #[test]
-fn exp10_resolve_event_refs_blocks_unrelated_far_stitching() {
+fn resolve_event_refs_blocks_unrelated_far_stitching() {
     let meeting = preset::get("meeting").unwrap();
     let mut utterances = Vec::new();
     for idx in 0..=85 {
@@ -662,7 +662,7 @@ fn reconcile_filters_answered_questions_and_drops_degenerate_tasks() {
                 start: 1.0,
                 end: 2.0,
                 speaker: "Борис".into(),
-                text: "Оля".into(),
+                text: "Алиса".into(),
             },
             Utterance {
                 start: 2.0,
@@ -690,9 +690,9 @@ fn reconcile_filters_answered_questions_and_drops_degenerate_tasks() {
                 chunk_index: 0,
                 kind: EventKind::Task,
                 section_id: Some("tasks".into()),
-                summary: "Оля".into(),
+                summary: "Алиса".into(),
                 speaker: Some("Борис".into()),
-                assignee: Some("Оля".into()),
+                assignee: Some("Алиса".into()),
                 due: Some("если успеем закрыть".into()),
                 condition: None,
                 turns: vec![1],
@@ -723,11 +723,15 @@ fn reconcile_and_synthesis_demote_open_uncertainty_and_party_claims() {
     let transcript = Transcript {
         utterances: vec![
             utt(0.0, "Анна", "Неясно, кто оплачивал услуги в прошлом году."),
-            utt(1.0, "Борис", "Истец утверждает, что расходы были равными."),
+            utt(
+                1.0,
+                "Борис",
+                "Сторона утверждает, что расходы были равными.",
+            ),
             utt(
                 2.0,
                 "Вера",
-                "Назначено следующее заседание на 23 декабря в 10:30.",
+                "Назначено следующее слушание на 15 мая в 14:00.",
             ),
         ],
     };
@@ -749,7 +753,7 @@ fn reconcile_and_synthesis_demote_open_uncertainty_and_party_claims() {
                 chunk_index: 0,
                 kind: EventKind::Agreed,
                 section_id: Some("decisions".into()),
-                summary: "Истец утверждает, что расходы были равными".into(),
+                summary: "Сторона утверждает, что расходы были равными".into(),
                 speaker: Some("Борис".into()),
                 assignee: None,
                 due: None,
@@ -760,7 +764,7 @@ fn reconcile_and_synthesis_demote_open_uncertainty_and_party_claims() {
                 chunk_index: 0,
                 kind: EventKind::Agreed,
                 section_id: Some("decisions".into()),
-                summary: "Суд назначил следующее заседание на 23 декабря в 10:30".into(),
+                summary: "Суд назначил следующее слушание на 15 мая в 14:00".into(),
                 speaker: Some("Вера".into()),
                 assignee: None,
                 due: None,
@@ -785,9 +789,9 @@ fn reconcile_and_synthesis_demote_open_uncertainty_and_party_claims() {
         .filter(|e| e.kind == EventKind::Agreed)
         .collect();
     assert_eq!(agreed.len(), 1);
-    assert!(agreed[0].summary.contains("23 декабря"));
+    assert!(agreed[0].summary.contains("15 мая"));
 
-    let sp_json = r#"{"decisions":[{"text":"Истец не предоставил выписки по счёту","condition":null,"turns":[1]},{"text":"Назначено следующее заседание на 23 декабря в 10:30","condition":null,"turns":[2]}],"tasks":[],"sections":[]}"#;
+    let sp_json = r#"{"decisions":[{"text":"Истец не представил расчёт по бюджету","condition":null,"turns":[1]},{"text":"Назначено следующее слушание на 15 мая в 14:00","condition":null,"turns":[2]}],"tasks":[],"sections":[]}"#;
     let parsed =
         parse_single_pass_json(meeting, Language::Ru, &transcript.utterances, sp_json).unwrap();
     let decs = parsed
@@ -796,5 +800,5 @@ fn reconcile_and_synthesis_demote_open_uncertainty_and_party_claims() {
         .find(|s| s.id == "decisions")
         .unwrap();
     assert_eq!(decs.items.len(), 1);
-    assert!(decs.items[0].text.contains("23 декабря"));
+    assert!(decs.items[0].text.contains("15 мая"));
 }

@@ -2283,10 +2283,10 @@ fn conditional_deadline_is_rejected_while_verifier_null_recovers_named_subject()
     let transcript = Transcript {
         utterances: vec![
             u(0.0, "Анна", "Что там со сборкой?"),
-            u(1.0, "Я", "Ден исправит конфиг если успеет закрыть ветку."),
+            u(1.0, "Я", "Макс исправит конфиг если успеет закрыть ветку."),
         ],
     };
-    let sp_json = r#"{"decisions":[],"tasks":[{"action":"Ден исправит конфиг сборки","who":"Ден","due":"если успеет закрыть","turns":[1]}],"sections":[]}"#;
+    let sp_json = r#"{"decisions":[],"tasks":[{"action":"Макс исправит конфиг сборки","who":"Макс","due":"если успеет закрыть","turns":[1]}],"sections":[]}"#;
     let parsed = crate::structured::parse_single_pass_json(
         preset,
         Language::Ru,
@@ -2320,7 +2320,7 @@ fn conditional_deadline_is_rejected_while_verifier_null_recovers_named_subject()
     );
     let tasks = summary.sections.iter().find(|s| s.id == "tasks").unwrap();
     let meta = tasks.items[0].task.as_ref().unwrap();
-    assert_eq!(meta.assignee.as_deref(), Some("Ден"));
+    assert_eq!(meta.assignee.as_deref(), Some("Макс"));
     assert_eq!(meta.deadline, None);
 }
 
@@ -2330,14 +2330,22 @@ fn brief_survives_rejected_decision_and_cross_section_dedups_cleanly() {
     let utterances = vec![
         u(0.0, "Анна", "Оценили перенос базы в два дня."),
         u(1.0, "Борис", "Да, договорились и запускаем."),
-        u(2.0, "Олег", "Надо провести вводный разбор по инструментам."),
+        u(
+            2.0,
+            "Виктор",
+            "Надо провести вводный разбор по инструментам.",
+        ),
         u(3.0, "Мария", "Я сделаю вводный разбор для команды."),
         u(
             4.0,
             "Анна",
-            "Собираться в офисе по средам всем сотрудникам.",
+            "Проводить еженедельную синхронизацию команды в офисе.",
         ),
-        u(5.0, "Борис", "Договорились, правило по средам фиксируем."),
+        u(
+            5.0,
+            "Борис",
+            "Договорились, правило еженедельной синхронизации фиксируем.",
+        ),
     ];
     let transcript = Transcript { utterances };
     let parsed = parse::parse(
@@ -2347,10 +2355,10 @@ fn brief_survives_rejected_decision_and_cross_section_dedups_cleanly() {
          ## Решения\n\
          - Оценили перенос базы в два дня. [#0]\n\
          - Провести вводный разбор по инструментам. [#2,#3]\n\
-         - Собираться в офисе по средам всем сотрудникам. [#4,#5]\n\
+         - Проводить еженедельную синхронизацию команды в офисе. [#4,#5]\n\
          ## Задачи\n\
          - Провести вводный разбор по инструментам; Кто: Мария [#2,#3]\n\
-         - Собираться в офисе по средам всем сотрудникам [#4,#5]\n\
+         - Проводить еженедельную синхронизацию команды в офисе [#4,#5]\n\
          ## Открытые вопросы\n\
          - Стороны обсудили подготовку отчёта. [#1]\n",
         preset,
@@ -2385,7 +2393,10 @@ fn brief_survives_rejected_decision_and_cross_section_dedups_cleanly() {
         .iter()
         .find(|s| s.id == "decisions")
         .unwrap();
-    assert!(decisions.items.iter().any(|i| i.text.contains("по средам")));
+    assert!(decisions
+        .items
+        .iter()
+        .any(|i| i.text.contains("синхронизацию")));
     assert!(!decisions
         .items
         .iter()
@@ -2400,7 +2411,7 @@ fn brief_survives_rejected_decision_and_cross_section_dedups_cleanly() {
 fn task_assignee_guards_ya_delegation_recovers_vocative_party_and_far_deadline() {
     let preset = crate::preset::get("meeting").unwrap();
     let mut utterances = vec![
-        u(0.0, "Я", "Так, Катя, по шаблонам доделай макет."),
+        u(0.0, "Я", "Так, Алиса, подготовь схему отчёта."),
         u(1.0, "Я", "Ты как сделаешь заглушку сразу напиши."),
         u(
             2.0,
@@ -2425,7 +2436,7 @@ fn task_assignee_guards_ya_delegation_recovers_vocative_party_and_far_deadline()
     let transcript = Transcript { utterances };
     let parsed = parse::parse(
         "## Задачи\n\
-         - Доделать макет шаблонов [#0]\n\
+         - Подготовить схему отчёта [#0]\n\
          - Сделать заглушку экрана [#1]\n\
          - Истец представить справки по доходам [#3]\n\
          - Провести обучающий разбор; Кто: Борис [#4,#15]\n",
@@ -2442,7 +2453,7 @@ fn task_assignee_guards_ya_delegation_recovers_vocative_party_and_far_deadline()
                     vec![4, 15]
                 } else if c.text.contains("заглушку") {
                     vec![1]
-                } else if c.text.contains("макет") {
+                } else if c.text.contains("схему") {
                     vec![0]
                 } else if c.text.contains("справки") {
                     vec![3]
@@ -2465,7 +2476,7 @@ fn task_assignee_guards_ya_delegation_recovers_vocative_party_and_far_deadline()
     let tasks = summary.sections.iter().find(|s| s.id == "tasks").unwrap();
     assert_eq!(
         tasks.items[0].task.as_ref().unwrap().assignee.as_deref(),
-        Some("Катя")
+        Some("Алиса")
     );
     assert_eq!(tasks.items[1].task.as_ref().unwrap().assignee, None);
     assert_eq!(
@@ -2479,7 +2490,7 @@ fn task_assignee_guards_ya_delegation_recovers_vocative_party_and_far_deadline()
 }
 
 #[test]
-fn exp8_cross_section_condition_risk_plain_intro_and_decision_merge() {
+fn cross_section_condition_risk_plain_intro_and_decision_merge() {
     let preset = crate::preset::get("meeting").unwrap();
     let mut utterances = vec![
         u(
@@ -2509,7 +2520,7 @@ fn exp8_cross_section_condition_risk_plain_intro_and_decision_merge() {
     utterances.push(u(
         15.0,
         "Анна",
-        "Следующее заседание 23 декабря в 10:30, судебное заседание является закрытым.",
+        "Следующая сессия 15 мая в 14:00, сессия проходит в закрытом формате.",
     ));
     let transcript = Transcript { utterances };
     let parsed = parse::parse(
@@ -2518,8 +2529,8 @@ fn exp8_cross_section_condition_risk_plain_intro_and_decision_merge() {
          ## Решения\n\
          - Перенести публикацию модуля (условие: при закрытии замечаний) [#0]\n\
          - Внедрить правило проверки схемы для всей команды [#14]\n\
-         - Назначить следующее заседание на 23 декабря в 10:30 [#15]\n\
-         - Судебное заседание является закрытым [#15]\n\
+         - Назначить следующую сессию на 15 мая в 14:00 [#15]\n\
+         - Следующая сессия проходит в закрытом формате [#15]\n\
          ## Задачи\n\
          - Внедрить правило проверки схемы для всей команды; Кто: Анна [#14]\n\
          ## Открытые вопросы\n\
@@ -2540,7 +2551,7 @@ fn exp8_cross_section_condition_risk_plain_intro_and_decision_merge() {
         Ok(candidates
             .iter()
             .map(|c| {
-                let turns = if c.text.contains("заседание") {
+                let turns = if c.text.contains("сесси") {
                     vec![15]
                 } else {
                     c.window_turns.clone()
@@ -2573,22 +2584,22 @@ fn exp8_cross_section_condition_risk_plain_intro_and_decision_merge() {
         .find(|s| s.id == "decisions")
         .unwrap();
     assert!(decs.items.iter().any(|i| i.text.contains("правило")));
-    let hearing = decs
+    let session = decs
         .items
         .iter()
-        .filter(|i| i.text.contains("заседание"))
+        .filter(|i| i.text.contains("сесси"))
         .collect::<Vec<_>>();
     assert_eq!(
-        hearing.len(),
+        session.len(),
         1,
-        "дубль по одному якорю должен склеиться: {hearing:?}"
+        "дубль по одному якорю должен склеиться: {session:?}"
     );
-    assert!(hearing[0].text.contains("23 декабря") && hearing[0].text.contains("закрытым"));
+    assert!(session[0].text.contains("15 мая") && session[0].text.contains("закрытом"));
     assert!(summary.sections.iter().all(|s| s.id != "questions"));
 }
 
 #[test]
-fn exp8_far_turn_pruning_post_anchor_priority_and_effort_estimate_guard() {
+fn far_turn_pruning_post_anchor_priority_and_effort_estimate_guard() {
     let preset = crate::preset::get("meeting").unwrap();
     let mut utterances = Vec::new();
     for idx in 0..=60 {
@@ -2600,16 +2611,16 @@ fn exp8_far_turn_pruning_post_anchor_priority_and_effort_estimate_guard() {
     utterances[8] = u(8.0, "Анна", "Подтверждено в интерфейсе.");
     utterances[10] = u(
         10.0,
-        "Олег",
-        "Однако всё на Катю не перекидываем, вместо этого правим сами.",
+        "Виктор",
+        "Однако всё на Алису не переносим, вместо этого правим сами.",
     );
-    utterances[55] = u(55.0, "Олег", "Подготовить десять новых задач по базе.");
+    utterances[55] = u(55.0, "Виктор", "Подготовить десять новых задач по базе.");
 
     let transcript = Transcript { utterances };
     let parsed = parse::parse(
         "## Задачи\n\
          - Исправить ошибки интерфейса в ветке [#5,#6,#7,#55]\n\
-         - Оценка модуля трекеров\n",
+         - Оценка модуля импорта\n",
         preset,
     )
     .unwrap();
@@ -2622,7 +2633,7 @@ fn exp8_far_turn_pruning_post_anchor_priority_and_effort_estimate_guard() {
         Ok(candidates
             .iter()
             .map(|c| {
-                let turns = if c.text.contains("заседание") {
+                let turns = if c.text.contains("сесси") {
                     vec![15]
                 } else {
                     c.window_turns.clone()
@@ -2651,19 +2662,19 @@ fn exp8_far_turn_pruning_post_anchor_priority_and_effort_estimate_guard() {
         "окно должно приоритетно включать реплику корректировки #10: {window:?}"
     );
     assert!(crate::extract::is_degenerate_task_text(
-        "Оценка модуля трекеров",
+        "Оценка модуля импорта",
         None,
         &[]
     ));
 }
 
 #[test]
-fn exp6_deadline_topic_vocative_neighbor_and_forward_cancellation() {
+fn deadline_topic_vocative_neighbor_and_forward_cancellation() {
     let preset = crate::preset::get("meeting").unwrap();
     let utterances = vec![
         u(0.0, "Я", "Проверить отчёт по разбору нужно сегодня."),
         u(1.0, "Я", "Реализовать фильтр исключений в модуле анализа."),
-        u(2.0, "Я", "Так, Катя."),
+        u(2.0, "Я", "Так, Алиса."),
         u(3.0, "Собеседник 1", "Доделать макеты для панели экспорта."),
         u(4.0, "Борис", "Сделать тесты и написать документацию к ним."),
         u(5.0, "Анна", "Хорошо, посмотрим позже."),
@@ -2709,7 +2720,7 @@ fn exp6_deadline_topic_vocative_neighbor_and_forward_cancellation() {
     assert_eq!(tasks.items[0].task.as_ref().unwrap().deadline, None);
     assert_eq!(
         tasks.items[1].task.as_ref().unwrap().assignee.as_deref(),
-        Some("Катя")
+        Some("Алиса")
     );
     let doc_window = seen_windows
         .iter()
@@ -2720,13 +2731,13 @@ fn exp6_deadline_topic_vocative_neighbor_and_forward_cancellation() {
 }
 
 #[test]
-fn exp9_numeric_cluster_priority_protected_decision_dedupe_and_backward_override() {
+fn numeric_cluster_priority_protected_decision_dedupe_and_backward_override() {
     let preset = crate::preset::get("meeting").unwrap();
     let mut utterances = Vec::new();
     for idx in 0..=90 {
         utterances.push(u(idx as f64, "Анна", "Очередная рабочая реплика по плану."));
     }
-    utterances[5] = u(5.0, "Анна", "Проверили договор от 12.12.2024 на встрече.");
+    utterances[5] = u(5.0, "Анна", "Проверили договор от 10.04.2025 на встрече.");
     utterances[6] = u(6.0, "Борис", "Обсудили перенос раздела и регламент.");
     utterances[7] = u(7.0, "Вера", "Отложили выбор формата документа.");
     utterances[20] = u(
@@ -2758,19 +2769,19 @@ fn exp9_numeric_cluster_priority_protected_decision_dedupe_and_backward_override
     utterances[80] = u(
         80.0,
         "Анна",
-        "Следующее заседание назначено на 23 декабря 2026 года в 10:30.",
+        "Следующая сессия назначена на 15 мая 2026 года в 14:00.",
     );
 
     let pruned = text::prune_far_turn_cluster(
         vec![5, 6, 7, 80],
-        "Назначить встречу на 23 декабря 2026 года в 10:30",
+        "Назначить встречу на 15 мая 2026 года в 14:00",
         |t| utterances[t].text.clone(),
     );
     assert_eq!(pruned, vec![80]);
 
     let kept_num = text::prune_far_turn_cluster(
         vec![5, 6, 7, 80],
-        "Сопоставить регламент 12.12.2024 и дату 23 декабря 2026",
+        "Сопоставить регламент 10.04.2025 и дату 15 мая 2026",
         |t| utterances[t].text.clone(),
     );
     assert!(
@@ -2783,7 +2794,7 @@ fn exp9_numeric_cluster_priority_protected_decision_dedupe_and_backward_override
         "## Кратко\n\
          - Сторона просит отклонить ходатайство [#3]\n\
          ## Решения\n\
-         - Назначить следующее заседание на 23 декабря 2026 года в 10:30 [#5,#6,#7,#80]\n\
+         - Назначить следующую сессию на 15 мая 2026 года в 14:00 [#5,#6,#7,#80]\n\
          - Внедрить правило проверки схемы модуля для релизов [#50]\n\
          ## Задачи\n\
          - Внедрить правило проверки схемы модуля для релизов команды и сервиса [#50]\n\
@@ -2806,7 +2817,7 @@ fn exp9_numeric_cluster_priority_protected_decision_dedupe_and_backward_override
         Ok(candidates
             .iter()
             .map(|c| {
-                if c.text.contains("заседание") {
+                if c.text.contains("сесси") {
                     verdict_ok(c.id, None, None, vec![80])
                 } else {
                     verdict_ok(c.id, None, None, c.window_turns.clone())
@@ -2851,55 +2862,55 @@ fn exp9_numeric_cluster_priority_protected_decision_dedupe_and_backward_override
 }
 
 #[test]
-fn exp10_no_topic_blind_override_numeric_anchor_priority_and_policy_decision_dedupe() {
+fn no_topic_blind_override_numeric_anchor_priority_and_policy_decision_dedupe() {
     let preset = crate::preset::get("meeting").unwrap();
     let mut utterances = Vec::new();
-    for idx in 0..=220 {
+    for idx in 0..=110 {
         utterances.push(u(idx as f64, "Анна", "Очередная рабочая реплика по теме."));
     }
-    utterances[20] = u(20.0, "Анна", "Но бюджет по отпуску пока не ясен.");
+    utterances[18] = u(18.0, "Анна", "Но бюджет по отпуску пока не ясен.");
     utterances[22] = u(
         22.0,
         "Борис",
-        "Приоритизация: брать задачи в обмен на то, чтобы освободить поддержку.",
+        "Приоритизация: ограничивать очередь в обмен на то, чтобы освободить дежурного.",
     );
-    utterances[26] = u(
-        26.0,
+    utterances[28] = u(
+        28.0,
         "Собеседник 2",
         "Давай сделаем иначе по отпуску и ошибке.",
     );
-    utterances[68] = u(68.0, "Анна", "Следующее заседание 12.12.2024 перенесли.");
-    utterances[69] = u(69.0, "Борис", "Да, заседание от 12.12.2024 учли.");
-    utterances[70] = u(70.0, "Анна", "Прошлое заседание от 12.12.2024 закрыто.");
-    utterances[213] = u(
-        213.0,
+    utterances[35] = u(35.0, "Анна", "Следующая сессия 10.04.2025 перенесена.");
+    utterances[36] = u(36.0, "Борис", "Да, сессия от 10.04.2025 учтена.");
+    utterances[37] = u(37.0, "Анна", "Прошлая сессия от 10.04.2025 закрыта.");
+    utterances[95] = u(
+        95.0,
         "Анна",
-        "Следующее заседание назначено на 23 декабря 2026 года в 10:30.",
+        "Следующая сессия назначена на 15 мая 2026 года в 14:00.",
     );
 
     let pruned = text::prune_far_turn_cluster(
-        vec![68, 69, 70, 213],
-        "Назначить следующее заседание на 23 декабря 2026 года в 10:30",
+        vec![35, 36, 37, 95],
+        "Назначить следующую сессию на 15 мая 2026 года в 14:00",
         |t| utterances[t].text.clone(),
     );
-    assert_eq!(pruned, vec![213]);
+    assert_eq!(pruned, vec![95]);
 
-    let mut ranked = vec![68, 69, 70, 213];
+    let mut ranked = vec![35, 36, 37, 95];
     text::top_relevant_turns(
         &mut ranked,
-        "Назначить следующее заседание на 23 декабря 2026 года в 10:30",
+        "Назначить следующую сессию на 15 мая 2026 года в 14:00",
         &utterances,
         3,
     );
-    assert!(ranked.contains(&213), "ranked={ranked:?}");
+    assert!(ranked.contains(&95), "ranked={ranked:?}");
 
     let transcript = Transcript { utterances };
     let parsed = parse::parse(
         "## Решения\n\
-         - Приоритизация: брать задачи в обмен на то, чтобы освободить поддержку [#22]\n\
-         - Назначить следующее заседание на 23 декабря 2026 года в 10:30 [#68,#69,#70,#213]\n\
+         - Приоритизация: ограничивать очередь в обмен на то, чтобы освободить дежурного [#22]\n\
+         - Назначить следующую сессию на 15 мая 2026 года в 14:00 [#35,#36,#37,#95]\n\
          ## Задачи\n\
-         - Приоритизация: брать задачи чтобы освободить поддержку [#22]\n",
+         - Приоритизация: ограничивать очередь чтобы освободить дежурного [#22]\n",
         preset,
     )
     .unwrap();
@@ -2939,6 +2950,6 @@ fn exp10_no_topic_blind_override_numeric_anchor_priority_and_policy_decision_ded
     assert!(decs
         .items
         .iter()
-        .any(|i| i.text.contains("23 декабря") && i.source_turns.contains(&213)));
+        .any(|i| i.text.contains("15 мая") && i.source_turns.contains(&95)));
     assert!(summary.sections.iter().all(|s| s.id != "tasks"));
 }
