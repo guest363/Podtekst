@@ -4,8 +4,8 @@ use crate::preset::Preset;
 use crate::text::{self, Transcript, Utterance};
 use crate::{cues, deadline, extract, noise};
 
-use super::parse_map::valid_section_id;
 pub use super::parse_map::{EventKind, MapEvent, ReconciledEvent, ReconciledPlan};
+use super::synthesis_parse::valid_section_id;
 
 pub const MAX_RECONCILED_EVENTS: usize = 96;
 
@@ -188,8 +188,10 @@ fn gate_and_validate_events(
     let mut cancelled = Vec::new();
     for mut ev in events {
         if ev.kind == EventKind::Cancelled
-            || (ev.kind != EventKind::FactOrStatus
-                && has_reversal(&ev.turns, utterances)
+            || (!matches!(
+                ev.kind,
+                EventKind::FactOrStatus | EventKind::ExistingStatus | EventKind::ExternalExample
+            ) && has_reversal(&ev.turns, utterances)
                 && !has_explicit_approval(&ev.summary, &ev.turns, utterances))
         {
             ev.kind = EventKind::Cancelled;
@@ -232,7 +234,7 @@ fn validate_task_event(ev: &mut MapEvent, utterances: &[Utterance], known: &[Str
     let turn_text = joined_turn_text(&ev.turns, utterances);
     if has_already_active_followup(&ev.turns, utterances) {
         // Самопоправка в следующей реплике («она и стоит») переводит мнимую задачу в текущий статус.
-        ev.kind = EventKind::FactOrStatus;
+        ev.kind = EventKind::ExistingStatus;
         ev.assignee = None;
         ev.due = None;
         ev.section_id = None;
@@ -345,7 +347,9 @@ fn same_role_family(a: EventKind, b: EventKind) -> bool {
         (Task, Task)
             | (Question, Question)
             | (RiskOrBlocker, RiskOrBlocker)
-            | (FactOrStatus, FactOrStatus)
+            | (FactOrStatus | ExistingStatus, FactOrStatus | ExistingStatus)
+            | (ExternalExample, ExternalExample)
+            | (WishOrComplaint, WishOrComplaint)
             | (
                 Agreed | ConditionalAgreement | Proposal,
                 Agreed | ConditionalAgreement | Proposal

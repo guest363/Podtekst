@@ -144,7 +144,8 @@ fn map_system_prompt(preset: &Preset, en: bool) -> String {
     let mut out = if en {
         "You extract structured factual events from one transcript segment strictly into JSON matching the schema. \
          Distinguish confirmed rules and agreements (\"agreed\" / \"conditional_agreement\" with condition filled) from unaccepted ideas (\"proposal\"), \
-         personal commitments or assignments (\"task\"), concrete facts, already-existing statuses, and external examples (\"fact_or_status\"), \
+         personal commitments or assignments (\"task\"), concrete facts (\"fact_or_status\"), already-active statuses or self-corrections (\"existing_status\"), \
+         external/conference case studies (\"external_example\"), wishes or complaints without commitment (\"wish_or_complaint\"), \
          open questions (\"question\"), blockers/risks (\"risk_or_blocker\"), and revocations (\"cancelled\"). \
          Keep each summary telegraphic (50-120 chars, one atomic fact/decision/task/risk). \
          Do not invent surnames, roles, dates, numbers, or diagnoses. Never output \"Part N\", \"Q1\", or \"[E00]\" inside summary. \
@@ -153,7 +154,8 @@ fn map_system_prompt(preset: &Preset, en: bool) -> String {
         "Ты извлекаешь структурированные факты из одного фрагмента стенограммы строго в JSON по схеме. \
          Различай принятые правила/условные договорённости («agreed» / «conditional_agreement» с заполненным condition), \
          непринятые идеи («proposal»), личные обязательства и поручения («task»), \
-         факты, уже действующие статусы («она и так стоит») и чужие кейсы («fact_or_status»), \
+         факты («fact_or_status»), уже действующие статусы и самопоправки вроде «она и так стоит» («existing_status»), \
+         чужие или конференционные кейсы («external_example»), пожелания и жалобы без обязательства («wish_or_complaint»), \
          открытые вопросы («question»), риски и блокеры («risk_or_blocker») и отмены («cancelled»). \
          Пиши summary телеграфно и ёмко (50–120 символов: 1 событие = 1 конкретный факт/решение/задача/риск). \
          Не выдумывай фамилии, роли, даты, суммы и диагнозы; не пиши в summary метки «Часть N», «Q1» или «[E00]». \

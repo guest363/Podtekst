@@ -442,8 +442,82 @@ fn task_with_already_active_status_followup_demotes_to_fact() {
         &transcript,
         preset,
     );
-    assert_eq!(plan.events[0].kind, EventKind::FactOrStatus);
+    assert_eq!(plan.events[0].kind, EventKind::ExistingStatus);
     assert_eq!(plan.events[0].assignee, None);
     assert_eq!(plan.events[0].due, None);
     assert_ne!(plan.events[0].section_id, "tasks");
+}
+
+#[test]
+fn eleven_modalities_grammar_routing_and_synthesis_filtering() {
+    let meeting = preset::get("meeting").unwrap();
+    let lecture = preset::get("lecture").unwrap();
+    let grammar = json_map_grammar(meeting, 0, 6);
+    for expected in [
+        "\"existing_status\"",
+        "\"external_example\"",
+        "\"wish_or_complaint\"",
+    ] {
+        assert!(grammar.contains(expected), "в GBNF нет {expected}");
+    }
+
+    let raw = r#"{
+        "topics": ["Обзор"],
+        "events": [
+            {"kind":"existing_status","section_id":"decisions","summary":"Мониторинг уже включён по умолчанию","speaker":"Анна","assignee":null,"due":null,"condition":null,"turns":[0]},
+            {"kind":"external_example","section_id":"tasks","summary":"Чужой кейс из доклада конференции","speaker":"Анна","assignee":"Борис","due":"до пятницы","condition":null,"turns":[1]},
+            {"kind":"wish_or_complaint","section_id":"decisions","summary":"Хорошо бы ускорить ночную сборку","speaker":"Борис","assignee":null,"due":null,"condition":null,"turns":[2]}
+        ]
+    }"#;
+    let utterances = vec![
+        utt(0.0, "Анна", "Мониторинг уже включён по умолчанию."),
+        utt(1.0, "Анна", "В докладе другой компании делали иначе."),
+        utt(2.0, "Борис", "Хорошо бы ускорить ночную сборку."),
+    ];
+    let parsed = parse_map_response_salvaged(raw, 0, 0, 3, utterances.len()).unwrap();
+    assert_eq!(parsed.events.len(), 3);
+    let transcript = Transcript {
+        utterances: utterances.clone(),
+    };
+    let plan = reconcile_map_events(parsed.topics, parsed.events, &transcript, meeting);
+    for ev in &plan.events {
+        assert_ne!(ev.section_id, "decisions");
+        assert_ne!(ev.section_id, "tasks");
+    }
+
+    let call_a = build_synthesis_call_a(meeting, &plan, &utterances, Language::Ru).unwrap();
+    assert!(!call_a.user.contains("Чужой кейс"));
+    assert!(!call_a.user.contains("Мониторинг уже включён"));
+
+    let call_b_meeting =
+        build_synthesis_call_b(meeting, &plan, &utterances, Language::Ru, Detail::Normal).unwrap();
+    assert!(!call_b_meeting.user.contains("Чужой кейс"));
+    assert!(call_b_meeting.user.contains("Мониторинг уже включён"));
+    assert!(call_b_meeting.user.contains("Хорошо бы ускорить"));
+
+    let plan_lecture = reconcile_map_events(
+        Vec::new(),
+        vec![MapEvent {
+            chunk_index: 0,
+            kind: EventKind::ExternalExample,
+            section_id: None,
+            summary: "Внешний учебный кейс архитектуры".into(),
+            speaker: Some("Анна".into()),
+            assignee: None,
+            due: None,
+            condition: None,
+            turns: vec![1],
+        }],
+        &transcript,
+        lecture,
+    );
+    let call_b_lecture = build_synthesis_call_b(
+        lecture,
+        &plan_lecture,
+        &utterances,
+        Language::Ru,
+        Detail::Normal,
+    )
+    .unwrap();
+    assert!(call_b_lecture.user.contains("Внешний учебный кейс"));
 }

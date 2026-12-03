@@ -84,7 +84,19 @@ pub fn build_synthesis_call_a(
         events_block.push_str(&format_events_for_prompt(&task_pool, en));
     }
     if events_block.is_empty() {
-        let all: Vec<&ReconciledEvent> = plan.events.iter().collect();
+        let all: Vec<&ReconciledEvent> = plan
+            .events
+            .iter()
+            .filter(|e| {
+                !matches!(
+                    e.kind,
+                    EventKind::ExternalExample
+                        | EventKind::ExistingStatus
+                        | EventKind::WishOrComplaint
+                        | EventKind::Cancelled
+                )
+            })
+            .collect();
         let mut fallback = interleave_by_quarter(&all);
         fallback.truncate(MAX_STAGE3_EVENTS);
         events_block.push_str("### events\n");
@@ -147,17 +159,31 @@ pub fn build_synthesis_call_b(
         ));
     }
     append_speakers(&mut user, utterances, language);
-    let primary: Vec<&ReconciledEvent> = plan
+    let has_action_sections = preset
+        .sections
+        .iter()
+        .any(|s| matches!(s.role, SectionRole::Decision | SectionRole::Task));
+    let primary_core: Vec<&ReconciledEvent> = plan
         .events
         .iter()
         .filter(|e| {
             matches!(
                 e.kind,
-                EventKind::FactOrStatus
-                    | EventKind::Proposal
+                EventKind::RiskOrBlocker
+                    | EventKind::FactOrStatus
                     | EventKind::Question
-                    | EventKind::RiskOrBlocker
+                    | EventKind::Proposal
             )
+        })
+        .collect();
+    let secondary_narrative: Vec<&ReconciledEvent> = plan
+        .events
+        .iter()
+        .filter(|e| {
+            matches!(
+                e.kind,
+                EventKind::ExistingStatus | EventKind::WishOrComplaint
+            ) || (!has_action_sections && e.kind == EventKind::ExternalExample)
         })
         .collect();
     let outcomes: Vec<&ReconciledEvent> = plan
@@ -170,7 +196,13 @@ pub fn build_synthesis_call_b(
             )
         })
         .collect();
-    let mut pool = interleave_by_quarter(&primary);
+    let mut pool = interleave_by_quarter(&primary_core);
+    let secondary_rem = MAX_STAGE3_EVENTS.saturating_sub(pool.len());
+    if secondary_rem > 0 {
+        let mut sec_events = interleave_by_quarter(&secondary_narrative);
+        sec_events.truncate(secondary_rem);
+        pool.extend(sec_events);
+    }
     let rem = MAX_STAGE3_EVENTS.saturating_sub(pool.len());
     if rem > 0 {
         let mut extra = interleave_by_quarter(&outcomes);

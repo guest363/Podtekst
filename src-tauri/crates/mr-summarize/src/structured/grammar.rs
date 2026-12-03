@@ -96,7 +96,7 @@ pub fn json_map_grammar(preset: &Preset, min_events: usize, max_events: usize) -
         "event ::= \"{\" ws \"\\\"kind\\\":\" ws kind \",\" ws \"\\\"section_id\\\":\" ws sec-id \",\" ws \"\\\"summary\\\":\" ws string \",\" ws \"\\\"speaker\\\":\" ws opt-str \",\" ws \"\\\"assignee\\\":\" ws opt-str \",\" ws \"\\\"due\\\":\" ws opt-str \",\" ws \"\\\"condition\\\":\" ws opt-str \",\" ws \"\\\"turns\\\":\" ws int-list ws \"}\"\n",
     );
     out.push_str(
-        "kind ::= \"\\\"agreed\\\"\" | \"\\\"conditional_agreement\\\"\" | \"\\\"proposal\\\"\" | \"\\\"task\\\"\" | \"\\\"fact_or_status\\\"\" | \"\\\"question\\\"\" | \"\\\"risk_or_blocker\\\"\" | \"\\\"cancelled\\\"\"\n",
+        "kind ::= \"\\\"agreed\\\"\" | \"\\\"conditional_agreement\\\"\" | \"\\\"proposal\\\"\" | \"\\\"task\\\"\" | \"\\\"fact_or_status\\\"\" | \"\\\"existing_status\\\"\" | \"\\\"external_example\\\"\" | \"\\\"wish_or_complaint\\\"\" | \"\\\"question\\\"\" | \"\\\"risk_or_blocker\\\"\" | \"\\\"cancelled\\\"\"\n",
     );
     out.push_str(&format!("sec-id ::= {sec_ids}\n"));
     push_common_json_primitives(&mut out);
