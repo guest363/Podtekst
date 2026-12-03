@@ -17,7 +17,7 @@ let mockMode = false
 const devMock = async (): Promise<DevModule | null> => {
   if (devModule !== undefined) return devModule
   if (
-    !import.meta.env.DEV ||
+    !import.meta.env?.DEV ||
     typeof window === 'undefined' ||
     !new URLSearchParams(window.location.search).has('summary_mock')
   ) {
