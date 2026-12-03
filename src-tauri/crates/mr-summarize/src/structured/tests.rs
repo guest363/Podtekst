@@ -25,7 +25,21 @@ fn gbnf_grammars_have_flat_strings_and_support_all_10_presets() {
             p.id
         );
         assert!(!map_g.contains("char?"), "нельзя bounded char?: {}", p.id);
-        assert!(!map_g.contains("ws ::="), "лишние пробелы в GBNF: {}", p.id);
+        assert!(
+            !map_g.contains("ws ::="),
+            "многопробельные отступы в GBNF: {}",
+            p.id
+        );
+        assert!(
+            map_g.contains("nl ::= \"\\n\"?"),
+            "нужен перенос между объектами: {}",
+            p.id
+        );
+        assert!(
+            map_g.contains("sp ::= \" \"?"),
+            "нужен опциональный пробел: {}",
+            p.id
+        );
         assert!(
             !map_g.contains("\\\"topics\\\":"),
             "неиспользуемое корневое поле topics: {}",
@@ -60,6 +74,7 @@ fn gbnf_grammars_have_flat_strings_and_support_all_10_presets() {
             assert!(g.contains("string ::= \"\\\"\" char* \"\\\"\""));
             assert!(!g.contains("char?"));
             assert!(!g.contains("ws ::="));
+            assert!(g.contains("nl ::= \"\\n\"?"));
             assert!(g.contains("event-ref ::= \"\\\"E\" [0-9] [0-9] \"\\\"\""));
         }
 
@@ -67,6 +82,7 @@ fn gbnf_grammars_have_flat_strings_and_support_all_10_presets() {
         assert!(call_b.contains("string ::= \"\\\"\" char* \"\\\"\""));
         assert!(!call_b.contains("char?"));
         assert!(!call_b.contains("ws ::="));
+        assert!(call_b.contains("nl ::= \"\\n\"?"));
         assert!(call_b.contains("ref-list ::= \"[\" event-ref"));
         for sec in p
             .sections

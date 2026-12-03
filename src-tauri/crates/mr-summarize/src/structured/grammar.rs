@@ -1,45 +1,74 @@
 use crate::preset::{Preset, SectionRole};
 use crate::prompt::grammar::{escape_gbnf, push_json_string_and_int};
 
-fn optional_chain(item_rule: &str, count: usize) -> String {
+fn optional_chain(item_rule: &str, count: usize, sep: &str) -> String {
     if count <= 1 {
         return item_rule.to_owned();
     }
     format!(
-        "{item_rule} (\",\" {})?",
-        optional_chain(item_rule, count - 1)
+        "{item_rule} ({sep} {})?",
+        optional_chain(item_rule, count - 1, sep)
     )
 }
 
-/// Строит правофакторизованное правило массива без пробелов и переносов:
-/// один стек разбора на токен и ноль лишних токенов форматирования на декоде.
-pub(super) fn bounded_list(item_rule: &str, min_items: usize, max_items: usize) -> String {
+fn bounded_list_with(
+    item_rule: &str,
+    min_items: usize,
+    max_items: usize,
+    sep: &str,
+    edge: &str,
+) -> String {
     if max_items == 0 {
         return "\"[]\"".to_owned();
     }
     let min_items = min_items.min(max_items);
+    let open = if edge.is_empty() {
+        "\"[\" ".to_owned()
+    } else {
+        format!("\"[\" {edge} ")
+    };
+    let close = if edge.is_empty() {
+        " \"]\"".to_owned()
+    } else {
+        format!(" {edge} \"]\"")
+    };
     if min_items == 0 {
-        let chain = optional_chain(item_rule, max_items);
-        return format!("\"[\" ({chain})? \"]\"");
+        let chain = optional_chain(item_rule, max_items, sep);
+        return format!("{open}({chain})?{close}");
     }
-    let mut out = String::from("\"[\" ");
+    let mut out = open;
     out.push_str(item_rule);
     for _ in 1..min_items {
-        out.push_str(" \",\" ");
+        out.push(' ');
+        out.push_str(sep);
+        out.push(' ');
         out.push_str(item_rule);
     }
     let opt_count = max_items - min_items;
     if opt_count > 0 {
-        let tail = optional_chain(item_rule, opt_count);
-        out.push_str(&format!(" (\",\" {tail})?"));
+        let tail = optional_chain(item_rule, opt_count, sep);
+        out.push_str(&format!(" ({sep} {tail})?"));
     }
-    out.push_str(" \"]\"");
+    out.push_str(&close);
     out
+}
+
+#[cfg(test)]
+pub(super) fn bounded_list(item_rule: &str, min_items: usize, max_items: usize) -> String {
+    bounded_list_with(item_rule, min_items, max_items, "\",\"", "")
+}
+
+/// Допускает один необязательный перенос строки на границах объектов без отступов:
+/// без `\n` после `[` и `,` модель Qwen проваливается в пустой массив `[]` или обрывает список на минимуме.
+fn bounded_block_list(item_rule: &str, min_items: usize, max_items: usize) -> String {
+    bounded_list_with(item_rule, min_items, max_items, "\",\" nl", "nl")
 }
 
 fn push_common_json_primitives(out: &mut String) {
     out.push_str("opt-str ::= \"null\" | string\n");
-    out.push_str("int-list ::= \"[\" int (\",\" int)? (\",\" int)? \"]\"\n");
+    out.push_str("int-list ::= \"[\" int (\",\" sp int)? (\",\" sp int)? \"]\"\n");
+    out.push_str("nl ::= \"\\n\"?\n");
+    out.push_str("sp ::= \" \"?\n");
     push_json_string_and_int(out);
 }
 
@@ -58,7 +87,7 @@ fn enum_literals<'a>(items: impl Iterator<Item = &'a str>) -> String {
 /// Компактная GBNF-грамматика Stage 1 JSON-карты с ветвлением полей по `kind`:
 /// исключает неиспользуемые `topics` и цепочки `null`-полей в большинстве событий.
 pub fn json_map_grammar(preset: &Preset, min_events: usize, max_events: usize) -> String {
-    let events = bounded_list("event", min_events.min(max_events), max_events.max(1));
+    let events = bounded_block_list("event", min_events.min(max_events), max_events.max(1));
     let dec_ids: Vec<&str> = preset
         .sections
         .iter()
@@ -83,37 +112,37 @@ pub fn json_map_grammar(preset: &Preset, min_events: usize, max_events: usize) -
         .count();
 
     let dec_sec_field = if dec_ids.len() > 1 {
-        " \"\\\"section_id\\\":\" dec-sec \",\""
+        " \"\\\"section_id\\\":\" sp dec-sec \",\" sp"
     } else {
         ""
     };
     let task_sec_field = if task_ids.len() > 1 {
-        " \"\\\"section_id\\\":\" task-sec \",\""
+        " \"\\\"section_id\\\":\" sp task-sec \",\" sp"
     } else {
         ""
     };
     let narr_sec_field = if non_q_narr_count > 1 {
-        " \"\\\"section_id\\\":\" narr-sec \",\""
+        " \"\\\"section_id\\\":\" sp narr-sec \",\" sp"
     } else {
         ""
     };
 
     let mut out = String::with_capacity(1024);
-    out.push_str("root ::= \"{\\\"events\\\":\" ");
+    out.push_str("root ::= \"{\" nl \"\\\"events\\\":\" sp ");
     out.push_str(&events);
-    out.push_str(" \"}\"\n");
+    out.push_str(" nl \"}\"\n");
     out.push_str("event ::= ev-agreed | ev-cond | ev-task | ev-other\n");
     out.push_str(&format!(
-        "ev-agreed ::= \"{{\\\"kind\\\":\\\"agreed\\\",\"{dec_sec_field} \"\\\"summary\\\":\" string \",\\\"speaker\\\":\" opt-str \",\\\"turns\\\":\" int-list \"}}\"\n"
+        "ev-agreed ::= \"{{\\\"kind\\\":\" sp \"\\\"agreed\\\",\" sp{dec_sec_field} \"\\\"summary\\\":\" sp string \",\" sp \"\\\"speaker\\\":\" sp opt-str \",\" sp \"\\\"turns\\\":\" sp int-list \"}}\"\n"
     ));
     out.push_str(&format!(
-        "ev-cond ::= \"{{\\\"kind\\\":\\\"conditional_agreement\\\",\"{dec_sec_field} \"\\\"summary\\\":\" string \",\\\"condition\\\":\" string \",\\\"turns\\\":\" int-list \"}}\"\n"
+        "ev-cond ::= \"{{\\\"kind\\\":\" sp \"\\\"conditional_agreement\\\",\" sp{dec_sec_field} \"\\\"summary\\\":\" sp string \",\" sp \"\\\"condition\\\":\" sp string \",\" sp \"\\\"turns\\\":\" sp int-list \"}}\"\n"
     ));
     out.push_str(&format!(
-        "ev-task ::= \"{{\\\"kind\\\":\\\"task\\\",\"{task_sec_field} \"\\\"summary\\\":\" string \",\\\"assignee\\\":\" opt-str \",\\\"due\\\":\" opt-str \",\\\"turns\\\":\" int-list \"}}\"\n"
+        "ev-task ::= \"{{\\\"kind\\\":\" sp \"\\\"task\\\",\" sp{task_sec_field} \"\\\"summary\\\":\" sp string \",\" sp \"\\\"assignee\\\":\" sp opt-str \",\" sp \"\\\"due\\\":\" sp opt-str \",\" sp \"\\\"turns\\\":\" sp int-list \"}}\"\n"
     ));
     out.push_str(&format!(
-        "ev-other ::= \"{{\\\"kind\\\":\" other-kind \",\"{narr_sec_field} \"\\\"summary\\\":\" string \",\\\"speaker\\\":\" opt-str \",\\\"turns\\\":\" int-list \"}}\"\n"
+        "ev-other ::= \"{{\\\"kind\\\":\" sp other-kind \",\" sp{narr_sec_field} \"\\\"summary\\\":\" sp string \",\" sp \"\\\"speaker\\\":\" sp opt-str \",\" sp \"\\\"turns\\\":\" sp int-list \"}}\"\n"
     ));
     out.push_str(
         "other-kind ::= \"\\\"proposal\\\"\" | \"\\\"fact_or_status\\\"\" | \"\\\"existing_status\\\"\" | \"\\\"external_example\\\"\" | \"\\\"wish_or_complaint\\\"\" | \"\\\"question\\\"\" | \"\\\"risk_or_blocker\\\"\" | \"\\\"cancelled\\\"\"\n",
@@ -162,21 +191,21 @@ pub fn synthesis_call_a_grammar(preset: &Preset) -> Option<String> {
     let dec_list = if dec_ids.is_empty() {
         "\"[]\"".to_owned()
     } else {
-        bounded_list("dec-item", 0, 12)
+        bounded_block_list("dec-item", 0, 12)
     };
     let task_list = if task_ids.is_empty() {
         "\"[]\"".to_owned()
     } else {
-        bounded_list("task-item", 0, 14)
+        bounded_block_list("task-item", 0, 14)
     };
-    let refs_list = bounded_list("event-ref", 1, 3);
+    let refs_list = bounded_list_with("event-ref", 1, 3, "\",\" sp", "");
 
     let mut out = String::with_capacity(1024);
-    out.push_str("root ::= \"{\\\"decisions\\\":\" ");
+    out.push_str("root ::= \"{\" nl \"\\\"decisions\\\":\" sp ");
     out.push_str(&dec_list);
-    out.push_str(" \",\\\"tasks\\\":\" ");
+    out.push_str(" \",\" nl \"\\\"tasks\\\":\" sp ");
     out.push_str(&task_list);
-    out.push_str(" \"}\"\n");
+    out.push_str(" nl \"}\"\n");
     if !dec_ids.is_empty() {
         if dec_ids.len() > 1 {
             out.push_str(&format!(
@@ -184,11 +213,11 @@ pub fn synthesis_call_a_grammar(preset: &Preset) -> Option<String> {
                 enum_literals(dec_ids.into_iter())
             ));
             out.push_str(
-                "dec-item ::= \"{\\\"section_id\\\":\" dec-sec \",\\\"text\\\":\" string \",\\\"condition\\\":\" opt-str \",\\\"event_refs\\\":\" ref-list \"}\"\n",
+                "dec-item ::= \"{\\\"section_id\\\":\" sp dec-sec \",\" sp \"\\\"text\\\":\" sp string \",\" sp \"\\\"condition\\\":\" sp opt-str \",\" sp \"\\\"event_refs\\\":\" sp ref-list \"}\"\n",
             );
         } else {
             out.push_str(
-                "dec-item ::= \"{\\\"text\\\":\" string \",\\\"condition\\\":\" opt-str \",\\\"event_refs\\\":\" ref-list \"}\"\n",
+                "dec-item ::= \"{\\\"text\\\":\" sp string \",\" sp \"\\\"condition\\\":\" sp opt-str \",\" sp \"\\\"event_refs\\\":\" sp ref-list \"}\"\n",
             );
         }
     }
@@ -199,11 +228,11 @@ pub fn synthesis_call_a_grammar(preset: &Preset) -> Option<String> {
                 enum_literals(task_ids.into_iter())
             ));
             out.push_str(
-                "task-item ::= \"{\\\"section_id\\\":\" task-sec \",\\\"action\\\":\" string \",\\\"who\\\":\" opt-str \",\\\"due\\\":\" opt-str \",\\\"event_refs\\\":\" ref-list \"}\"\n",
+                "task-item ::= \"{\\\"section_id\\\":\" sp task-sec \",\" sp \"\\\"action\\\":\" sp string \",\" sp \"\\\"who\\\":\" sp opt-str \",\" sp \"\\\"due\\\":\" sp opt-str \",\" sp \"\\\"event_refs\\\":\" sp ref-list \"}\"\n",
             );
         } else {
             out.push_str(
-                "task-item ::= \"{\\\"action\\\":\" string \",\\\"who\\\":\" opt-str \",\\\"due\\\":\" opt-str \",\\\"event_refs\\\":\" ref-list \"}\"\n",
+                "task-item ::= \"{\\\"action\\\":\" sp string \",\" sp \"\\\"who\\\":\" sp opt-str \",\" sp \"\\\"due\\\":\" sp opt-str \",\" sp \"\\\"event_refs\\\":\" sp ref-list \"}\"\n",
             );
         }
     }
@@ -227,27 +256,27 @@ pub fn synthesis_call_b_grammar(preset: &Preset, max_per_section: usize) -> Opti
 
     let min_items = usize::from(!preset.hide_empty);
     let max_items = max_per_section.clamp(min_items.max(1), 10);
-    let items_list = bounded_list("narr-item", min_items, max_items);
-    let refs_list = bounded_list("event-ref", 1, 3);
+    let items_list = bounded_block_list("narr-item", min_items, max_items);
+    let refs_list = bounded_list_with("event-ref", 1, 3, "\",\" sp", "");
 
     let mut out = String::with_capacity(1024);
-    out.push_str("root ::= \"{\\\"sections\\\":[\" ");
+    out.push_str("root ::= \"{\" nl \"\\\"sections\\\":\" sp \"[\" nl ");
     for (idx, _) in narrative_ids.iter().enumerate() {
         if idx > 0 {
-            out.push_str(" \",\" ");
+            out.push_str(" \",\" nl ");
         }
         out.push_str(&format!("sec{idx}"));
     }
-    out.push_str(" \"]}\"\n");
+    out.push_str(" nl \"]\" nl \"}\"\n");
     for (idx, sec_id) in narrative_ids.iter().enumerate() {
         let escaped = escape_gbnf(sec_id);
         out.push_str(&format!(
-            "sec{idx} ::= \"{{\\\"section_id\\\":\\\"{escaped}\\\",\\\"items\\\":\" item-list \"}}\"\n"
+            "sec{idx} ::= \"{{\\\"section_id\\\":\" sp \"\\\"{escaped}\\\",\" sp \"\\\"items\\\":\" sp item-list \"}}\"\n"
         ));
     }
     out.push_str(&format!("item-list ::= {items_list}\n"));
     out.push_str(
-        "narr-item ::= \"{\\\"text\\\":\" string \",\\\"event_refs\\\":\" ref-list \"}\"\n",
+        "narr-item ::= \"{\\\"text\\\":\" sp string \",\" sp \"\\\"event_refs\\\":\" sp ref-list \"}\"\n",
     );
     out.push_str(&format!("ref-list ::= {refs_list}\n"));
     out.push_str("event-ref ::= \"\\\"E\" [0-9] [0-9] \"\\\"\"\n");

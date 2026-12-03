@@ -519,9 +519,17 @@ def write_fresh_summary(port: int, rec_dir: Path, stem: str) -> None:
 
 
 def start_backend(data_dir: Path, port: int) -> subprocess.Popen:
-    debug_bin = Path(ROOT_DIR) / "src-tauri/target/debug/podtekst"
-    release_bin = Path(ROOT_DIR) / "src-tauri/target/release/podtekst"
-    bin_path = debug_bin if debug_bin.exists() else release_bin
+    candidates = [
+        p
+        for p in (
+            Path(ROOT_DIR) / "src-tauri/target/debug/podtekst",
+            Path(ROOT_DIR) / "src-tauri/target/release/podtekst",
+        )
+        if p.exists()
+    ]
+    if not candidates:
+        raise RuntimeError("Не найден собранный бинарник podtekst (debug/release)")
+    bin_path = max(candidates, key=lambda p: p.stat().st_mtime)
     env = os.environ.copy()
     env["PODTEKST_DATA_DIR"] = str(data_dir)
     env["MEETING_RECORDER_DATA_DIR"] = str(data_dir)
