@@ -393,3 +393,104 @@ fn reconcile_keeps_positive_rules_gates_conditional_tasks_and_splits_speaker_ass
     assert!(call_a.user.contains("| автор: Вера | исполнитель: Борис"));
     assert!(!call_a.user.contains("| исполнитель: Анна"));
 }
+
+#[test]
+fn strict_legal_prompts_carry_domain_and_tautological_condition_is_skipped() {
+    let legal = preset::get("legal").unwrap();
+    let utterances = vec![
+        utt(
+            0.0,
+            "Судья Иванова",
+            "Проводится предварительное заседание. Представьте справки к следующей дате.",
+        ),
+        utt(1.0, "Анна", "Прошу приобщить письменные пояснения."),
+    ];
+    let transcript = Transcript {
+        utterances: utterances.clone(),
+    };
+    let nonce = map_nonce(&transcript);
+    let map_p = build_json_map(
+        legal,
+        &transcript,
+        Chunk { start: 0, end: 2 },
+        Language::Ru,
+        1,
+        6,
+        &nonce,
+    );
+    assert!(map_p.system.contains("Не путай заявленные требования"));
+    assert!(map_p.user.contains("предварительное заседание"));
+    assert!(!map_p.user.contains("командные правила"));
+
+    let plan = reconcile_map_events(
+        Vec::new(),
+        vec![
+            MapEvent {
+                chunk_index: 0,
+                kind: EventKind::FactOrStatus,
+                section_id: Some("substance".into()),
+                summary: "Проведено предварительное заседание".into(),
+                speaker: Some("Судья Иванова".into()),
+                assignee: None,
+                due: None,
+                condition: None,
+                turns: vec![0],
+            },
+            MapEvent {
+                chunk_index: 0,
+                kind: EventKind::Task,
+                section_id: Some("next_steps".into()),
+                summary: "Представить справки к следующей дате".into(),
+                speaker: Some("Судья Иванова".into()),
+                assignee: Some("Анна".into()),
+                due: None,
+                condition: None,
+                turns: vec![0],
+            },
+        ],
+        &transcript,
+        legal,
+    );
+    let call_a = build_synthesis_call_a(legal, &plan, &utterances, Language::Ru).unwrap();
+    assert!(call_a.system.contains("Не путай заявленные требования"));
+    assert!(call_a.system.contains("Строгий протокол"));
+
+    let call_b =
+        build_synthesis_call_b(legal, &plan, &utterances, Language::Ru, Detail::Normal).unwrap();
+    assert!(call_b.system.contains("Не путай заявленные требования"));
+    assert!(call_b.system.contains("стадию процесса"));
+
+    // Перефраз самого пункта в condition не дописывается повторно, а реальная оговорка сохраняется.
+    let meeting = preset::get("meeting").unwrap();
+    let dec_plan = reconcile_map_events(
+        Vec::new(),
+        vec![MapEvent {
+            chunk_index: 0,
+            kind: EventKind::Agreed,
+            section_id: Some("decisions".into()),
+            summary: "Провести разбор инструментов в среду".into(),
+            speaker: Some("Анна".into()),
+            assignee: None,
+            due: None,
+            condition: None,
+            turns: vec![0],
+        }],
+        &transcript,
+        meeting,
+    );
+    let raw_a = r#"{"decisions":[
+        {"text":"Провести разбор инструментов для всех сотрудников в среду.","condition":"Разбор инструментов для всех сотрудников в среду","event_refs":["E00"]},
+        {"text":"Перенести запуск на среду.","condition":"при закрытии замечаний безопасности","event_refs":["E00"]}
+    ],"tasks":[]}"#;
+    let parsed = merge_synthesis_outputs(meeting, Language::Ru, &dec_plan, Some(raw_a), None)
+        .expect("merge");
+    let decs = parsed
+        .sections
+        .iter()
+        .find(|s| s.id == "decisions")
+        .unwrap();
+    assert!(!decs.items[0].text.contains("условие:"));
+    assert!(decs.items[1]
+        .text
+        .contains("условие: при закрытии замечаний безопасности"));
+}

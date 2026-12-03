@@ -3,7 +3,7 @@ use std::collections::{HashMap, HashSet};
 use crate::artifact::{DeadlineSource, ItemConfidence, SummaryItem, TaskMeta, Warning};
 use crate::extract::{self, TaskKind};
 use crate::parse::{ParsedItem, ParsedSummary};
-use crate::preset::{Preset, SectionRole};
+use crate::preset::{Preset, ProtocolMode, SectionRole};
 use crate::text::{self, Language, Transcript, Utterance};
 use crate::{cues, deadline};
 
@@ -142,7 +142,9 @@ pub(super) fn verify_all(
             } else if verifier.is_active()
                 && !utterances.is_empty()
                 && (!eval.neural_applied || eval.max_prob >= NEURAL_PLAIN_MIN_PROB)
-                && (is_question_sec || mentions_known_speaker(&item.text, known))
+                && (is_question_sec
+                    || preset.protocol_mode == ProtocolMode::Strict
+                    || mentions_known_speaker(&item.text, known))
             {
                 let kind = if is_question_sec {
                     VerifyKind::Question

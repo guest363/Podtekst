@@ -3,7 +3,7 @@ import { readFileSync } from 'node:fs'
 import nodeModule, { createRequire } from 'node:module'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { compile } from 'svelte/compiler'
+import { compile, compileModule } from 'svelte/compiler'
 import { render } from 'svelte/server'
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..')
@@ -111,6 +111,11 @@ if (typeof nodeModule.registerHooks === 'function') {
           generate: 'server',
           css: 'external',
         })
+        return { format: 'module', source: js.code, shortCircuit: true }
+      }
+      if (url.endsWith('.svelte.ts')) {
+        const p = fileURLToPath(url)
+        const { js } = compileModule(transpileTs(p), { filename: p, generate: 'server' })
         return { format: 'module', source: js.code, shortCircuit: true }
       }
       if (url.endsWith('.ts')) {
@@ -226,6 +231,113 @@ if (typeof nodeModule.registerHooks === 'function') {
     items[5],
     /class="[^"]*\bhas-evidence\b[^"]*\bis-low-confidence\b[^"]*\bis-playing\b/,
   )
+
+  const { confirmSensitive, generateSummary, pickPreset } = await import(
+    '../src/lib/summary-actions.ts'
+  )
+  const { finishGenerating } = await import('../src/lib/summary-load.ts')
+  const { summaryState } = await import('../src/lib/summary-state.svelte.ts')
+
+  const posted = []
+  const origFetch = globalThis.fetch
+  const origEventSource = globalThis.EventSource
+  globalThis.EventSource = class {
+    close() {}
+  }
+  globalThis.fetch = async (url, init) => {
+    if (String(url) === '/api/summary/generate') {
+      posted.push(JSON.parse(String(init?.body ?? '{}')))
+      return new Response(JSON.stringify({ ok: true, job_id: 'job-test', started: true }), {
+        status: 202,
+        headers: { 'Content-Type': 'application/json' },
+      })
+    }
+    throw new Error(`unexpected fetch: ${url}`)
+  }
+  const flush = () => new Promise((r) => setTimeout(r, 0))
+  const sensitivePreset = {
+    id: 'legal',
+    label: 'Юридический разбор',
+    short: 'Тест',
+    caution: 'Проверьте формулировки.',
+    sections: ['brief'],
+    sensitive: true,
+  }
+  const fakeRecord = {
+    id: 'sum-1',
+    job_id: 'job-prev',
+    file: 'records/synthetic-01.wav',
+    preset_id: 'legal',
+    preset_label: 'Юридический разбор',
+    model_id: 'model-synthetic',
+    model_title: 'Synthetic Model',
+    created_at: '2026-11-07T10:00:00Z',
+    duration_ms: 1000,
+    source_rev: 'rev-synthetic',
+    detail: 'long',
+    language: 'ru',
+    output_language: 'ru',
+    sections: [],
+    markdown: '# Итоги',
+    truncated: false,
+    warnings: [],
+    schema: 'podtekst.summary/v1',
+    schema_minor: 2,
+  }
+
+  try {
+    summaryState.file = 'records/synthetic-01.wav'
+    summaryState.sourceRev = 'rev-synthetic'
+    summaryState.presets = [sensitivePreset]
+    summaryState.settings = {
+      auto_suggest: true,
+      default_preset: null,
+      detail: 'long',
+      classifier: 'heuristic',
+      enabled: true,
+      gpu: 'auto',
+    }
+    summaryState.model = { id: 'm', title: 'M', kind: 'summary', is_installed: true }
+    summaryState.blockReason = null
+    summaryState.stale = false
+
+    // 1. «Собрать заново» для свежего чувствительного шаблона не должен терять force.
+    summaryState.phase = 'result'
+    summaryState.record = fakeRecord
+    await generateSummary('legal', { force: true })
+    assert.equal(summaryState.phase, 'confirm-sensitive')
+    confirmSensitive()
+    await flush()
+    finishGenerating()
+    assert.equal(posted.at(-1)?.force, true)
+    assert.equal(posted.at(-1)?.confirm_sensitive, true)
+
+    // 2. Повторный выбор того же чувствительного шаблона из списка тоже идёт с force.
+    summaryState.phase = 'result'
+    summaryState.record = fakeRecord
+    await pickPreset('legal')
+    assert.equal(summaryState.phase, 'confirm-sensitive')
+    confirmSensitive()
+    await flush()
+    finishGenerating()
+    assert.equal(posted.at(-1)?.force, true)
+    assert.equal(posted.at(-1)?.confirm_sensitive, true)
+
+    // 3. Первая сборка чувствительного шаблона без готовых итогов остаётся без force.
+    summaryState.phase = 'suggest'
+    summaryState.record = null
+    await pickPreset('legal')
+    assert.equal(summaryState.phase, 'confirm-sensitive')
+    confirmSensitive()
+    await flush()
+    finishGenerating()
+    assert.equal(posted.at(-1)?.force, false)
+    assert.equal(posted.at(-1)?.confirm_sensitive, true)
+  } finally {
+    finishGenerating()
+    globalThis.fetch = origFetch
+    globalThis.EventSource = origEventSource
+  }
 }
 
 console.log('summary ui: OK')

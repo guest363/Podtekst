@@ -1,4 +1,4 @@
-use crate::preset::{Detail, Preset, SectionRole, SectionSpec};
+use crate::preset::{Detail, Preset, ProtocolMode, SectionRole, SectionSpec};
 use crate::prompt::{
     append_speakers, data_block, new_nonce, sanitize_data, sanitize_field, Prompt,
 };
@@ -25,7 +25,7 @@ pub fn build_synthesis_call_a(
     }
     let en = language == Language::En;
     let nonce = new_nonce(utterances);
-    let system = if en {
+    let mut system = if en {
         "Synthesize confirmed decisions and assigned/committed tasks strictly into compact JSON from the ### decisions and ### tasks E-event groups below. \
          Scan ALL parts Q1-Q4 from start to finish without stopping after Q1-Q2. Keep each item to 1 short sentence (<=25 words) and 1 atomic thought; \
          NEVER merge two distinct events into one item. Put confirmed team rules, routing policies, bans, group schedules, and conditional deals into decisions (preserving caveats verbatim in condition); \
@@ -43,6 +43,7 @@ pub fn build_synthesis_call_a(
          Ссылайся строго через event_refs вроде [\"E00\"]. Если подтверждений нет — оставь массив пустым."
     }
     .to_owned();
+    append_preset_guidance(&mut system, preset, en, true);
 
     let mut user = String::new();
     append_section_list(
@@ -137,7 +138,7 @@ pub fn build_synthesis_call_b(
         Detail::Normal => 6,
         Detail::Long => 9,
     };
-    let system = if en {
+    let mut system = if en {
         "Synthesize each requested narrative/status section strictly into compact JSON from the grouped ### section E-events below. \
          Cover Q1, Q2, Q3, and Q4 evenly (1-2 key items per quarter in summary sections, 3-5 concrete unresolved questions/blockers in questions). \
          Each bullet MUST be 1 atomic thought (<=25 words, no ';' joining) backed by 1 event (or 2 tightly linked events from the SAME quarter); \
@@ -153,6 +154,7 @@ pub fn build_synthesis_call_b(
          Никогда не пиши в тексте пунктов «Часть N», «Q1–Q4» или «[E00]»."
     }
     .to_owned();
+    append_preset_guidance(&mut system, preset, en, false);
 
     let mut user = String::new();
     append_section_list(&mut user, narrative_secs.iter().copied(), en);
@@ -312,6 +314,35 @@ fn balanced_chronological<'a>(
     }
     picked.sort_by_key(|ev| (ev.quarter, ev.turns.first().copied().unwrap_or(0)));
     picked
+}
+
+fn append_preset_guidance(out: &mut String, preset: &Preset, en: bool, is_action_call: bool) {
+    let role = sanitize_field(&preset.role);
+    if !role.is_empty() {
+        out.push(' ');
+        out.push_str(&role);
+    }
+    let domain = sanitize_field(&preset.domain);
+    if !domain.is_empty() {
+        out.push(' ');
+        out.push_str(&domain);
+    }
+    if preset.protocol_mode == ProtocolMode::Strict {
+        out.push_str(match (en, is_action_call) {
+            (true, true) => {
+                " Strict protocol: include all judge/chair requests for documents or evidence and scheduled next hearing dates; exclude actions already completed during this session and ongoing appeals in other courts."
+            }
+            (false, true) => {
+                " Строгий протокол: включи все требования суда представить документы/доказательства и назначенную дату следующего заседания; не включай действия, уже выполненные на заседании, и уже идущее обжалование в другой инстанции."
+            }
+            (true, false) => {
+                " Strict protocol: state the procedural stage and true outcome explicitly in the overview (if a next date was set, no ruling on the merits was made — never present recited claims as a court decision); list exact procedural roles (plaintiff vs defendant vs judge); keep a party's citations of prior rulings separate from findings of the current court; preserve verbatim amounts, dates, statutory references, and evidentiary requirements requested by the court."
+            }
+            (false, false) => {
+                " Строгий протокол: в сути явно укажи стадию процесса и реальный итог (если назначена новая дата, решение по существу НЕ вынесено — не выдавай оглашение требований истца за решение суда); в ролях точно зафиксируй, кто истец, кто ответчик и кто судья; отделяй ссылки сторон на прежние судебные акты от выводов текущего суда; дословно сохраняй суммы, даты, статьи и перечень документов, запрошенных судом."
+            }
+        });
+    }
 }
 
 fn append_section_list<'a>(

@@ -50,6 +50,7 @@ const resetForFile = (): void => {
   summaryState.chosenPresetId = ''
   summaryState.pendingPresetId = ''
   summaryState.pendingDowngrade = false
+  summaryState.pendingForce = false
   summaryState.manualChoice = false
   summaryState.stale = false
   summaryState.generating = false

@@ -86,7 +86,25 @@ pub fn build_json_map_slice(
         ));
     }
     append_speakers(&mut user, all_utterances, language);
-    if en {
+    if preset.protocol_mode == ProtocolMode::Strict {
+        if en {
+            user.push_str(&format!(
+                "\nExtract {min_events}-{max_events} key events from the target chunk turns into compact JSON, covering the ENTIRE chunk from start to end without stopping after the first half. \
+                 Priority order: (1) procedural stage and true outcome (preliminary vs merits; if a next hearing date is set, NO ruling on the merits was adopted — NEVER treat a judge reciting a party's claim or asking \"do you support/admit?\" as a court decision, and NEVER treat a party's citation of a prior judgment as a finding of this court), plus exact procedural roles (who is plaintiff/applicant vs defendant/respondent vs judge); \
+                 (2) new post-hearing actions (\"task\"): judge/chair requests for documents or evidence (certificates, account statements, certified copies) and scheduled next hearing dates — NEVER mark motions already completed here or already-pending appeals in another court as new tasks; \
+                 (3) each party's key factual arguments, exact statutory/case citations, and exact figures/dates verbatim (if a spoken amount spans adjacent turns, combine both turns accurately instead of mangling digits). \
+                 Keep each summary concise (50-120 chars, 1 atomic fact from 1-3 adjacent turns) and assign accurate section_id. Preceding context block is read-only.\n"
+            ));
+        } else {
+            user.push_str(&format!(
+                "\nИзвлеки {min_events}–{max_events} главных событий из целевых реплик чанка в компактный JSON, охватывая ВЕСЬ чанк от начала до конца (включая концовку), не останавливаясь на первой половине. \
+                 Приоритет: (1) стадия процесса и реальный итог (предварительное заседание vs рассмотрение по существу; если назначена дата следующего заседания, решение по существу НЕ вынесено — НИКОГДА не выдавай оглашение требований истца или вопрос судьи «поддерживаете?/признаёте?» за решение суда, а ссылку стороны на прежний судебный акт — за установленный текущим судом факт), а также точные процессуальные роли (кто истец, кто ответчик, кто судья); \
+                 (2) новые действия после заседания («task»): требования суда представить документы/справки/выписки/заверенные копии и назначенная дата следующего заседания — НЕ записывай в «task» уже совершённые на заседании действия и уже идущее обжалование в другой инстанции; \
+                 (3) ключевые доводы каждой стороны, точные ссылки на статьи/постановления/судебные акты и точные суммы/даты дословно (если сумма разорвана между соседними репликами, сверяй обе реплики и не искажай разряды). \
+                 Пиши summary телеграфно (50–120 символов, 1 событие = 1 атомарный факт из 1–3 смежных реплик) и указывай точный section_id. Контекст до чанка служит только для связности — из него события не дублируй.\n"
+            ));
+        }
+    } else if en {
         user.push_str(&format!(
             "\nExtract {min_events}-{max_events} key events from the target chunk turns into compact JSON, covering the ENTIRE chunk from start to end (including its tail) without stopping after the first half. \
              Priority order: (1) every confirmed team rule, workflow/routing policy, ban, group schedule, or conditional deal (\"agreed\" / \"conditional_agreement\" with the caveat in condition — classify policies, group events, and conditional deals here even when a person or day is named!); \
@@ -171,6 +189,11 @@ fn map_system_prompt(preset: &Preset, en: bool) -> String {
         out.push(' ');
         out.push_str(&role);
     }
+    let domain = sanitize_field(&preset.domain);
+    if !domain.is_empty() {
+        out.push(' ');
+        out.push_str(&domain);
+    }
     match preset.protocol_mode {
         ProtocolMode::Balanced => {}
         ProtocolMode::Qa => out.push_str(if en {
@@ -179,9 +202,9 @@ fn map_system_prompt(preset: &Preset, en: bool) -> String {
             " Отделяй вопросы интервьюера от содержательных ответов."
         }),
         ProtocolMode::Strict => out.push_str(if en {
-            " Keep figures, legal citations, and parties' positions verbatim."
+            " Keep figures, dates, statutory citations, procedural roles, and parties' positions verbatim; distinguish recited claims and prior rulings from decisions adopted by the current court."
         } else {
-            " Сохраняй цифры, правовые ссылки и позиции сторон максимально точно."
+            " Сохраняй цифры, даты, правовые ссылки, процессуальные роли и позиции сторон максимально точно; строго различай оглашение требований и прежние акты от решений текущего суда."
         }),
     }
     out

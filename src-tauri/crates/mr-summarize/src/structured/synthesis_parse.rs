@@ -101,7 +101,7 @@ pub fn merge_synthesis_outputs(
                 .map(clean_event_text)
                 .filter(|c| !c.is_empty())
             {
-                if !text.to_lowercase().contains(&cond.to_lowercase()) {
+                if !condition_already_covered(&text, &cond) {
                     let prefix = if en { "condition" } else { "условие" };
                     text = format!("{text} ({prefix}: {cond})");
                 }
@@ -343,6 +343,20 @@ fn default_section_for(kind: EventKind, preset: &Preset) -> String {
             .map(|s| s.id.as_ref().to_owned())
             .unwrap_or_else(|| "brief".to_owned())
     })
+}
+
+fn condition_already_covered(text: &str, cond: &str) -> bool {
+    if text.to_lowercase().contains(&cond.to_lowercase()) {
+        return true;
+    }
+    // Перефраз самой формулировки решения в поле condition не добавляет новой оговорки.
+    let cond_stems = crate::text::stem_set(cond);
+    if cond_stems.is_empty() {
+        return true;
+    }
+    let text_stems = crate::text::stem_set(text);
+    let overlap = cond_stems.intersection(&text_stems).count();
+    overlap * 4 >= cond_stems.len() * 3
 }
 
 fn normalize_non_task_semicolons(text: &str) -> String {

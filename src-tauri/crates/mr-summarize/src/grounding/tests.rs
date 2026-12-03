@@ -1861,3 +1861,60 @@ fn one_word_echo_turn_is_demoted_and_verifier_null_assignee_is_respected() {
     );
     assert!(!prompt.user.contains("MODEL_META"));
 }
+
+#[test]
+fn strict_protocol_verifies_unattributed_plain_claims_with_legal_rules() {
+    let legal = crate::preset::get("legal").unwrap();
+    let utterances = vec![
+        u(
+            0.0,
+            "Судья Иванова",
+            "Заявлено требование о снижении неустойки. Поддерживаете?",
+        ),
+        u(1.0, "Анна", "Да, поддерживаю."),
+    ];
+    let transcript = Transcript {
+        utterances: utterances.clone(),
+    };
+    let parsed = parse::parse(
+        "## Суть\n- Суд удовлетворил требование о снижении неустойки [#0,#1]\n",
+        legal,
+    )
+    .unwrap();
+    let mut verified_texts = Vec::new();
+    let mut scorer = NoReranker;
+    let mut verifier = FnVerifier(|candidates: &[VerifyCandidate]| {
+        for c in candidates {
+            verified_texts.push(c.text.clone());
+        }
+        Ok(candidates.iter().map(|c| verdict_rejected(c.id)).collect())
+    });
+    let summary = ground_with_verifier(
+        &parsed,
+        &transcript,
+        legal,
+        Detail::Normal,
+        Language::Ru,
+        &mut scorer,
+        &mut verifier,
+    );
+    assert_eq!(verified_texts.len(), 1);
+    assert!(summary.sections.is_empty());
+
+    let verify_prompt = crate::prompt::build_verify_with_nonce(
+        legal,
+        &utterances,
+        &[VerifyCandidate {
+            id: 0,
+            kind: VerifyKind::AttributedClaim,
+            text: "Суд удовлетворил требование".into(),
+            model_assignee: None,
+            model_deadline: None,
+            window_turns: vec![0, 1],
+        }],
+        Language::Ru,
+        "0123456789abcdef0123456789abcdef",
+    );
+    assert!(verify_prompt.system.contains("Строгий юридический режим"));
+    assert!(verify_prompt.system.contains("оглашение требований"));
+}

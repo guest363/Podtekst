@@ -1,5 +1,5 @@
 use crate::grounding::{VerifyCandidate, VerifyKind};
-use crate::preset::{Preset, SectionSpec};
+use crate::preset::{Preset, ProtocolMode, SectionSpec};
 use crate::text::{Language, Utterance};
 
 use super::{append_speakers, data_block, new_nonce, sanitize_data, sanitize_field, Prompt};
@@ -189,7 +189,27 @@ pub fn build_verify_with_nonce(
         .first()
         .map(|c| c.kind)
         .filter(|kind| candidates.iter().all(|c| c.kind == *kind));
-    let system = verify_system_prompt(uniform_kind, language == Language::En).to_owned();
+    let en = language == Language::En;
+    let mut system = verify_system_prompt(uniform_kind, en).to_owned();
+    if preset.protocol_mode == ProtocolMode::Strict {
+        let task_note = if uniform_kind == Some(VerifyKind::Task) {
+            if en {
+                " A judge's/chair's direct request to provide documents/evidence/copies or a scheduled next hearing date IS a \"confirmed\" next step even without an explicit promise."
+            } else {
+                " Прямое требование судьи представить документы/справки/выписки/копии или назначенная дата следующего заседания ЯВЛЯЮТСЯ \"confirmed\" шагом даже без явного обещания стороны."
+            }
+        } else if en {
+            " Impersonal procedural facts (stage, disputed period, cited statutes, court evidence requests) are valid without a personal speaker name."
+        } else {
+            " Обезличенные процессуальные факты (стадия, спорный период, нормы, запрошенные судом документы) допустимы без личного имени спикера."
+        };
+        system.push_str(if en {
+            " Strict legal mode: ALWAYS return \"rejected\" if reciting a party's claims or a judge's question (\"do you support/admit?\") is presented as a court ruling; if a party's citation of a prior judgment is presented as a finding by the current court; if plaintiff and defendant roles are swapped; if closing the hearing is misrepresented as a closed/sealed trial; if an already-completed motion or ongoing appeal in another court is presented as a new task; or if an amount, date, or act number is genuinely altered (do NOT reject normal ASR formatting of spoken dates, amounts, or statute numbers)."
+        } else {
+            " Строгий юридический режим: ОБЯЗАТЕЛЬНО ставь \"rejected\", если оглашение требований стороны или вопрос судьи («поддерживаете?/признаёте?») выданы за вынесенное решение суда; если ссылка стороны на прежний судебный акт выдана за факт, установленный текущим судом; если перепутаны истец и ответчик; если окончание заседания выдано за закрытый режим процесса; если уже совершённое на заседании действие или идущее обжалование в другой инстанции выданы за новую задачу; или если сумма, дата либо номер акта реально искажены (НЕ отклоняй обычную нормализацию устных дат, сумм и номеров актов из ASR)."
+        });
+        system.push_str(task_note);
+    }
 
     let mut user = String::new();
     append_speakers(&mut user, utterances, language);
