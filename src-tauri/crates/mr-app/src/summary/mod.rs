@@ -42,6 +42,10 @@ pub mod gpu {
             "Ускорение GPU на этой платформе не поддерживается.",
         ))
     }
+
+    pub(super) fn cached_integrated_uma() -> Option<bool> {
+        None
+    }
 }
 mod id;
 mod job;
