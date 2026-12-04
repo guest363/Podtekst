@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 
-use crate::artifact::{DeadlineSource, ItemConfidence, SummaryItem, TaskMeta, Warning};
+use crate::artifact::{ItemConfidence, SummaryItem, TaskMeta, Warning};
 use crate::extract::{self, TaskKind};
 use crate::parse::{ParsedItem, ParsedSummary};
 use crate::preset::{Preset, SectionRole};
@@ -163,15 +163,14 @@ pub(super) fn verify_all(
     }
 
     if !pending.is_empty() && verifier.is_active() {
-        // Разделяем пакеты по роли для MODE-инструкции над DATA, сохраняя общий system и KV-кэш.
-        let kind_rank = |kind: VerifyKind| match kind {
+        // Единый пакет для обзора и вопросов сокращает число prefill-вызовов на CPU.
+        let kind_family = |kind: VerifyKind| match kind {
             VerifyKind::Decision => 0u8,
             VerifyKind::Task => 1,
-            VerifyKind::Question => 2,
-            VerifyKind::AttributedClaim => 3,
+            VerifyKind::Question | VerifyKind::AttributedClaim => 2,
         };
-        pending.sort_by_key(|p| (kind_rank(p.kind), p.window.first().copied().unwrap_or(0)));
-        for group in pending.chunk_by(|a, b| a.kind == b.kind) {
+        pending.sort_by_key(|p| (kind_family(p.kind), p.window.first().copied().unwrap_or(0)));
+        for group in pending.chunk_by(|a, b| kind_family(a.kind) == kind_family(b.kind)) {
             let batch_size = if matches!(
                 group[0].kind,
                 VerifyKind::Question | VerifyKind::AttributedClaim
@@ -332,6 +331,40 @@ fn plain_needs_verification(
         .map(|u| u.speaker.as_str())
         .filter(|s| !extract::is_placeholder_name(s) && text::normalize(s) != "я")
         .collect();
+    let neighbor_rebuttal = eval
+        .source_turns
+        .iter()
+        .chain(item.evidence.iter())
+        .any(|&i| {
+            let spk = utterances
+                .get(i)
+                .map(|u| u.speaker.as_str())
+                .unwrap_or_default();
+            ((i + 1)..=(i + 4))
+                .filter_map(|n| utterances.get(n).map(|nu| (n, nu)))
+                .any(|(n, nu)| {
+                    (nu.speaker != spk || extract::is_placeholder_name(spk))
+                        && (has_negation_or_exception(&text::normalize(&nu.text))
+                            || super::rules::reversal_signal(&nu.text))
+                        && (!source_stems.is_disjoint(&text::stem_set(&nu.text))
+                            || (n == i + 1 && nu.text.split_whitespace().count() <= 4))
+                })
+        });
+    if neighbor_rebuttal {
+        return true;
+    }
+    let has_source_negation = eval
+        .source_turns
+        .iter()
+        .chain(item.evidence.iter())
+        .filter_map(|&i| utterances.get(i))
+        .any(|u| has_negation_or_exception(&text::normalize(&u.text)));
+    if has_source_negation {
+        return true;
+    }
+    let mut novel_stem = false;
+    let mut novel_noun = false;
+    let mut grounded_stems = 0usize;
     for word in item.text.split_whitespace() {
         let clean = word.trim_matches(|c: char| !c.is_alphanumeric() && c != '-');
         if clean.is_empty() {
@@ -357,17 +390,28 @@ fn plain_needs_verification(
                     continue;
                 }
                 let pstem = text::stem_token(&pnorm);
-                if !source_stems.contains(&pstem) {
-                    return true;
+                if source_stems.contains(&pstem) {
+                    grounded_stems += 1;
+                } else {
+                    novel_stem = true;
+                    let is_verb_like = cues::action_verb(&pnorm)
+                        || pnorm.ends_with("ли")
+                        || pnorm.ends_with("ла")
+                        || pnorm.ends_with("ло")
+                        || pnorm.ends_with("ть")
+                        || pnorm.ends_with("ться")
+                        || pnorm.ends_with("но");
+                    if !is_verb_like {
+                        novel_noun = true;
+                    }
                 }
             }
         }
     }
-    eval.source_turns
-        .iter()
-        .chain(item.evidence.iter())
-        .filter_map(|&i| utterances.get(i))
-        .any(|u| has_negation_or_exception(&text::normalize(&u.text)))
+    if eval.neural_applied && eval.max_prob >= 0.65 && grounded_stems >= 2 && !novel_noun {
+        return false;
+    }
+    novel_stem
 }
 
 fn cap_source_turns(mut turns: Vec<usize>) -> Vec<usize> {
@@ -597,7 +641,7 @@ pub(super) fn cancelled_after(
     let relates = |t: &str| !topic.is_disjoint(&text::stem_set(t));
     context.range(turn_idx + 1..).any(|&later| {
         let update = &utterances[later].text;
-        super::rules::decision_rejected(update)
+        (super::rules::decision_rejected(update) || super::rules::status_quo_revert(update))
             && (relates(update)
                 || (later == turn_idx + 1
                     && matches!(
@@ -722,11 +766,22 @@ fn direct_task(
         .copied()
         .filter(|&idx| idx.abs_diff(turn_idx) <= 2)
         .collect();
-    let due = deadline::find(utterances, &local_due_turns).map(|hit| hit.phrase);
+    let model_due = item.task.as_ref().and_then(|t| t.deadline.as_deref());
+    let (due_out, _) = deadline::reconcile_in_window(
+        &[model_due],
+        &item.text,
+        utterances,
+        &local_due_turns,
+        &cited,
+    );
     Some(SummaryItem {
         text: item.text.clone(),
         role: item.role,
-        task: Some(task_meta(assignee, due)),
+        task: Some(TaskMeta {
+            assignee,
+            deadline: due_out.deadline,
+            deadline_source: due_out.source,
+        }),
         source_turns: Vec::new(),
         confidence: Some(ItemConfidence::High),
         confidence_note: None,
@@ -780,19 +835,6 @@ fn clause_task_kind(source: &str, known: &[String]) -> Option<TaskKind> {
                     .then_some(TaskKind::Explicit)
             })
         })
-}
-
-fn task_meta(assignee: Option<String>, deadline: Option<String>) -> TaskMeta {
-    let deadline_source = if deadline.is_some() {
-        DeadlineSource::Extracted
-    } else {
-        DeadlineSource::Model
-    };
-    TaskMeta {
-        assignee,
-        deadline,
-        deadline_source,
-    }
 }
 
 fn merge_source_turns(

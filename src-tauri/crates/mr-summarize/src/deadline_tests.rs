@@ -214,3 +214,62 @@ fn document_dates_and_compound_ids_are_not_deadlines() {
         Some("ближе к вечеру")
     );
 }
+
+#[test]
+fn reconcile_in_window_keeps_model_deadline_confirmed_in_neighbor_turns() {
+    let utterances = [
+        Utterance {
+            start: 0.0,
+            end: 1.0,
+            speaker: "Борис".into(),
+            text: "Я могу заказать машину, только скажите за сколько дней.".into(),
+        },
+        Utterance {
+            start: 1.0,
+            end: 2.0,
+            speaker: "Анна".into(),
+            text: "Давай за неделю до переезда.".into(),
+        },
+        Utterance {
+            start: 2.0,
+            end: 3.0,
+            speaker: "Борис".into(),
+            text: "Принято, заказ машины на мне.".into(),
+        },
+    ];
+    let (out, turn) = reconcile_in_window(
+        &[None],
+        "Заказать машину на переезд за неделю до переезда",
+        &utterances,
+        &[2],
+        &[2],
+    );
+    assert_eq!(out.deadline.as_deref(), Some("за неделю до"));
+    assert_eq!(turn, Some(1));
+
+    let mut long_dialogue: Vec<Utterance> = (0..122)
+        .map(|i| u(&format!("Обсудили рабочий вопрос {i}.")))
+        .collect();
+    long_dialogue[118].text = "Тогда беру обновление стенда в работу.".into();
+    long_dialogue[120].text = "Финальное обновление стенда ждём в пятницу.".into();
+    let (out2, turn2) = reconcile_in_window(
+        &[Some("до пятницы")],
+        "Обновить стенд",
+        &long_dialogue,
+        &[108, 117, 118],
+        &[108, 117, 118, 119],
+    );
+    assert_eq!(out2.deadline.as_deref(), Some("в пятницу"));
+    assert_eq!(turn2, Some(120));
+
+    let (ungrounded, turn3) = reconcile_in_window(
+        &[Some("до среды")],
+        "Обновить стенд",
+        &long_dialogue,
+        &[108, 117, 118],
+        &[108, 117, 118, 119],
+    );
+    assert!(ungrounded.deadline.is_none());
+    assert_eq!(ungrounded.warning, Some(Warning::DeadlineNotStated));
+    assert!(turn3.is_none());
+}

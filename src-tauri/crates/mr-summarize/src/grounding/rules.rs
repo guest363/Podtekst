@@ -508,7 +508,7 @@ pub(crate) fn numeric_tokens(text: &str) -> HashSet<String> {
         .collect()
 }
 
-pub(super) fn numbers_supported_with_speakers(item: &str, source: &str, speakers: &[&str]) -> bool {
+pub(crate) fn numbers_supported_with_speakers(item: &str, source: &str, speakers: &[&str]) -> bool {
     static GROUPED: OnceLock<Regex> = OnceLock::new();
     static CLOCK_MIN: OnceLock<Regex> = OnceLock::new();
     static CLOCK_HOUR: OnceLock<Regex> = OnceLock::new();
@@ -672,6 +672,72 @@ const EVENING: &[&str] = &["вечера", "вечер", "вечеру", "веч
 const MORNING: &[&str] = &["утра", "утро", "утру", "утром"];
 const NIGHT: &[&str] = &["ночи", "ночь", "ночью"];
 
+fn utterance_has_time_cue(text: &str) -> bool {
+    static TIME_CUE: OnceLock<Regex> = OnceLock::new();
+    let re = TIME_CUE.get_or_init(|| {
+        Regex::new(
+            r"(?i)(?:\b\d{1,2}:\d{2}\b|\b(?:в|во|на|к|ко|до)\s+\d{1,2}\.\d{2}\b|\bчас(?:а|ов|у)?\b|\bминут|\b(?:утра|утру|утром|вечера|вечером|ночи)\b)",
+        )
+        .expect("utterance time cue regex")
+    });
+    if re.is_match(text) {
+        return true;
+    }
+    let norm = text::normalize(text);
+    let tokens: Vec<&str> = norm.split_whitespace().collect();
+    const PREPS: &[&str] = &["в", "во", "на", "к", "ко", "до", "с", "со", "после"];
+    let is_num = |t: &str| {
+        t.parse::<u8>().is_ok_and(|v| v <= 59) || russian_word_number(t).is_some_and(|v| v <= 59)
+    };
+    (1..tokens.len().saturating_sub(1))
+        .any(|i| PREPS.contains(&tokens[i - 1]) && is_num(tokens[i]) && is_num(tokens[i + 1]))
+}
+
+/// Приоритет реплики с полным совпадением даты и времени не даёт раннему обсуждению вытеснить финальное назначение.
+pub(crate) fn find_date_time_turn(item_text: &str, utterances: &[Utterance]) -> Option<usize> {
+    static DATE_RE: OnceLock<Regex> = OnceLock::new();
+    static TIME_RE: OnceLock<Regex> = OnceLock::new();
+    let date_re = DATE_RE.get_or_init(|| {
+        Regex::new(
+            r"(?i)(?:\b(?:\d{1,2}\s+)?(?:январ[ьяюе]|феврал[ьяюе]|март[ауе]?|апрел[ьяюе]|ма[йяюе]|июн[ьяюе]|июл[ьяюе]|август[ауе]?|сентябр[ьяюе]|октябр[ьяюе]|ноябр[ьяюе]|декабр[ьяюе]|january|february|march|april|may|june|july|august|september|october|november|december)(?:\s+\d{4})?\b|\b(?:0?[1-9]|[12]\d|3[01])[./-](?:0?[1-9]|1[0-2])(?:[./-](?:\d{2}|\d{4}))?\b|\b(?:понедельник[ауом]?|вторник[ауом]?|сред[ауыеой]+|четверг[ауом]?|пятниц[ауыеей]+|суббот[ауыеой]+|воскресень[еяюем]+|monday|tuesday|wednesday|thursday|friday|saturday|sunday)\b)",
+        )
+        .expect("date span regex")
+    });
+    let time_re = TIME_RE.get_or_init(|| {
+        Regex::new(
+            r"(?i)(?:\b\d{1,2}:\d{2}\b|\b(?:в|во|на|к|ко|до)\s+\d{1,2}\.\d{2}\b|\b(?:в|во|на|к|ко|до)\s+(?:\d{1,2}|один\w*|дв\w+|тр\w+|четыр\w+|пят\w+|шест\w+|сем\w+|восем\w+|девят\w+|десят\w+)\s*(?:час\w*|утр\w*|вечер\w*|дня|ночи)\b)",
+        )
+        .expect("time span regex")
+    });
+    let clean = scrub_internal_markers(item_text);
+    let dm = date_re.find(&clean)?;
+    let tm = time_re
+        .find_iter(&clean)
+        .find(|m| m.end() <= dm.start() || m.start() >= dm.end())?;
+    let date_slice = &clean[dm.start()..dm.end()];
+    let time_slice = &clean[tm.start()..tm.end()];
+    let probe = format!("{date_slice} {time_slice}");
+    let date_stems: HashSet<String> = text::stem_set(date_slice)
+        .into_iter()
+        .filter(|s| s.chars().any(char::is_alphabetic))
+        .collect();
+
+    utterances
+        .iter()
+        .enumerate()
+        .filter(|(_, u)| {
+            let txt = u.text.trim();
+            !txt.is_empty()
+                && !decision_rejected(txt)
+                && !reversal_signal(txt)
+                && utterance_has_time_cue(txt)
+                && (date_stems.is_empty() || !date_stems.is_disjoint(&text::stem_set(txt)))
+                && numbers_supported_with_speakers(&probe, txt, &[])
+        })
+        .map(|(idx, _)| idx)
+        .next_back()
+}
+
 fn fact_supported(
     fact: &str,
     normalized_support: &str,
@@ -736,10 +802,6 @@ fn common_prefix(a: &str, b: &str) -> usize {
     a.chars().zip(b.chars()).take_while(|(a, b)| a == b).count()
 }
 
-pub(super) fn decision_cue(support: &str) -> bool {
-    crate::cues::decision_cue(support)
-}
-
 pub(super) fn reversal_signal(text: &str) -> bool {
     let normalized = text::normalize(text);
     normalized.split_whitespace().any(|word| {
@@ -759,6 +821,21 @@ pub(super) fn reversal_signal(text: &str) -> bool {
 }
 
 pub(super) use crate::cues::decision_rejected;
+
+pub(crate) fn status_quo_revert(source: &str) -> bool {
+    let norm = text::normalize(source);
+    [
+        "как раньше",
+        "по старому",
+        "как обычно",
+        "по прежнему",
+        "ничего не убираем",
+        "keep as before",
+        "as usual",
+    ]
+    .iter()
+    .any(|p| text::contains_phrase_normalized(&norm, p))
+}
 
 pub(super) fn explicit_decision(clause: &str) -> bool {
     let normalized = text::normalize(clause);

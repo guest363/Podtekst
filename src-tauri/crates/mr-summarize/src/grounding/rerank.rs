@@ -67,6 +67,7 @@ impl<'a> Bm25Index<'a> {
 pub(super) struct ItemEval {
     pub is_housekeeping: bool,
     pub has_lexical_evidence: bool,
+    pub date_time_turn: Option<usize>,
     pub candidates: Vec<usize>,
     pub context: BTreeSet<usize>,
     pub neural_applied: bool,
@@ -209,6 +210,14 @@ pub(super) fn evaluate(
                 }
             }
 
+            if let Some(dt_idx) = eval.date_time_turn {
+                if !selected.contains(&dt_idx) {
+                    if selected.len() >= MAX_SOURCE_TURNS {
+                        selected.pop();
+                    }
+                    selected.push(dt_idx);
+                }
+            }
             if !selected.is_empty() {
                 selected.sort_unstable();
                 selected.dedup();
@@ -234,6 +243,7 @@ fn build_item_eval(
         return ItemEval {
             is_housekeeping: false,
             has_lexical_evidence: false,
+            date_time_turn: None,
             candidates: Vec::new(),
             context: BTreeSet::new(),
             neural_applied: false,
@@ -246,6 +256,7 @@ fn build_item_eval(
         return ItemEval {
             is_housekeeping: true,
             has_lexical_evidence: false,
+            date_time_turn: None,
             candidates: Vec::new(),
             context: BTreeSet::new(),
             neural_applied: false,
@@ -255,6 +266,7 @@ fn build_item_eval(
         };
     }
 
+    let date_time_turn = super::rules::find_date_time_turn(&item.text, utterances);
     let tokens = item_tokens(item);
     let object = (item.role == SectionRole::Task)
         .then(|| extract::task_object_key(&item.text))
@@ -331,6 +343,9 @@ fn build_item_eval(
     });
     context.extend(correction);
     context.extend(later);
+    if let Some(dt_idx) = date_time_turn {
+        context.extend(dt_idx.saturating_sub(1)..=(dt_idx + 1).min(utterances.len() - 1));
+    }
     context.extend(ranked.iter().take(4).map(|&(_, _, i)| i));
 
     // Если модель уже указала подтверждённую стемами реплику, ограничиваемся 2 окнами для скорости CPU.
@@ -341,10 +356,15 @@ fn build_item_eval(
         .collect();
     let cand_cap = if cited_with_overlap.is_empty() {
         MAX_CANDIDATES_PER_ITEM
+    } else if date_time_turn.is_some_and(|dt| !cited_with_overlap.contains(&dt)) {
+        3
     } else {
         2
     };
     let mut candidates: Vec<usize> = Vec::with_capacity(cand_cap);
+    if let Some(dt_idx) = date_time_turn {
+        candidates.push(dt_idx);
+    }
     for &idx in &cited_with_overlap {
         if candidates.len() >= cand_cap {
             break;
@@ -391,6 +411,18 @@ fn build_item_eval(
         .copied()
         .filter(|&i| overlap(i) > 0)
         .collect();
+    for &c in &citations {
+        if crate::noise::is_assent(&utterances[c].text) {
+            if let Some(prev) = c.checked_sub(1).filter(|&p| overlap(p) > 0) {
+                if !heuristic.contains(&prev) {
+                    heuristic.push(prev);
+                }
+                if !heuristic.contains(&c) {
+                    heuristic.push(c);
+                }
+            }
+        }
+    }
     if heuristic.is_empty() {
         heuristic = ranked.iter().take(3).map(|&(_, _, i)| i).collect();
     } else {
@@ -400,13 +432,25 @@ fn build_item_eval(
             }
         }
     }
+    if let Some(dt_idx) = date_time_turn {
+        if !heuristic.contains(&dt_idx) {
+            heuristic.push(dt_idx);
+        }
+    }
     text::top_relevant_turns(&mut heuristic, &item.text, utterances, MAX_SOURCE_TURNS);
 
-    let has_lexical_evidence = citations.iter().any(|&i| overlap(i) > 0) || !ranked.is_empty();
+    let has_lexical_evidence = date_time_turn.is_some()
+        || citations.iter().any(|&i| {
+            overlap(i) > 0
+                || (crate::noise::is_assent(&utterances[i].text)
+                    && i.checked_sub(1).is_some_and(|p| overlap(p) > 0))
+        })
+        || !ranked.is_empty();
 
     ItemEval {
         is_housekeeping: false,
         has_lexical_evidence,
+        date_time_turn,
         candidates,
         context,
         neural_applied: false,
@@ -471,14 +515,26 @@ pub(super) fn dialogue_window(
     if anchors.is_empty() {
         return Vec::new();
     }
+    let compact_plain = item.role == SectionRole::Plain
+        && eval.neural_applied
+        && eval.max_prob >= 0.55
+        && !role_cue(&item.text)
+        && !anchors.iter().any(|&a| role_cue(&utterances[a].text));
+    let win_turn_cap = if compact_plain {
+        4
+    } else {
+        MAX_VERIFY_WINDOW_TURNS
+    };
+    let win_char_cap = if compact_plain {
+        900
+    } else {
+        MAX_VERIFY_WINDOW_CHARS
+    };
     let mut picked: BTreeSet<usize> = BTreeSet::new();
     let mut chars = 0usize;
     let try_add =
         |idx: usize, limit: usize, picked: &mut BTreeSet<usize>, chars: &mut usize| -> bool {
-            if idx >= utterances.len()
-                || picked.contains(&idx)
-                || picked.len() >= MAX_VERIFY_WINDOW_TURNS
-            {
+            if idx >= utterances.len() || picked.contains(&idx) || picked.len() >= win_turn_cap {
                 return false;
             }
             let len = utterances[idx].text.trim().chars().count();
@@ -490,11 +546,11 @@ pub(super) fn dialogue_window(
             true
         };
     for &a in &anchors {
-        try_add(a, MAX_VERIFY_WINDOW_CHARS, &mut picked, &mut chars);
+        try_add(a, win_char_cap, &mut picked, &mut chars);
     }
     // Резервируем место для границ (max_a + 1..=3 и min_a - 1) раньше внутренних соседей,
     // чтобы длинные многоякорные окна не отрезали поправку или уточнение сразу после якорей.
-    let neighbor_limit = MAX_VERIFY_WINDOW_CHARS.max(chars.saturating_add(NEIGHBOR_RESERVE_CHARS));
+    let neighbor_limit = win_char_cap.max(chars.saturating_add(NEIGHBOR_RESERVE_CHARS));
     let min_anchor = anchors.iter().copied().min();
     let max_anchor = anchors.iter().copied().max().unwrap_or(0);
     if max_anchor + 1 < utterances.len() {
@@ -506,14 +562,20 @@ pub(super) fn dialogue_window(
     if let Some(prev) = min_anchor.and_then(|m| m.checked_sub(1)) {
         try_add(prev, neighbor_limit, &mut picked, &mut chars);
     }
+    if let Some(prev_max) = max_anchor.checked_sub(1) {
+        try_add(prev_max, neighbor_limit, &mut picked, &mut chars);
+    }
     if max_anchor + 3 < utterances.len() {
         try_add(max_anchor + 3, neighbor_limit, &mut picked, &mut chars);
     }
-    if item.role == SectionRole::Plain {
+    let has_role_context = (!compact_plain && item.role == SectionRole::Plain)
+        || role_cue(&item.text)
+        || picked.iter().any(|&p| role_cue(&utterances[p].text));
+    if item.role == SectionRole::Plain && !compact_plain {
         // Короткие возражения сразу после основного якоря Кратко не должны теряться на пороге лимита.
         if let Some(&first_a) = anchors.first() {
-            let rebuttal_chars = neighbor_limit.saturating_add(400);
-            for offset in [1usize, 2] {
+            let rebuttal_chars = neighbor_limit.saturating_add(500);
+            for offset in 1..=4 {
                 let next = first_a + offset;
                 if next < utterances.len() && !picked.contains(&next) {
                     let len = utterances[next].text.trim().chars().count();
@@ -527,6 +589,8 @@ pub(super) fn dialogue_window(
                 }
             }
         }
+    }
+    if has_role_context {
         // Для атрибуции ролей добавляем <= 1 самую раннюю ролевую реплику спикера
         // (до якоря, а при отсутствии — среди первых 60 реплик встречи).
         let mut added_intro = false;
@@ -560,7 +624,8 @@ pub(super) fn dialogue_window(
                 })
                 .map(|(idx, _)| idx);
             let intro_idx = role_idx.or_else(|| {
-                if a <= 10
+                if item.role != SectionRole::Plain
+                    || a <= 10
                     || picked
                         .iter()
                         .any(|&p| p < a && utterances[p].speaker.trim() == spk)
@@ -650,7 +715,9 @@ pub(super) fn dialogue_window(
         let norm = text::normalize(txt);
         reversal_signal(txt)
             || crate::cues::decision_rejected(txt)
-            || (item.role == SectionRole::Task && crate::cues::task_negated(txt))
+            || super::rules::status_quo_revert(txt)
+            || (item.role == SectionRole::Task
+                && (crate::cues::task_negated(txt) || extract::has_self_takeover(txt)))
             || [
                 "с другой стороны",
                 "пока не",
@@ -719,6 +786,18 @@ pub(super) fn dialogue_window(
         }
         for (later, u) in utterances.iter().enumerate().skip(max_anchor + 1) {
             let txt = &u.text;
+            if matches!(item.role, SectionRole::Task | SectionRole::Decision)
+                && later <= max_anchor + 4
+                && extract::has_self_takeover(txt)
+            {
+                if let Some(prev) = later.checked_sub(1) {
+                    if prev > max_anchor {
+                        add_override(prev, &mut picked, &mut chars);
+                    }
+                }
+                add_override(later, &mut picked, &mut chars);
+                continue;
+            }
             let in_near_window = later <= max_anchor + 14;
             if !in_near_window && !matches!(item.role, SectionRole::Decision | SectionRole::Task) {
                 break;

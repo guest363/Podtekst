@@ -3011,3 +3011,180 @@ fn no_topic_blind_override_numeric_anchor_priority_and_policy_decision_dedupe() 
         .any(|i| i.text.contains("15 мая") && i.source_turns.contains(&95)));
     assert!(summary.sections.iter().all(|s| s.id != "tasks"));
 }
+
+#[test]
+fn reassignment_prioritizes_na_menya_turn_and_legal_windows_keep_role_intro() {
+    let preset = crate::preset::get("meeting").unwrap();
+    let transcript = Transcript {
+        utterances: vec![
+            u(0.0, "Анна", "Кирилл в отпуске и не успеет сдать выгрузку."),
+            u(1.0, "Собеседник 2", "Давай тогда на меня, сдам к пятнице."),
+            u(2.0, "Анна", "Борис не потянет миграцию схемы."),
+            u(3.0, "Вера", "Запиши на меня, беру на себя."),
+            u(4.0, "Анна", "С Павла снимаем настройку стенда."),
+            u(5.0, "Я", "Давай на меня, сделаю завтра."),
+        ],
+    };
+    let parsed = parse::parse(
+        "## Задачи\n\
+         - Сдать выгрузку; Кто: Кирилл; Срок: к пятнице [#0]\n\
+         - Провести миграцию схемы; Кто: Борис [#2]\n\
+         - Настроить стенд; Кто: Павел; Срок: завтра [#4]\n",
+        preset,
+    )
+    .unwrap();
+    let mut scorer = NoReranker;
+    let mut verifier = seq_verifier(vec![
+        verdict_ok(0, Some("Кирилл"), Some("к пятнице"), vec![0]),
+        verdict_ok(1, Some("Борис"), None, vec![2]),
+        verdict_ok(2, Some("Павел"), Some("завтра"), vec![4]),
+    ]);
+    let summary = ground_with_verifier(
+        &parsed,
+        &transcript,
+        preset,
+        Detail::Normal,
+        Language::Ru,
+        &mut scorer,
+        &mut verifier,
+    );
+    let tasks = summary.sections.iter().find(|s| s.id == "tasks").unwrap();
+    assert_eq!(tasks.items.len(), 3, "{:?}", tasks.items);
+    assert_eq!(tasks.items[0].task.as_ref().unwrap().assignee, None);
+    assert_eq!(
+        tasks.items[0].task.as_ref().unwrap().deadline.as_deref(),
+        Some("к пятнице")
+    );
+    assert!(tasks.items[0].source_turns.contains(&1));
+    assert_eq!(
+        tasks.items[1].task.as_ref().unwrap().assignee.as_deref(),
+        Some("Вера")
+    );
+    assert!(tasks.items[1].source_turns.contains(&3));
+    assert_eq!(
+        tasks.items[2].task.as_ref().unwrap().assignee.as_deref(),
+        Some("Я")
+    );
+    assert!(tasks.items[2].source_turns.contains(&5));
+
+    let mut legal_utts = vec![u(
+        0.0,
+        "Собеседник 1",
+        "Начинаем судебное заседание, стороны представьтесь.",
+    )];
+    for idx in 1..=20 {
+        legal_utts.push(u(idx as f64, "Собеседник 2", "Рабочий обмен репликами."));
+    }
+    legal_utts.push(u(
+        21.0,
+        "Собеседник 1",
+        "Следующее заседание назначается на 20 ноября в 10:30.",
+    ));
+    let legal_t = Transcript {
+        utterances: legal_utts,
+    };
+    let legal_parsed = parse::parse(
+        "## Решения\n- Стороны согласовали заседание на 20 ноября в 10:30 [#21]\n",
+        preset,
+    )
+    .unwrap();
+    let mut dec_win = Vec::new();
+    let mut verifier2 = FnVerifier(|candidates: &[VerifyCandidate]| {
+        dec_win = candidates[0].window_turns.clone();
+        Ok(vec![verdict_rejected(0)])
+    });
+    let _ = ground_with_verifier(
+        &legal_parsed,
+        &legal_t,
+        preset,
+        Detail::Normal,
+        Language::Ru,
+        &mut scorer,
+        &mut verifier2,
+    );
+    assert!(dec_win.contains(&0), "dec_win={dec_win:?}");
+}
+
+#[test]
+fn neighbor_rebuttal_and_high_bge_plain_compaction_keep_novel_nouns_verified() {
+    let preset = crate::preset::get("meeting").unwrap();
+    let transcript = Transcript {
+        utterances: vec![
+            u(
+                0.0,
+                "Собеседник 1",
+                "По модулю сейчас нехватка тестовых выборок.",
+            ),
+            u(1.0, "Собеседник 2", "Секунду."),
+            u(2.0, "Собеседник 3", "Подождите."),
+            u(
+                3.0,
+                "Собеседник 4",
+                "Нет, тестовые выборки будут готовы сегодня.",
+            ),
+            u(
+                4.0,
+                "Собеседник 1",
+                "Согласовали архитектуру нового шлюза логирования.",
+            ),
+        ],
+    };
+    let parsed = parse::parse(
+        "## Кратко\n\
+         - Озвучена нехватка тестовых выборок по модулю [#0]\n\
+         - Обсудили архитектуру нового шлюза логирования [#4]\n\
+         - Обсудили презентацию архитектуры нового шлюза [#4]\n\
+         ## Открытые вопросы\n\
+         - Остались ли замечания по шлюзу? [#4]\n",
+        preset,
+    )
+    .unwrap();
+    let mut scorer = FnScorer(|_: &str, _: &str| 2.0);
+    let mut batches: Vec<Vec<(VerifyKind, String, Vec<usize>)>> = Vec::new();
+    let mut verifier = FnVerifier(|candidates: &[VerifyCandidate]| {
+        batches.push(
+            candidates
+                .iter()
+                .map(|c| (c.kind, c.text.clone(), c.window_turns.clone()))
+                .collect(),
+        );
+        Ok(candidates.iter().map(|c| verdict_rejected(c.id)).collect())
+    });
+    let summary = ground_with_verifier(
+        &parsed,
+        &transcript,
+        preset,
+        Detail::Normal,
+        Language::Ru,
+        &mut scorer,
+        &mut verifier,
+    );
+    assert_eq!(
+        batches.len(),
+        1,
+        "вопросы и спорные тезисы Кратко должны идти одним батчем: {batches:?}"
+    );
+    let batch = &batches[0];
+    let reb = batch
+        .iter()
+        .find(|(_, t, _)| t.contains("нехватка"))
+        .unwrap();
+    assert!(
+        reb.2.contains(&3),
+        "окно должно включать опровержение #3: {:?}",
+        reb.2
+    );
+    assert!(
+        batch.iter().any(|(_, t, _)| t.contains("презентацию")),
+        "неподтверждённое существительное обязано идти в сверку: {batch:?}"
+    );
+    assert!(
+        !batch
+            .iter()
+            .any(|(_, t, _)| t.starts_with("Обсудили архитектуру")),
+        "однозначный пункт Кратко с высоким BGE без новых существительных обходит LLM: {batch:?}"
+    );
+    let brief = summary.sections.iter().find(|s| s.id == "brief").unwrap();
+    assert_eq!(brief.items.len(), 1);
+    assert!(brief.items[0].text.starts_with("Обсудили архитектуру"));
+}

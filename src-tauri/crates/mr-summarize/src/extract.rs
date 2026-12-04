@@ -9,8 +9,9 @@ use crate::text::{self, Transcript, Utterance};
 mod assignee;
 mod clean;
 pub(crate) use assignee::{
-    assignee_for, assignee_from_task_text, has_first_person_commitment, is_degenerate_task_text,
-    is_singular_addressed_party, validate_assignee_in_window, vocative_assignee_in_turns,
+    assignee_for, assignee_from_task_text, has_first_person_commitment, has_self_takeover,
+    is_degenerate_task_text, is_singular_addressed_party, validate_assignee_in_window,
+    vocative_assignee_in_turns,
 };
 pub(crate) use clean::{clean_task_text, task_object_key};
 
@@ -48,8 +49,10 @@ const FIRST_PERSON: &[&str] = &[
     "я согласую",
     "возьму на себя",
     "беру на себя",
+    "на меня",
     "беру",
     "отвечаю",
+    "assign to me",
     "i will",
     "i ll",
     "i am going to",

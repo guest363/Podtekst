@@ -122,7 +122,7 @@ fn has_followup_approval(summary: &str, turns: &[usize], utterances: &[Utterance
         let Some(next) = utterances.get(last + offset) else {
             continue;
         };
-        if next.speaker == speaker_before {
+        if next.speaker == speaker_before && !extract::is_placeholder_name(speaker_before) {
             continue;
         }
         let short_explicit = noise::is_assent(&next.text)
@@ -151,10 +151,21 @@ pub fn reconcile_map_events(
 ) -> ReconciledPlan {
     let utterances = &transcript.utterances;
     let total_turns = utterances.len().max(1);
-    let (normalized, cancelled, cancelled_events) = gate_and_validate_events(events, utterances);
+    let known = extract::speaker_names(utterances);
+    let (normalized, cancelled, reverted, mut cancelled_events) =
+        gate_and_validate_events(events, utterances, &known);
 
     let mut deduped: Vec<(MapEvent, HashSet<String>)> = Vec::new();
-    let live = drop_resolved_questions(drop_cancelled(normalized, &cancelled));
+    let live = drop_resolved_questions(
+        drop_cancelled(
+            normalized,
+            &cancelled,
+            &reverted,
+            &mut cancelled_events,
+            utterances,
+        ),
+        utterances,
+    );
     for ev in live {
         let ev_stems = text::stem_set(&ev.summary);
         if let Some((prev, _)) = deduped.iter_mut().find(|(prev, prev_stems)| {
@@ -225,9 +236,16 @@ pub fn reconcile_map_events(
 fn gate_and_validate_events(
     events: Vec<MapEvent>,
     utterances: &[Utterance],
-) -> (Vec<MapEvent>, Vec<(usize, HashSet<String>)>, Vec<MapEvent>) {
+    known: &[String],
+) -> (
+    Vec<MapEvent>,
+    Vec<(usize, HashSet<String>)>,
+    Vec<(usize, HashSet<String>)>,
+    Vec<MapEvent>,
+) {
     let mut normalized = Vec::with_capacity(events.len());
     let mut cancelled = Vec::new();
+    let mut reverted = Vec::new();
     let mut cancelled_events = Vec::new();
     for mut ev in events {
         if ev.kind == EventKind::Cancelled
@@ -242,9 +260,20 @@ fn gate_and_validate_events(
         {
             ev.kind = EventKind::Cancelled;
             let max_turn = ev.turns.iter().copied().max().unwrap_or(0);
-            cancelled.push((max_turn, text::stem_set(&ev.summary)));
+            let mut stems = text::stem_set(&ev.summary);
+            stems.extend(text::stem_set(&joined_turn_text(&ev.turns, utterances)));
+            cancelled.push((max_turn, stems));
             cancelled_events.push(ev);
             continue;
+        }
+        let turn_text = joined_turn_text(&ev.turns, utterances);
+        if crate::grounding::status_quo_revert(&ev.summary)
+            || crate::grounding::status_quo_revert(&turn_text)
+        {
+            let max_turn = ev.turns.iter().copied().max().unwrap_or(0);
+            let mut stems = text::stem_set(&ev.summary);
+            stems.extend(text::stem_set(&turn_text));
+            reverted.push((max_turn, stems));
         }
         if matches!(ev.kind, EventKind::Agreed | EventKind::ConditionalAgreement) {
             if let Some(ref cond) = ev.condition {
@@ -293,15 +322,15 @@ fn gate_and_validate_events(
                 EventKind::Agreed
             };
         }
-        if ev.kind == EventKind::Task && !validate_task_event(&mut ev, utterances) {
+        if ev.kind == EventKind::Task && !validate_task_event(&mut ev, utterances, known) {
             continue;
         }
         normalized.push(ev);
     }
-    (normalized, cancelled, cancelled_events)
+    (normalized, cancelled, reverted, cancelled_events)
 }
 
-fn validate_task_event(ev: &mut MapEvent, utterances: &[Utterance]) -> bool {
+fn validate_task_event(ev: &mut MapEvent, utterances: &[Utterance], known: &[String]) -> bool {
     let turn_text = joined_turn_text(&ev.turns, utterances);
     if has_already_active_followup(&ev.turns, utterances) {
         // Самопоправка в следующей реплике («она и стоит») переводит мнимую задачу в текущий статус.
@@ -324,14 +353,22 @@ fn validate_task_event(ev: &mut MapEvent, utterances: &[Utterance]) -> bool {
     }) {
         ev.due = None;
     }
-    let turn_speakers: Vec<&str> = ev
-        .turns
+    let mut scope_turns = ev.turns.clone();
+    if let Some(prev) = ev.turns.first().and_then(|t| t.checked_sub(1)) {
+        if let Some(pu) = utterances.get(prev) {
+            if !text::stem_set(&ev.summary).is_disjoint(&text::stem_set(&pu.text)) {
+                scope_turns.insert(0, prev);
+            }
+        }
+    }
+    let scope_text = joined_turn_text(&scope_turns, utterances);
+    let turn_speakers: Vec<&str> = scope_turns
         .iter()
         .filter_map(|&i| utterances.get(i).map(|u| u.speaker.as_str()))
         .collect();
     if let Some(ref assignee) = ev.assignee {
         ev.assignee =
-            extract::validate_assignee_in_window(assignee, &turn_text, &turn_speakers, &[]);
+            extract::validate_assignee_in_window(assignee, &scope_text, &turn_speakers, known);
     }
     if extract::is_degenerate_task_text(&ev.summary, ev.assignee.as_deref(), &turn_speakers) {
         return false;
@@ -339,7 +376,41 @@ fn validate_task_event(ev: &mut MapEvent, utterances: &[Utterance]) -> bool {
     true
 }
 
-fn drop_resolved_questions(events: Vec<MapEvent>) -> Vec<MapEvent> {
+fn answered_in_next_turn(ev: &MapEvent, utterances: &[Utterance]) -> bool {
+    let Some(&last) = ev.turns.iter().max() else {
+        return false;
+    };
+    let Some(ask) = utterances.get(last) else {
+        return false;
+    };
+    let Some(reply) = utterances.get(last + 1) else {
+        return false;
+    };
+    if reply.speaker == ask.speaker && !extract::is_placeholder_name(&ask.speaker) {
+        return false;
+    }
+    let rn = text::normalize(&reply.text);
+    let words: Vec<&str> = rn.split_whitespace().collect();
+    if words.is_empty()
+        || words.len() > 5
+        || ["не знаю", "не решили", "неясно", "открыт"]
+            .iter()
+            .any(|m| text::contains_phrase_normalized(&rn, m))
+    {
+        return false;
+    }
+    let has_neg_close = words
+        .iter()
+        .any(|&w| w == "нет" || w.starts_with("исчерпан"));
+    if !has_neg_close {
+        return false;
+    }
+    let mut q_stems = text::stem_set(&ev.summary);
+    q_stems.extend(text::stem_set(&ask.text));
+    !q_stems.is_disjoint(&text::stem_set(&reply.text))
+}
+
+fn drop_resolved_questions(events: Vec<MapEvent>, utterances: &[Utterance]) -> Vec<MapEvent> {
     let resolved: Vec<(usize, HashSet<String>)> = events
         .iter()
         .filter(|ev| {
@@ -361,6 +432,9 @@ fn drop_resolved_questions(events: Vec<MapEvent>) -> Vec<MapEvent> {
     events
         .into_iter()
         .filter(|ev| {
+            if ev.kind == EventKind::Question && answered_in_next_turn(ev, utterances) {
+                return false;
+            }
             if !matches!(ev.kind, EventKind::Question | EventKind::Proposal) {
                 return true;
             }
@@ -373,23 +447,36 @@ fn drop_resolved_questions(events: Vec<MapEvent>) -> Vec<MapEvent> {
         .collect()
 }
 
-fn drop_cancelled(events: Vec<MapEvent>, cancelled: &[(usize, HashSet<String>)]) -> Vec<MapEvent> {
-    events
-        .into_iter()
-        .filter(|ev| {
-            if !matches!(
-                ev.kind,
-                EventKind::Agreed | EventKind::ConditionalAgreement | EventKind::Proposal
-            ) {
-                return true;
-            }
-            let ev_stems = text::stem_set(&ev.summary);
+fn drop_cancelled(
+    events: Vec<MapEvent>,
+    cancelled: &[(usize, HashSet<String>)],
+    reverted: &[(usize, HashSet<String>)],
+    cancelled_events: &mut Vec<MapEvent>,
+    utterances: &[Utterance],
+) -> Vec<MapEvent> {
+    let mut live = Vec::with_capacity(events.len());
+    for mut ev in events {
+        if matches!(
+            ev.kind,
+            EventKind::Agreed | EventKind::ConditionalAgreement | EventKind::Proposal
+        ) {
+            let mut ev_stems = text::stem_set(&ev.summary);
+            ev_stems.extend(text::stem_set(&joined_turn_text(&ev.turns, utterances)));
             let ev_turn = ev.turns.iter().copied().max().unwrap_or(0);
-            !cancelled.iter().any(|(c_turn, c_stems)| {
+            let is_cancelled = cancelled.iter().any(|(c_turn, c_stems)| {
                 *c_turn >= ev_turn && ev_stems.intersection(c_stems).count() >= 2
-            })
-        })
-        .collect()
+            }) || reverted.iter().any(|(r_turn, r_stems)| {
+                *r_turn > ev_turn && ev_stems.intersection(r_stems).count() >= 2
+            });
+            if is_cancelled {
+                ev.kind = EventKind::Cancelled;
+                cancelled_events.push(ev);
+                continue;
+            }
+        }
+        live.push(ev);
+    }
+    live
 }
 
 fn merge_duplicate(existing: &mut MapEvent, ev: MapEvent) {

@@ -82,6 +82,17 @@ pub(crate) fn extract_assignee_name(text: &str, known: &[String]) -> Option<Stri
         let Some(name) = known_name(word, known) else {
             continue;
         };
+        // Предлоги снятия нагрузки («с Ивана», «вместо Бориса») маркируют прежнего владельца, а не нового.
+        if index > 0 {
+            let prev_prep =
+                text::normalize(words[index - 1].trim_matches(|c: char| !c.is_alphanumeric()));
+            if matches!(
+                prev_prep.as_str(),
+                "с" | "со" | "от" | "вместо" | "без" | "кроме"
+            ) {
+                continue;
+            }
+        }
         let prev_verb = index
             .checked_sub(1)
             .and_then(|i| words.get(i))
@@ -99,6 +110,31 @@ pub(crate) fn extract_assignee_name(text: &str, known: &[String]) -> Option<Stri
     None
 }
 
+pub(crate) fn has_self_takeover(raw: &str) -> bool {
+    let norm = text::normalize(raw);
+    if norm.is_empty() || cues::task_negated(raw) {
+        return false;
+    }
+    if norm.split_whitespace().any(|w| {
+        matches!(
+            w,
+            "допустим" | "предположим" | "представим" | "условно" | "например"
+        )
+    }) {
+        return false;
+    }
+    (text::contains_phrase_normalized(&norm, "на меня")
+        && !text::contains_phrase_normalized(&norm, "не на меня"))
+        || [
+            "возьму на себя",
+            "беру на себя",
+            "отвечаю я",
+            "assign to me",
+        ]
+        .iter()
+        .any(|m| text::contains_phrase_normalized(&norm, m))
+}
+
 pub(crate) fn has_first_person_commitment(raw: &str) -> bool {
     let norm = text::normalize(raw);
     if norm.is_empty() {
@@ -113,9 +149,10 @@ pub(crate) fn has_first_person_commitment(raw: &str) -> bool {
     }) {
         return false;
     }
-    if FIRST_PERSON
-        .iter()
-        .any(|marker| text::contains_phrase_normalized(&norm, marker))
+    if has_self_takeover(raw)
+        || FIRST_PERSON
+            .iter()
+            .any(|marker| text::contains_phrase_normalized(&norm, marker))
     {
         return true;
     }

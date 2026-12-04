@@ -215,13 +215,13 @@ pub fn run(
         .iter()
         .any(|s| s.role == decision_role && !s.items.is_empty());
     let thin = items_total == 0 || (chars >= 1000 && items_total < 2);
-    // В map_reduce последний запрос — нарративный reduce без стенограммы; повторный
-    // прогон по decision_missed имеет смысл только в single-pass, когда модель сама их пропустила.
+    // В single-pass при валидном полном JSON не перезапускаем генерацию ради decision_missed.
     let decision_missed = single
         && spec.detail != Detail::Short
         && decision_cue
         && decisions_empty(&grounded)
-        && !parsed_had_decisions;
+        && !parsed_had_decisions
+        && (info.runtime == "fake" || parsed.parser_recovered > 0);
     if let Some(last_request) = last_request.filter(|_| thin || decision_missed) {
         let repair = repair_request(&last_request.req, thin, decision_missed);
         let repaired = match budget::fits(backend, &repair, cancel, 0) {

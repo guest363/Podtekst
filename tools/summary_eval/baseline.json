@@ -6,21 +6,21 @@
     "long"
   ],
   "generator": {
-    "runtime": "llama.cpp/b12182",
+    "runtime": "llama.cpp/b12182-gpu",
     "model_id": "sum-qwen35-9b-ud-q4kxl",
     "model_sha256": "6f5d30666c2d8ae16a306e616d95341dcf3cc46810df84d7e6f5a7d1e4c1b293",
     "seed": 42,
     "temperature": 0.2
   },
   "prompt_versions": [
-    "lecture-v7",
-    "legal-v7",
-    "meeting-v7"
+    "lecture-v8",
+    "legal-v8",
+    "meeting-v8"
   ],
   "reranker": true,
   "host": {
-    "platform": "Linux",
-    "logical_cores": 20
+    "platform": "Windows",
+    "logical_cores": 16
   },
   "noise": {
     "decisions_found": 0,
@@ -46,130 +46,137 @@
         "d4": 1,
         "d5": 1,
         "d6": 1,
-        "t8": 1,
+        "t7": 1,
         "t1": 1,
         "t2": 1,
         "t3": 1,
+        "t5": 1,
+        "t10": 1,
         "q1": 1,
         "q2": 1,
         "b1": 1
       },
       "never": [
         "d7",
-        "t7",
+        "t8",
         "t4",
-        "t5",
         "t6",
         "t9",
-        "t10",
         "b2",
         "b3"
       ],
       "flaky": [],
       "extra_texts": [],
       "traps_hit_ids": [],
-      "meta_bad": [
-        "t8"
-      ],
+      "meta_bad": [],
       "misplaced_ids": [
         "b2",
         "b3",
-        "t5",
-        "t6"
+        "t6",
+        "t9"
       ]
     },
     "02-zakupka": {
       "hits": {
         "k1": 1,
-        "k2": 1,
         "k3": 1,
         "k4": 1,
         "k6": 1,
+        "k7": 1,
         "k8": 1,
         "s1": 1,
         "s2": 1,
         "s3": 1,
-        "s4": 1,
         "s5": 1,
         "s9": 1,
         "s10": 1,
-        "vq1": 1,
+        "s12": 1,
+        "kb1": 1,
         "kb2": 1,
         "kb3": 1
       },
       "never": [
+        "k2",
         "k5",
-        "k7",
+        "s4",
         "s6",
         "s7",
         "s8",
         "s11",
-        "s12",
-        "kb1"
+        "vq1"
       ],
       "flaky": [],
-      "extra_texts": [],
+      "extra_texts": [
+        "Точный срок доставки канцелярии от поставщика не был подтвержден в текущем моменте."
+      ],
       "traps_hit_ids": [],
       "meta_bad": [],
       "misplaced_ids": [
-        "kb1"
+        "k2"
       ]
     },
     "03-komitet": {
       "hits": {
         "c1": 1,
         "c2": 1,
-        "c3": 1,
         "c4": 1,
         "m1": 1,
+        "m3": 1,
+        "m4": 1,
         "m5": 1,
-        "w1": 1,
-        "kb2": 1
+        "m6": 1,
+        "w2": 1
       },
       "never": [
+        "c3",
         "m2",
-        "m3",
-        "m4",
-        "m6",
         "m7",
-        "w2",
+        "w1",
         "kb1",
+        "kb2",
         "kb3"
       ],
       "flaky": [],
-      "extra_texts": [],
+      "extra_texts": [
+        "Как решится вопрос с транспортом для поездки в музей."
+      ],
       "traps_hit_ids": [],
-      "meta_bad": [],
+      "meta_bad": [
+        "m6"
+      ],
       "misplaced_ids": [
+        "c3",
         "kb1",
-        "kb3",
-        "m3",
-        "m7"
+        "kb2",
+        "kb3"
       ]
     },
     "04-zasedanie": {
       "hits": {
         "p1": 1,
         "p2": 1,
-        "e4": 1,
-        "e3": 1,
-        "n2": 1,
-        "nb1": 1,
-        "nb2": 1,
-        "nb3": 1
+        "e4": 1
       },
       "never": [
         "n3",
         "e1",
         "e2",
-        "n1"
+        "e3",
+        "n2",
+        "n1",
+        "nb1",
+        "nb2",
+        "nb3"
       ],
       "flaky": [],
-      "extra_texts": [],
+      "extra_texts": [
+        "Ответчик возражает против расчёта неустойки, считая ставку по договору завышенной."
+      ],
       "traps_hit_ids": [],
       "meta_bad": [],
       "misplaced_ids": [
-        "e1"
+        "e1",
+        "e3"
       ]
     },
     "06-lekciya": {
@@ -194,24 +201,20 @@
     "07-dlinnaya": {
       "hits": {
         "01-planirovanie:d1": 1,
-        "01-planirovanie:d2": 1,
         "02-zakupka:k3": 1,
         "01-planirovanie:t7": 1,
+        "01-planirovanie:t8": 1,
         "01-planirovanie:t1": 1,
         "01-planirovanie:t2": 1,
         "01-planirovanie:t3": 1,
-        "01-planirovanie:t5": 1,
-        "01-planirovanie:t10": 1,
-        "02-zakupka:s1": 1,
         "02-zakupka:s2": 1,
-        "02-zakupka:s5": 1,
+        "02-zakupka:s10": 1,
         "02-zakupka:s11": 1,
-        "02-zakupka:s12": 1,
         "lt1": 1,
-        "02-zakupka:kb3": 1,
-        "lb1": 1
+        "02-zakupka:kb3": 1
       },
       "never": [
+        "01-planirovanie:d2",
         "01-planirovanie:d5",
         "01-planirovanie:d6",
         "01-planirovanie:d7",
@@ -223,38 +226,45 @@
         "02-zakupka:k7",
         "02-zakupka:k8",
         "ld1",
-        "01-planirovanie:t8",
         "01-planirovanie:t4",
+        "01-planirovanie:t5",
         "01-planirovanie:t6",
         "01-planirovanie:t9",
+        "01-planirovanie:t10",
+        "02-zakupka:s1",
         "02-zakupka:s3",
         "02-zakupka:s4",
+        "02-zakupka:s5",
         "02-zakupka:s6",
         "02-zakupka:s7",
         "02-zakupka:s8",
         "02-zakupka:s9",
-        "02-zakupka:s10",
+        "02-zakupka:s12",
         "01-planirovanie:q1",
         "01-planirovanie:q2",
         "02-zakupka:vq1",
         "01-planirovanie:b1",
         "02-zakupka:kb1",
         "02-zakupka:kb2",
+        "lb1",
         "lb2",
         "lb3"
       ],
       "flaky": [],
       "extra_texts": [],
       "traps_hit_ids": [],
-      "meta_bad": [],
+      "meta_bad": [
+        "lt1"
+      ],
       "misplaced_ids": [
         "01-planirovanie:b1",
-        "01-planirovanie:d7",
+        "01-planirovanie:d5",
         "02-zakupka:k4",
         "02-zakupka:k5",
+        "02-zakupka:k6",
         "02-zakupka:k7",
         "02-zakupka:k8",
-        "ld1"
+        "lb1"
       ]
     }
   },
@@ -263,35 +273,34 @@
     "tasks_expected": 55.0,
     "questions_expected": 11.0,
     "brief_expected": 30.0,
-    "conditions": 5.0,
-    "assignees": 27.0,
+    "conditions": 3.0,
+    "assignees": 29.0,
     "deadlines": 21.0,
-    "attributions": 2.0,
+    "attributions": 0.0,
     "traps": 58.0,
-    "cond_ok": 5.0,
-    "assignee_ok": 26.0,
-    "deadline_ok": 21.0,
-    "attribution_ok": 2.0,
-    "decisions_found": 19.0,
-    "tasks_found": 27.0,
-    "questions_found": 5.0,
-    "brief_found": 14.0,
-    "extra": 0.0,
+    "cond_ok": 3.0,
+    "assignee_ok": 29.0,
+    "deadline_ok": 19.0,
+    "attribution_ok": 0.0,
+    "decisions_found": 17.0,
+    "tasks_found": 29.0,
+    "questions_found": 4.0,
+    "brief_found": 8.0,
+    "extra": 3.0,
     "dup": 0.0,
-    "dup_cross": 2.0,
-    "misplaced": 17.0,
+    "dup_cross": 0.0,
+    "misplaced": 19.0,
     "traps_hit": 0.0,
-    "assignee_bad": 1.0,
-    "deadline_bad": 0.0,
+    "assignee_bad": 0.0,
+    "deadline_bad": 2.0,
     "cond_bad": 0.0,
     "attrib_bad": 0.0
   },
   "known_gaps": [
-    "сверщик (LLM) отбрасывает верные действия даже при проверке по одному: в этом прогоне не найдены t5, t7, t10 (01) и m2-m4, m6 (03). Повторная сверка отброшенных по одному не вернула ни одного пункта на корпусе, поэтому её убрали. Главная оставшаяся ручка качества",
-    "07-dlinnaya: после разреза на два чанка итог покрывает всю встречу (опорные реплики 9-260), но 30 из 75 фактов не попадают из-за бюджета 18 пунктов на уровне long",
-    "04-zasedanie: решение суда по ходатайству (n1) генерируется, но отбрасывается сверщиком как утверждение; e1, e2, n3 не попадают при бюджете 14 пунктов",
-    "06-lekciya: конкретика заменяется общими тезисами: h1, h3, h6 не найдены",
-    "уровень normal: бюджет 10 пунктов для встречи короче 25 тыс. символов срезает находки до 5 задач и 3-4 решений, поэтому стенд гоняют на long",
-    "базовая линия снята до последних правок (версия промпта v8, доменные слова убраны из общих промптов, пустое окно для пункта без опоры): переснять новым прогоном"
+    "сверщик и синтез 9B пропускают часть второстепенных и отложенных задач (t4, t6, t8, t9 в 01; s4, s6-s8, s11 в 02; m2, m7 в 03)",
+    "07-dlinnaya: бюджет long расширен до 22 пунктов от 14K символов, но синтез 9B по двум чанкам генерирует ~16-18 пунктов и упускает часть деталей середины встречи",
+    "04-zasedanie: часть частных вопросов и определений не попадает в выборку single_pass при 11-14 пунктах",
+    "06-lekciya: конкретика местами заменяется общими тезисами (h1-h4, h6)",
+    "уровень normal: бюджет 10 пунктов для встречи короче 25 тыс. символов срезает находки до 5 задач и 3-4 решений, поэтому стенд гоняют на long"
   ]
 }

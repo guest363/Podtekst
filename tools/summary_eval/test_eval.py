@@ -376,6 +376,26 @@ class CorpusTest(unittest.TestCase):
                 self.assertLess(previous["start"], previous["end"])
                 self.assertLessEqual(previous["end"], current["start"])
 
+    def test_corpus_sha256_normalizes_crlf_and_auto_parallel_is_cross_platform(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            lf_dir, crlf_dir = Path(tmp) / "lf", Path(tmp) / "crlf"
+            lf_dir.mkdir()
+            crlf_dir.mkdir()
+            (lf_dir / "01.json").write_bytes(b'{\n "a": 1\n}\n')
+            (crlf_dir / "01.json").write_bytes(b'{\r\n "a": 1\r\n}\r\n')
+            prev = stand.CORPUS
+            try:
+                stand.CORPUS = lf_dir
+                lf_digest = stand.corpus_sha256()
+                stand.CORPUS = crlf_dir
+                crlf_digest = stand.corpus_sha256()
+            finally:
+                stand.CORPUS = prev
+            self.assertEqual(lf_digest, crlf_digest)
+        self.assertEqual(stand.auto_parallel(1), 1)
+        self.assertGreaterEqual(stand.auto_parallel(3), 1)
+        self.assertLessEqual(stand.auto_parallel(3), 3)
+
 
 if __name__ == "__main__":
     unittest.main()

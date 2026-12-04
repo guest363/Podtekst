@@ -775,6 +775,8 @@ impl Detail {
                 if transcript_chars >= 45_000 {
                     (28, 8, 5)
                 } else if transcript_chars >= 25_000 {
+                    (24, 7, 5)
+                } else if transcript_chars >= 14_000 {
                     (22, 7, 5)
                 } else if transcript_chars >= 6_000 {
                     (18, 6, 4)

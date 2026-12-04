@@ -28,7 +28,11 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 CORPUS = Path(__file__).with_name("corpus")
 BASELINE = Path(__file__).with_name("baseline.json")
-DEFAULT_EXE = ROOT / "src-tauri/target/release-fast/podtekst"
+DEFAULT_EXE = ROOT / (
+    "src-tauri/target/release-fast/podtekst.exe"
+    if os.name == "nt"
+    else "src-tauri/target/release-fast/podtekst"
+)
 
 KINDS = ("decisions", "tasks", "questions", "brief")
 ACTION_KINDS = ("decisions", "tasks", "questions")
@@ -435,7 +439,7 @@ def corpus_sha256() -> str:
     digest = hashlib.sha256()
     for path in sorted(CORPUS.glob("*.json")):
         digest.update(path.name.encode("utf-8"))
-        digest.update(path.read_bytes())
+        digest.update(path.read_bytes().replace(b"\r\n", b"\n"))
     return digest.hexdigest()
 
 
@@ -466,14 +470,46 @@ def wait(matrix, base: str, started: float, case_id: str, timeout: int) -> float
     return round(time.monotonic() - started, 2)
 
 
+def total_ram_gib() -> float | None:
+    if os.name == "nt":
+        import ctypes
+
+        class MemoryStatusEx(ctypes.Structure):
+            _fields_ = [
+                ("length", ctypes.c_ulong),
+                ("memory_load", ctypes.c_ulong),
+                ("total_phys", ctypes.c_ulonglong),
+                ("avail_phys", ctypes.c_ulonglong),
+                ("total_page_file", ctypes.c_ulonglong),
+                ("avail_page_file", ctypes.c_ulonglong),
+                ("total_virtual", ctypes.c_ulonglong),
+                ("avail_virtual", ctypes.c_ulonglong),
+                ("avail_extended_virtual", ctypes.c_ulonglong),
+            ]
+
+        status = MemoryStatusEx(length=ctypes.sizeof(MemoryStatusEx))
+        return status.total_phys / 2**30 if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status)) else None
+    meminfo = Path("/proc/meminfo")
+    if meminfo.is_file():
+        for line in meminfo.read_text(encoding="utf-8", errors="ignore").splitlines():
+            if line.startswith("MemTotal:"):
+                return int(line.split()[1]) / 2**20
+    if sys.platform == "darwin":
+        try:
+            out = subprocess.check_output(["sysctl", "-n", "hw.memsize"], text=True, timeout=2)
+            return int(out.strip()) / 2**30
+        except (OSError, subprocess.SubprocessError, ValueError):
+            return None
+    return None
+
+
 def auto_parallel(passes: int) -> int:
     # Каждый экземпляр держит свою копию модели с контекстом (около 9 ГБ): на машине с
     # минимумом памяти прогоны идут по одному, иначе второй экземпляр не поднимет sidecar.
-    try:
-        gib = os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES") / 2**30
-    except (OSError, ValueError):
+    if passes <= 1:
         return 1
-    return max(1, min(passes, int(gib // 9)))
+    gib = total_ram_gib()
+    return 1 if gib is None else max(1, min(passes, int(gib // 9)))
 
 
 def run_group(cases: list[dict], args, matrix, run: Path, numbers: range) -> list[dict[str, dict]]:

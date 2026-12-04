@@ -183,3 +183,30 @@ fn condition_supported_requires_explicit_caveat_and_rejects_questions() {
         &[]
     ));
 }
+
+#[test]
+fn find_date_time_turn_picks_latest_turn_matching_both_date_and_time() {
+    let mut utterances: Vec<Utterance> = (0..214)
+        .map(|i| Utterance {
+            start: i as f64,
+            end: i as f64 + 1.0,
+            speaker: "Собеседник 1".into(),
+            text: format!("Обсудили документы по этапу {i}."),
+        })
+        .collect();
+    utterances[205].text = "Предварительно смотрим двадцатое ноября.".into();
+    utterances[210].text = "Может быть двадцатого ноября утром?".into();
+    utterances[213].text =
+        "Следующее заседание назначается на двадцатое ноября в десять тридцать.".into();
+    assert_eq!(
+        find_date_time_turn(
+            "Следующее заседание назначено на 20 ноября в 10:30.",
+            &utterances
+        ),
+        Some(213)
+    );
+    assert_eq!(
+        find_date_time_turn("Подготовить отчёт 14.11.2026.", &utterances),
+        None
+    );
+}

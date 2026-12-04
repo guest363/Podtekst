@@ -379,6 +379,7 @@ pub(crate) fn top_relevant_turns(
     if turns.len() <= cap {
         return;
     }
+    let dt_turn = crate::grounding::find_date_time_turn(item_text, utterances);
     let item_nums = crate::grounding::numeric_tokens(item_text);
     let item_stems = stem_set(item_text);
     let mut scored: Vec<(usize, usize)> = turns
@@ -391,7 +392,13 @@ pub(crate) fn top_relevant_turns(
             let t_nums = crate::grounding::numeric_tokens(txt);
             let num_hits = item_nums.iter().filter(|n| t_nums.contains(*n)).count();
             let stem_hits = item_stems.intersection(&stem_set(txt)).count();
-            (num_hits * 3 + stem_hits, t)
+            let dt_bonus = if dt_turn == Some(t) { 100 } else { 0 };
+            let takeover_bonus = if crate::extract::has_self_takeover(txt) {
+                50
+            } else {
+                0
+            };
+            (dt_bonus + takeover_bonus + num_hits * 3 + stem_hits, t)
         })
         .collect();
     scored.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));

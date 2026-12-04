@@ -12,11 +12,11 @@ mod rules;
 mod verify;
 use rerank::{dialogue_window, ItemEval, NEURAL_PLAIN_MIN_PROB};
 pub(crate) use rules::condition_supported;
+pub(crate) use rules::find_date_time_turn;
+pub(crate) use rules::numbers_supported_with_speakers;
 pub(crate) use rules::numeric_tokens;
-use rules::{
-    decision_cue, hard_facts_supported, hard_facts_supported_with_speakers,
-    numbers_supported_with_speakers,
-};
+pub(crate) use rules::status_quo_revert;
+use rules::{explicit_decision, hard_facts_supported, hard_facts_supported_with_speakers};
 pub use verify::{
     parse_verdicts_json, ClaimVerifier, NoVerifier, VerifyCandidate, VerifyKind, VerifyVerdict,
 };
@@ -61,7 +61,7 @@ pub fn has_decision_cue(transcript: &Transcript) -> bool {
     transcript
         .utterances
         .iter()
-        .any(|utterance| decision_cue(&utterance.text))
+        .any(|utterance| explicit_decision(&utterance.text))
 }
 
 pub fn ground(

@@ -585,3 +585,71 @@ fn reconcile_preserves_question_and_task_gates_strictly_by_turn_scope() {
     let task_generic = plan.events.iter().find(|e| e.turns == vec![5]).unwrap();
     assert_eq!(task_generic.assignee, None);
 }
+
+#[test]
+fn cross_chunk_status_quo_revert_cancels_earlier_change_and_keeps_revert_event() {
+    let preset = preset::get("meeting").unwrap();
+    let utterances = vec![
+        utt(
+            0.0,
+            "Анна",
+            "Договорились переносить разбор инцидентов на понедельник.",
+        ),
+        utt(1.0, "Борис", "Есть ли уточнения по графику?"),
+        utt(2.0, "Вера", "Уточнения нет."),
+        utt(
+            3.0,
+            "Анна",
+            "Разбор инцидентов оставляем в пятницу, как раньше.",
+        ),
+    ];
+    let transcript = Transcript { utterances };
+    let events = vec![
+        MapEvent {
+            chunk_index: 0,
+            kind: EventKind::Agreed,
+            section_id: Some("decisions".into()),
+            summary: "Перенести разбор инцидентов на понедельник".into(),
+            speaker: Some("Анна".into()),
+            assignee: None,
+            due: None,
+            condition: None,
+            turns: vec![0],
+        },
+        MapEvent {
+            chunk_index: 0,
+            kind: EventKind::Question,
+            section_id: Some("questions".into()),
+            summary: "Есть ли уточнения по графику?".into(),
+            speaker: Some("Борис".into()),
+            assignee: None,
+            due: None,
+            condition: None,
+            turns: vec![1],
+        },
+        MapEvent {
+            chunk_index: 1,
+            kind: EventKind::FactOrStatus,
+            section_id: Some("brief".into()),
+            summary: "Оставить разбор инцидентов в пятницу".into(),
+            speaker: Some("Анна".into()),
+            assignee: None,
+            due: None,
+            condition: None,
+            turns: vec![3],
+        },
+    ];
+    let plan = reconcile_map_events(Vec::new(), events, &transcript, preset);
+    assert!(
+        plan.events.iter().all(|e| e.turns != vec![0]),
+        "{:?}",
+        plan.events
+    );
+    assert!(
+        plan.events.iter().all(|e| e.turns != vec![1]),
+        "{:?}",
+        plan.events
+    );
+    assert!(plan.events.iter().any(|e| e.turns == vec![3]));
+    assert!(plan.cancelled.iter().any(|e| e.turns == vec![0]));
+}
