@@ -270,21 +270,21 @@ const PRESETS: SummaryPreset[] = [
 ]
 
 const MODEL: SummaryModelInfo = {
-  id: 'sum-ruadapt-qwen3-4b-instruct-q5km',
+  id: 'sum-qwen35-9b-ud-q4kxl',
   kind: 'summary',
-  title: 'RuadaptQwen3-4B Instruct (итоги, Q5_K_M)',
-  version: '2507-q5km-1',
-  installed_version: '2507-q5km-1',
+  title: 'Qwen3.5-9B (итоги, UD-Q4_K_XL)',
+  version: '3.5-9b-ud-q4kxl-1',
+  installed_version: '3.5-9b-ud-q4kxl-1',
   is_installed: true,
-  total_size_bytes: 2878740608,
-  on_disk_bytes: 2878740608,
+  total_size_bytes: 5966095584,
+  on_disk_bytes: 5966095584,
   license: 'Apache-2.0',
-  license_url: 'https://huggingface.co/RefalMachine/RuadaptQwen3-4B-Instruct-GGUF',
-  source_url: 'https://huggingface.co/RefalMachine/RuadaptQwen3-4B-Instruct-GGUF',
-  ram_mb: 5530,
-  required_free_mb: 6656,
+  license_url: 'https://huggingface.co/Qwen/Qwen3.5-9B',
+  source_url: 'https://huggingface.co/unsloth/Qwen3.5-9B-GGUF',
+  ram_mb: 7168,
+  required_free_mb: 8192,
   context_tokens: 16384,
-  min_system_ram_mb: 12288,
+  min_system_ram_mb: 16384,
 }
 
 const RERANKER: SummaryRerankerInfo = {
@@ -516,8 +516,8 @@ const summaryResponse = (_file: string): unknown => {
     limits: {
       max_chars: 180000,
       max_seconds: 7200,
-      min_free_ram_mb: 6656,
-      min_system_ram_mb: 12288,
+      min_free_ram_mb: 8192,
+      min_system_ram_mb: 16384,
       warn_chars: 400,
     },
     block_reason: null,

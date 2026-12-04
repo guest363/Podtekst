@@ -65,6 +65,13 @@ pub(super) fn reserve_port() -> Result<PortReservation, BackendError> {
     Ok(PortReservation { listener, port })
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct GpuArgs {
+    pub layers: u32,
+    pub device: Option<u32>,
+    pub integrated: Option<bool>,
+}
+
 /// Без GPU/mlock/-march. Один слот: параллельные запросы раздувают KV и RSS,
 /// а суммаризация и так последовательная. Sampling задаётся в теле запроса,
 /// а не флагами сервера.
@@ -74,9 +81,16 @@ pub(super) fn build_args(
     token_path: &Path,
     threads: u32,
     n_ctx: u32,
-    gpu_layers: u32,
-    gpu_device: Option<u32>,
+    gpu: GpuArgs,
 ) -> Vec<String> {
+    // На встроенной графике (UMA) большие батчи 2048/512 превышают предел
+    // времени очереди i915 rcs0 (hangcheck -> ErrorDeviceLost); 1024/256
+    // укладываются в один квант планировщика.
+    let (batch_size, ubatch_size) = if gpu.layers > 0 && gpu.integrated == Some(true) {
+        ("1024", "256")
+    } else {
+        ("2048", "512")
+    };
     let mut args = vec![
         "--model".to_string(),
         model_path.to_string_lossy().to_string(),
@@ -91,9 +105,9 @@ pub(super) fn build_args(
         // Замер на 4B Q4/8 потоках: pp4096 54.6 против 50.1 t/s при 512/128,
         // RSS +63 МБ.
         "-b".to_string(),
-        "2048".to_string(),
+        batch_size.to_string(),
         "-ub".to_string(),
-        "512".to_string(),
+        ubatch_size.to_string(),
         "--threads".to_string(),
         threads.to_string(),
         // 16k контекста с q8 KV: память как у 8k f16, prefill заметно короче.
@@ -111,12 +125,12 @@ pub(super) fn build_args(
         token_path.to_string_lossy().to_string(),
         "--log-disable".to_string(),
         "--n-gpu-layers".to_string(),
-        gpu_layers.to_string(),
+        gpu.layers.to_string(),
         "--alias".to_string(),
         config::model_id().to_string(),
     ];
-    if gpu_layers > 0 {
-        if let Some(index) = gpu_device {
+    if gpu.layers > 0 {
+        if let Some(index) = gpu.device {
             args.extend(["--device".to_string(), format!("Vulkan{index}")]);
         }
         // При нехватке VRAM llama.cpp сам снизит число слоёв вместо падения.
@@ -192,8 +206,7 @@ pub(super) fn map_ureq(error: ureq::Error) -> BackendError {
     }
 }
 
-/// Убирает thinking и служебные токены chat-template: JSON/GBNF не
-/// используется, схема проверяется постфактум.
+/// Убирает thinking и служебные токены chat-template поверх GBNF-выхода.
 pub(super) fn sanitize_output(text: &str) -> String {
     let text = match text.rsplit_once("</think>") {
         Some((_, body)) => body,
@@ -206,107 +219,5 @@ pub(super) fn sanitize_output(text: &str) -> String {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn args_contain_pinned_flags() {
-        let args = build_args(
-            Path::new("/models/q.gguf"),
-            8123,
-            Path::new("/data/key"),
-            6,
-            8192,
-            0,
-            None,
-        );
-        for flag in [
-            "--jinja",
-            "--no-webui",
-            "--reasoning",
-            "off",
-            "--api-key-file",
-            "--log-disable",
-            "--n-gpu-layers",
-            "0",
-            "--parallel",
-            "1",
-            "--ctx-size",
-            "8192",
-            "-b",
-            "2048",
-            "-ub",
-            "512",
-            "--threads",
-            "6",
-            "--flash-attn",
-            "on",
-            "--cache-type-k",
-            "q8_0",
-            "--cache-type-v",
-            "q8_0",
-        ] {
-            assert!(args.iter().any(|a| a == flag), "нет {flag}");
-        }
-        assert!(!args.iter().any(|a| a == "--mlock"));
-        for flag in ["--temp", "--top-k", "--top-p", "--repeat-penalty", "--seed"] {
-            assert!(
-                !args.iter().any(|a| a == flag),
-                "sampling задаётся в запросе, а не флагами: {flag}"
-            );
-        }
-        let ngl = args
-            .iter()
-            .position(|a| a == "--n-gpu-layers")
-            .expect("нет --n-gpu-layers");
-        assert_eq!(args[ngl + 1], "0", "GPU-слои обязаны быть выключены");
-        let joined = args.join(" ");
-        assert!(!joined.contains("Bearer"), "токен не должен быть в argv");
-        assert!(!joined.contains("CANARY"));
-    }
-
-    #[test]
-    fn gpu_args_add_fit_and_layers() {
-        let args = build_args(
-            Path::new("/models/q.gguf"),
-            8123,
-            Path::new("/data/key"),
-            8,
-            16384,
-            99,
-            Some(1),
-        );
-        let ngl = args
-            .iter()
-            .position(|a| a == "--n-gpu-layers")
-            .expect("нет --n-gpu-layers");
-        assert_eq!(args[ngl + 1], "99");
-        assert!(args.windows(2).any(|w| w == ["--fit", "on"]));
-        assert!(args.windows(2).any(|w| w == ["--device", "Vulkan1"]));
-    }
-
-    #[test]
-    fn token_is_256_bit_and_never_repeated() {
-        let a = new_token();
-        let b = new_token();
-        assert_eq!(a.len(), 64);
-        assert_ne!(a, b);
-        assert_eq!(token_hash(&a).len(), 64);
-        assert_ne!(token_hash(&a), token_hash(&b));
-    }
-
-    #[test]
-    fn sanitize_strips_thinking_and_service_tokens() {
-        let text = "preamble  thinkinginternal</think>## Кратко\n<|im_end|>ok";
-        let clean = sanitize_output(text);
-        assert!(!clean.contains("thinking"));
-        assert!(!clean.contains("<|im_end|>"));
-        assert!(clean.starts_with("## Кратко"));
-    }
-
-    #[test]
-    fn sanitize_keeps_english_word_thinking_in_body() {
-        let text = "## Brief\n- We are thinking about the launch.\n";
-        assert_eq!(sanitize_output(text), text.trim());
-    }
-}
+#[path = "helpers_tests.rs"]
+mod tests;

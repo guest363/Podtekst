@@ -182,6 +182,7 @@ fn summary_real_smoke() {
         "runtime не найден: {v}"
     );
     assert_eq!(v["block_reason"], Value::Null, "preflight блокирует: {v}");
+    let peak_budget_mb = v["limits"]["estimate_peak_mb"].as_u64().unwrap_or(14_500) + 2048;
 
     let started = Instant::now();
     let (st, v) = json_call(
@@ -228,7 +229,9 @@ fn summary_real_smoke() {
     let duration_ms = artifact["generator"]["duration_ms"].as_u64().unwrap_or(0);
     let timings = &artifact["generator"]["timings_ms"];
     println!(
-        "summary_real: total={}ms wall={}ms timings={} peak_hwm_mb={:?} items={}",
+        "summary_real: ctx={} mode={} total={}ms wall={}ms timings={} peak_hwm_mb={:?} items={}",
+        artifact["generator"]["context"],
+        artifact["provenance"]["mode"],
         duration_ms,
         elapsed.as_millis(),
         timings,
@@ -236,7 +239,10 @@ fn summary_real_smoke() {
         artifact["summary"]["items_total"]
     );
     if let Some(peak) = peak {
-        assert!(peak <= 6656, "пик {peak} MiB выше бюджета 6,5 ГиБ");
+        assert!(
+            peak <= peak_budget_mb,
+            "пик {peak} MiB выше бюджета {peak_budget_mb} MiB"
+        );
     }
 
     // Cancel <= 2 c: артефакт предыдущего job остаётся целым.

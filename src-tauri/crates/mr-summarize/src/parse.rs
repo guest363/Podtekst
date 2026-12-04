@@ -455,7 +455,7 @@ const MAX_EVIDENCE_IDS: usize = 6;
 
 fn push_item(section: &mut ParsedSection, text: String, role: SectionRole) {
     let (text, evidence) = extract_citations(&text);
-    let text = unquote(&text);
+    let text = strip_leading_bullets(&unquote(&text)).to_owned();
     let (text, task) = if role.is_task() {
         parse_task(&text)
     } else {
@@ -468,6 +468,24 @@ fn push_item(section: &mut ParsedSection, text: String, role: SectionRole) {
             task,
             evidence,
         });
+    }
+}
+
+fn strip_leading_bullets(mut text: &str) -> &str {
+    loop {
+        let trimmed = text.trim_start();
+        if let Some(rest) = item_line(trimmed) {
+            text = rest;
+            continue;
+        }
+        if let Some(rest) = trimmed
+            .strip_prefix("– ")
+            .or_else(|| trimmed.strip_prefix("— "))
+        {
+            text = rest;
+            continue;
+        }
+        return trimmed;
     }
 }
 
@@ -534,35 +552,49 @@ fn collect_citation_ids(body: &str, out: &mut Vec<usize>) {
     }
 }
 
-fn extract_citations(raw: &str) -> (String, Vec<usize>) {
-    let mut work = raw.trim().to_owned();
-    let mut evidence = Vec::new();
-
-    if let Some(pos) = work.rfind("[#") {
-        let tail = &work[pos + 2..];
-        if !tail.contains(']') && (tail.is_empty() || is_citation_body(tail)) {
-            collect_citation_ids(tail, &mut evidence);
+fn strip_truncated_citation(
+    work: &mut String,
+    prefix: &str,
+    close: char,
+    evidence: &mut Vec<usize>,
+) {
+    if let Some(pos) = work.rfind(prefix) {
+        let tail = &work[pos + prefix.len()..];
+        if !tail.contains(close) && (tail.is_empty() || is_citation_body(tail)) {
+            collect_citation_ids(tail, evidence);
             work.truncate(pos);
-            work = work.trim_end().to_owned();
+            *work = work.trim_end().to_owned();
         }
     }
+}
 
+fn strip_citation_group(work: &mut String, prefix: &str, close: char, evidence: &mut Vec<usize>) {
     let mut cursor = 0usize;
-    while let Some(rel) = work[cursor..].find("[#") {
+    while let Some(rel) = work[cursor..].find(prefix) {
         let start = cursor + rel;
-        let rest = &work[start + 2..];
-        let Some(close_rel) = rest.find(']') else {
+        let rest = &work[start + prefix.len()..];
+        let Some(close_rel) = rest.find(close) else {
             break;
         };
         let body = &rest[..close_rel];
         if is_citation_body(body) && body.bytes().any(|b| b.is_ascii_digit()) {
-            collect_citation_ids(body, &mut evidence);
-            let end = start + 2 + close_rel + 1;
+            collect_citation_ids(body, evidence);
+            let end = start + prefix.len() + close_rel + close.len_utf8();
             work.replace_range(start..end, "");
             cursor = start;
         } else {
-            cursor = start + 2;
+            cursor = start + prefix.len();
         }
+    }
+}
+
+fn extract_citations(raw: &str) -> (String, Vec<usize>) {
+    let mut work = raw.trim().to_owned();
+    let mut evidence = Vec::new();
+
+    for (prefix, close) in [("[#", ']'), ("(#", ')')] {
+        strip_truncated_citation(&mut work, prefix, close, &mut evidence);
+        strip_citation_group(&mut work, prefix, close, &mut evidence);
     }
 
     let mut collapsed = String::with_capacity(work.len());
@@ -605,25 +637,33 @@ fn apply_task_field(item: &mut ParsedItem, label: &str, value: &str) {
 }
 
 fn parse_task(text: &str) -> (String, Option<TaskMeta>) {
+    // Модель иногда разделяет метаданные запятой, точкой или тире вместо «;»;
+    // нормализуем разделители, чтобы поля не дублировались и не оставались в тексте.
+    let normalized_delims = normalize_task_delimiters(text);
     let mut rest = Vec::new();
     let mut assignee = None;
     let mut deadline = None;
     let mut source = DeadlineSource::Model;
-    for part in text.split(';') {
+    for part in normalized_delims.split(';') {
         let part = part.trim();
         if let Some(value) =
             strip_label(part, &["кто", "ответственный", "who", "assignee", "owner"])
         {
-            if !is_no_assignee(value) {
-                assignee = Some(value.to_owned());
+            let clean = strip_trailing_meta_label(value);
+            if !clean.is_empty() && !is_no_assignee(clean) && assignee.is_none() {
+                assignee = Some(clean.to_owned());
             }
         } else if let Some(value) = strip_label(part, &["срок", "deadline", "due"]) {
-            if !is_no_deadline(value) {
-                deadline = Some(value.to_owned());
+            let clean = strip_trailing_meta_label(value);
+            if !clean.is_empty() && !is_no_deadline(clean) && deadline.is_none() {
+                deadline = Some(clean.to_owned());
                 source = DeadlineSource::Model;
             }
         } else if let Some(value) = strip_label(part, &["задача", "что", "task", "what"]) {
-            rest.push(value.to_owned());
+            let clean = value.trim();
+            if !clean.is_empty() {
+                rest.push(clean.to_owned());
+            }
         } else if !part.is_empty() {
             rest.push(part.to_owned());
         }
@@ -645,6 +685,23 @@ fn parse_task(text: &str) -> (String, Option<TaskMeta>) {
     (text, task)
 }
 
+fn normalize_task_delimiters(raw: &str) -> String {
+    static RE: OnceLock<regex::Regex> = OnceLock::new();
+    let re = RE.get_or_init(|| {
+        regex::Regex::new(
+            r"(?i)(?:[,.\u{2014}-]\s*|\s+)(кто|ответственный|who|assignee|owner|срок|deadline|due)\s*:",
+        )
+        .expect("task delimiter regex")
+    });
+    re.replace_all(raw, "; $1:").into_owned()
+}
+
+fn strip_trailing_meta_label(raw: &str) -> &str {
+    raw.trim()
+        .trim_end_matches([';', ',', '.', '—', '-'])
+        .trim()
+}
+
 fn strip_label<'a>(part: &'a str, labels: &[&str]) -> Option<&'a str> {
     let (head, value) = part.split_once(':')?;
     if labels.contains(&head.trim().to_lowercase().as_str()) {
@@ -658,7 +715,7 @@ fn is_no_deadline(value: &str) -> bool {
     matches!(
         normalize_placeholder(value).as_str(),
         "срок не назван" | "не назван" | "нет" | "no deadline" | "not stated" | "none"
-    )
+    ) || crate::deadline::is_filler_deadline(value)
 }
 
 fn is_no_assignee(value: &str) -> bool {
@@ -671,7 +728,7 @@ fn is_no_assignee(value: &str) -> bool {
             | "unassigned"
             | "no assignee"
             | "none"
-    )
+    ) || crate::extract::is_placeholder_name(value)
 }
 
 fn normalize_placeholder(value: &str) -> String {

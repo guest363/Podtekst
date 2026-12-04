@@ -1,4 +1,10 @@
-import type { Confidence, SummaryClassification, SummaryPreset, SummaryRecord } from './api'
+import type {
+  Confidence,
+  SummaryClassification,
+  SummaryItem,
+  SummaryPreset,
+  SummaryRecord,
+} from './api'
 
 const PRESET_PHRASE: Record<string, string> = {
   meeting: 'рабочую встречу',
@@ -65,6 +71,13 @@ export const summaryConfidenceText = (confidence: Confidence): string => {
   return 'слабые признаки'
 }
 
+const LOW_CONFIDENCE_FALLBACK = 'Умеренная уверенность — проверьте исходные реплики'
+
+export const summaryItemConfidenceNote = (item: SummaryItem): string | undefined => {
+  if (item.confidence !== 'low') return undefined
+  return item.confidence_note?.trim() || LOW_CONFIDENCE_FALLBACK
+}
+
 const SIGNAL_TEXT: Record<string, string> = {
   tasks: 'есть задачи',
   deadlines: 'названы сроки',
@@ -128,6 +141,20 @@ export const summaryWarnings = (record: SummaryRecord): string[] => {
   return [...new Set(items.filter(Boolean))]
 }
 
+const formatGiB = (mb: number, decimals: number): string => {
+  const gib = mb / 1024
+  if (decimals === 0 && Number.isInteger(gib)) return String(gib)
+  return gib.toFixed(decimals === 0 ? 1 : decimals).replace('.', ',')
+}
+
+export const summaryLowMemoryText = (
+  limits?: { min_system_ram_mb?: number | null; min_free_ram_mb?: number | null } | null,
+): string => {
+  const sysGb = limits?.min_system_ram_mb ? formatGiB(limits.min_system_ram_mb, 0) : '16'
+  const freeGb = limits?.min_free_ram_mb ? formatGiB(limits.min_free_ram_mb, 1) : '8,0'
+  return `Для модели нужно не меньше ${sysGb} ГБ ОЗУ и около ${freeGb} ГБ свободно. Закройте приложения и повторите.`
+}
+
 const ERROR_TEXT: Record<string, string> = {
   no_file: 'Не указан файл.',
   no_transcript: 'Расшифровка не найдена.',
@@ -146,8 +173,7 @@ const ERROR_TEXT: Record<string, string> = {
   recording_active: 'Идёт запись. Итоги можно собрать после её окончания.',
   stale_source: 'Расшифровка изменилась. Итоги не сохранены. Повторите.',
   classifier_manual_only: 'Рекомендация отключена: недостаточно проверенных данных.',
-  low_memory:
-    'Для модели нужно не меньше 12 ГБ ОЗУ и около 6,5 ГБ свободно. Закройте приложения и повторите.',
+  low_memory: summaryLowMemoryText(),
   too_short: 'В записи мало текста для итогов.',
   no_text: 'В расшифровке нет текста.',
   schema_unsupported: 'Эта версия не поддерживает формат итогов. Обновите приложение.',
@@ -182,6 +208,7 @@ const ERROR_TEXT: Record<string, string> = {
 }
 
 export const summaryErrorText = (code: string, fallback?: string): string => {
+  if (code === 'low_memory' && fallback) return fallback
   return ERROR_TEXT[code] ?? fallback ?? 'Не удалось собрать итоги.'
 }
 

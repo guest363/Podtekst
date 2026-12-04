@@ -52,3 +52,34 @@ fn unsupported_schema_is_rejected() {
     assert!(matches!(err, SummaryError::SchemaUnsupported(_)));
     assert!(parse_artifact(r#"{"nope":true}"#).is_err());
 }
+
+#[test]
+fn item_confidence_v1_2_roundtrips_and_markdown_renders_low_only() {
+    assert_eq!(SCHEMA_MINOR, 2);
+    let legacy: SummaryItem =
+        serde_json::from_str(r#"{"text":"Пункт","role":"plain","source_turns":[0]}"#).unwrap();
+    assert_eq!(legacy.confidence, None);
+    assert_eq!(legacy.confidence_note, None);
+
+    let low_json = serde_json::to_string(&SummaryItem {
+        text: "Черновик решения".into(),
+        role: SectionRole::Decision,
+        task: None,
+        source_turns: vec![1],
+        confidence: Some(ItemConfidence::Low),
+        confidence_note: Some("формулировка спорная".into()),
+    })
+    .unwrap();
+    let parsed_low: SummaryItem = serde_json::from_str(&low_json).unwrap();
+    assert_eq!(parsed_low.confidence, Some(ItemConfidence::Low));
+    assert_eq!(
+        parsed_low.confidence_note.as_deref(),
+        Some("формулировка спорная")
+    );
+
+    let mut artifact =
+        parse_artifact(include_str!("../../tests/golden/summary-artifact.json")).unwrap();
+    artifact.summary.sections[0].items.push(parsed_low);
+    let md = artifact.to_markdown();
+    assert!(md.contains("*(неточно: формулировка спорная)*"), "{md}");
+}

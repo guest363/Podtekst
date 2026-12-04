@@ -1,5 +1,5 @@
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI8, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use serde::{Deserialize, Serialize};
@@ -80,7 +80,40 @@ struct PackState {
     backend: String,
     #[serde(default)]
     device: Option<String>,
+    #[serde(default)]
+    integrated: Option<bool>,
     installed_at: String,
+}
+
+static LAST_INTEGRATED: AtomicI8 = AtomicI8::new(-1);
+
+fn set_last_integrated(integrated: Option<bool>) {
+    let encoded = match integrated {
+        Some(true) => 1,
+        Some(false) => 0,
+        None => -1,
+    };
+    LAST_INTEGRATED.store(encoded, Ordering::Relaxed);
+}
+
+/// Быстрая проверка типа выбранного GPU без запуска дочернего процесса на горячих HTTP-путях.
+pub(super) fn cached_integrated_uma() -> Option<bool> {
+    match LAST_INTEGRATED.load(Ordering::Relaxed) {
+        0 => return Some(false),
+        1 => return Some(true),
+        _ => {}
+    }
+    if bundled() {
+        return None;
+    }
+    let pack = pack_for_target()?;
+    if !library_path(pack).is_file() {
+        return None;
+    }
+    let state = read_state()?;
+    state
+        .integrated
+        .or_else(|| state.device.as_deref().map(|name| !is_discrete_name(name)))
 }
 
 fn read_state() -> Option<PackState> {
@@ -219,6 +252,8 @@ pub struct GpuRuntime {
     pub runtime: RuntimeInfo,
     pub backend: Option<PathBuf>,
     pub device_index: Option<u32>,
+    /// Признак встроенной графики с общей памятью (UMA) для выбора батчей Vulkan.
+    pub integrated: Option<bool>,
 }
 
 pub fn installed_runtime() -> Option<GpuRuntime> {
@@ -228,10 +263,14 @@ pub fn installed_runtime() -> Option<GpuRuntime> {
     let info = runtime_locator::locate().ok()?;
     if bundled() {
         let devices = runtime_locator::list_devices(&info.exe, &info.dir).ok()?;
-        return choose_device(&parse_devices(&devices)).map(|_| GpuRuntime {
-            runtime: info.clone(),
-            backend: None,
-            device_index: None,
+        return choose_device(&parse_devices(&devices)).map(|device| {
+            set_last_integrated(device.integrated);
+            GpuRuntime {
+                runtime: info.clone(),
+                backend: None,
+                device_index: None,
+                integrated: device.integrated,
+            }
         });
     }
     let pack = pack_for_target()?;
@@ -249,16 +288,21 @@ pub fn installed_runtime() -> Option<GpuRuntime> {
     let device = choose_device(&devices)?;
     // state.device — только подпись в настройках; держим её в согласии с
     // фактическим выбором, иначе после смены GPU она врёт до переустановки.
-    if state.device.as_deref() != Some(device.name.as_str()) {
+    if state.device.as_deref() != Some(device.name.as_str())
+        || state.integrated != device.integrated
+    {
         state.device = Some(device.name.clone());
+        state.integrated = device.integrated;
         if let Ok(bytes) = serde_json::to_vec_pretty(&state) {
             let _ = crate::fsutil::write_atomic(&state_path(), &bytes);
         }
     }
+    set_last_integrated(device.integrated);
     Some(GpuRuntime {
         runtime: info.clone(),
         backend: Some(library),
         device_index: Some(device.index),
+        integrated: device.integrated,
     })
 }
 
@@ -506,6 +550,7 @@ pub fn remove() -> Result<Value, ApiError> {
         })?;
     }
     *INSTALL.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    LAST_INTEGRATED.store(-1, Ordering::Relaxed);
     Ok(status_json())
 }
 
@@ -610,7 +655,11 @@ fn install_worker(pack: &Pack, cancel: &AtomicBool) -> Result<(), InstallError> 
         .map_err(|e| InstallError::Probe(format!("CPU runtime: {e:?}")))?;
     let devices = runtime_locator::list_devices_with_backend(&info.exe, &info.dir, Some(&library))
         .map_err(|e| InstallError::Probe(format!("--list-devices: {e:?}")))?;
-    let device = choose_device(&parse_devices(&devices)).map(|d| d.name.clone());
+    let parsed_devices = parse_devices(&devices);
+    let chosen = choose_device(&parsed_devices);
+    let device = chosen.map(|d| d.name.clone());
+    let integrated = chosen.and_then(|d| d.integrated);
+    set_last_integrated(integrated);
     stage(97, "Устанавливаю…");
     let state = PackState {
         build: manifest().build.clone(),
@@ -618,6 +667,7 @@ fn install_worker(pack: &Pack, cancel: &AtomicBool) -> Result<(), InstallError> 
         version: manifest().version.clone(),
         backend: pack.backend.clone(),
         device,
+        integrated,
         installed_at: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
     };
     let bytes = serde_json::to_vec_pretty(&state).map_err(|e| InstallError::Io(e.to_string()))?;
@@ -629,142 +679,4 @@ fn install_worker(pack: &Pack, cancel: &AtomicBool) -> Result<(), InstallError> 
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn manifest_matches_runtime_pin() {
-        let runtime: serde_json::Value =
-            serde_json::from_str(include_str!("../../summary-runtime-manifest.json")).unwrap();
-        assert_eq!(manifest().build, runtime["build"]);
-        assert_eq!(manifest().commit, runtime["commit"]);
-        assert_eq!(manifest().version, runtime["version"]);
-        assert!(!manifest().packs.is_empty());
-    }
-
-    #[test]
-    fn pack_is_well_formed() {
-        for (key, pack) in &manifest().packs {
-            assert!(pack
-                .url
-                .starts_with("https://github.com/ggml-org/llama.cpp/releases/download/"));
-            assert_eq!(pack.sha256.len(), 64);
-            assert!(pack.sha256.chars().all(|c| c.is_ascii_hexdigit()));
-            assert!(pack.compressed_bytes > 0);
-            assert!(pack.installed_bytes > 0);
-            assert!(matches!(pack.format.as_str(), "tar.gz" | "zip"));
-            assert!(!pack.library.is_empty(), "{key}");
-            assert!(pack.url.ends_with(&pack.asset));
-        }
-    }
-
-    #[test]
-    fn device_lines_are_parsed_and_discrete_is_preferred() {
-        let text = "Available devices:\n  Vulkan0: Intel(R) Iris(R) Xe Graphics (23859 MiB, 13809 MiB free)\n  Vulkan1: NVIDIA GeForce RTX 4060 (8188 MiB, 7000 MiB free)\n";
-        let devices = parse_devices(text);
-        assert_eq!(devices.len(), 2);
-        assert_eq!(devices[0].index, 0);
-        assert_eq!(devices[1].free_mb, 7000);
-        assert_eq!(choose_device(&devices).map(|d| d.index), Some(1));
-        assert_eq!(
-            choose_device(&parse_devices("Available devices:\n  (none)\n")),
-            None
-        );
-    }
-
-    #[test]
-    fn vulkan_device_type_outranks_free_memory() {
-        let text = "\
-0.00.048.797 D ggml_vulkan: Found 2 Vulkan devices:
-0.00.049.149 D ggml_vulkan: 0 = NVIDIA GeForce RTX 4060 (NVIDIA proprietary driver) | uma: 0 | rebar: 1 | fp16: 1
-0.00.049.150 D ggml_vulkan: 1 = AMD Radeon(TM) Graphics (AMD proprietary driver) | uma: 1 | rebar: 1 | fp16: 1
-Available devices:
-  Vulkan0: NVIDIA GeForce RTX 4060 (7956 MiB, 7188 MiB free)
-  Vulkan1: AMD Radeon(TM) Graphics (16200 MiB, 15390 MiB free)
-";
-        let devices = parse_devices(text);
-        assert_eq!(devices[0].integrated, Some(false));
-        assert_eq!(devices[1].integrated, Some(true));
-        assert_eq!(choose_device(&devices).map(|d| d.index), Some(0));
-        assert_eq!(choose_device(&devices[1..]).map(|d| d.index), Some(1));
-    }
-
-    #[test]
-    fn generic_radeon_name_is_not_discrete_without_type() {
-        for name in [
-            "AMD Radeon(TM) Graphics",
-            "AMD Radeon Graphics (RADV RENOIR)",
-        ] {
-            let text = format!(
-                "Available devices:\n  Vulkan0: NVIDIA GeForce RTX 4060 (7956 MiB, 7188 MiB free)\n  Vulkan1: {name} (16200 MiB, 15390 MiB free)\n"
-            );
-            let devices = parse_devices(&text);
-            assert_eq!(choose_device(&devices).map(|d| d.index), Some(0), "{name}");
-        }
-    }
-
-    #[test]
-    fn unsafe_archive_entries_are_rejected() {
-        assert!(!archive::safe_entry("../evil"));
-        assert!(!archive::safe_entry("/etc/passwd"));
-        assert!(!archive::safe_entry("-rf"));
-        assert!(archive::safe_entry("llama-b12182/libggml-vulkan.so"));
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn tar_extracts_only_the_backend_library() {
-        let base = std::env::temp_dir().join(format!(
-            "mr-gpu-tar-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        let src = base.join("src/pkg");
-        let dest = base.join("dest");
-        std::fs::create_dir_all(&src).unwrap();
-        std::fs::write(src.join("libggml-vulkan.so"), b"vulkan-backend").unwrap();
-        let archive = base.join("pack.tar.gz");
-        let status = std::process::Command::new("tar")
-            .args(["-czf"])
-            .arg(&archive)
-            .arg("-C")
-            .arg(base.join("src"))
-            .arg("pkg")
-            .status()
-            .unwrap();
-        assert!(status.success());
-        let path = archive::extract_library(&archive, "tar.gz", "libggml-vulkan.so", &dest)
-            .expect("tar extraction");
-        assert_eq!(std::fs::read(path).unwrap(), b"vulkan-backend");
-        let _ = std::fs::remove_dir_all(&base);
-    }
-
-    #[test]
-    fn zip_extracts_only_the_backend_library() {
-        use std::io::Write;
-        let base = std::env::temp_dir().join(format!(
-            "mr-gpu-zip-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&base).unwrap();
-        let archive = base.join("pack.zip");
-        let file = std::fs::File::create(&archive).unwrap();
-        let mut zip = zip::ZipWriter::new(file);
-        let options = zip::write::SimpleFileOptions::default();
-        zip.start_file("pkg/ggml-vulkan.dll", options).unwrap();
-        zip.write_all(b"vulkan-backend").unwrap();
-        zip.finish().unwrap();
-        let dest = base.join("dest");
-        let path = archive::extract_library(&archive, "zip", "ggml-vulkan.dll", &dest)
-            .expect("zip extraction");
-        assert_eq!(std::fs::read(path).unwrap(), b"vulkan-backend");
-        let _ = std::fs::remove_dir_all(&base);
-    }
-}
+mod tests;

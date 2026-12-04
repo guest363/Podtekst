@@ -4,6 +4,7 @@ mod backend;
 mod cache;
 pub mod catalog;
 pub mod config;
+#[cfg(any(debug_assertions, test))]
 mod fake;
 #[cfg(not(target_os = "android"))]
 pub mod gpu;
@@ -40,6 +41,10 @@ pub mod gpu {
             "gpu_unsupported",
             "Ускорение GPU на этой платформе не поддерживается.",
         ))
+    }
+
+    pub(super) fn cached_integrated_uma() -> Option<bool> {
+        None
     }
 }
 mod id;
@@ -176,6 +181,7 @@ pub fn init() {
 pub fn shutdown() {
     #[cfg(not(target_os = "android"))]
     sidecar::kill_current();
+    pipeline::clear_reranker_cache();
 }
 
 pub fn invalidate_model_cache() {

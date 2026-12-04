@@ -81,6 +81,8 @@ export type OutLang = 'ru' | 'en'
 export type SummaryRole = 'plain' | 'decision' | 'task' | 'status'
 export type InlineSegment = { kind: 'text' | 'bold' | 'code'; value: string }
 
+export type SummaryItemConfidence = 'high' | 'low'
+
 export type TaskMeta = {
   assignee: string | null
   deadline: string | null
@@ -92,6 +94,8 @@ export type SummaryItem = {
   role: SummaryRole
   task?: TaskMeta
   source_turns?: number[]
+  confidence?: SummaryItemConfidence
+  confidence_note?: string | null
 }
 
 export type SummarySection = {

@@ -25,7 +25,7 @@
 - `src/onnx/segmentation.rs` - PyAnnote 3.0 Powerset: окна 10 с с шагом 2 с, VAD-гейт тишины, батчинг при динамической оси, маски перекрытий и локальные метки спикеров.
 - `src/onnx/features.rs` - вычисление 80-полосных лог-мел спектрограмм; in-place смешанное БПФ с переиспользуемыми буферами.
 - `src/onnx/unigram.rs` - чистый SentencePiece Unigram токенизатор по `tokenizer.json` (NFKC + Metaspace + Viterbi, до 8192 токенов).
-- `src/onnx/reranker.rs` - локальный кросс-энкодер `BgeReranker` (`bge-reranker-v2-m3` INT8, CPU-сессия, батчинг по 16 пар).
+- `src/onnx/reranker.rs` - локальный кросс-энкодер `BgeReranker` (`bge-reranker-v2-m3` INT8, CPU-сессия, батчинг по 16 пар с сортировкой по длине).
 - `src/dictionary.rs` - чистая пост-замена пар `услышано => термин` для текста без CTC.
 
 ## 3. Состояние и известные ограничения (не «чинить» без задачи)

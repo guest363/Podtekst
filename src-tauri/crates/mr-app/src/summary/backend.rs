@@ -35,6 +35,7 @@ pub struct GenerateRequest {
     pub n_ctx: u32,
     pub threads: u32,
     pub stop: Vec<String>,
+    pub grammar: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -126,16 +127,5 @@ pub fn fake_mode() -> Option<&'static str> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn cancel_token_is_shared() {
-        let a = CancelToken::new();
-        let b = a.clone();
-        assert!(!b.is_cancelled());
-        a.cancel();
-        assert!(b.is_cancelled());
-        assert_eq!(b.check(), Err(BackendError::Cancelled));
-    }
-}
+#[path = "backend_tests.rs"]
+mod tests;

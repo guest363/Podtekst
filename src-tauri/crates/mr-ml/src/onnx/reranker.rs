@@ -5,8 +5,10 @@ use super::accel::SessionProfile;
 use super::session::{OrtSession, ShapeDataI64};
 use super::unigram::UnigramTokenizer;
 
-pub const MAX_RERANK_TOKENS: usize = 8192;
-const RERANK_BATCH_SIZE: usize = 16;
+// Потолок 512 токенов и батч 4 удерживают RSS реранкера в безопасных пределах:
+// при 8192×16 матрица внимания BGE давала пики до ~28 GiB и OOM-kill.
+pub const MAX_RERANK_TOKENS: usize = 512;
+const RERANK_BATCH_SIZE: usize = 4;
 
 /// Локальный кросс-энкодер `bge-reranker-v2-m3` INT8 поверх ONNX Runtime.
 pub struct BgeReranker {
@@ -52,20 +54,36 @@ impl BgeReranker {
             return Ok(Vec::new());
         }
 
-        let mut scores = Vec::with_capacity(pairs.len());
+        let mut q_cache: HashMap<&str, Vec<i64>> = HashMap::new();
+        let mut d_cache: HashMap<&str, Vec<i64>> = HashMap::new();
+        let encoded: Vec<Vec<i64>> = pairs
+            .iter()
+            .map(|&(q, d)| {
+                if !q_cache.contains_key(q) {
+                    q_cache.insert(q, self.tokenizer.encode_text(q));
+                }
+                if !d_cache.contains_key(d) {
+                    d_cache.insert(d, self.tokenizer.encode_text(d));
+                }
+                self.tokenizer
+                    .pack_pair(&q_cache[q], &d_cache[d], MAX_RERANK_TOKENS)
+            })
+            .collect();
+        // Сортировка по длине убирает лишний паддинг в CPU-батчах с разбросом длин реплик.
+        let mut order: Vec<usize> = (0..encoded.len()).collect();
+        order.sort_unstable_by_key(|&i| encoded[i].len());
+
+        let mut scores = vec![0.0_f32; pairs.len()];
         let pad_id = self.tokenizer.pad_id();
 
-        for chunk in pairs.chunks(RERANK_BATCH_SIZE) {
-            let encoded: Vec<Vec<i64>> = chunk
-                .iter()
-                .map(|(q, d)| self.tokenizer.encode_pair(q, d, MAX_RERANK_TOKENS))
-                .collect();
-            let max_seq = encoded.iter().map(Vec::len).max().unwrap_or(1).max(1);
-            let batch_size = encoded.len();
+        for batch in order.chunks(RERANK_BATCH_SIZE) {
+            let max_seq = batch.last().map(|&i| encoded[i].len()).unwrap_or(1).max(1);
+            let batch_size = batch.len();
 
             let mut input_ids = vec![pad_id; batch_size * max_seq];
             let mut attention_mask = vec![0_i64; batch_size * max_seq];
-            for (row, tokens) in encoded.iter().enumerate() {
+            for (row, &orig_idx) in batch.iter().enumerate() {
+                let tokens = &encoded[orig_idx];
                 let offset = row * max_seq;
                 input_ids[offset..offset + tokens.len()].copy_from_slice(tokens);
                 attention_mask[offset..offset + tokens.len()].fill(1);
@@ -96,7 +114,9 @@ impl BgeReranker {
             if let Some(bad) = values.iter().position(|v| !v.is_finite()) {
                 return Err(format!("Некорректный нечисловой логит в позиции {bad}"));
             }
-            scores.extend(values);
+            for (&orig_idx, val) in batch.iter().zip(values) {
+                scores[orig_idx] = val;
+            }
         }
 
         Ok(scores)
@@ -108,16 +128,5 @@ fn resolve_name(names: &[String], expected: &str) -> Option<String> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::BgeReranker;
-    use std::path::Path;
-
-    #[test]
-    fn missing_dir_fails_with_clear_message() {
-        let missing = Path::new("/tmp/nonexistent-podtekst-reranker-dir");
-        let err = BgeReranker::load(missing)
-            .err()
-            .expect("ошибка отсутствующей модели");
-        assert!(err.contains("model_int8.onnx"));
-    }
-}
+#[path = "reranker_tests.rs"]
+mod tests;

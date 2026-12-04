@@ -83,6 +83,7 @@ const presetFor = (id: string): SummaryPreset | null => {
 
 export const pickPreset = async (id: string): Promise<void> => {
   summaryState.pendingDowngrade = false
+  summaryState.pendingForce = false
   summaryState.manualChoice = true
   summaryState.chosenPresetId = id
   summaryState.error = null
@@ -104,6 +105,7 @@ export const pickPreset = async (id: string): Promise<void> => {
   const preset = presetFor(id)
   if (preset?.sensitive) {
     summaryState.pendingPresetId = id
+    summaryState.pendingForce = Boolean(summaryState.record)
     summaryState.phase = 'confirm-sensitive'
     summaryState.expanded = true
     return
@@ -115,19 +117,24 @@ export const confirmSensitive = (): void => {
   const id = summaryState.pendingPresetId
   if (!id) return
   const allowDowngrade = summaryState.pendingDowngrade
+  const force = summaryState.pendingForce
   summaryState.pendingPresetId = ''
   summaryState.pendingDowngrade = false
+  summaryState.pendingForce = false
   void generateSummary(id, {
     confirmSensitive: true,
     allowDowngrade,
     replace: Boolean(summaryState.record),
-    force: summaryState.stale || allowDowngrade,
+    // Повторная сборка чувствительного шаблона обязана идти с force, иначе
+    // свежий кэш того же шаблона сразу вернёт старый результат.
+    force: force || Boolean(summaryState.record) || summaryState.stale || allowDowngrade,
   })
 }
 
 export const cancelSensitive = (): void => {
   summaryState.pendingPresetId = ''
   summaryState.pendingDowngrade = false
+  summaryState.pendingForce = false
   summaryState.phase = summaryState.record ? 'result' : 'suggest'
   summaryState.expanded = true
 }
@@ -170,6 +177,7 @@ export const generateSummary = async (
   }
   if (preset.sensitive && !opts.confirmSensitive) {
     summaryState.pendingPresetId = presetId
+    summaryState.pendingForce = opts.force === true || Boolean(summaryState.record)
     summaryState.chosenPresetId = presetId
     summaryState.phase = 'confirm-sensitive'
     summaryState.expanded = true
@@ -198,6 +206,7 @@ export const generateSummary = async (
 
   summaryState.chosenPresetId = presetId
   summaryState.pendingDowngrade = false
+  summaryState.pendingForce = false
   summaryState.error = null
   summaryState.notice = ''
   summaryState.phase = 'generating'

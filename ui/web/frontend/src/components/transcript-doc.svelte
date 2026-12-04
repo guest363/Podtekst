@@ -267,11 +267,11 @@ const detachSpeaker = async (index: number): Promise<void> => {
     await tick()
     const cards = Array.from(document.querySelectorAll<HTMLElement>('.speaker-card'))
     const targetCard =
-      cards.find((c) => c.querySelector('.speaker-name')?.textContent?.includes(newName)) ||
+      cards.find((c) => (c.querySelector('.speaker-name')?.textContent || '').trim() === newName) ||
       document.querySelector<HTMLElement>('.speaker-card:not(.matched)')
+    targetCard?.scrollIntoView({ behavior: 'auto', block: 'nearest' })
     const input = targetCard?.querySelector<HTMLInputElement>('.assign-name-input')
     input?.focus()
-    targetCard?.scrollIntoView({ behavior: 'smooth', block: 'nearest' })
   }
 }
 

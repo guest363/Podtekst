@@ -8,6 +8,7 @@
 - [../../tools/diar_eval/baseline.json](../../tools/diar_eval/baseline.json) - текущие метрики и известные разрывы.
 - [EXTERNAL-BENCHMARKS.md](EXTERNAL-BENCHMARKS.md) - внешние ориентиры.
 - [../tools/diar_eval/README.md](../../tools/diar_eval/README.md) - команды инструментов.
+- [../../tools/summary_eval/README.md](../../tools/summary_eval/README.md) - стенд качества локальных итогов: синтетический корпус с эталонами и своя базовая линия, в SPEC не входит.
 
 ## Локальный корень данных
 

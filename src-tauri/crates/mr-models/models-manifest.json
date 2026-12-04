@@ -193,39 +193,39 @@
       "description": "Биометрические отпечатки голосов (192-dim) для узнавания участников."
     },
     {
-      "id": "sum-ruadapt-qwen3-4b-instruct-q5km",
+      "id": "sum-qwen35-9b-ud-q4kxl",
       "kind": "summary",
       "tier": "",
-      "title": "RuadaptQwen3-4B Instruct (итоги, Q5_K_M)",
-      "title_en": "RuadaptQwen3-4B Instruct (summary, Q5_K_M)",
-      "version": "2507-q5km-1",
+      "title": "Qwen3.5-9B (итоги, UD-Q4_K_XL)",
+      "title_en": "Qwen3.5-9B (summary, UD-Q4_K_XL)",
+      "version": "3.5-9b-ud-q4kxl-1",
       "order": 7,
-      "quant": "Q5_K_M",
+      "quant": "UD-Q4_K_XL",
       "upstream": {
         "kind": "hf",
-        "repo": "RefalMachine/RuadaptQwen3-4B-Instruct-GGUF",
-        "revision": "0cf4a934b379b3d070116164aaa6e5db1c7d4198",
-        "version": "2507"
+        "repo": "unsloth/Qwen3.5-9B-GGUF",
+        "revision": "3885219b6810b007914f3a7950a8d1b469d598a5",
+        "version": "3.5-9B"
       },
       "files": [
         {
-          "filename": "Q5_K_M.gguf",
-          "url_hf": "https://huggingface.co/RefalMachine/RuadaptQwen3-4B-Instruct-GGUF/resolve/0cf4a934b379b3d070116164aaa6e5db1c7d4198/Q5_K_M.gguf",
+          "filename": "Qwen3.5-9B-UD-Q4_K_XL.gguf",
+          "url_hf": "https://huggingface.co/unsloth/Qwen3.5-9B-GGUF/resolve/3885219b6810b007914f3a7950a8d1b469d598a5/Qwen3.5-9B-UD-Q4_K_XL.gguf",
           "mirrors": [],
-          "size_bytes": 2878740608,
-          "sha256": "a2fe9351a264ee29234e5f09e949e57a3e7648984c3d503d83ee1c096c57c1b9",
+          "size_bytes": 5966095584,
+          "sha256": "6f5d30666c2d8ae16a306e616d95341dcf3cc46810df84d7e6f5a7d1e4c1b293",
           "optional": false
         }
       ],
       "embedding_space": null,
       "license": "Apache-2.0",
-      "license_url": "https://huggingface.co/RefalMachine/RuadaptQwen3-4B-Instruct-GGUF",
-      "source_url": "https://huggingface.co/RefalMachine/RuadaptQwen3-4B-Instruct-GGUF",
-      "description": "Локальные итоги встреч. 2,68 ГиБ на диске. Нужно не меньше 6,5 ГиБ свободной памяти.",
+      "license_url": "https://huggingface.co/Qwen/Qwen3.5-9B",
+      "source_url": "https://huggingface.co/unsloth/Qwen3.5-9B-GGUF",
+      "description": "Локальные итоги встреч (Qwen3.5-9B). 5,56 ГиБ на диске. Нужно не меньше 16 ГиБ ОЗУ и 8,0 ГиБ свободной памяти.",
       "context_tokens": 16384,
-      "ram_mb": 5530,
-      "required_free_mb": 6656,
-      "min_system_ram_mb": 12288
+      "ram_mb": 7168,
+      "required_free_mb": 8192,
+      "min_system_ram_mb": 16384
     },
     {
       "id": "sum-bge-reranker-v2-m3-int8",

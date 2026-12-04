@@ -332,6 +332,8 @@ fn parse_template(body: &Value) -> Result<CustomTemplate, ApiError> {
 
 fn prompt_hash(t: &CustomTemplate) -> String {
     let mut hasher = Sha256::new();
+    // Общие промпты тоже меняют итог шаблона: без варианта в хеше старые итоги остаются fresh.
+    hasher.update(mr_summarize::prompt::PROMPT_VARIANT.as_bytes());
     for field in [&t.label, &t.role, &t.domain] {
         hasher.update(field.as_bytes());
         hasher.update([0u8]);

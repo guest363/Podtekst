@@ -58,6 +58,8 @@ fn optional_sections_drop_before_required() {
                 role: mr_summarize::SectionRole::Plain,
                 task: None,
                 source_turns: Vec::new(),
+                confidence: None,
+                confidence_note: None,
             }],
         });
     artifact.summary.items_total = 4;

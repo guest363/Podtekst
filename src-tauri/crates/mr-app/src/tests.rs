@@ -1404,4 +1404,108 @@ mod live_api_tests {
         std::env::remove_var("MEETING_RECORDER_DATA_DIR");
         let _ = std::fs::remove_dir_all(&base);
     }
+
+    #[test]
+    fn recordings_search_matches_transcript_and_summary() {
+        let _guard = super::TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let base =
+            std::env::temp_dir().join(format!("mr-search-{}-{}", std::process::id(), now_secs()));
+        std::env::set_var("MEETING_RECORDER_DATA_DIR", &base);
+        std::fs::create_dir_all(&base).unwrap();
+        let cfg = serde_json::json!({"save_dir": base.to_string_lossy()});
+        std::fs::write(base.join("config.json"), serde_json::to_vec(&cfg).unwrap()).unwrap();
+
+        let rec = base.join("rec_01.wav");
+        std::fs::write(&rec, b"RIFF").unwrap();
+        let long_text = format!("{} проверка длинной строки", "слово ".repeat(24));
+        std::fs::write(
+            base.join("rec_01.transcript.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "utterances": [
+                    {"start": 12.5, "speaker": "Speaker_01", "text": "TokenAlpha check"},
+                    {"start": 30.0, "speaker": "Speaker_02", "text": "Second TokenAlpha"},
+                    {"start": 45.0, "speaker": "Иван Петров", "text": long_text},
+                ]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        std::fs::write(base.join("rec_01.summary.md"), "## Summary\nTokenBeta\n").unwrap();
+
+        let port = free_port();
+        let state = Arc::new(Mutex::new(recording::RecordingState::default()));
+        std::thread::spawn(move || {
+            run_http_server(state, port);
+        });
+
+        let expected = rec.to_string_lossy().to_string();
+        let (st, v) = json(http(
+            port,
+            "GET",
+            "/api/recordings/search?q=tokenalpha",
+            &[],
+            &[],
+        ));
+        assert_eq!(st, 200);
+        let m = &v["matches"].as_array().unwrap()[0];
+        assert_eq!(m["path"], expected);
+        assert_eq!(m["source"], "transcript");
+        assert_eq!(m["time_sec"], 12.5);
+        assert_eq!(m["speaker"], "Speaker_01");
+        assert_eq!(m["count"], 2);
+        assert!(m["snippet"].as_str().unwrap().contains("TokenAlpha"));
+
+        for (q, src) in [
+            ("speaker_01", "transcript"),
+            ("tokenbeta", "summary"),
+            // Кириллица в URL-кодировке («длин» -> %D0%B4%D0%BB%D0%B8%D0%BD) и поиск по имени спикера.
+            ("%D0%B4%D0%BB%D0%B8%D0%BD", "transcript"),
+            ("%D0%BF%D0%B5%D1%82%D1%80%D0%BE%D0%B2", "transcript"),
+        ] {
+            let (st, v) = json(http(
+                port,
+                "GET",
+                &format!("/api/recordings/search?q={q}"),
+                &[],
+                &[],
+            ));
+            assert_eq!(st, 200);
+            let arr = v["matches"].as_array().unwrap();
+            assert_eq!(arr.len(), 1, "query={q}");
+            assert_eq!(arr[0]["path"], expected);
+            assert_eq!(arr[0]["source"], src);
+        }
+
+        // Обновление файла на диске должно сбрасывать кэш по размеру и mtime.
+        std::fs::write(
+            base.join("rec_01.summary.md"),
+            "## Summary\nTokenGamma обновлено\n",
+        )
+        .unwrap();
+        let (_, v_old) = json(http(
+            port,
+            "GET",
+            "/api/recordings/search?q=tokenbeta",
+            &[],
+            &[],
+        ));
+        assert!(v_old["matches"].as_array().unwrap().is_empty());
+        let (_, v_new) = json(http(
+            port,
+            "GET",
+            "/api/recordings/search?q=tokengamma",
+            &[],
+            &[],
+        ));
+        assert_eq!(v_new["matches"].as_array().unwrap().len(), 1);
+
+        let (st, v) = json(http(port, "GET", "/api/recordings/search?q=", &[], &[]));
+        assert_eq!(st, 200);
+        assert!(v["matches"].as_array().unwrap().is_empty());
+
+        std::env::remove_var("MEETING_RECORDER_DATA_DIR");
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }

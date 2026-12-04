@@ -298,6 +298,7 @@ fn strips_closed_range_inline_and_truncated_citations() {
 - Собрали стенд [#1, #2].
 - Обновили конфигурацию модуля [#3-#6]
 - Перенесли релиз на пятницу [#3,#4,#5,#45
+- - Проверили миграцию (#9,#10)
 ## Задачи
 - Дописать автотесты [#7]; Кто: Анна; Срок: до пятницы [#8]
 ";
@@ -309,6 +310,8 @@ fn strips_closed_range_inline_and_truncated_citations() {
     assert_eq!(done.items[1].evidence, vec![3, 4, 5, 6]);
     assert_eq!(done.items[2].text, "Перенесли релиз на пятницу");
     assert_eq!(done.items[2].evidence, vec![3, 4, 5, 45]);
+    assert_eq!(done.items[3].text, "Проверили миграцию");
+    assert_eq!(done.items[3].evidence, vec![9, 10]);
 
     let tasks = parsed.sections.iter().find(|s| s.id == "tasks").unwrap();
     assert_eq!(tasks.items[0].text, "Дописать автотесты");
@@ -407,4 +410,35 @@ fn methodology_heading_tail_and_universal_absence_work() {
             .and_then(|t| t.assignee.as_deref()),
         Some("Анна")
     );
+}
+
+#[test]
+fn task_parser_cleans_comma_or_duplicate_meta_and_rejects_now_deadline() {
+    let parsed = parse(
+        "## Задачи\n\
+         - Проверить кэш, Кто: Борис, Срок: сейчас\n\
+         - Обновить схему — Кто: Анна; Срок: до пятницы; Кто: Повтор\n",
+        p("meeting"),
+    )
+    .unwrap();
+    let tasks = parsed.sections.iter().find(|s| s.id == "tasks").unwrap();
+    assert_eq!(tasks.items.len(), 2);
+    assert_eq!(tasks.items[0].text, "Проверить кэш");
+    let first = tasks.items[0].task.as_ref().unwrap();
+    assert_eq!(first.assignee.as_deref(), Some("Борис"));
+    assert_eq!(first.deadline, None);
+
+    assert_eq!(tasks.items[1].text, "Обновить схему");
+    let second = tasks.items[1].task.as_ref().unwrap();
+    assert_eq!(second.assignee.as_deref(), Some("Анна"));
+    assert_eq!(second.deadline.as_deref(), Some("до пятницы"));
+
+    let anon = parse(
+        "## Задачи\n- Проверить отчёт; Кто: Спикер 1; Срок: завтра\n- Отправить акт; Кто: Собеседник 2\n",
+        p("meeting"),
+    )
+    .unwrap();
+    let anon_tasks = anon.sections.iter().find(|s| s.id == "tasks").unwrap();
+    assert_eq!(anon_tasks.items[0].task.as_ref().unwrap().assignee, None);
+    assert_eq!(anon_tasks.items[1].task.as_ref().unwrap().assignee, None);
 }

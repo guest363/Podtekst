@@ -156,6 +156,7 @@ pub(super) fn serve_transcribe_stream(request: tiny_http::Request) {
         // Без паузы первый же опрос «не running» закрывал поток раньше, чем
         // summary успевал выставить SUMMARY_ACTIVE.
         let mut idle_ticks = 0u8;
+        let mut last_write = std::time::Instant::now();
         loop {
             let (fresh, total, running) = crate::transcribe::take_new_events(since);
             let mut buf = String::new();
@@ -169,7 +170,13 @@ pub(super) fn serve_transcribe_stream(request: tiny_http::Request) {
             }
             since = total;
             let wrote = !buf.is_empty();
-            if (wrote && out.write_all(buf.as_bytes()).is_err()) || out.flush().is_err() {
+            if !flush_sse_frame(
+                &mut out,
+                buf.as_bytes(),
+                &mut last_write,
+                std::time::Instant::now(),
+                SSE_KEEPALIVE_INTERVAL,
+            ) {
                 return;
             }
             if !running {
@@ -186,6 +193,35 @@ pub(super) fn serve_transcribe_stream(request: tiny_http::Request) {
             std::thread::sleep(std::time::Duration::from_millis(300));
         }
     }
+}
+
+#[cfg(any(feature = "onnx", test))]
+const SSE_KEEPALIVE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5);
+
+#[cfg(any(feature = "onnx", test))]
+fn flush_sse_frame<W: std::io::Write>(
+    out: &mut W,
+    payload: &[u8],
+    last_write: &mut std::time::Instant,
+    now: std::time::Instant,
+    keepalive_interval: std::time::Duration,
+) -> bool {
+    if !payload.is_empty() {
+        if out.write_all(payload).is_err() || out.flush().is_err() {
+            return false;
+        }
+        *last_write = now;
+        return true;
+    }
+    if now.saturating_duration_since(*last_write) >= keepalive_interval {
+        // Периодический комментарий SSE выявляет обрыв сокета при простое,
+        // чтобы соединение освобождало слот MAX_ACTIVE_REQUESTS = 64.
+        if out.write_all(b":\n\n").is_err() || out.flush().is_err() {
+            return false;
+        }
+        *last_write = now;
+    }
+    true
 }
 
 #[cfg(feature = "onnx")]
@@ -527,3 +563,7 @@ pub(super) fn handle_models_update(request: tiny_http::Request, body: serde_json
         200,
     );
 }
+
+#[cfg(test)]
+#[path = "transcribe_api_tests.rs"]
+mod tests;

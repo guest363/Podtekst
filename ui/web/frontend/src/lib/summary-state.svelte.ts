@@ -24,6 +24,7 @@ type SummaryState = {
   chosenPresetId: string
   pendingPresetId: string
   pendingDowngrade: boolean
+  pendingForce: boolean
   manualChoice: boolean
   record: SummaryRecord | null
   sourceRev: string
@@ -58,6 +59,7 @@ export const summaryState: SummaryState = $state({
   chosenPresetId: '',
   pendingPresetId: '',
   pendingDowngrade: false,
+  pendingForce: false,
   manualChoice: false,
   record: null,
   sourceRev: '',

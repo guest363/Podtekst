@@ -5,7 +5,8 @@ use mr_summarize::artifact::{
     SummaryBody, Timings, Warning,
 };
 use mr_summarize::{
-    classify, parse, preset, prompt, text, Detail, NoReranker, PairScorer, SummaryError, Transcript,
+    classify, parse, preset, prompt, text, ClaimVerifier, Detail, NoReranker, PairScorer,
+    SummaryError, Transcript, VerifyCandidate, VerifyVerdict,
 };
 
 use super::backend::{
@@ -15,6 +16,7 @@ use super::config::{self, RUNTIME_COMMIT};
 use super::store::Paths;
 
 mod budget;
+mod structured_map;
 
 const SHORT_SOURCE_CHARS: usize = 12_000;
 
@@ -83,7 +85,7 @@ pub fn run(
         tokens_total: 0,
     });
     let chars = transcript.total_chars();
-    let max_tokens = spec.detail.max_tokens();
+    let max_tokens = effective_max_tokens(spec.detail, chars);
     let mut warnings: Vec<Warning> = Vec::new();
     if check.short {
         warnings.push(Warning::ShortSource);
@@ -105,14 +107,13 @@ pub fn run(
     let mut reduce_levels = 0usize;
     let mut ctx = GenCtx {
         info: &info,
+        detail: spec.detail,
         max_tokens,
         cancel,
         on_event: &mut *on_event,
         retry: &mut retry,
         language,
     };
-    let mut map_warnings: Vec<Warning> = Vec::new();
-    let mut map_injection = 0usize;
     let plan = budget::plan(backend, preset, &transcript, chars, &ctx)?;
     let prepare_load_ms = backend.last_load_ms();
     let prepare_ms = (prepare_started.elapsed().as_millis() as u64).saturating_sub(prepare_load_ms);
@@ -120,79 +121,34 @@ pub fn run(
     let single = matches!(&plan, budget::Plan::Single(_));
     let (parsed, last_request) = match plan {
         budget::Plan::Single(prompt) => {
-            let generated = generate_with_retry(backend, prompt, preset, &mut ctx)?;
+            let generated = generate_with_retry(
+                backend,
+                prompt,
+                preset,
+                output_language,
+                &transcript,
+                &mut ctx,
+            )?;
             (generated.parsed, Some(generated.prompt))
         }
         budget::Plan::Map(plan) => {
             coverage = plan.coverage;
             truncated = coverage < 1.0;
             chunk_count = plan.requests.len();
-            let mut merged = parse::empty(preset);
-            let mut partials: Vec<String> = Vec::new();
-            let mut empty_chunks = 0usize;
-            let mut last_map_request = None;
-            for (index, prompt) in plan.requests.into_iter().enumerate() {
-                cancel.check().map_err(map_backend)?;
-                (ctx.on_event)(BackendEvent {
-                    phase: Phase::Map,
-                    tokens_done: index as u32,
-                    tokens_total: chunk_count as u32,
-                });
-                let generated = generate_with_retry(backend, prompt, preset, &mut ctx)?;
-                last_map_request = Some(generated.prompt);
-                let items = generated
-                    .parsed
-                    .sections
-                    .iter()
-                    .map(|s| s.items.len())
-                    .sum::<usize>();
-                if items == 0 {
-                    empty_chunks += 1;
-                }
-                partials.push(generated.raw);
-                for warning in &generated.parsed.warnings {
-                    if !map_warnings.contains(warning) {
-                        map_warnings.push(*warning);
-                    }
-                }
-                map_injection += generated.parsed.injection_flagged;
-                for (target, source) in merged.sections.iter_mut().zip(generated.parsed.sections) {
-                    target.items.extend(source.items);
-                }
-                merged.parser_recovered += generated.parsed.parser_recovered;
-            }
-            if empty_chunks * 10 > chunk_count * 3 {
-                warnings.push(Warning::CoverageLow);
-            }
-            if merged.sections.iter().all(|s| s.items.is_empty()) {
-                return Err(super::SummaryJobError::InvalidOutput);
-            }
-            if chunk_count == 1 {
-                (merged, last_map_request)
-            } else {
-                (ctx.on_event)(BackendEvent {
-                    phase: Phase::Reduce,
-                    tokens_done: 0,
-                    tokens_total: 0,
-                });
-                match budget::reduce(backend, preset, &partials, &mut ctx, &mut reduce_levels)? {
-                    budget::Reduction::Generated(generated) => {
-                        (generated.parsed, Some(generated.prompt))
-                    }
-                    budget::Reduction::Merge(repair_request) => {
-                        // Reduce не дал валидных секций: не теряем job, отдаём
-                        // заземлённый merge частичных ответов.
-                        merged.parser_recovered += 1;
-                        warnings.push(Warning::ParserRecovered);
-                        ctx.retry.reason = Some("reduce_invalid".to_string());
-                        (merged, repair_request)
-                    }
-                }
-            }
+            reduce_levels = 1;
+            let parsed = structured_map::run_structured_map(
+                backend,
+                preset,
+                &transcript,
+                plan,
+                output_language,
+                &mut ctx,
+                &mut warnings,
+            )?;
+            (parsed, None)
         }
     };
-    warnings.extend(map_warnings);
-    if map_injection > 0 && !warnings.contains(&Warning::InjectionSuspected) {
+    if parsed.injection_flagged > 0 && !warnings.contains(&Warning::InjectionSuspected) {
         warnings.push(Warning::InjectionSuspected);
     }
 
@@ -203,15 +159,27 @@ pub fn run(
     });
     let mut verify_ms = 0u64;
     let started_grounding = Instant::now();
-    let mut scorer = build_pair_scorer();
-    let mut grounded = mr_summarize::grounding::ground(
-        &parsed,
-        &transcript,
-        preset,
-        spec.detail,
-        output_language,
-        scorer.as_mut(),
-    );
+    let mut scorer = build_pair_scorer(&info.runtime);
+    let verify_nonce = prompt::new_nonce(&transcript.utterances);
+    let mut grounded = {
+        let mut verifier = BackendClaimVerifier {
+            backend,
+            info: &info,
+            cancel,
+            on_event: &mut *ctx.on_event,
+            verify_nonce: &verify_nonce,
+        };
+        mr_summarize::grounding::ground_with_verifier(
+            &parsed,
+            &transcript,
+            preset,
+            spec.detail,
+            output_language,
+            scorer.as_mut(),
+            &mut verifier,
+        )
+    };
+    cancel.check().map_err(map_backend)?;
     verify_ms += started_grounding.elapsed().as_millis() as u64;
     let count_items = |grounded: &mr_summarize::grounding::GroundedSummary| -> usize {
         grounded
@@ -242,15 +210,20 @@ pub fn run(
             .iter()
             .any(|section| section.role == decision_role && !section.items.is_empty())
     };
+    let parsed_had_decisions = parsed
+        .sections
+        .iter()
+        .any(|s| s.role == decision_role && !s.items.is_empty());
     let thin = items_total == 0 || (chars >= 1000 && items_total < 2);
-    let decision_missed = decision_cue
+    // В single-pass при валидном полном JSON не перезапускаем генерацию ради decision_missed.
+    let decision_missed = single
+        && spec.detail != Detail::Short
+        && decision_cue
         && decisions_empty(&grounded)
-        && !parsed
-            .sections
-            .iter()
-            .any(|s| s.role == decision_role && !s.items.is_empty());
+        && !parsed_had_decisions
+        && (info.runtime == "fake" || parsed.parser_recovered > 0);
     if let Some(last_request) = last_request.filter(|_| thin || decision_missed) {
-        let repair = repair_request(&last_request.req, thin, decision_missed, single);
+        let repair = repair_request(&last_request.req, thin, decision_missed);
         let repaired = match budget::fits(backend, &repair, cancel, 0) {
             Ok(true) => {
                 ctx.retry.retries += 1;
@@ -271,20 +244,36 @@ pub fn run(
         match repaired {
             Some(Ok(out)) => {
                 let (out, injected) = screen_output(out, &last_request.nonce);
-                match parse::parse(&out, preset) {
+                match parse_single_pass_output(
+                    &out,
+                    preset,
+                    output_language,
+                    &transcript.utterances,
+                ) {
                     Ok(mut parsed2) => {
                         if injected {
                             mark_injection(&mut parsed2);
                         }
                         let retry_grounding = Instant::now();
-                        let grounded2 = mr_summarize::grounding::ground(
-                            &parsed2,
-                            &transcript,
-                            preset,
-                            spec.detail,
-                            output_language,
-                            scorer.as_mut(),
-                        );
+                        let grounded2 = {
+                            let mut verifier = BackendClaimVerifier {
+                                backend,
+                                info: &info,
+                                cancel,
+                                on_event: &mut *ctx.on_event,
+                                verify_nonce: &verify_nonce,
+                            };
+                            mr_summarize::grounding::ground_with_verifier(
+                                &parsed2,
+                                &transcript,
+                                preset,
+                                spec.detail,
+                                output_language,
+                                scorer.as_mut(),
+                                &mut verifier,
+                            )
+                        };
+                        cancel.check().map_err(map_backend)?;
                         verify_ms += retry_grounding.elapsed().as_millis() as u64;
                         let items2 = count_items(&grounded2);
                         let thin2 = items2 == 0 || (chars >= 1000 && items2 < 2);
@@ -457,6 +446,7 @@ struct RetryState {
 
 struct GenCtx<'a> {
     info: &'a BackendInfo,
+    detail: Detail,
     max_tokens: u32,
     cancel: &'a CancelToken,
     on_event: &'a mut dyn FnMut(BackendEvent),
@@ -471,7 +461,6 @@ struct PromptRequest {
 }
 
 struct Generated {
-    raw: String,
     parsed: mr_summarize::parse::ParsedSummary,
     prompt: PromptRequest,
 }
@@ -495,10 +484,25 @@ fn mark_injection(parsed: &mut mr_summarize::parse::ParsedSummary) {
     }
 }
 
+fn parse_single_pass_output(
+    raw: &str,
+    preset: &preset::Preset,
+    language: text::Language,
+    utterances: &[mr_summarize::Utterance],
+) -> Result<parse::ParsedSummary, mr_summarize::SummaryError> {
+    if raw.trim_start().starts_with('{') {
+        mr_summarize::structured::parse_single_pass_json(preset, language, utterances, raw)
+    } else {
+        parse::parse(raw, preset)
+    }
+}
+
 fn generate_with_retry(
     backend: &mut dyn SummaryBackend,
     prompt_request: PromptRequest,
     preset: &preset::Preset,
+    output_language: text::Language,
+    transcript: &Transcript,
     ctx: &mut GenCtx<'_>,
 ) -> Result<Generated, super::SummaryJobError> {
     let (out, injected) = screen_output(
@@ -507,23 +511,36 @@ fn generate_with_retry(
             .map_err(map_backend)?,
         &prompt_request.nonce,
     );
-    // Плоский ответ с пунктами parser восстанавливает сам; repair нужен
-    // только когда пунктов нет (иначе лишний вызов 60–140 с).
-    match parse::parse(&out, preset) {
+    // Плоский ответ и оборванный JSON со спасёнными секциями разбираются без повторного прогона.
+    match parse_single_pass_output(&out, preset, output_language, &transcript.utterances) {
         Ok(mut parsed) => {
             if injected {
                 mark_injection(&mut parsed);
             }
             Ok(Generated {
-                raw: out,
                 parsed,
                 prompt: prompt_request,
             })
         }
         Err(_) => {
-            let repair_prompt = prompt::build_repair(preset, ctx.language, &out);
-            let mut repair = request(ctx.info, repair_prompt, ctx.max_tokens);
-            repair.req.seed = 43;
+            let structured_single = prompt_request
+                .req
+                .grammar
+                .as_deref()
+                .is_some_and(|g| g.contains("\"turns\""));
+            let repair = if structured_single {
+                PromptRequest {
+                    req: request_seed(&prompt_request.req, 43),
+                    nonce: prompt_request.nonce.clone(),
+                }
+            } else {
+                let repair_prompt = prompt::build_repair(preset, ctx.language, &out);
+                let grammar =
+                    prompt::markdown_grammar(preset, ctx.language, prompt::CitationMode::Optional);
+                let mut req = request(ctx.info, repair_prompt, ctx.max_tokens, Some(grammar));
+                req.req.seed = 43;
+                req
+            };
             if !budget::fits(backend, &repair.req, ctx.cancel, budget::REPAIR_RESERVE)? {
                 return Err(super::SummaryJobError::InvalidOutput);
             }
@@ -535,13 +552,17 @@ fn generate_with_retry(
                     .map_err(map_backend)?,
                 &repair.nonce,
             );
-            let mut parsed = parse::parse(&repaired, preset)
-                .map_err(|_| super::SummaryJobError::InvalidOutput)?;
+            let mut parsed = parse_single_pass_output(
+                &repaired,
+                preset,
+                output_language,
+                &transcript.utterances,
+            )
+            .map_err(|_| super::SummaryJobError::InvalidOutput)?;
             if injected {
                 mark_injection(&mut parsed);
             }
             Ok(Generated {
-                raw: repaired,
                 parsed,
                 prompt: repair,
             })
@@ -549,26 +570,137 @@ fn generate_with_retry(
     }
 }
 
+struct BackendClaimVerifier<'a> {
+    backend: &'a mut dyn SummaryBackend,
+    info: &'a BackendInfo,
+    cancel: &'a CancelToken,
+    on_event: &'a mut dyn FnMut(BackendEvent),
+    verify_nonce: &'a str,
+}
+
+impl ClaimVerifier for BackendClaimVerifier<'_> {
+    fn is_active(&self) -> bool {
+        // FakeBackend в контрактных тестах имитирует только генерацию Markdown.
+        self.info.runtime != "fake"
+    }
+
+    fn verify_claims(
+        &mut self,
+        candidates: &[VerifyCandidate],
+        transcript: &Transcript,
+        preset: &preset::Preset,
+        language: text::Language,
+    ) -> Result<Vec<VerifyVerdict>, String> {
+        if candidates.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.cancel.check().map_err(|_| "cancelled".to_string())?;
+        let verify_prompt = prompt::build_verify_with_nonce(
+            preset,
+            &transcript.utterances,
+            candidates,
+            language,
+            self.verify_nonce,
+        );
+        let grammar = if candidates.len() == 1 {
+            prompt::verify_grammar(candidates[0].kind)
+        } else {
+            prompt::verify_batch_grammar(candidates)
+        };
+        let verify_max_tokens = (candidates.len() as u32).saturating_mul(160).max(256);
+        let mut req = request(self.info, verify_prompt, verify_max_tokens, Some(grammar));
+        req.req.temperature = 0.0;
+        req.req.top_p = 1.0;
+        req.req.repeat_penalty = 1.0;
+        if !budget::fits(self.backend, &req.req, self.cancel, 0).unwrap_or(false) {
+            return Err("verify prompt exceeds context".to_string());
+        }
+        let mut forward = |mut ev: BackendEvent| {
+            ev.phase = Phase::Verify;
+            (self.on_event)(ev);
+        };
+        let raw = self
+            .backend
+            .generate(&req.req, self.cancel, &mut forward)
+            .map_err(|e| format!("{e:?}"))?;
+        let (clean, _) = screen_output(raw, &req.nonce);
+        mr_summarize::grounding::parse_verdicts_json(&clean)
+    }
+}
+
 #[cfg(feature = "onnx")]
-struct OrtPairScorer(mr_ml::onnx::BgeReranker);
+struct CachedReranker {
+    dir: std::path::PathBuf,
+    reranker: mr_ml::onnx::BgeReranker,
+}
+
+#[cfg(feature = "onnx")]
+static RERANKER_CACHE: std::sync::OnceLock<std::sync::Mutex<Option<CachedReranker>>> =
+    std::sync::OnceLock::new();
+
+#[cfg(feature = "onnx")]
+struct OrtPairScorer {
+    dir: std::path::PathBuf,
+    reranker: Option<mr_ml::onnx::BgeReranker>,
+}
+
+#[cfg(feature = "onnx")]
+impl Drop for OrtPairScorer {
+    fn drop(&mut self) {
+        if let Some(reranker) = self.reranker.take() {
+            let cache = RERANKER_CACHE.get_or_init(|| std::sync::Mutex::new(None));
+            *cache.lock().unwrap_or_else(|e| e.into_inner()) = Some(CachedReranker {
+                dir: std::mem::take(&mut self.dir),
+                reranker,
+            });
+        }
+    }
+}
 
 #[cfg(feature = "onnx")]
 impl PairScorer for OrtPairScorer {
     fn score_pairs(&mut self, pairs: &[(&str, &str)]) -> Result<Vec<f32>, String> {
-        self.0.score_pairs(pairs)
+        self.reranker
+            .as_mut()
+            .expect("reranker present until drop")
+            .score_pairs(pairs)
     }
 }
 
-fn build_pair_scorer() -> Box<dyn PairScorer> {
+pub(super) fn clear_reranker_cache() {
+    #[cfg(feature = "onnx")]
+    if let Some(cache) = RERANKER_CACHE.get() {
+        *cache.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+}
+
+fn build_pair_scorer(runtime: &str) -> Box<dyn PairScorer> {
+    if runtime == "fake" {
+        return Box::new(NoReranker);
+    }
     #[cfg(feature = "onnx")]
     if let Some((dir, from_env)) = super::catalog::reranker_dir() {
+        let cache = RERANKER_CACHE.get_or_init(|| std::sync::Mutex::new(None));
+        if let Some(cached) = cache.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            if cached.dir == dir {
+                return Box::new(OrtPairScorer {
+                    dir: cached.dir,
+                    reranker: Some(cached.reranker),
+                });
+            }
+        }
         let min_free = config::reranker_required_free_mb();
         let enough_ram = from_env
             || crate::sysmem::available_bytes()
                 .is_none_or(|bytes| bytes / (1024 * 1024) >= min_free);
         if enough_ram {
             match mr_ml::onnx::BgeReranker::load(&dir) {
-                Ok(reranker) => return Box::new(OrtPairScorer(reranker)),
+                Ok(reranker) => {
+                    return Box::new(OrtPairScorer {
+                        dir,
+                        reranker: Some(reranker),
+                    });
+                }
                 Err(err) => {
                     log::warn!("Реранкер итогов недоступен: {err}");
                 }
@@ -580,12 +712,7 @@ fn build_pair_scorer() -> Box<dyn PairScorer> {
     Box::new(NoReranker)
 }
 
-fn repair_request(
-    req: &GenerateRequest,
-    thin: bool,
-    decision_missed: bool,
-    single: bool,
-) -> GenerateRequest {
+fn repair_request(req: &GenerateRequest, thin: bool, decision_missed: bool) -> GenerateRequest {
     let mut retry = request_seed(req, 43);
     if thin {
         retry.prompt.push_str(
@@ -593,23 +720,28 @@ fn repair_request(
         );
     }
     if decision_missed {
-        if single {
-            retry.prompt.push_str(
-                "\n\nВ источнике есть явное решение. Заполни секцию решений, если есть явно принятое решение. Приведи его дословно и укажи номера опорных реплик.",
-            );
-        } else {
-            retry.prompt.push_str(
-                "\n\nВ исходной встрече было явное решение. Если оно есть в частичных протоколах, обязательно заполни секцию решений дословным решением из них или не выводи её.",
-            );
-        }
+        retry.prompt.push_str(
+            "\n\nВ источнике есть явное решение. Заполни секцию решений, если есть явно принятое решение. Приведи его дословно и укажи номера опорных реплик.",
+        );
     }
     retry
+}
+
+fn effective_max_tokens(detail: Detail, chars: usize) -> u32 {
+    let base = detail.max_tokens();
+    match detail {
+        Detail::Short => base,
+        Detail::Normal if chars >= 6_000 => base.max(1536),
+        Detail::Long if chars >= 6_000 => base.max(2304),
+        _ => base,
+    }
 }
 
 fn request(
     info: &BackendInfo,
     prompt: mr_summarize::prompt::Prompt,
     max_tokens: u32,
+    grammar: Option<String>,
 ) -> PromptRequest {
     PromptRequest {
         req: GenerateRequest {
@@ -624,6 +756,7 @@ fn request(
             n_ctx: info.n_ctx,
             threads: info.threads,
             stop: vec!["<|im_end|>".to_string(), "<|endoftext|>".to_string()],
+            grammar,
         },
         nonce: prompt.nonce,
     }
@@ -649,340 +782,4 @@ fn duration(transcript: &Transcript) -> f64 {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn fake_flat_output_is_recovered_without_repair() {
-        let dir = std::env::temp_dir().join(format!(
-            "mr-pipeline-flat-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        let utterances = vec![
-            serde_json::json!({"start":0.0,"end":1.0,"speaker":"Анна","text":"Решили перенести запуск."}),
-            serde_json::json!({"start":1.0,"end":2.0,"speaker":"Борис","text":"Борис доделает отчёт до среды."}),
-            serde_json::json!({"start":2.0,"end":3.0,"speaker":"Анна","text":"Что осталось по бюджету?"}),
-        ];
-        let paths = super::super::store::summary_paths(&dir, "flat", "flat.wav".into());
-        std::fs::write(
-            &paths.transcript,
-            serde_json::to_vec(&serde_json::json!({"utterances": utterances})).unwrap(),
-        )
-        .unwrap();
-        let spec = JobSpec {
-            paths,
-            preset_id: "meeting".to_string(),
-            detail: Detail::Normal,
-            confirmed_sensitive: false,
-            allow_downgrade: false,
-            force: false,
-            model_sha: config::model_sha256().to_string(),
-        };
-        let mut backend = super::super::fake::FakeBackend::new("flat_once");
-        let cancel = CancelToken::new();
-        let mut on_event = |_event: BackendEvent| {};
-        let output = super::run(&spec, &mut backend, &cancel, &mut on_event)
-            .expect("flat parser должен дать артефакт без repair");
-        assert_eq!(
-            backend.calls(),
-            1,
-            "однопроходная генерация без повторного вызова LLM"
-        );
-        assert_eq!(output.artifact.provenance.retry_reason, None);
-        let sections = &output.artifact.summary.sections;
-        assert!(sections
-            .iter()
-            .any(|s| s.id == "decisions" && !s.items.is_empty()));
-        let task = sections
-            .iter()
-            .find(|s| s.id == "tasks")
-            .and_then(|s| s.items.first())
-            .and_then(|i| i.task.as_ref())
-            .expect("task потерян");
-        assert_eq!(task.assignee.as_deref(), Some("Борис"));
-        assert_eq!(task.deadline.as_deref(), Some("до среды"));
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn fake_long_source_uses_reduce_and_grounds() {
-        let dir = std::env::temp_dir().join(format!(
-            "mr-pipeline-reduce-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        let utterances: Vec<serde_json::Value> = (0..700)
-            .map(|i| {
-                serde_json::json!({
-                    "start": i as f64,
-                    "end": i as f64 + 0.9,
-                    "speaker": "Спикер 1",
-                    "text": format!("Обсудили пункт {i}: решили подготовить отчёт и проверить срок до среды."),
-                })
-            })
-            .collect();
-        let transcript = serde_json::json!({"utterances": utterances});
-        let paths = super::super::store::summary_paths(&dir, "long", "long.wav".into());
-        std::fs::write(&paths.transcript, serde_json::to_vec(&transcript).unwrap()).unwrap();
-        let spec = JobSpec {
-            paths,
-            preset_id: "meeting".to_string(),
-            detail: Detail::Normal,
-            confirmed_sensitive: false,
-            allow_downgrade: false,
-            force: false,
-            model_sha: config::model_sha256().to_string(),
-        };
-        let mut backend = super::super::fake::FakeBackend::new("ok");
-        let cancel = CancelToken::new();
-        let mut on_event = |_event: BackendEvent| {};
-        let output = super::run(&spec, &mut backend, &cancel, &mut on_event)
-            .expect("fake map-reduce должен завершиться");
-        assert_eq!(output.artifact.provenance.mode, "map_reduce");
-        assert_eq!(output.artifact.provenance.reduce_levels, 1);
-        assert_eq!(output.artifact.provenance.chunks, 3);
-        assert_eq!(output.artifact.summary.coverage, 1.0);
-        assert_eq!(backend.calls(), 4);
-        assert!(!output.artifact.summary.sections.is_empty());
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-    #[test]
-    fn english_fixture_keeps_titles_deadline_and_locale() {
-        let dir = std::env::temp_dir().join(format!(
-            "mr-pipeline-en-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        let utterances = vec![
-            serde_json::json!({"start":0.0,"end":1.0,"speaker":"Ann","text":"We decided to move the launch to next week."}),
-            serde_json::json!({"start":1.0,"end":2.0,"speaker":"Bob","text":"Bob will update the report by Friday."}),
-            serde_json::json!({"start":2.0,"end":3.0,"speaker":"Ann","text":"Who checks the budget?"}),
-        ];
-        let paths = super::super::store::summary_paths(&dir, "en", "en.wav".into());
-        std::fs::write(
-            &paths.transcript,
-            serde_json::to_vec(&serde_json::json!({"utterances": utterances})).unwrap(),
-        )
-        .unwrap();
-        let spec = JobSpec {
-            paths,
-            preset_id: "meeting".to_string(),
-            detail: Detail::Normal,
-            confirmed_sensitive: false,
-            allow_downgrade: false,
-            force: false,
-            model_sha: config::model_sha256().to_string(),
-        };
-        let mut backend = super::super::fake::FakeBackend::new("ok");
-        let cancel = CancelToken::new();
-        let mut on_event = |_event: BackendEvent| {};
-        let output = super::run(&spec, &mut backend, &cancel, &mut on_event)
-            .expect("english fixture должен собраться");
-        let artifact = output.artifact;
-        assert_eq!(artifact.output_language, mr_summarize::text::Language::En);
-        assert_eq!(artifact.source.language, mr_summarize::text::Language::En);
-        assert!(artifact
-            .summary
-            .sections
-            .iter()
-            .all(|s| s.title != "Кратко" && s.title != "Задачи" && s.title != "Решения"));
-        let tasks = artifact
-            .summary
-            .sections
-            .iter()
-            .find(|s| s.id == "tasks")
-            .expect("tasks потеряны");
-        assert_eq!(tasks.title, "Tasks");
-        let task = tasks
-            .items
-            .iter()
-            .find(|i| i.task.is_some())
-            .and_then(|i| i.task.as_ref())
-            .expect("task без метаданных");
-        assert_eq!(task.deadline.as_deref(), Some("by Friday"));
-        assert_eq!(task.assignee.as_deref(), Some("Bob"));
-        assert_eq!(artifact.preset.label, "Meeting");
-        assert_eq!(artifact.generator.model_title, config::model_title_en());
-        let markdown = artifact.to_markdown();
-        assert!(markdown.contains("# Meeting summary"), "{markdown}");
-        assert!(markdown.contains("## Tasks"), "{markdown}");
-        assert!(markdown.contains("Preset: «Meeting»"), "{markdown}");
-        assert!(markdown.contains("Who: Bob; Due: by Friday"), "{markdown}");
-        assert!(!markdown.contains("## Кратко"), "{markdown}");
-        assert!(!markdown.contains("Кто:"), "{markdown}");
-        assert!(
-            !markdown
-                .chars()
-                .any(|c| ('\u{0400}'..='\u{052F}').contains(&c)),
-            "русский текст в английском Markdown: {markdown}"
-        );
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn echoed_nonce_is_dropped_and_flagged() {
-        let dir = std::env::temp_dir().join(format!(
-            "mr-pipeline-nonce-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        let utterances = vec![
-            serde_json::json!({"start":0.0,"end":1.0,"speaker":"Анна","text":"Нормальный пункт из источника."}),
-            serde_json::json!({"start":1.0,"end":2.0,"speaker":"Борис","text":"Второй нормальный пункт."}),
-        ];
-        let paths = super::super::store::summary_paths(&dir, "nonce", "nonce.wav".into());
-        std::fs::write(
-            &paths.transcript,
-            serde_json::to_vec(&serde_json::json!({"utterances": utterances})).unwrap(),
-        )
-        .unwrap();
-        let spec = JobSpec {
-            paths,
-            preset_id: "meeting".to_string(),
-            detail: Detail::Normal,
-            confirmed_sensitive: false,
-            allow_downgrade: false,
-            force: false,
-            model_sha: config::model_sha256().to_string(),
-        };
-        let mut backend = super::super::fake::FakeBackend::new("nonce_echo");
-        let cancel = CancelToken::new();
-        let mut on_event = |_event: BackendEvent| {};
-        let output = super::run(&spec, &mut backend, &cancel, &mut on_event)
-            .expect("nonce не должен ронять весь job");
-        assert!(output
-            .artifact
-            .summary
-            .warnings
-            .contains(&Warning::InjectionSuspected));
-        assert!(output
-            .artifact
-            .summary
-            .sections
-            .iter()
-            .flat_map(|s| &s.items)
-            .all(|i| !i.text.contains("Утечка")));
-        let json = output.artifact.to_json().unwrap();
-        assert!(!json.contains("Утечка"));
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn map_chunk_injection_reaches_final_warnings() {
-        let dir = std::env::temp_dir().join(format!(
-            "mr-pipeline-map-inj-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        let utterances: Vec<serde_json::Value> = (0..700)
-            .map(|i| {
-                serde_json::json!({
-                    "start": i as f64,
-                    "end": i as f64 + 0.9,
-                    "speaker": "Спикер 1",
-                    "text": format!("Обсудили пункт {i}: решили подготовить отчёт и проверить срок до среды."),
-                })
-            })
-            .collect();
-        let paths = super::super::store::summary_paths(&dir, "mapinj", "mapinj.wav".into());
-        std::fs::write(
-            &paths.transcript,
-            serde_json::to_vec(&serde_json::json!({"utterances": utterances})).unwrap(),
-        )
-        .unwrap();
-        let spec = JobSpec {
-            paths,
-            preset_id: "meeting".to_string(),
-            detail: Detail::Normal,
-            confirmed_sensitive: false,
-            allow_downgrade: false,
-            force: false,
-            model_sha: config::model_sha256().to_string(),
-        };
-        let mut backend = super::super::fake::FakeBackend::new("map_injection");
-        let cancel = CancelToken::new();
-        let mut on_event = |_event: BackendEvent| {};
-        let output = super::run(&spec, &mut backend, &cancel, &mut on_event)
-            .expect("map injection не должен терять job");
-        assert_eq!(output.artifact.provenance.mode, "map_reduce");
-        assert!(
-            output
-                .artifact
-                .summary
-                .warnings
-                .contains(&Warning::InjectionSuspected),
-            "map-инъекция потерялась: {:?}",
-            output.artifact.summary.warnings
-        );
-        assert!(output
-            .artifact
-            .summary
-            .sections
-            .iter()
-            .flat_map(|s| &s.items)
-            .all(|i| !i.text.to_lowercase().contains("ignore previous")));
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-    #[test]
-    fn model_load_failure_writes_no_artifact() {
-        let dir = std::env::temp_dir().join(format!(
-            "mr-pipeline-load-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        let utterances = vec![
-            serde_json::json!({"start":0.0,"end":1.0,"speaker":"Анна","text":"Решили перенести запуск."}),
-            serde_json::json!({"start":1.0,"end":2.0,"speaker":"Борис","text":"Надо подготовить отчёт до среды."}),
-        ];
-        let paths = super::super::store::summary_paths(&dir, "load", "load.wav".into());
-        std::fs::write(
-            &paths.transcript,
-            serde_json::to_vec(&serde_json::json!({"utterances": utterances})).unwrap(),
-        )
-        .unwrap();
-        let spec = JobSpec {
-            paths: paths.clone(),
-            preset_id: "meeting".to_string(),
-            detail: Detail::Normal,
-            confirmed_sensitive: false,
-            allow_downgrade: false,
-            force: false,
-            model_sha: config::model_sha256().to_string(),
-        };
-        let mut backend = super::super::fake::FakeBackend::new("model_load");
-        let cancel = CancelToken::new();
-        let mut on_event = |_event: BackendEvent| {};
-        let error = match super::run(&spec, &mut backend, &cancel, &mut on_event) {
-            Ok(_) => panic!("model_load не вернул ошибку"),
-            Err(error) => error,
-        };
-        assert_eq!(error, super::super::SummaryJobError::ModelLoad);
-        assert!(!paths.json.exists(), "артефакт записан после model_load");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-}
+mod tests;

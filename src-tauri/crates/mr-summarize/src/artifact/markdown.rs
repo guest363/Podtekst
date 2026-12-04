@@ -51,6 +51,21 @@ pub(super) fn render(artifact: &SummaryArtifact) -> String {
                     ));
                 }
             }
+            if item.confidence == Some(super::ItemConfidence::Low) {
+                let note = item
+                    .confidence_note
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                match (en, note) {
+                    (true, Some(n)) => out.push_str(&format!(" *(uncertain: {n})*")),
+                    (true, None) => out.push_str(" *(uncertain — verify transcript turns)*"),
+                    (false, Some(n)) => out.push_str(&format!(" *(неточно: {n})*")),
+                    (false, None) => {
+                        out.push_str(" *(умеренная уверенность — проверьте исходные реплики)*")
+                    }
+                }
+            }
             out.push('\n');
         }
         out.push('\n');

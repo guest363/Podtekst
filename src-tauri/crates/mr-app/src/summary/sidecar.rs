@@ -12,7 +12,7 @@ use super::config;
 use super::runtime_locator::RuntimeInfo;
 use helpers::{
     api_key_path, build_args, hide_window, map_ureq, new_token, prepend_lib_path, reserve_port,
-    sanitize_output, spawn_stderr, token_hash, write_token,
+    sanitize_output, spawn_stderr, token_hash, write_token, GpuArgs,
 };
 
 mod helpers;
@@ -55,11 +55,14 @@ pub fn touch() {
     *last_used().lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
 }
 
-fn agent() -> ureq::Agent {
-    ureq::AgentBuilder::new()
-        .timeout_connect(Duration::from_millis(300))
-        .timeout_read(Duration::from_millis(1000))
-        .build()
+fn probe_agent() -> &'static ureq::Agent {
+    static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
+    AGENT.get_or_init(|| {
+        ureq::AgentBuilder::new()
+            .timeout_connect(Duration::from_millis(300))
+            .timeout_read(Duration::from_millis(1000))
+            .build()
+    })
 }
 
 fn auth(token: &str) -> String {
@@ -67,7 +70,7 @@ fn auth(token: &str) -> String {
 }
 
 fn health_ok(port: u16, token: &str) -> bool {
-    agent()
+    probe_agent()
         .get(&format!("http://127.0.0.1:{port}/health"))
         .set("Authorization", &auth(token))
         .call()
@@ -78,7 +81,7 @@ fn health_ok(port: u16, token: &str) -> bool {
 /// `/props` подтверждает, что на порту именно наш alias, файл модели и
 /// контекст; одного 200 от чужого локального слушателя недостаточно.
 fn props_ok(port: u16, token: &str, model_path: &Path, n_ctx: u32) -> bool {
-    let Ok(response) = agent()
+    let Ok(response) = probe_agent()
         .get(&format!("http://127.0.0.1:{port}/props"))
         .set("Authorization", &auth(token))
         .call()
@@ -142,10 +145,17 @@ pub struct SidecarBackend {
     gpu_layers: u32,
     gpu_device: Option<u32>,
     gpu_backend: Option<PathBuf>,
+    gpu_integrated: Option<bool>,
+    /// Потолок контекста после аварийного переключения с GPU на CPU.
+    ctx_cap: Option<u32>,
     load_ms: u64,
+    http_tokens: ureq::Agent,
+    http_generate: ureq::Agent,
+    probed: Option<(u16, PathBuf, u32)>,
 }
 
 impl SidecarBackend {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         runtime: &RuntimeInfo,
         model_sha: String,
@@ -153,6 +163,7 @@ impl SidecarBackend {
         gpu_layers: u32,
         gpu_device: Option<u32>,
         gpu_backend: Option<PathBuf>,
+        gpu_integrated: Option<bool>,
         fallback: Option<RuntimeInfo>,
     ) -> Self {
         Self {
@@ -163,8 +174,34 @@ impl SidecarBackend {
             gpu_layers,
             gpu_device,
             gpu_backend,
+            gpu_integrated,
+            ctx_cap: None,
             load_ms: 0,
+            http_tokens: ureq::AgentBuilder::new()
+                .timeout_connect(Duration::from_secs(2))
+                .timeout_read(Duration::from_secs(30))
+                .build(),
+            http_generate: ureq::AgentBuilder::new()
+                .timeout_connect(Duration::from_secs(2))
+                .timeout_read(Duration::from_secs(300))
+                .build(),
+            probed: None,
         }
+    }
+
+    fn effective_n_ctx(&self, requested: u32) -> u32 {
+        self.ctx_cap
+            .map_or(requested, |ceiling| requested.min(ceiling))
+    }
+
+    fn switch_to_cpu(&mut self, requested_ctx: u32) {
+        self.runtime = self.fallback.take().expect("fallback checked");
+        self.gpu_layers = 0;
+        self.gpu_device = None;
+        self.gpu_backend = None;
+        self.gpu_integrated = None;
+        self.ctx_cap = Some(config::cpu_fallback_context_tokens(requested_ctx));
+        self.probed = None;
     }
 
     fn ensure_loaded(
@@ -178,10 +215,7 @@ impl SidecarBackend {
                 if self.gpu_layers > 0 && self.fallback.is_some() =>
             {
                 crate::note!("summary: GPU load failed, CPU fallback: {error:?}");
-                self.runtime = self.fallback.take().expect("fallback checked");
-                self.gpu_layers = 0;
-                self.gpu_device = None;
-                self.gpu_backend = None;
+                self.switch_to_cpu(req.n_ctx);
                 self.ensure_loaded_once(req, cancel)
             }
             Err(error) => Err(error),
@@ -194,17 +228,30 @@ impl SidecarBackend {
         cancel: &CancelToken,
     ) -> Result<(), BackendError> {
         cancel.check()?;
+        let n_ctx = self.effective_n_ctx(req.n_ctx);
         let mut cell = sidecar_cell().lock().unwrap_or_else(|e| e.into_inner());
         let reuse = match cell.as_mut() {
             Some(state) => {
                 let alive = state.child.try_wait().ok().flatten().is_none();
-                alive
-                    && state.model_sha == self.model_sha
-                    && state.gpu_layers == self.gpu_layers
-                    && state.gpu_device == self.gpu_device
-                    && state.gpu_backend == self.gpu_backend
-                    && health_ok(state.port, &state.token)
-                    && props_ok(state.port, &state.token, &req.model_path, req.n_ctx)
+                if !alive
+                    || state.model_sha != self.model_sha
+                    || state.gpu_layers != self.gpu_layers
+                    || state.gpu_device != self.gpu_device
+                    || state.gpu_backend != self.gpu_backend
+                {
+                    false
+                } else if self.probed.as_ref().is_some_and(|(p, m, c)| {
+                    *p == state.port && *m == req.model_path && *c == n_ctx
+                }) {
+                    true
+                } else if health_ok(state.port, &state.token)
+                    && props_ok(state.port, &state.token, &req.model_path, n_ctx)
+                {
+                    self.probed = Some((state.port, req.model_path.clone(), n_ctx));
+                    true
+                } else {
+                    false
+                }
             }
             None => false,
         };
@@ -213,6 +260,7 @@ impl SidecarBackend {
             touch();
             return Ok(());
         }
+        self.probed = None;
         kill_state(cell.take());
         drop(cell);
         let port_guard = reserve_port()?;
@@ -225,9 +273,12 @@ impl SidecarBackend {
             port,
             &token_path,
             req.threads,
-            req.n_ctx,
-            self.gpu_layers,
-            self.gpu_device,
+            n_ctx,
+            GpuArgs {
+                layers: self.gpu_layers,
+                device: self.gpu_device,
+                integrated: self.gpu_integrated,
+            },
         );
         let mut cmd = Command::new(&self.runtime.exe);
         cmd.args(&args)
@@ -253,7 +304,7 @@ impl SidecarBackend {
             let _ = std::fs::remove_file(&token_path);
             return Err(e);
         }
-        if !props_ok(port, &token, &req.model_path, req.n_ctx) {
+        if !props_ok(port, &token, &req.model_path, n_ctx) {
             let _ = child.kill();
             let _ = child.wait();
             let _ = stderr.join();
@@ -261,7 +312,7 @@ impl SidecarBackend {
             return Err(BackendError::Load("props mismatch".to_string()));
         }
         self.load_ms += load_started.elapsed().as_millis() as u64;
-        if let Err(error) = super::memory::check_peak(pid) {
+        if let Err(error) = super::memory::check_peak(pid, n_ctx) {
             let _ = child.kill();
             let _ = child.wait();
             let _ = stderr.join();
@@ -291,6 +342,7 @@ impl SidecarBackend {
             stderr: Some(stderr),
         });
         drop(cell);
+        self.probed = Some((port, req.model_path.clone(), n_ctx));
         touch();
         Ok(())
     }
@@ -313,16 +365,16 @@ impl SidecarBackend {
         on_event: &mut dyn FnMut(BackendEvent),
     ) -> Result<String, BackendError> {
         let (port, token) = self.connection(req, cancel)?;
-        let agent = ureq::AgentBuilder::new()
-            .timeout_connect(Duration::from_secs(2))
-            .timeout_read(Duration::from_secs(120))
-            .build();
-        let response = agent
+        let response = self
+            .http_generate
             .post(&format!("http://127.0.0.1:{port}/v1/chat/completions"))
             .set("Content-Type", "application/json")
             .set("Authorization", &auth(&token))
-            .send_string(&completion_body(req).to_string())
-            .map_err(map_ureq)?;
+            .send_string(&completion_body(req, true).to_string())
+            .map_err(|e| {
+                self.probed = None;
+                map_ureq(e)
+            })?;
         on_event(BackendEvent {
             phase: Phase::Generate,
             tokens_done: 0,
@@ -342,8 +394,8 @@ fn stream_cap(max_tokens: u32) -> usize {
         .clamp(256 * 1024, STREAM_CEILING)
 }
 
-fn completion_body(req: &GenerateRequest) -> serde_json::Value {
-    serde_json::json!({
+fn completion_body(req: &GenerateRequest, include_grammar: bool) -> serde_json::Value {
+    let mut body = serde_json::json!({
         "model": config::model_id(),
         "messages": [
             {"role": "system", "content": req.system},
@@ -356,9 +408,17 @@ fn completion_body(req: &GenerateRequest) -> serde_json::Value {
         "seed": req.seed,
         "stop": req.stop,
         "stream": true,
+        // Переиспользование KV-кэша общего системного промпта и списка спикеров между чанками.
+        "cache_prompt": true,
         "return_progress": true,
         "sse_ping_interval": 30,
-    })
+    });
+    if include_grammar {
+        if let Some(grammar) = req.grammar.as_deref() {
+            body["grammar"] = serde_json::Value::String(grammar.to_owned());
+        }
+    }
+    body
 }
 
 fn read_stream<R: BufRead>(
@@ -443,7 +503,7 @@ impl SummaryBackend for SidecarBackend {
             version: self.runtime.version.clone(),
             commit: self.runtime.commit.clone(),
             model_id: config::model_id().to_string(),
-            n_ctx: config::context_tokens(),
+            n_ctx: self.effective_n_ctx(config::context_tokens()),
             threads: self.threads,
         })
     }
@@ -459,17 +519,18 @@ impl SummaryBackend for SidecarBackend {
         }
 
         let (port, token) = self.connection(req, cancel)?;
-        let response = ureq::AgentBuilder::new()
-            .timeout_connect(Duration::from_secs(2))
-            .timeout_read(Duration::from_secs(15))
-            .build()
+        let response = self
+            .http_tokens
             .post(&format!(
                 "http://127.0.0.1:{port}/v1/chat/completions/input_tokens"
             ))
             .set("Content-Type", "application/json")
             .set("Authorization", &auth(&token))
-            .send_string(&completion_body(req).to_string())
-            .map_err(map_ureq)?;
+            .send_string(&completion_body(req, false).to_string())
+            .map_err(|e| {
+                self.probed = None;
+                map_ureq(e)
+            })?;
         let count: TokenCount = serde_json::from_reader(response.into_reader().take(1024))
             .map_err(|_| BackendError::Http("invalid input token count".to_string()))?;
         Ok(count.input_tokens)
@@ -486,10 +547,7 @@ impl SummaryBackend for SidecarBackend {
             Err(BackendError::Crashed) if self.gpu_layers > 0 && self.fallback.is_some() => {
                 crate::note!("summary: GPU generation crashed, CPU retry");
                 kill_current();
-                self.runtime = self.fallback.take().expect("fallback checked");
-                self.gpu_layers = 0;
-                self.gpu_device = None;
-                self.gpu_backend = None;
+                self.switch_to_cpu(req.n_ctx);
                 self.run_generate(req, cancel, on_event)
             }
             Err(error) => Err(error),
@@ -559,6 +617,7 @@ pub fn arm_idle_monitor() {
             .elapsed();
         if elapsed >= IDLE_KILL && loaded_model_sha().is_some() {
             kill_current();
+            super::pipeline::clear_reranker_cache();
             touch();
         }
     });
@@ -600,151 +659,4 @@ pub(super) fn test_state_pid() -> Option<u32> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use std::io::{Read, Write};
-    use std::net::TcpListener;
-
-    fn serve(status: &'static str, body: &'static str) -> (u16, std::thread::JoinHandle<String>) {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let handle = std::thread::spawn(move || {
-            let (mut socket, _) = listener.accept().unwrap();
-            let mut buf = [0u8; 8192];
-            let n = socket.read(&mut buf).unwrap_or(0);
-            let request = String::from_utf8_lossy(&buf[..n]).to_string();
-            let response = format!(
-                "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                body.len()
-            );
-            let _ = socket.write_all(response.as_bytes());
-            request
-        });
-        (port, handle)
-    }
-
-    #[test]
-    fn health_requires_and_sends_bearer() {
-        let (port, request) = serve("200 OK", r#"{"status":"ok"}"#);
-        assert!(health_ok(port, "secret"));
-        let request = request.join().unwrap();
-        assert!(
-            request
-                .to_lowercase()
-                .contains("authorization: bearer secret"),
-            "{request}"
-        );
-        let (port, _) = serve("401 Unauthorized", "{}");
-        assert!(!health_ok(port, "secret"));
-    }
-
-    #[test]
-    fn props_mismatch_is_rejected() {
-        let ok = serde_json::json!({
-            "model_alias": config::model_id(),
-            "model_path": "/models/q.gguf",
-            "total_slots": 1,
-            "default_generation_settings": {"n_ctx": 8192}
-        })
-        .to_string();
-        let (port, _) = serve("200 OK", Box::leak(ok.clone().into_boxed_str()));
-        assert!(props_ok(port, "t", Path::new("/models/q.gguf"), 8192));
-        let wrong_ctx = ok.replace("8192", "4096");
-        let (port, _) = serve("200 OK", Box::leak(wrong_ctx.into_boxed_str()));
-        assert!(!props_ok(port, "t", Path::new("/models/q.gguf"), 8192));
-        let wrong_model = ok.replace(config::model_id(), "other");
-        let (port, _) = serve("200 OK", Box::leak(wrong_model.into_boxed_str()));
-        assert!(!props_ok(port, "t", Path::new("/models/q.gguf"), 8192));
-    }
-
-    #[test]
-    fn stream_without_done_marker_is_rejected() {
-        let data = "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n";
-        let cancel = CancelToken::new();
-        let mut events = |_event: BackendEvent| {};
-        let error =
-            read_stream(std::io::Cursor::new(data), 16, 1024, &cancel, &mut events).unwrap_err();
-        assert_eq!(error, BackendError::Crashed);
-    }
-
-    #[test]
-    fn final_progress_reaches_max_tokens() {
-        let data = "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\ndata: [DONE]\n";
-        let cancel = CancelToken::new();
-        let mut last = 0;
-        let mut events = |event: BackendEvent| {
-            if event.phase == Phase::Generate {
-                last = event.tokens_done;
-            }
-        };
-        read_stream(std::io::Cursor::new(data), 16, 1024, &cancel, &mut events).unwrap();
-        assert_eq!(last, 16);
-    }
-
-    #[test]
-    fn prefill_reports_progress_without_counting_it_as_output() {
-        let data = concat!(
-            "data: {\"prompt_progress\":{\"processed\":512}}\n\n",
-            ":\n\n",
-            "data: {\"prompt_progress\":{\"processed\":512}}\n\n",
-            "data: {\"prompt_progress\":{\"processed\":1024}}\n\n",
-            "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\n",
-            "data: [DONE]\n\n",
-        );
-        let mut events = Vec::new();
-        let text = read_stream(
-            std::io::Cursor::new(data),
-            16,
-            1024,
-            &CancelToken::new(),
-            &mut |event| {
-                events.push(event.tokens_done);
-            },
-        )
-        .unwrap();
-        assert_eq!(text, "ok");
-        assert_eq!(events, [0, 0, 16]);
-    }
-
-    #[test]
-    fn long_completion_fits_the_stream_cap() {
-        let frame = concat!(
-            r#"data: {"choices":[{"finish_reason":null,"index":0,"delta":{"content":"x"}}],"created":1000000000,"id":"chatcmpl-00000000000000000000000000000000","model":"sum-qwen3-4b-instruct-2507-q4km","object":"chat.completion.chunk","system_fingerprint":"b12182-fd27b2034"}"#,
-            "\n\n",
-        );
-        let mut data = "data: {\"prompt_progress\":{\"processed\":512}}\n\n".repeat(32);
-        data.push_str(&frame.repeat(1024));
-        data.push_str("data: [DONE]\n\n");
-        assert!(data.len() > 256 * 1024);
-        let text = read_stream(
-            std::io::Cursor::new(data),
-            1024,
-            stream_cap(1024),
-            &CancelToken::new(),
-            &mut |_| {},
-        )
-        .unwrap();
-        assert_eq!(text.len(), 1024);
-    }
-
-    #[test]
-    fn oversized_stream_is_capped() {
-        let line = "data: {\"choices\":[{\"delta\":{\"content\":\"xxxxxxxx\"}}]}\n";
-        let data = line.repeat(2000);
-        let cancel = CancelToken::new();
-        let mut events = |_event: BackendEvent| {};
-        let error =
-            read_stream(std::io::Cursor::new(data), 16, 1024, &cancel, &mut events).unwrap_err();
-        assert_eq!(error, BackendError::Crashed);
-        let good = "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\ndata: [DONE]\n";
-        let text = read_stream(
-            std::io::Cursor::new(good.as_bytes().to_vec()),
-            16,
-            1024,
-            &cancel,
-            &mut events,
-        )
-        .unwrap();
-        assert_eq!(text, "ok");
-    }
-}
+mod tests;

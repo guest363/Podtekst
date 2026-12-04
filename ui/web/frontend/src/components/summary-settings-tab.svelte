@@ -268,7 +268,7 @@ const downloadReranker = async (): Promise<void> => {
             <span class="tag-pill">Генерация итогов</span>
           </div>
           <span class="rec-meta">
-            {modelSizeGb} ГБ · локальная LLM (Q5_K_M)
+            {modelSizeGb} ГБ · локальная LLM (UD-Q4_K_XL)
             {#if model?.license_url}
               · <a class="summary-link" href={model.license_url} target="_blank" rel="noreferrer">
                 {model.license || 'Лицензия'}

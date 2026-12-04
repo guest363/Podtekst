@@ -8,7 +8,11 @@ use crate::text::{self, Transcript, Utterance};
 
 mod assignee;
 mod clean;
-pub(crate) use assignee::assignee_for;
+pub(crate) use assignee::{
+    assignee_for, assignee_from_task_text, has_first_person_commitment, has_self_takeover,
+    is_degenerate_task_text, is_singular_addressed_party, validate_assignee_in_window,
+    vocative_assignee_in_turns,
+};
 pub(crate) use clean::{clean_task_text, task_object_key};
 
 pub(crate) struct Candidate {
@@ -37,15 +41,18 @@ const FIRST_PERSON: &[&str] = &[
     "я проведу",
     "я заполню",
     "я перенесу",
-    "я уточню",
     "я соберу",
     "я оформлю",
     "я загружу",
     "я настрою",
     "я пришлю",
     "я согласую",
+    "возьму на себя",
+    "беру на себя",
+    "на меня",
     "беру",
     "отвечаю",
+    "assign to me",
     "i will",
     "i ll",
     "i am going to",
@@ -108,6 +115,8 @@ pub(crate) fn candidates(transcript: &Transcript, preset: &Preset) -> Vec<Candid
                             role: SectionRole::Task,
                             task: Some(task),
                             source_turns: vec![utterance_index],
+                            confidence: None,
+                            confidence_note: None,
                         },
                     },
                     score,
@@ -132,22 +141,133 @@ pub(crate) fn speaker_names(utterances: &[Utterance]) -> Vec<String> {
         if name.is_empty() || is_placeholder_name(name) {
             continue;
         }
-        let key = name_key(name);
-        if seen.insert(key) {
+        let key = text::normalize(name);
+        if !key.is_empty() && seen.insert(key) {
             out.push(name.to_owned());
         }
     }
     out
 }
 
-fn name_key(name: &str) -> String {
-    let normalized = text::normalize(name);
-    let take = if normalized.chars().count() <= 4 {
-        3
+pub(crate) fn person_matches(a: &str, b: &str) -> bool {
+    let ta = person_tokens(a);
+    let tb = person_tokens(b);
+    if ta.is_empty() || tb.is_empty() {
+        return false;
+    }
+    let (shorter, longer) = if ta.len() <= tb.len() {
+        (&ta, &tb)
     } else {
-        5
+        (&tb, &ta)
     };
-    normalized.chars().take(take).collect()
+    if shorter.len() >= 2 {
+        shorter
+            .iter()
+            .all(|x| longer.iter().any(|y| person_token_matches(x, y)))
+    } else {
+        longer.iter().any(|y| person_token_matches(&shorter[0], y))
+    }
+}
+
+pub(super) fn person_tokens(raw: &str) -> Vec<String> {
+    raw.split(|c: char| !c.is_alphanumeric() && c != '-')
+        .map(text::normalize)
+        .filter(|norm| norm.chars().count() > 1 || norm == "я")
+        .collect()
+}
+
+fn diminutive_prefix_match(short: &str, long: &str) -> bool {
+    let short_len = short.chars().count();
+    if short_len < 3 || !long.starts_with(short) {
+        return false;
+    }
+    let rest = &long[short.len()..];
+    if rest.is_empty() || rest.chars().count() > 4 {
+        return false;
+    }
+    // Отчество или фамилия от мужского имени («Иванов») не считаются уменьшительной формой.
+    !matches!(
+        rest,
+        "ов" | "ова"
+            | "овы"
+            | "ову"
+            | "овым"
+            | "овой"
+            | "ове"
+            | "ев"
+            | "ева"
+            | "евы"
+            | "еву"
+            | "евым"
+            | "евой"
+            | "еве"
+            | "ин"
+            | "ина"
+            | "ины"
+            | "ину"
+            | "иным"
+            | "иной"
+            | "ине"
+            | "ич"
+            | "ича"
+            | "ичу"
+    )
+}
+
+pub(super) fn person_token_matches(a: &str, b: &str) -> bool {
+    if a == b || fleeting_vowel_match(a, b) || fleeting_vowel_match(b, a) {
+        return true;
+    }
+    if diminutive_prefix_match(a, b) || diminutive_prefix_match(b, a) {
+        return true;
+    }
+    let common = a
+        .chars()
+        .zip(b.chars())
+        .take_while(|(ca, cb)| ca == cb)
+        .count();
+    if common < 3 {
+        return false;
+    }
+    let sa: String = a.chars().skip(common).collect();
+    let sb: String = b.chars().skip(common).collect();
+    // Падежные окончания без «ов/ев», чтобы имя «Иван» не склеивалось с фамилией «Иванов».
+    const CASE_ENDINGS: &[&str] = &[
+        "", "а", "я", "ы", "и", "е", "у", "ю", "й", "ь", "ом", "ем", "ой", "ей", "ий", "ый", "ая",
+        "яя", "ого", "его", "ому", "ему", "ым", "им", "ую", "юю",
+    ];
+    CASE_ENDINGS.contains(&sa.as_str()) && CASE_ENDINGS.contains(&sb.as_str())
+}
+
+fn fleeting_vowel_match(nom: &str, inflected: &str) -> bool {
+    // Беглая гласная («Павел»/«Павлу», «Лев»/«Льву»): префиксное сравнение не ловит выпадение «е».
+    const ENDINGS: &[&str] = &["а", "у", "ом", "е"];
+    if let Some(stem) = nom.strip_suffix("ел") {
+        if stem.chars().count() >= 2 {
+            if let Some(rest) = inflected
+                .strip_prefix(stem)
+                .and_then(|s| s.strip_prefix('л'))
+            {
+                return ENDINGS.contains(&rest);
+            }
+        }
+    }
+    if let Some(stem) = nom.strip_suffix("ец") {
+        if stem.chars().count() >= 2 {
+            if let Some(rest) = inflected
+                .strip_prefix(stem)
+                .and_then(|s| s.strip_prefix('ц'))
+            {
+                return matches!(rest, "" | "а" | "у" | "ом" | "ем" | "е");
+            }
+        }
+    }
+    if nom == "лев" {
+        if let Some(rest) = inflected.strip_prefix("льв") {
+            return ENDINGS.contains(&rest);
+        }
+    }
+    false
 }
 
 fn section_id(preset: &Preset, ids: &[&str], fallback_role: Option<SectionRole>) -> Option<String> {
@@ -166,6 +286,8 @@ fn plain_item(source: &str, role: SectionRole, utterance_index: usize) -> Summar
         role,
         task: None,
         source_turns: vec![utterance_index],
+        confidence: None,
+        confidence_note: None,
     }
 }
 
@@ -185,6 +307,7 @@ pub(crate) fn task_kind(source: &str, normalized: &str, known: &[String]) -> Opt
     let need = [
         "нужно",
         "надо",
+        "необходимо",
         "задача",
         "требуется",
         "need to",
@@ -238,8 +361,13 @@ fn known_name(token: &str, known: &[String]) -> Option<String> {
     if clean.is_empty() {
         return None;
     }
-    let key = name_key(clean);
-    known.iter().find(|name| name_key(name) == key).cloned()
+    let norm = text::normalize(clean);
+    // Точное совпадение приоритетнее падежного, чтобы «Александра» не сливалась с «Александр».
+    known
+        .iter()
+        .find(|name| text::normalize(name) == norm)
+        .or_else(|| known.iter().find(|name| person_matches(clean, name)))
+        .cloned()
 }
 
 /// Нужен как второй вход в ворота задачи, когда обязательство не выражено
@@ -253,7 +381,20 @@ pub(crate) fn explicit_action(text: &str) -> bool {
 fn infinitive(word: &str) -> bool {
     let word = word.trim_matches(|c: char| !c.is_alphanumeric());
     // Существительные на -сть/-чь иначе выглядят как действие.
-    if matches!(word, "путь" | "мать" | "дочь" | "ночь" | "речь") || word.ends_with("сть")
+    if matches!(
+        word,
+        "путь"
+            | "мать"
+            | "дочь"
+            | "ночь"
+            | "речь"
+            | "суть"
+            | "память"
+            | "печать"
+            | "сеть"
+            | "треть"
+            | "четверть"
+    ) || word.ends_with("сть")
     {
         return false;
     }
@@ -327,12 +468,38 @@ fn task_overlap(a: &SummaryItem, b: &SummaryItem) -> bool {
     jaccard >= 0.3 || containment >= 0.5
 }
 
-fn is_placeholder_name(name: &str) -> bool {
+pub(crate) fn is_placeholder_name(name: &str) -> bool {
     let normalized = text::normalize(name);
-    normalized.starts_with("спикер")
-        || normalized.starts_with("speaker")
-        || normalized == "гость"
-        || normalized == "участник"
+    let words: Vec<&str> = normalized.split_whitespace().collect();
+    if words.is_empty() {
+        return false;
+    }
+    let has_placeholder_tok = words.iter().any(|tok| {
+        tok.starts_with("спикер")
+            || tok.starts_with("speaker")
+            || tok.starts_with("участник")
+            || tok.starts_with("собеседник")
+            || matches!(
+                *tok,
+                "гость" | "гостя" | "гостю" | "гостем" | "guest" | "guests"
+            )
+            || tok.starts_with("participant")
+            || tok.starts_with("неизвестн")
+            || tok.starts_with("unknown")
+            || tok.starts_with("аноним")
+            || tok.starts_with("anon")
+            || tok.starts_with("spk")
+    });
+    if has_placeholder_tok {
+        return true;
+    }
+    words.len() >= 2
+        && words
+            .iter()
+            .any(|tok| matches!(*tok, "человек" | "person" | "user"))
+        && words
+            .iter()
+            .any(|tok| tok.chars().all(|c| c.is_ascii_digit()) || tok.chars().count() == 1)
 }
 
 #[cfg(test)]

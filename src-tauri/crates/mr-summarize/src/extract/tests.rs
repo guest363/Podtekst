@@ -364,3 +364,218 @@ fn english_first_person_and_need_are_tasks() {
         Some("tomorrow")
     );
 }
+
+#[test]
+fn person_matches_handles_inflections_without_false_collisions() {
+    for (a, b) in [
+        ("Вера", "Вере"),
+        ("Борис", "Борису"),
+        ("Анна Петрова", "Анне"),
+        ("Анна Петрова", "Анне Петровой"),
+        ("Сергей", "Сергеем"),
+        ("Павел", "Павлу"),
+        ("Лев", "Льву"),
+    ] {
+        assert!(person_matches(a, b), "{a} != {b}");
+    }
+    for (a, b) in [
+        ("Александр", "Алексей"),
+        ("Владимир", "Владислав"),
+        ("Мария", "Марина"),
+        ("Валерий", "Валентин"),
+        ("Иван", "Иванов"),
+        ("Михаил", "Михайлов"),
+        ("Анна Петрова", "Анна Смирнова"),
+        ("Вера", "версия"),
+    ] {
+        assert!(!person_matches(a, b), "ложное совпадение {a} == {b}");
+    }
+    assert!(person_matches("Макс", "Максим"));
+    assert!(person_matches("Анна", "Анну"));
+    assert!(person_matches("Роман", "Роману"));
+    assert!(person_matches("Истец", "Истцу"));
+    assert!(person_matches("Я", "Я"));
+}
+
+#[test]
+fn validate_assignee_handles_diminutive_lowercase_party_and_speaker_ya() {
+    assert_eq!(
+        validate_assignee_in_window("Макс", "макс обновит конфиг сборки", &["Я"], &[]).as_deref(),
+        Some("Макс")
+    );
+    assert_eq!(
+        validate_assignee_in_window("Анна", "Анне подготовить дизайн", &[], &[]).as_deref(),
+        Some("Анна")
+    );
+    assert_eq!(
+        validate_assignee_in_window(
+            "Истец",
+            "истцу представить выписку до пятницы",
+            &["Собеседник 1"],
+            &[]
+        )
+        .as_deref(),
+        Some("Истец")
+    );
+    assert_eq!(
+        validate_assignee_in_window(
+            "Собеседник 1",
+            "Собеседник 1 проверит отчёт",
+            &["Собеседник 1"],
+            &[]
+        ),
+        None
+    );
+    assert_eq!(
+        validate_assignee_in_window(
+            "Первый спикер",
+            "Первый спикер проверит отчёт",
+            &["Спикер 1"],
+            &[]
+        ),
+        None
+    );
+    assert_eq!(
+        validate_assignee_in_window(
+            "Speaker_01",
+            "Speaker_01 checks build",
+            &["Speaker_01"],
+            &[]
+        ),
+        None
+    );
+    assert_eq!(
+        validate_assignee_in_window("Я", "я проверю отчёт", &["Я"], &[]).as_deref(),
+        Some("Я")
+    );
+    assert_eq!(
+        validate_assignee_in_window("Я", "я проверю отчёт", &["Анна"], &[]),
+        None
+    );
+    assert_eq!(
+        validate_assignee_in_window("Команда", "команда проверит сборку", &[], &[]),
+        None
+    );
+    assert_eq!(
+        validate_assignee_in_window("Иван Гаврилов", "Иван проверит сборку", &["Иван"], &[]),
+        None
+    );
+}
+
+#[test]
+fn assignee_from_task_text_recovers_subject_without_catching_verbs() {
+    assert_eq!(
+        assignee_from_task_text(
+            "Макс исправляет сборку",
+            "макс исправит сборку",
+            &["Я"],
+            &[]
+        )
+        .as_deref(),
+        Some("Макс")
+    );
+    assert_eq!(
+        assignee_from_task_text(
+            "Истцу представить расчёт",
+            "истцу представить расчёт",
+            &["Собеседник 1"],
+            &[]
+        )
+        .as_deref(),
+        Some("Истцу")
+    );
+    assert_eq!(
+        assignee_from_task_text(
+            "Обновить документацию",
+            "обновить документацию",
+            &["Анна"],
+            &[]
+        ),
+        None
+    );
+}
+
+#[test]
+fn diminutive_and_degenerate_task_guards_work() {
+    assert!(person_matches("Борис", "Борису"));
+    assert_eq!(
+        validate_assignee_in_window("Анну", "Анна настроит сборку", &["Анна"], &[]).as_deref(),
+        Some("Анна")
+    );
+    assert!(is_degenerate_task_text("Анна", Some("Анна"), &["Анна"]));
+    assert!(is_degenerate_task_text(
+        "Анна Смирнова",
+        None,
+        &["Анна Смирнова"]
+    ));
+    assert!(!is_degenerate_task_text(
+        "Анна обновит схему",
+        Some("Анна"),
+        &["Анна"]
+    ));
+    assert!(has_first_person_commitment(
+        "Я научу команду работать с формой"
+    ));
+    assert!(!has_first_person_commitment("Ты как сделаешь сразу напиши"));
+    assert!(!has_first_person_commitment(
+        "В разделе там по-моему я обновила"
+    ));
+    assert!(!has_first_person_commitment(
+        "Допустим я принимаю решение по ветке"
+    ));
+    assert!(!has_first_person_commitment("Я узнаю детали завтра"));
+    assert!(!has_first_person_commitment("Я подумаю над этим модулем"));
+    assert!(!has_first_person_commitment("Я спрошу у коллег"));
+    assert!(!has_first_person_commitment("Я уточню график выпуска"));
+    assert!(!has_first_person_commitment("Я точно знаю этот формат"));
+    assert_eq!(
+        validate_assignee_in_window("Я", "Я узнаю детали у них", &["Я"], &[]),
+        None
+    );
+    assert_eq!(
+        validate_assignee_in_window("Я", "Ты проверь конфиг", &["Я"], &[]),
+        None
+    );
+    assert_eq!(
+        validate_assignee_in_window("Я", "Я научу команду сборке", &["Я"], &[]).as_deref(),
+        Some("Я")
+    );
+    assert_eq!(
+        assignee_from_task_text(
+            "Истец предоставить суду справки",
+            "Истец должен представить справки",
+            &["Судья"],
+            &[]
+        )
+        .as_deref(),
+        Some("Истец")
+    );
+    assert_eq!(
+        vocative_assignee_in_turns(
+            &[0],
+            &[Utterance {
+                start: 0.0,
+                end: 1.0,
+                speaker: "Я".into(),
+                text: "Так, Алиса, подготовь схему модуля".into(),
+            }],
+            &[],
+        )
+        .as_deref(),
+        Some("Алиса")
+    );
+    assert_eq!(
+        vocative_assignee_in_turns(
+            &[0],
+            &[Utterance {
+                start: 0.0,
+                end: 1.0,
+                speaker: "Я".into(),
+                text: "Саш, проверь доступ на стенд".into(),
+            }],
+            &[],
+        )
+        .as_deref(),
+        Some("Саш")
+    );
+}
