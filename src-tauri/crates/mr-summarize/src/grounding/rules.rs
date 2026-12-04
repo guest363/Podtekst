@@ -171,8 +171,53 @@ pub(super) fn russian_ordinal_ge2(token: &str) -> Option<u32> {
         | "девятой" => Some(9),
         "десятый" | "десятая" | "десятое" | "десятую" | "десятого" | "десятому" | "десятым"
         | "десятой" => Some(10),
-        _ => None,
+        _ => russian_ordinal_by_stem(token),
     }
+}
+
+/// Порядковые от 11 и пропущенные падежи младших: в речи так называют дни месяцев («на двадцатое
+/// ноября»), и без них верная дата цифрой отбраковывается как выдуманное число. Множественное
+/// («во-вторых», «в-третьих») остаётся вне разбора - это вводные слова, а не числа.
+fn russian_ordinal_by_stem(token: &str) -> Option<u32> {
+    const STEMS: &[(&str, u32)] = &[
+        ("втор", 2),
+        ("треть", 3),
+        ("трет", 3),
+        ("четверт", 4),
+        ("пят", 5),
+        ("шест", 6),
+        ("седьм", 7),
+        ("восьм", 8),
+        ("девят", 9),
+        ("десят", 10),
+        ("одиннадцат", 11),
+        ("двенадцат", 12),
+        ("тринадцат", 13),
+        ("четырнадцат", 14),
+        ("пятнадцат", 15),
+        ("шестнадцат", 16),
+        ("семнадцат", 17),
+        ("восемнадцат", 18),
+        ("девятнадцат", 19),
+        ("двадцат", 20),
+        ("тридцат", 30),
+        ("сороков", 40),
+        ("пятидесят", 50),
+        ("шестидесят", 60),
+        ("семидесят", 70),
+        ("восьмидесят", 80),
+        ("девяност", 90),
+    ];
+    const ENDINGS: &[&str] = &[
+        "ый", "ая", "яя", "ое", "ее", "ую", "юю", "ого", "его", "ому", "ему", "ым", "им", "ом",
+        "ем", "ой", "ою", "ею",
+    ];
+    STEMS.iter().find_map(|(stem, value)| {
+        token
+            .strip_prefix(*stem)
+            .filter(|ending| ENDINGS.contains(ending))
+            .map(|_| *value)
+    })
 }
 
 fn russian_word_number(token: &str) -> Option<u64> {
@@ -181,7 +226,9 @@ fn russian_word_number(token: &str) -> Option<u64> {
     }
     match token {
         "один" | "одна" | "одно" | "одну" | "одним" | "одного" | "одной" | "первый" | "первая"
-        | "первое" | "первую" | "первого" | "one" | "first" => Some(1),
+        | "первое" | "первую" | "первого" | "первому" | "первым" | "первой" | "one" | "first" => {
+            Some(1)
+        }
         "два" | "две" | "двух" | "двумя" | "дважды" | "two" | "second" | "twice" => {
             Some(2)
         }
@@ -219,13 +266,19 @@ fn russian_word_number(token: &str) -> Option<u64> {
         "семьсот" | "семисот" => Some(700),
         "восемьсот" | "восьмисот" => Some(800),
         "девятьсот" | "девятисот" => Some(900),
-        "тысяча" | "тысячи" | "тысяч" | "тыс" | "thousand" => Some(1_000),
-        "миллион" | "миллиона" | "миллионов" | "млн" | "million" => {
+        "тысяча" | "тысячи" | "тысяч" | "тысячу" | "тысяче" | "тысячью" | "тыс" | "thousand" => {
+            Some(1_000)
+        }
+        "миллион" | "миллиона" | "миллионов" | "миллиону" | "миллионом" | "млн" | "million" => {
             Some(1_000_000)
         }
-        "миллиард" | "миллиарда" | "миллиардов" | "млрд" | "billion" => {
-            Some(1_000_000_000)
-        }
+        "миллиард"
+        | "миллиарда"
+        | "миллиардов"
+        | "миллиарду"
+        | "миллиардом"
+        | "млрд"
+        | "billion" => Some(1_000_000_000),
         _ => None,
     }
 }
@@ -573,12 +626,51 @@ fn time_token_supported_as_words(token: &str, norm_source: &str) -> bool {
         return false;
     }
     let has_h = norm_source.contains(&format!("{h} час"));
-    if m == 0 {
-        has_h
-    } else {
-        has_h && norm_source.contains(&format!("{m} мин"))
+    if m == 0 && has_h || m > 0 && has_h && norm_source.contains(&format!("{m} мин")) {
+        return true;
     }
+    // В речи время называют словами: «на одиннадцать часов», «в десять тридцать», «до восьми вечера».
+    let tokens: Vec<&str> = norm_source.split_whitespace().collect();
+    let number = |i: usize| -> Option<u32> {
+        tokens.get(i).and_then(|token| {
+            token
+                .parse()
+                .ok()
+                .or_else(|| russian_word_number(token).and_then(|value| u32::try_from(value).ok()))
+        })
+    };
+    let at = |i: usize, value: u8| number(i) == Some(u32::from(value));
+    if (1..tokens.len()).any(|i| {
+        tokens[i].starts_with("час")
+            && at(i - 1, h)
+            && (m == 0 || (at(i + 1, m) && tokens.get(i + 2).is_some_and(|t| t.starts_with("мин"))))
+    }) {
+        return true;
+    }
+    // «В десять тридцать» различаем от счёта («двадцать тридцать стульев») по предлогу времени.
+    const PREPS: &[&str] = &["в", "во", "на", "к", "ко", "до", "с", "со", "после"];
+    if (1..tokens.len().saturating_sub(1))
+        .any(|i| PREPS.contains(&tokens[i - 1]) && at(i, h) && at(i + 1, m))
+    {
+        return true;
+    }
+    m == 0
+        && (0..tokens.len().saturating_sub(1)).any(|i| {
+            let Some(spoken) = number(i) else {
+                return false;
+            };
+            let part = tokens[i + 1];
+            let same = spoken == u32::from(h);
+            let evening = spoken + 12 == u32::from(h);
+            (EVENING.contains(&part) && (same || evening))
+                || (MORNING.contains(&part) && same)
+                || (NIGHT.contains(&part) && (same || evening))
+        })
 }
+
+const EVENING: &[&str] = &["вечера", "вечер", "вечеру", "вечером"];
+const MORNING: &[&str] = &["утра", "утро", "утру", "утром"];
+const NIGHT: &[&str] = &["ночи", "ночь", "ночью"];
 
 fn fact_supported(
     fact: &str,

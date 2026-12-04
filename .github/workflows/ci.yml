@@ -77,6 +77,11 @@ jobs:
         run: |
           python3 -m unittest -v test_check test_perf test_report_versions test_run_preservation test_run_suite test_text_metrics
         working-directory: tools/diar_eval
+      - name: summary_eval unit tests (corpus grounding, no model)
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
+        run: python3 -m unittest -v test_eval
+        working-directory: tools/summary_eval
 
   rust:
     needs: frontend

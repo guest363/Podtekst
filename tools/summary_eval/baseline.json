@@ -1,0 +1,357 @@
+{
+  "schema": 2,
+  "corpus_sha256": "2e3e00146b03e9d3095996ba879866aaa4c46a3e024869fa515c29fad2362bb0",
+  "passes": 3,
+  "detail": [
+    "long"
+  ],
+  "generator": {
+    "runtime": "llama.cpp/b12182",
+    "model_id": "sum-qwen35-9b-ud-q4kxl",
+    "model_sha256": "6f5d30666c2d8ae16a306e616d95341dcf3cc46810df84d7e6f5a7d1e4c1b293",
+    "seed": 42,
+    "temperature": 0.2
+  },
+  "prompt_versions": [
+    "lecture-v7",
+    "legal-v7",
+    "meeting-v7"
+  ],
+  "reranker": true,
+  "host": {
+    "platform": "Linux",
+    "logical_cores": 20
+  },
+  "noise": {
+    "decisions_found": 3.51,
+    "tasks_found": 2.0,
+    "questions_found": 0.58,
+    "brief_found": 2.31,
+    "extra": 0.58,
+    "dup": 0.0,
+    "dup_cross": 0.58,
+    "misplaced": 2.89,
+    "traps_hit": 0.58,
+    "assignee_bad": 1.15,
+    "deadline_bad": 0.58,
+    "cond_bad": 0.0,
+    "attrib_bad": 0.0
+  },
+  "cases": {
+    "01-planirovanie": {
+      "hits": {
+        "d1": 3,
+        "d2": 2,
+        "d4": 3,
+        "d5": 3,
+        "d6": 3,
+        "d7": 1,
+        "t7": 3,
+        "t8": 2,
+        "t1": 3,
+        "t2": 3,
+        "t3": 2,
+        "t5": 1,
+        "t6": 2,
+        "t10": 2,
+        "q1": 3,
+        "q2": 3,
+        "b1": 3,
+        "b2": 1
+      },
+      "never": [
+        "d3",
+        "t4",
+        "t9",
+        "b3"
+      ],
+      "flaky": [
+        "d2",
+        "d7",
+        "t8",
+        "t3",
+        "t5",
+        "t6",
+        "t10",
+        "b2"
+      ],
+      "extra_texts": [],
+      "traps_hit_ids": [],
+      "meta_bad": [
+        "t8"
+      ],
+      "misplaced_ids": [
+        "b2",
+        "d7",
+        "t10",
+        "t3",
+        "t6",
+        "t9"
+      ]
+    },
+    "02-zakupka": {
+      "hits": {
+        "k1": 3,
+        "k2": 1,
+        "k5": 1,
+        "k6": 3,
+        "k7": 1,
+        "k8": 3,
+        "s1": 2,
+        "s2": 2,
+        "s5": 3,
+        "s6": 1,
+        "s9": 3,
+        "s10": 3,
+        "s11": 3,
+        "s12": 2,
+        "vq1": 2,
+        "kb1": 1,
+        "kb2": 2,
+        "kb3": 2
+      },
+      "never": [
+        "k3",
+        "k4",
+        "s3",
+        "s4",
+        "s7",
+        "s8"
+      ],
+      "flaky": [
+        "k2",
+        "k5",
+        "k7",
+        "s1",
+        "s2",
+        "s6",
+        "s12",
+        "vq1",
+        "kb1",
+        "kb2",
+        "kb3"
+      ],
+      "extra_texts": [],
+      "traps_hit_ids": [
+        "y6"
+      ],
+      "meta_bad": [
+        "s1",
+        "s5"
+      ],
+      "misplaced_ids": [
+        "k2",
+        "k4",
+        "k7",
+        "kb1"
+      ]
+    },
+    "03-komitet": {
+      "hits": {
+        "c3": 1,
+        "m1": 3,
+        "m2": 3,
+        "m3": 3,
+        "m4": 3,
+        "m5": 2,
+        "m6": 2,
+        "w1": 3,
+        "w2": 3
+      },
+      "never": [
+        "c1",
+        "c2",
+        "c4",
+        "m7",
+        "kb1",
+        "kb2",
+        "kb3"
+      ],
+      "flaky": [
+        "c3",
+        "m5",
+        "m6"
+      ],
+      "extra_texts": [],
+      "traps_hit_ids": [],
+      "meta_bad": [
+        "m1"
+      ],
+      "misplaced_ids": [
+        "c3",
+        "m7"
+      ]
+    },
+    "04-zasedanie": {
+      "hits": {
+        "n3": 1,
+        "p1": 3,
+        "p2": 2,
+        "e1": 2,
+        "e4": 1,
+        "e3": 2,
+        "nb1": 3,
+        "nb2": 2,
+        "nb3": 1
+      },
+      "never": [
+        "e2",
+        "n2",
+        "n1"
+      ],
+      "flaky": [
+        "n3",
+        "p2",
+        "e1",
+        "e4",
+        "e3",
+        "nb2",
+        "nb3"
+      ],
+      "extra_texts": [
+        "Ответчик не предоставил квитанцию об отправке акта о недостатках товара на текущем заседании."
+      ],
+      "traps_hit_ids": [],
+      "meta_bad": [
+        "p2"
+      ],
+      "misplaced_ids": [
+        "e1"
+      ]
+    },
+    "06-lekciya": {
+      "hits": {
+        "h2": 1,
+        "h4": 2,
+        "h5": 3,
+        "h7": 2,
+        "h8": 2
+      },
+      "never": [
+        "h1",
+        "h3",
+        "h6"
+      ],
+      "flaky": [
+        "h2",
+        "h4",
+        "h7",
+        "h8"
+      ],
+      "extra_texts": [],
+      "traps_hit_ids": [],
+      "meta_bad": [],
+      "misplaced_ids": []
+    },
+    "07-dlinnaya": {
+      "hits": {
+        "01-planirovanie:d1": 2,
+        "01-planirovanie:d2": 2,
+        "01-planirovanie:t8": 1,
+        "01-planirovanie:t1": 3,
+        "01-planirovanie:t2": 3,
+        "01-planirovanie:t3": 3,
+        "01-planirovanie:t5": 1,
+        "01-planirovanie:t9": 2,
+        "01-planirovanie:t10": 3,
+        "01-planirovanie:b1": 1
+      },
+      "never": [
+        "01-planirovanie:d5",
+        "01-planirovanie:d6",
+        "01-planirovanie:d7",
+        "02-zakupka:k1",
+        "02-zakupka:k2",
+        "02-zakupka:k3",
+        "02-zakupka:k4",
+        "02-zakupka:k5",
+        "02-zakupka:k6",
+        "02-zakupka:k7",
+        "02-zakupka:k8",
+        "ld1",
+        "01-planirovanie:t7",
+        "01-planirovanie:t4",
+        "01-planirovanie:t6",
+        "02-zakupka:s1",
+        "02-zakupka:s2",
+        "02-zakupka:s3",
+        "02-zakupka:s4",
+        "02-zakupka:s5",
+        "02-zakupka:s6",
+        "02-zakupka:s7",
+        "02-zakupka:s8",
+        "02-zakupka:s9",
+        "02-zakupka:s10",
+        "02-zakupka:s11",
+        "02-zakupka:s12",
+        "lt1",
+        "01-planirovanie:q1",
+        "01-planirovanie:q2",
+        "02-zakupka:vq1",
+        "02-zakupka:kb1",
+        "02-zakupka:kb2",
+        "02-zakupka:kb3",
+        "lb1",
+        "lb2",
+        "lb3"
+      ],
+      "flaky": [
+        "01-planirovanie:d1",
+        "01-planirovanie:d2",
+        "01-planirovanie:t8",
+        "01-planirovanie:t5",
+        "01-planirovanie:t9",
+        "01-planirovanie:b1"
+      ],
+      "extra_texts": [],
+      "traps_hit_ids": [],
+      "meta_bad": [
+        "01-planirovanie:t10"
+      ],
+      "misplaced_ids": [
+        "01-planirovanie:b1",
+        "01-planirovanie:d1",
+        "01-planirovanie:d5"
+      ]
+    }
+  },
+  "totals": {
+    "decisions_expected": 33.0,
+    "tasks_expected": 55.0,
+    "questions_expected": 11.0,
+    "brief_expected": 30.0,
+    "conditions": 1.67,
+    "assignees": 24.67,
+    "deadlines": 16.0,
+    "attributions": 1.67,
+    "traps": 58.0,
+    "cond_ok": 1.67,
+    "assignee_ok": 24.0,
+    "deadline_ok": 12.67,
+    "attribution_ok": 1.67,
+    "decisions_found": 10.67,
+    "tasks_found": 25.0,
+    "questions_found": 5.67,
+    "brief_found": 9.33,
+    "extra": 0.33,
+    "dup": 0.0,
+    "dup_cross": 0.67,
+    "misplaced": 8.67,
+    "traps_hit": 0.33,
+    "assignee_bad": 0.67,
+    "deadline_bad": 3.33,
+    "cond_bad": 0.0,
+    "attrib_bad": 0.0
+  },
+  "known_gaps": [
+    "отбор нестабилен: итог одной встречи меняется от прогона к прогону (nonce в промпте замешан на наносекундах, температура 0.2). Из 129 фактов 30 найдены во всех трёх прогонах, 39 - только в части, 60 - ни в одном. В кейсе 02 за шесть прогонов 5 фактов найдены всегда, 5 никогда, остальные 10 - от 1 до 5 раз",
+    "03-komitet: явные решения с числами и датами (сбор по 1500 на окно, экскурсия 18 октября, субботник 12 октября) не доходят до секции решений ни в одном из четырёх прогонов, в «Кратко» общие фразы без чисел и дат. Предупреждения decision_without_cue и items_dropped_unsupported",
+    "07-dlinnaya: map-reduce одним чанком (14.5 тыс. символов) видит только начало встречи: опорные реплики всех пунктов в первых 76 репликах из 265, вторая часть и финал потеряны",
+    "04-zasedanie: не найдены ни в одном прогоне отклонение ходатайства об отложении (n1), дата следующего заседания (n2), требование о расходах на представителя (e2)",
+    "06-lekciya: конкретика заменяется общими тезисами: место изобретения (h1), тысяча типографий к 1500 году (h3), домашнее чтение (h6) не найдены ни в одном прогоне",
+    "02-zakupka: не найдены ни в одном прогоне условная закупка мониторов (k3), дата переезда (k4), запрос в бухгалтерию (s3), план переезда (s4), согласование парковки (s7), протокол встречи (s8)",
+    "01-planirovanie: не найдены ни в одном прогоне перенос разбора на понедельник (d3), страница базы знаний (t4), первое дежурство (t9), факт о переносе в «Кратко» (b3)",
+    "deadline_bad около 3 за прогон: срок есть в тексте пункта, но не попадает в поле task.deadline (относительные сроки «за неделю до переезда» s5, «до 1 октября» m1, «к первому декабря» s1, «к следующему заседанию» p2)",
+    "уровень normal: бюджет 10 пунктов для встречи короче 25 тыс. символов срезает находки до 5 задач и 3-4 решений, поэтому стенд гоняют на long"
+  ]
+}

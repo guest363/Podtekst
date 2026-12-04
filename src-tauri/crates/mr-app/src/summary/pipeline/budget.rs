@@ -118,6 +118,11 @@ fn map_plan(
     let nonce = structured::map_nonce(transcript);
     let mut pending =
         chunk::plan_for_context(transcript, MAX_CHUNKS, ctx.info.n_ctx as usize).chunks;
+    // Контекстные лимиты склеивают встречу чуть длиннее одиночного прохода в один чанк, а лимит
+    // событий на вызов тот же: конец встречи выпадает целиком. Базовые лимиты дают два чанка.
+    if pending.len() == 1 {
+        pending = chunk::plan_compact(transcript, MAX_CHUNKS).chunks;
+    }
     let max_events = map_max_events(ctx.detail, transcript.total_chars(), pending.len());
     let map_tokens = map_max_tokens(max_events);
     pending.reverse();

@@ -1115,6 +1115,29 @@ fn verdict_ok(
     }
 }
 
+struct CountingVerifier<'a> {
+    inner: Box<dyn ClaimVerifier + 'a>,
+    calls: &'a mut Vec<usize>,
+}
+
+impl ClaimVerifier for CountingVerifier<'_> {
+    fn is_active(&self) -> bool {
+        self.inner.is_active()
+    }
+
+    fn verify_claims(
+        &mut self,
+        candidates: &[VerifyCandidate],
+        transcript: &Transcript,
+        preset: &Preset,
+        language: Language,
+    ) -> Result<Vec<VerifyVerdict>, String> {
+        self.calls.push(candidates.len());
+        self.inner
+            .verify_claims(candidates, transcript, preset, language)
+    }
+}
+
 fn verdict_rejected(id: usize) -> VerifyVerdict {
     VerifyVerdict {
         id,
@@ -1234,10 +1257,12 @@ fn verifier_rejects_fabricated_questions_misattributed_claims_and_external_cases
     )
     .unwrap();
     let mut scorer = NoReranker;
+    // Четвёртый отказ - повторная сверка задачи по одному.
     let mut verifier = seq_verifier(vec![
         verdict_rejected(0),
         verdict_rejected(1),
         verdict_rejected(2),
+        verdict_rejected(3),
     ]);
     let summary = ground_with_verifier(
         &parsed,
@@ -1491,11 +1516,12 @@ fn dialogue_window_captures_later_decision_rejected_turn() {
         &mut scorer,
         &mut verifier,
     );
-    assert_eq!(windows.len(), 1);
+    // Отказ перепроверяется по одному, поэтому окно запрашивается дважды - с тем же составом.
+    assert_eq!(windows.len(), 2);
     assert!(
-        windows[0].contains(&7),
+        windows.iter().all(|window| window.contains(&7)),
         "поздний отказ #7 должен попасть в окно верификатора: {:?}",
-        windows[0]
+        windows
     );
     assert!(summary.sections.iter().all(|s| s.id != "decisions"));
 }
@@ -1579,6 +1605,121 @@ fn collect_batch_verdicts_retries_on_err_and_marks_decision_task_low_on_miss() {
             Some("ответ сверки пропущен — проверьте опорные реплики")
         );
     }
+}
+
+fn two_decisions(verifier: impl ClaimVerifier, calls: &mut Vec<usize>) -> GroundedSummary {
+    let transcript = Transcript {
+        utterances: vec![
+            u(0.0, "Анна", "Решили перенести релиз на среду."),
+            u(
+                1.0,
+                "Анна",
+                "Решили перенести разбор инцидентов на четверг.",
+            ),
+        ],
+    };
+    let preset = crate::preset::get("meeting").unwrap();
+    let parsed = parse::parse(
+        "## Решения\n- Перенести релиз на среду [#0]\n- Перенести разбор инцидентов на четверг [#1]\n",
+        preset,
+    )
+    .unwrap();
+    let mut counted = CountingVerifier {
+        inner: Box::new(verifier),
+        calls,
+    };
+    ground_with_verifier(
+        &parsed,
+        &transcript,
+        preset,
+        Detail::Normal,
+        Language::Ru,
+        &mut NoReranker,
+        &mut counted,
+    )
+}
+
+#[test]
+fn action_rejected_in_batch_is_rechecked_alone_and_kept_with_low_confidence() {
+    let mut calls = Vec::new();
+    let summary = two_decisions(
+        FnVerifier(|candidates: &[VerifyCandidate]| {
+            if candidates.len() > 1 {
+                return Ok(vec![
+                    verdict_rejected(0),
+                    verdict_ok(1, None, None, vec![1]),
+                ]);
+            }
+            Ok(vec![verdict_ok(0, None, None, vec![0])])
+        }),
+        &mut calls,
+    );
+    let decisions = summary
+        .sections
+        .iter()
+        .find(|s| s.id == "decisions")
+        .unwrap();
+    assert_eq!(decisions.items.len(), 2);
+    let rescued = decisions
+        .items
+        .iter()
+        .find(|it| it.text.contains("среду"))
+        .unwrap();
+    assert_eq!(
+        rescued.confidence,
+        Some(crate::artifact::ItemConfidence::Low)
+    );
+    assert_eq!(
+        rescued.confidence_note.as_deref(),
+        Some("подтверждено при повторной сверке — проверьте опорные реплики")
+    );
+    assert_eq!(calls, vec![2, 1]);
+}
+
+#[test]
+fn action_rejected_twice_is_dropped() {
+    let mut calls = Vec::new();
+    let summary = two_decisions(
+        FnVerifier(|candidates: &[VerifyCandidate]| {
+            if candidates.len() > 1 {
+                return Ok(vec![
+                    verdict_rejected(0),
+                    verdict_ok(1, None, None, vec![1]),
+                ]);
+            }
+            Ok(vec![verdict_rejected(0)])
+        }),
+        &mut calls,
+    );
+    let decisions = summary
+        .sections
+        .iter()
+        .find(|s| s.id == "decisions")
+        .unwrap();
+    assert_eq!(decisions.items.len(), 1);
+    assert!(decisions.items[0].text.contains("четверг"));
+    assert_eq!(calls, vec![2, 1]);
+}
+
+#[test]
+fn confirmed_action_costs_no_second_request() {
+    let mut calls = Vec::new();
+    let summary = two_decisions(
+        FnVerifier(|_: &[VerifyCandidate]| {
+            Ok(vec![
+                verdict_ok(0, None, None, vec![0]),
+                verdict_ok(1, None, None, vec![1]),
+            ])
+        }),
+        &mut calls,
+    );
+    let decisions = summary
+        .sections
+        .iter()
+        .find(|s| s.id == "decisions")
+        .unwrap();
+    assert_eq!(decisions.items.len(), 2);
+    assert_eq!(calls, vec![2]);
 }
 
 #[test]

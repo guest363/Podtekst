@@ -200,6 +200,13 @@ pub(super) fn verify_all(
 
                 for (id, p) in chunk.iter().enumerate() {
                     let outcome = match by_id.get(&id) {
+                        Some(verdict) if !verdict.confirmed && !verdict.uncertain => {
+                            if needs_support(p.item.role) {
+                                second_opinion(p, verifier, ctx, preset, utterances, known)
+                            } else {
+                                None
+                            }
+                        }
                         Some(verdict) => audit_verdict(
                             p.item, p.kind, p.eval, &p.window, verdict, utterances, known,
                         ),
@@ -385,6 +392,44 @@ fn mark_missing_verifier(mut item: SummaryItem, language: Language) -> SummaryIt
         _ => "ответ сверки пропущен — проверьте опорные реплики".to_owned(),
     });
     item
+}
+
+/// Отказ сверщика в пакете не окончателен для действий: вердикт по пограничному пункту
+/// зависит от соседей по пакету и числового шума, поэтому отказ перепроверяем по одному.
+/// Двойной отказ отбраковывает пункт, подтверждение в одиночном запросе оставляет его с Low.
+fn second_opinion(
+    p: &PendingReview<'_>,
+    verifier: &mut dyn ClaimVerifier,
+    ctx: &CheckCtx<'_>,
+    preset: &Preset,
+    utterances: &[Utterance],
+    known: &[String],
+) -> Option<SummaryItem> {
+    let (who, due) = p.item.task.as_ref().map(fields).unwrap_or_default();
+    let single = VerifyCandidate {
+        id: 0,
+        kind: p.kind,
+        text: p.item.text.clone(),
+        model_assignee: who.map(str::to_owned),
+        model_deadline: due.map(str::to_owned),
+        window_turns: p.window.clone(),
+    };
+    let rows = verifier
+        .verify_claims(&[single], ctx.transcript, preset, ctx.language)
+        .ok()?;
+    let verdict = rows.into_iter().find(|row| row.id == 0)?;
+    if !verdict.confirmed && !verdict.uncertain {
+        return None;
+    }
+    let mut item = audit_verdict(
+        p.item, p.kind, p.eval, &p.window, &verdict, utterances, known,
+    )?;
+    item.confidence = Some(ItemConfidence::Low);
+    item.confidence_note = Some(match ctx.language {
+        Language::En => "confirmed on re-check — check cited turns".to_owned(),
+        _ => "подтверждено при повторной сверке — проверьте опорные реплики".to_owned(),
+    });
+    Some(item)
 }
 
 /// Защищает сопоставление вердиктов от сдвига `id` и `assignee` при неполном,

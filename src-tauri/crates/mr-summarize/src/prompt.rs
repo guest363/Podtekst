@@ -1,6 +1,3 @@
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
-
 use sha2::{Digest, Sha256};
 
 use crate::preset::{Preset, PresetKind, ProtocolMode, SectionSpec};
@@ -528,16 +525,11 @@ pub fn build_repair_with_nonce(
     }
 }
 
+// Nonce выводится только из содержания: промпт одной встречи повторяется побайтово, и итог
+// воспроизводим от запуска к запуску. Подобрать расшифровку с собственным nonce - это поиск
+// фиксированной точки хеша, не проще случайного значения.
 pub fn new_nonce(utterances: &[Utterance]) -> String {
-    static COUNTER: AtomicU64 = AtomicU64::new(0);
-    let counter = COUNTER.fetch_add(1, Ordering::Relaxed);
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
     let mut hash = Sha256::new();
-    hash.update(counter.to_le_bytes());
-    hash.update(nanos.to_le_bytes());
     for u in utterances {
         hash.update(u.speaker.as_bytes());
         hash.update(u.text.as_bytes());

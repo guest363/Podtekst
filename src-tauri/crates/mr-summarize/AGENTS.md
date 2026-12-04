@@ -54,7 +54,10 @@
   Для методик, пользовательских и русских встроенных пресетов ориентиры разделов (`SectionSpec::hint`)
   выносятся под заголовки в `user`, не меняя строки `## {title}`. Данные — компактный текст
   `[#i | спикер]: реплика` внутри nonce-маркеров
-  `<<<DATA_<32hex>_BEGIN>>>`; chat-template маркеры в DATA нейтрализуются.
+  `<<<DATA_<32hex>_BEGIN>>>`; chat-template маркеры в DATA нейтрализуются. Nonce выводится
+  только из содержания: промпт одной встречи повторяется побайтово и итог воспроизводим.
+  Подмешивать в nonce время или счётчик нельзя - тогда итоги одной встречи расходятся
+  от запуска к запуску.
   `CATALOG_VERSION = 2` (10 встроенных: 7 `Builtin` + 3 `Methodology`: SPIN/STAR/SOAP),
   `Cow`-поля для динамических пользовательских шаблонов, вариант — `hybrid-v7`.
   Для одиночного прохода и map-reduce используется структурированный конвейер (`structured/`):
@@ -90,7 +93,13 @@ cargo clippy -p mr-summarize --all-targets --locked --manifest-path src-tauri/Ca
 cargo fmt --all --manifest-path src-tauri/Cargo.toml -- --check
 MR_PERF=1 cargo test -p mr-summarize --release --locked --manifest-path src-tauri/Cargo.toml \
   classify_100k_p95 -- --ignored --nocapture
+# Живой корпус с эталонами (нужны модель итогов и runtime): tools/summary_eval/README.md
+python3 tools/summary_eval/eval.py --runtime <каталог llama-server> --model <модель>.gguf
 ```
+
+После правки промптов, сверки или правил заземления прогоняют корпус и сверяют с
+`tools/summary_eval/baseline.json`: детерминированные тесты фиксируют поведение на
+фикстурах, корпус показывает, куда сдвинулось качество на встречах целиком.
 
 Фикстуры синтетические; реальные имена, файлы и тексты запрещены (P12). Golden-файлы
 `tests/golden/*` не редактируются вручную: изменение поведения требует bump версии и

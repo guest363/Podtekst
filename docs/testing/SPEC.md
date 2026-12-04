@@ -191,7 +191,7 @@ SCA (speaker count accuracy, точность числа спикеров) - д�
 
 ## 6. Стенд и автоматизация
 
-Стенд диаризации и ASR - `tools/diar_eval` (Python, в рантайм приложения не попадает). Метрики словаря и hotwords - отдельная Rust-утилита `src-tauri/crates/mr-eval` (`podtekst-eval`).
+Стенд диаризации и ASR - `tools/diar_eval` (Python, в рантайм приложения не попадает). Метрики словаря и hotwords - отдельная Rust-утилита `src-tauri/crates/mr-eval` (`podtekst-eval`). Качество локальных итогов - отдельный стенд [`tools/summary_eval`](../../tools/summary_eval/README.md) со своей базовой линией.
 
 | Файл | Назначение |
 |---|---|

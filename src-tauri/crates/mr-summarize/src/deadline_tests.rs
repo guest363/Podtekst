@@ -112,6 +112,59 @@ fn supplied_ref_order_wins_over_utterance_index() {
 }
 
 #[test]
+fn deadline_counted_back_from_an_event() {
+    for (text, phrase) in [
+        ("Давай за неделю до переезда.", "за неделю до"),
+        ("Закажем за 3 дня до события.", "за 3 дня до"),
+        ("Напомни за пару дней до дедлайна.", "за пару дней до"),
+    ] {
+        assert_eq!(
+            find_in_text(text).map(|found| found.phrase).as_deref(),
+            Some(phrase),
+            "{text}"
+        );
+    }
+    assert!(find_in_text("За неделю мы справились.").is_none());
+}
+
+#[test]
+fn spoken_ordinal_dates_are_deadlines() {
+    for (text, phrase) in [
+        (
+            "Жанна, собери деньги до первого октября.",
+            "до первого октября",
+        ),
+        ("Освобожу кладовку к первому декабря.", "к первому декабря"),
+        (
+            "Заседание назначается на двадцатое ноября в десять тридцать.",
+            "на двадцатое ноября",
+        ),
+        (
+            "Переезд двадцать шестого января.",
+            "двадцать шестого января",
+        ),
+        (
+            "Следующая встреча тридцатого декабря в десять утра.",
+            "тридцатого декабря",
+        ),
+    ] {
+        assert_eq!(
+            find_in_text(text).map(|found| found.phrase).as_deref(),
+            Some(phrase),
+            "{text}"
+        );
+    }
+    for text in [
+        "О партии от третьего сентября.",
+        "Вторая половина ноября занята.",
+        "В двадцатых числах января.",
+        "Сделаю в третьей декаде ноября.",
+    ] {
+        assert!(find_in_text(text).is_none(), "{text}");
+    }
+}
+
+#[test]
 fn document_dates_and_compound_ids_are_not_deadlines() {
     assert!(find_in_text("Проверить договор от 12.05.2025.").is_none());
     assert!(find_in_text("Сверить акт №14-05/2026.").is_none());

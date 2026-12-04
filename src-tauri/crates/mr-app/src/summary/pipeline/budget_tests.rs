@@ -72,6 +72,41 @@ fn long_turn_splits_without_losing_utf8_or_speaker() {
 }
 
 #[test]
+fn meeting_just_over_single_pass_is_not_one_chunk() {
+    let mut backend = FakeBackend::new("ok");
+    let info = backend.probe().unwrap();
+    let ctx = GenCtx {
+        info: &info,
+        detail: Detail::Long,
+        max_tokens: mr_summarize::Detail::Long.max_tokens(),
+        cancel: &CancelToken::new(),
+        on_event: &mut |_| {},
+        retry: &mut Default::default(),
+        language: Language::Ru,
+    };
+    let lines = single_pass_max_chars(info.n_ctx) / 70 + 5;
+    let transcript = Transcript {
+        utterances: (0..lines)
+            .map(|i| Utterance {
+                speaker: "S".to_string(),
+                text: format!("Пункт {i}: обсудили и решили подготовить отчёт к среде, сроки записали в протокол."),
+                ..Default::default()
+            })
+            .collect(),
+    };
+    assert!(transcript.total_chars() > single_pass_max_chars(info.n_ctx));
+    let plan = map_plan(
+        &mut backend,
+        preset::require("meeting").unwrap(),
+        &transcript,
+        &ctx,
+    )
+    .unwrap();
+    assert!(plan.requests.len() >= 2, "chunks={}", plan.requests.len());
+    assert_eq!(plan.coverage, 1.0);
+}
+
+#[test]
 fn map_event_and_token_budgets_scale_with_recording_length() {
     // Короткая 2-чанковая встреча получает высокий потолок на чанк, а 3-часовая укладывается в reconcile.
     let short_ev = map_max_events(Detail::Normal, 14_000, 2);

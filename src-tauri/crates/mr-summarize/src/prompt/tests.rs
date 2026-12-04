@@ -72,12 +72,14 @@ fn chunk_keeps_transcript_wide_indices() {
 }
 
 #[test]
-fn nonce_is_32_hex_and_changes() {
+fn nonce_is_32_hex_and_follows_content() {
     let a = new_nonce(&utterances());
-    let b = new_nonce(&utterances());
+    assert_eq!(a, new_nonce(&utterances()));
     assert_eq!(a.len(), 32);
     assert!(a.chars().all(|c| c.is_ascii_hexdigit()));
-    assert_ne!(a, b);
+    let mut other = utterances();
+    other[0].text.push('.');
+    assert_ne!(a, new_nonce(&other));
 }
 
 #[test]

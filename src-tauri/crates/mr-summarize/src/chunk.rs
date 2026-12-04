@@ -68,6 +68,11 @@ pub fn plan(transcript: &Transcript, max_chunks: usize) -> ChunkPlan {
     plan_with_limits(transcript, max_chunks, Limits::BASELINE, true)
 }
 
+/// Базовые лимиты без перекрытий: та же нарезка, что и при малом контексте.
+pub fn plan_compact(transcript: &Transcript, max_chunks: usize) -> ChunkPlan {
+    plan_with_limits(transcript, max_chunks, Limits::BASELINE, false)
+}
+
 pub fn plan_for_context(
     transcript: &Transcript,
     max_chunks: usize,
