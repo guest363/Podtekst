@@ -130,14 +130,13 @@ fn map_plan(
     let mut chunks = Vec::new();
     let mut covered_end = 0;
     let mut partial_chars = 0;
-    while let Some(mut chunk) = pending.pop() {
+    while let Some(chunk) = pending.pop() {
         let utterances = &transcript.utterances[chunk.start..chunk.end];
         if utterances.iter().all(|turn| turn.text.trim().is_empty()) {
             covered_end = chunk.end;
             continue;
         }
-        let min_events = structured::recommended_min_events(&transcript.utterances, chunk);
-        let grammar = structured::json_map_grammar(preset, min_events, max_events);
+        let grammar = structured::json_map_grammar(preset, 0, max_events);
         let mut candidate = request(
             ctx.info,
             structured::build_json_map(
@@ -145,7 +144,7 @@ fn map_plan(
                 transcript,
                 chunk,
                 ctx.language,
-                min_events,
+                0,
                 max_events,
                 &nonce,
             ),
@@ -157,9 +156,6 @@ fn map_plan(
             requests.push(candidate);
             chunks.push(chunk);
             covered_end = chunk.end;
-        } else if chunk.start < covered_end {
-            chunk.start = covered_end;
-            pending.push(chunk);
         } else if chunk.end - chunk.start > 1 {
             let mid = chunk.start + (chunk.end - chunk.start) / 2;
             pending.push(Chunk {

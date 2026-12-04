@@ -273,11 +273,18 @@ fn build_item_eval(
     }
     text::top_relevant_turns(&mut citations, &item.text, utterances, MAX_SOURCE_TURNS);
 
+    // Опора - два совпадения или одно редкое (не чаще чем в четверти реплик): один общий стем
+    // («нужн», «сдела») давал пункту без опоры окно из первых реплик и LLM-сверку вместо отбраковки.
+    let is_evidence = |idx: usize| {
+        overlap(idx) >= 2
+            || stems[idx].intersection(&tokens).any(|stem| {
+                let df = *bm25.df.get(stem.as_str()).unwrap_or(&1) as f64;
+                df * 4.0 <= bm25.doc_count
+            })
+    };
     let mut ranked: Vec<(f64, usize, usize)> = (0..stems.len())
-        .filter_map(|i| {
-            let hits = overlap(i);
-            (hits > 0).then(|| (bm25.score(&tokens, &stems[i]), hits, i))
-        })
+        .filter(|&i| is_evidence(i))
+        .map(|i| (bm25.score(&tokens, &stems[i]), overlap(i), i))
         .collect();
     ranked.sort_unstable_by(|&(score_a, _, a), &(score_b, _, b)| {
         let obj_a = object.as_ref().is_some_and(|key| stems[a].contains(key));
@@ -395,10 +402,7 @@ fn build_item_eval(
     }
     text::top_relevant_turns(&mut heuristic, &item.text, utterances, MAX_SOURCE_TURNS);
 
-    let has_lexical_evidence = citations.iter().any(|&i| overlap(i) > 0)
-        || ranked
-            .first()
-            .is_some_and(|&(_, hits, _)| hits >= 2 || (tokens.len() <= 2 && hits >= 1));
+    let has_lexical_evidence = citations.iter().any(|&i| overlap(i) > 0) || !ranked.is_empty();
 
     ItemEval {
         is_housekeeping: false,
@@ -414,6 +418,29 @@ fn build_item_eval(
 
 /// Собирает компактное окно смежных реплик (предложение + согласие / вопрос + ответ)
 /// и возможную последующую отмену для точечной проверки спорного пункта.
+// Cue - это начало слова, а не подстрока: иначе «обсудим», «история» и «заявка»
+// принимаются за представление роли.
+pub(super) fn role_cue(txt: &str) -> bool {
+    let norm = text::normalize(txt);
+    [
+        "суд",
+        "истец",
+        "истиц",
+        "истц",
+        "ответчик",
+        "ответчиц",
+        "заявител",
+        "юрист",
+        "представител",
+        "plaintiff",
+        "defendant",
+        "court",
+        "меня зовут",
+    ]
+    .iter()
+    .any(|cue| text::stem_hit(&norm, cue))
+}
+
 pub(super) fn dialogue_window(
     eval: &ItemEval,
     item: &ParsedItem,
@@ -438,6 +465,11 @@ pub(super) fn dialogue_window(
         if anchors.len() >= 3 {
             break;
         }
+    }
+    // Без якорей окно пустое: иначе запасной max_anchor = 0 выдавал пункту без опоры реплики 1–3,
+    // и защита «пустое окно - отбросить» не срабатывала.
+    if anchors.is_empty() {
+        return Vec::new();
     }
     let mut picked: BTreeSet<usize> = BTreeSet::new();
     let mut chars = 0usize;
@@ -477,23 +509,6 @@ pub(super) fn dialogue_window(
     if max_anchor + 3 < utterances.len() {
         try_add(max_anchor + 3, neighbor_limit, &mut picked, &mut chars);
     }
-    let has_role_cue = |txt: &str| {
-        let norm = text::normalize(txt);
-        [
-            "суд",
-            "ист",
-            "ответ",
-            "заяв",
-            "юрист",
-            "представ",
-            "plaintiff",
-            "defendant",
-            "court",
-            "меня зовут",
-        ]
-        .iter()
-        .any(|cue| norm.contains(cue))
-    };
     if item.role == SectionRole::Plain {
         // Короткие возражения сразу после основного якоря Кратко не должны теряться на пороге лимита.
         if let Some(&first_a) = anchors.first() {
@@ -523,7 +538,7 @@ pub(super) fn dialogue_window(
             }
             if picked
                 .iter()
-                .any(|&p| utterances[p].speaker.trim() == spk && has_role_cue(&utterances[p].text))
+                .any(|&p| utterances[p].speaker.trim() == spk && role_cue(&utterances[p].text))
             {
                 continue;
             }
@@ -532,7 +547,7 @@ pub(super) fn dialogue_window(
                 .enumerate()
                 .take(a)
                 .find(|&(idx, u)| {
-                    !picked.contains(&idx) && u.speaker.trim() == spk && has_role_cue(&u.text)
+                    !picked.contains(&idx) && u.speaker.trim() == spk && role_cue(&u.text)
                 })
                 .or_else(|| {
                     utterances
@@ -540,9 +555,7 @@ pub(super) fn dialogue_window(
                         .enumerate()
                         .take(scan_end)
                         .find(|&(idx, u)| {
-                            !picked.contains(&idx)
-                                && u.speaker.trim() == spk
-                                && has_role_cue(&u.text)
+                            !picked.contains(&idx) && u.speaker.trim() == spk && role_cue(&u.text)
                         })
                 })
                 .map(|(idx, _)| idx);
@@ -594,7 +607,7 @@ pub(super) fn dialogue_window(
                 if let Some(mid_idx) = ((min_a + 1)..max_anchor).find(|&idx| {
                     !picked.contains(&idx)
                         && utterances.get(idx).is_some_and(|u| {
-                            anchor_speakers.contains(u.speaker.trim()) && has_role_cue(&u.text)
+                            anchor_speakers.contains(u.speaker.trim()) && role_cue(&u.text)
                         })
                 }) {
                     try_add(mid_idx, neighbor_limit, &mut picked, &mut chars);

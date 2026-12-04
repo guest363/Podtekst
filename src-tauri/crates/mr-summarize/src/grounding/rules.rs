@@ -699,7 +699,7 @@ fn fact_supported(
             || (fact_len >= 5 && token.starts_with(&normalized_fact))
             || (tok_len >= 5 && normalized_fact.starts_with(token))
             || (fact_len >= 4 && fact_stem == stem_slice(token))
-            // Падеж меняет 4–5-й символ («Катя/Катю»), короткие имена — по общему началу.
+            // Падеж меняет 4–5-й символ («Анна/Анну»), короткие имена — по общему началу.
             || (name_like && common_prefix(&normalized_fact, token) >= if fact_len.min(tok_len) <= 4 { 3 } else { 4 })
     }) {
         return true;

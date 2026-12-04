@@ -88,27 +88,29 @@ fn better_scored(candidate: &Scored, existing: &Scored) -> bool {
 
 pub(super) fn dedupe(items: &mut Vec<Scored>, role: SectionRole, lexical_shared: bool) {
     let mut kept: Vec<Scored> = Vec::new();
+    let mut kept_tokens: Vec<HashSet<String>> = Vec::new();
+    let mut kept_nums: Vec<HashSet<String>> = Vec::new();
     for candidate in items.drain(..) {
         let tokens = text::stem_set(&candidate.item.text);
         let cand_nums = super::rules::numeric_tokens(&candidate.item.text);
-        let duplicate = kept.iter_mut().find(|existing| {
+        let duplicate = kept.iter_mut().enumerate().find(|(index, existing)| {
             let shared_turn = shares_source_turn(&candidate.item, &existing.item);
             if !shared_turn {
                 // Пункты из разных реплик с разными явными числами (этап 1 vs 2) — не дубли.
-                let ex_nums = super::rules::numeric_tokens(&existing.item.text);
-                if !cand_nums.is_empty() && !ex_nums.is_empty() && cand_nums != ex_nums {
+                let ex_nums = &kept_nums[*index];
+                if !cand_nums.is_empty() && !ex_nums.is_empty() && cand_nums != *ex_nums {
                     return false;
                 }
             }
-            let other = text::stem_set(&existing.item.text);
-            let j = jaccard(&tokens, &other);
+            let other = &kept_tokens[*index];
+            let j = jaccard(&tokens, other);
             if j >= 0.8 {
                 return true;
             }
             if !lexical_shared || !shared_turn || tokens.is_empty() || other.is_empty() {
                 return false;
             }
-            let inter = tokens.intersection(&other).count();
+            let inter = tokens.intersection(other).count();
             let containment = inter as f64 / tokens.len().min(other.len()).max(1) as f64;
             if role == SectionRole::Status {
                 inter >= 3 && (containment >= 0.60 || j >= 0.45)
@@ -117,9 +119,13 @@ pub(super) fn dedupe(items: &mut Vec<Scored>, role: SectionRole, lexical_shared:
             }
         });
         match duplicate {
-            Some(existing) if better_scored(&candidate, existing) => *existing = candidate,
+            Some((_, existing)) if better_scored(&candidate, existing) => *existing = candidate,
             Some(_) => {}
-            None => kept.push(candidate),
+            None => {
+                kept.push(candidate);
+                kept_tokens.push(tokens);
+                kept_nums.push(cand_nums);
+            }
         }
     }
     *items = kept;
@@ -180,10 +186,14 @@ pub(super) fn dedupe_neural(
     for (sec_idx, group) in sections.iter().enumerate() {
         let stems: Vec<HashSet<String>> =
             group.iter().map(|s| text::stem_set(&s.item.text)).collect();
+        let nums: Vec<HashSet<String>> = group
+            .iter()
+            .map(|s| super::rules::numeric_tokens(&s.item.text))
+            .collect();
         for i in 0..group.len() {
             for j in (i + 1)..group.len() {
                 if shares_source_turn(&group[i].item, &group[j].item)
-                    && same_numbers(&group[i].item.text, &group[j].item.text)
+                    && nums[i] == nums[j]
                     && jaccard(&stems[i], &stems[j]) >= 0.18
                 {
                     pair_indices.push((sec_idx, i, sec_idx, j));
@@ -417,8 +427,6 @@ fn merge_same_anchor_decisions(sections: &mut [Vec<Scored>], specs: &[ParsedSect
     }
 }
 
-/// Убирает межраздельные дубли (решения/задачи -> обзор -> открытые вопросы),
-/// не давая одному факту повторяться сразу в двух секциях отчёта.
 pub(super) fn dedupe_cross_section(sections: &mut [Vec<Scored>], specs: &[ParsedSection]) {
     merge_same_anchor_decisions(sections, specs);
     let stems: Vec<Vec<HashSet<String>>> = sections

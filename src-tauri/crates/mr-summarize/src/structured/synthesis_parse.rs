@@ -69,8 +69,6 @@ pub fn has_salvageable_synthesis(raw: &str) -> bool {
     parse_synthesis_json(raw).is_ok()
 }
 
-/// Разбирает единый ответ Stage 3 (со спасением завершённых элементов при обрыве по `max_tokens`)
-/// и переводит ссылки `"E00"` в индексы реплик `evidence` для модуля заземления.
 pub fn merge_synthesis(
     preset: &Preset,
     language: Language,
@@ -97,9 +95,27 @@ pub fn merge_synthesis(
             (evidence, String::new(), Vec::new())
         },
     )
+    .map(|mut parsed| {
+        // Обрыв срезает хвост JSON - обзорные секции; пустые из них добираем событиями,
+        // а решения и задачи не трогаем: пустой там список мог быть явным.
+        if parsed.parser_recovered > 0 {
+            let fallback = fallback_parsed_from_events(preset, language, plan);
+            for (section, from_events) in parsed.sections.iter_mut().zip(fallback.sections) {
+                let only_absence = section.items.iter().all(|item| {
+                    crate::parse::is_absence_item(&section.id, section.role, &item.text)
+                });
+                if !matches!(section.role, SectionRole::Decision | SectionRole::Task)
+                    && only_absence
+                    && !from_events.items.is_empty()
+                {
+                    section.items = from_events.items;
+                }
+            }
+        }
+        parsed
+    })
 }
 
-/// Разбирает структурированный JSON однопроходного прогона и привязывает номера реплик.
 pub fn parse_single_pass_json(
     preset: &Preset,
     language: Language,
@@ -151,7 +167,7 @@ fn build_summary_from_json<'a>(
     resolve: impl Fn(&[String], &[usize], &str, bool) -> (Vec<usize>, String, Vec<&'a str>),
 ) -> Result<ParsedSummary, SummaryError> {
     let en = language == Language::En;
-    let parsed = parse_synthesis_json(raw)?;
+    let (parsed, truncated) = parse_synthesis_json(raw)?;
 
     let mut sections: Vec<ParsedSection> = empty_sections(preset, en);
     let mut injection_flagged = 0usize;
@@ -298,13 +314,12 @@ fn build_summary_from_json<'a>(
         } else {
             Vec::new()
         },
-        parser_recovered: 0,
+        // Обрыв виден снаружи как восстановление после сбоя парсера: итог неполный.
+        parser_recovered: usize::from(truncated),
         injection_flagged,
     })
 }
 
-/// Резервный заземлённый перевод событий Stage 2 напрямую в `ParsedSummary`,
-/// если финальный синтез вернул невалидный ответ.
 pub fn fallback_parsed_from_events(
     preset: &Preset,
     language: Language,
@@ -367,7 +382,8 @@ fn empty_sections(preset: &Preset, en: bool) -> Vec<ParsedSection> {
         .collect()
 }
 
-fn parse_synthesis_json(raw: &str) -> Result<RawSynthesis, SummaryError> {
+/// Второй элемент - ответ оборван и разобран спасением готовых элементов.
+fn parse_synthesis_json(raw: &str) -> Result<(RawSynthesis, bool), SummaryError> {
     let trimmed = raw.trim();
     let Some(start) = trimmed.find('{') else {
         return Err(SummaryError::InvalidOutput(
@@ -377,7 +393,7 @@ fn parse_synthesis_json(raw: &str) -> Result<RawSynthesis, SummaryError> {
     let slice = &trimmed[start..];
     if let Some(end) = slice.rfind('}') {
         if let Ok(parsed) = serde_json::from_str::<RawSynthesis>(&slice[..=end]) {
-            return Ok(parsed);
+            return Ok((parsed, false));
         }
     }
     let decisions: Vec<RawDecision> = salvage_array_objects(slice, "\"decisions\"");
@@ -393,11 +409,14 @@ fn parse_synthesis_json(raw: &str) -> Result<RawSynthesis, SummaryError> {
             "ошибка JSON синтеза: нет завершённых элементов".into(),
         ));
     }
-    Ok(RawSynthesis {
-        decisions,
-        tasks,
-        sections,
-    })
+    Ok((
+        RawSynthesis {
+            decisions,
+            tasks,
+            sections,
+        },
+        true,
+    ))
 }
 
 fn salvage_trailing_section(json: &str) -> Option<RawSection> {

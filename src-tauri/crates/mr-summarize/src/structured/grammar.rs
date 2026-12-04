@@ -180,7 +180,6 @@ pub fn synthesis_grammar(
     build_synthesis_grammar(preset, active_narr_ids, 14, 16, &|_| cap, false)
 }
 
-/// Ограниченная по `Detail` схема Stage 3 для короткого, обычного и подробного режимов.
 pub fn synthesis_grammar_for(
     preset: &Preset,
     detail: Detail,
@@ -197,7 +196,6 @@ pub fn synthesis_grammar_for(
     )
 }
 
-/// Единая JSON-схема однопроходного прогона со ссылками на номера реплик вместо кодов событий.
 pub fn single_pass_grammar(preset: &Preset, detail: Detail) -> Option<String> {
     let (max_dec, max_task) = detail_action_caps(detail);
     let narr_ids: Vec<&str> = preset

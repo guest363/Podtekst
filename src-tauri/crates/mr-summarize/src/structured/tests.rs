@@ -319,6 +319,15 @@ fn truncation_salvage_and_reconcile_gate_proposals_preserve_conditions_and_resol
             .len(),
         1
     );
+    // Обрыв помечается как восстановление, а срезанная обзорная секция добирается событием.
+    assert_eq!(salvaged.parser_recovered, 1);
+    let questions = salvaged
+        .sections
+        .iter()
+        .find(|s| s.id == "questions")
+        .unwrap();
+    assert!(questions.items[0].text.contains("переписать"));
+    assert_eq!(parsed.parser_recovered, 0);
 
     // Запасной прямой перевод событий (при отказе синтеза) сохраняет все роли и разделы пресетов.
     let scrum = preset::get("scrum").unwrap();

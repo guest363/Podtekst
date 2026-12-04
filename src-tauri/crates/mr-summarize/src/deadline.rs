@@ -160,7 +160,6 @@ fn patterns() -> &'static [Regex] {
     })
 }
 
-/// Допускает только реальное указание времени/даты и отсекает придаточные условия.
 pub(crate) fn is_temporal_deadline(raw: &str) -> bool {
     let norm = normalize(raw);
     if norm.is_empty() || is_filler_deadline(&norm) {

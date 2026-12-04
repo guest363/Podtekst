@@ -508,7 +508,7 @@ pub static PRESETS: [Preset; 10] = [
         sections: Cow::Borrowed(MEETING_SECTIONS),
         speaker_primary: Cow::Borrowed(&[]),
         speaker_secondary: Cow::Borrowed(&[]),
-        prompt_version: Cow::Borrowed("meeting-v7"),
+        prompt_version: Cow::Borrowed("meeting-v8"),
     },
     Preset {
         id: Cow::Borrowed("scrum"),
@@ -528,7 +528,7 @@ pub static PRESETS: [Preset; 10] = [
         sections: Cow::Borrowed(SCRUM_SECTIONS),
         speaker_primary: Cow::Borrowed(&[]),
         speaker_secondary: Cow::Borrowed(&[]),
-        prompt_version: Cow::Borrowed("scrum-v7"),
+        prompt_version: Cow::Borrowed("scrum-v8"),
     },
     Preset {
         id: Cow::Borrowed("legal"),
@@ -553,7 +553,7 @@ pub static PRESETS: [Preset; 10] = [
             Cow::Borrowed("lawyer"),
         ]),
         speaker_secondary: Cow::Borrowed(&[]),
-        prompt_version: Cow::Borrowed("legal-v7"),
+        prompt_version: Cow::Borrowed("legal-v8"),
     },
     Preset {
         id: Cow::Borrowed("lecture"),
@@ -578,7 +578,7 @@ pub static PRESETS: [Preset; 10] = [
             Cow::Borrowed("teacher"),
         ]),
         speaker_secondary: Cow::Borrowed(&[Cow::Borrowed("студент"), Cow::Borrowed("student")]),
-        prompt_version: Cow::Borrowed("lecture-v7"),
+        prompt_version: Cow::Borrowed("lecture-v8"),
     },
     Preset {
         id: Cow::Borrowed("psychology"),
@@ -603,7 +603,7 @@ pub static PRESETS: [Preset; 10] = [
             Cow::Borrowed("therapist"),
             Cow::Borrowed("psychologist"),
         ]),
-        prompt_version: Cow::Borrowed("psychology-v7"),
+        prompt_version: Cow::Borrowed("psychology-v8"),
     },
     Preset {
         id: Cow::Borrowed("personal"),
@@ -623,7 +623,7 @@ pub static PRESETS: [Preset; 10] = [
         sections: Cow::Borrowed(PERSONAL_SECTIONS),
         speaker_primary: Cow::Borrowed(&[]),
         speaker_secondary: Cow::Borrowed(&[]),
-        prompt_version: Cow::Borrowed("personal-v7"),
+        prompt_version: Cow::Borrowed("personal-v8"),
     },
     Preset {
         id: Cow::Borrowed("universal"),
@@ -643,7 +643,7 @@ pub static PRESETS: [Preset; 10] = [
         sections: Cow::Borrowed(UNIVERSAL_SECTIONS),
         speaker_primary: Cow::Borrowed(&[]),
         speaker_secondary: Cow::Borrowed(&[]),
-        prompt_version: Cow::Borrowed("universal-v7"),
+        prompt_version: Cow::Borrowed("universal-v8"),
     },
     Preset {
         id: Cow::Borrowed("spin"),
@@ -663,7 +663,7 @@ pub static PRESETS: [Preset; 10] = [
         sections: Cow::Borrowed(SPIN_SECTIONS),
         speaker_primary: Cow::Borrowed(&[]),
         speaker_secondary: Cow::Borrowed(&[]),
-        prompt_version: Cow::Borrowed("spin-v1"),
+        prompt_version: Cow::Borrowed("spin-v2"),
     },
     Preset {
         id: Cow::Borrowed("star"),
@@ -683,7 +683,7 @@ pub static PRESETS: [Preset; 10] = [
         sections: Cow::Borrowed(STAR_SECTIONS),
         speaker_primary: Cow::Borrowed(&[]),
         speaker_secondary: Cow::Borrowed(&[]),
-        prompt_version: Cow::Borrowed("star-v1"),
+        prompt_version: Cow::Borrowed("star-v2"),
     },
     Preset {
         id: Cow::Borrowed("soap"),
@@ -703,7 +703,7 @@ pub static PRESETS: [Preset; 10] = [
         sections: Cow::Borrowed(SOAP_SECTIONS),
         speaker_primary: Cow::Borrowed(&[]),
         speaker_secondary: Cow::Borrowed(&[]),
-        prompt_version: Cow::Borrowed("soap-v1"),
+        prompt_version: Cow::Borrowed("soap-v2"),
     },
 ];
 

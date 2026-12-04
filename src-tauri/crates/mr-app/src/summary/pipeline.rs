@@ -223,7 +223,7 @@ pub fn run(
         && decisions_empty(&grounded)
         && !parsed_had_decisions;
     if let Some(last_request) = last_request.filter(|_| thin || decision_missed) {
-        let repair = repair_request(&last_request.req, thin, decision_missed, single);
+        let repair = repair_request(&last_request.req, thin, decision_missed);
         let repaired = match budget::fits(backend, &repair, cancel, 0) {
             Ok(true) => {
                 ctx.retry.retries += 1;
@@ -528,7 +528,7 @@ fn generate_with_retry(
                 .grammar
                 .as_deref()
                 .is_some_and(|g| g.contains("\"turns\""));
-            let mut repair = if structured_single {
+            let repair = if structured_single {
                 PromptRequest {
                     req: request_seed(&prompt_request.req, 43),
                     nonce: prompt_request.nonce.clone(),
@@ -562,7 +562,6 @@ fn generate_with_retry(
             if injected {
                 mark_injection(&mut parsed);
             }
-            repair.req.seed = 43;
             Ok(Generated {
                 parsed,
                 prompt: repair,
@@ -713,12 +712,7 @@ fn build_pair_scorer(runtime: &str) -> Box<dyn PairScorer> {
     Box::new(NoReranker)
 }
 
-fn repair_request(
-    req: &GenerateRequest,
-    thin: bool,
-    decision_missed: bool,
-    single: bool,
-) -> GenerateRequest {
+fn repair_request(req: &GenerateRequest, thin: bool, decision_missed: bool) -> GenerateRequest {
     let mut retry = request_seed(req, 43);
     if thin {
         retry.prompt.push_str(
@@ -726,15 +720,9 @@ fn repair_request(
         );
     }
     if decision_missed {
-        if single {
-            retry.prompt.push_str(
-                "\n\nВ источнике есть явное решение. Заполни секцию решений, если есть явно принятое решение. Приведи его дословно и укажи номера опорных реплик.",
-            );
-        } else {
-            retry.prompt.push_str(
-                "\n\nВ исходной встрече было явное решение. Если оно есть в частичных протоколах, обязательно заполни секцию решений дословным решением из них или не выводи её.",
-            );
-        }
+        retry.prompt.push_str(
+            "\n\nВ источнике есть явное решение. Заполни секцию решений, если есть явно принятое решение. Приведи его дословно и укажи номера опорных реплик.",
+        );
     }
     retry
 }

@@ -99,8 +99,6 @@ pub(crate) fn extract_assignee_name(text: &str, known: &[String]) -> Option<Stri
     None
 }
 
-/// Фиксирует явное самообязательство от первого лица («я сделаю/беру/научу»),
-/// отсеивая пересказ чужих действий, прошлое («я обновила») и условные примеры.
 pub(crate) fn has_first_person_commitment(raw: &str) -> bool {
     let norm = text::normalize(raw);
     if norm.is_empty() {
@@ -288,8 +286,6 @@ fn has_directive_cue_tail(tail: &[&str]) -> bool {
         })
 }
 
-/// Извлекает прямое обращение в начале опорных реплик («Так, Алиса, ...», «Борис, ...»),
-/// когда сам текст задачи опускает имя адресата.
 pub(crate) fn vocative_assignee_in_turns(
     turns: &[usize],
     utterances: &[crate::text::Utterance],
@@ -523,7 +519,6 @@ fn is_infinitive_word(w: &str) -> bool {
     w.ends_with("ть") || w.ends_with("ться") || w.ends_with("ти") || w.ends_with("чь")
 }
 
-/// Доберает исполнителя из явного подлежащего/адресата текста задачи при пропуске верификатором.
 pub(crate) fn assignee_from_task_text(
     task_text: &str,
     turns_text: &str,
@@ -612,7 +607,6 @@ pub(crate) fn assignee_from_task_text(
         .and_then(|name| validate_assignee_in_window(&name, turns_text, turns_speakers, known))
 }
 
-/// Отбрасывает вырожденные формулировки задач из одного имени или одного стоп-слова.
 pub(crate) fn is_degenerate_task_text(
     action: &str,
     assignee: Option<&str>,

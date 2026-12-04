@@ -344,8 +344,6 @@ pub(crate) fn is_open_uncertainty(raw: &str) -> bool {
     .any(|m| crate::text::contains_phrase_normalized(&norm, m))
 }
 
-/// Отсекает из решений одиночные заявления сторон, статусы отсутствия доказательств
-/// и открытые неопределённости без принятого сторонами или судом решения.
 pub(crate) fn is_non_decision_statement(raw: &str) -> bool {
     if is_open_uncertainty(raw) {
         return true;

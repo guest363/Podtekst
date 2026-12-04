@@ -13,7 +13,6 @@ use super::reconcile::{EventKind, ReconciledEvent, ReconciledPlan};
 const MAX_STAGE3_EVENTS: usize = 72;
 const MAX_SYNTH_EXCERPT_BUDGET: usize = 6_000;
 
-/// Непустые описательные и статусные секции в порядке каталога для единого синтеза.
 pub fn active_narrative_sections<'a>(preset: &'a Preset, plan: &ReconciledPlan) -> Vec<&'a str> {
     let narrative_secs: Vec<&SectionSpec> = preset
         .sections
@@ -67,8 +66,8 @@ fn synthesis_system_rules(
              Cover the ENTIRE chronological timeline evenly from start to end without stopping halfway. \
              Keep each bullet to 1 short sentence (<=25 words, 1 atomic thought, no ';' joining; NEVER stitch unrelated facts from different parts of the meeting). \
              Distinguish the active speaker from third parties merely mentioned. \
-             Include confirmed rules, routing policies, bans, sprint scope/effort estimates (\"Estimate of task X — N days\"), group deals, and scheduled next meeting/hearing date+time in decisions (condition MUST be null unless an explicit conditional caveat like \"if/unless/except/closed\" is stated — never copy raw questions or headers into condition) and reserve tasks ONLY for concrete deliverables with an action/owner (including chair/judge directives to bring/submit documents; NEVER emit bare \"Estimate ...\" nouns without a new commitment to prepare an estimate; who from committing speaker with explicit \"I will/take/check\" self-commitment ONLY — never \"Я\" when delegating \"you...\" or giving an example — direct addressee, or named task subject; due strictly temporal verbatim or null, never effort sizes or \"if...\"). \
-             NEVER treat unaccepted proposals (\"we should...\", \"maybe...\"), postponed topics, open uncertainty, single-party claims without a ruling, refused conditional offers, party arguments, rhetorical/already-answered questions, unaccepted estimates, hypothetical examples, wishes/complaints, external anecdotes, already-active statuses, actions already completed on the call, or cancelled items as decisions or future tasks. \
+             Include confirmed rules, routing policies, bans, agreed scope or effort estimates, group deals, and scheduled next meeting date+time in decisions (condition MUST be null unless an explicit conditional caveat like \"if/unless/except/closed\" is stated — never copy raw questions or headers into condition) and reserve tasks ONLY for concrete deliverables with an action/owner (including direct chair or lead assignments; NEVER emit bare \"Estimate ...\" nouns without a new commitment to prepare an estimate; who from committing speaker with explicit \"I will/take/check\" self-commitment ONLY — never \"Я\" when delegating \"you...\" or giving an example — direct addressee, or named task subject; due strictly temporal verbatim or null, never effort sizes or \"if...\"). \
+             NEVER treat unaccepted proposals (\"we should...\", \"maybe...\"), postponed topics, open uncertainty, one-sided statements without agreement, refused conditional offers, opposing arguments, rhetorical/already-answered questions, unaccepted estimates, hypothetical examples, wishes/complaints, external anecdotes, already-active statuses, actions already completed on the call, or cancelled items as decisions or future tasks. \
              Skip Open questions that were already answered or decided later. \
              In narrative sections (such as brief), synthesize major themes and outcomes across the whole recording without copying task/decision lines verbatim. \
              Keep numbers, counts, roles, and causes literal from the source and never expand clipped/garbled spoken words into unstated outside brand/product names; {ref_hint_en}"
@@ -79,8 +78,8 @@ fn synthesis_system_rules(
              Равномерно охвати ВСЮ хронику встречи от начала до конца, не останавливаясь на первых событиях. \
              Каждый пункт — 1 короткое предложение до 25 слов (1 атомарная мысль без склейки через «;»; НИКОГДА не склеивай разные факты из разных частей встречи). \
              Различай активного спикера и третьих лиц, упомянутых в речи. \
-             В decisions включай подтверждённые правила, запреты, согласованные оценки трудоёмкости («Оценка задачи X — N дней»), объём спринта, общие договорённости и назначенные дату/время будущих встреч/заседаний (condition ОБЯЗАТЕЛЬНО null, если нет явной оговорки вроде «если/при условии/кроме/закрыт» — никогда не копируй туда вопросы и вводные фразы); в tasks оставляй ТОЛЬКО конкретные исполняемые задачи с действием и исполнителем (включая прямые требования ведущего/судьи принести или представить справки/документы/копии; НИКОГДА не выноси пустую номинацию «Оценка ...» в задачи, если участники лишь оценили срок готовой задачи без нового поручения подготовить оценку; who — взявший задачу спикер, «Я» ТОЛЬКО если метка спикера «Я» с явным «я сделаю/беру/проверю» и без делегирования/другого исполнителя; прямой адресат или названный субъект задачи; due — только дословный временной срок, не оценка дней, не условие и не «сейчас»). \
-             НИКОГДА не выдавай непринятые предложения («надо бы», «хорошо бы», «предлагаю»), отложенные темы, открытую неопределённость («неясно»), односторонние заявления или статусы отсутствия справок, отклонённые встречные предложения, доводы стороны, вопросы, неподтверждённые оценки, гипотетические примеры, пожелания/жалобы, чужие кейсы, уже действующие статусы, действия, уже выполненные на самом созвоне, и отменённые пункты за решения или будущие задачи. \
+             В decisions включай подтверждённые правила, запреты, согласованные оценки или объём работ, общие договорённости и назначенные дату/время будущих встреч (condition ОБЯЗАТЕЛЬНО null, если нет явной оговорки вроде «если/при условии/кроме/закрыт» — никогда не копируй туда вопросы и вводные фразы); в tasks оставляй ТОЛЬКО конкретные исполняемые задачи с действием и исполнителем (включая прямые поручения ведущего; НИКОГДА не выноси пустую номинацию «Оценка ...» в задачи, если участники лишь оценили срок готовой задачи без нового поручения подготовить оценку; who — взявший задачу спикер, «Я» ТОЛЬКО если метка спикера «Я» с явным «я сделаю/беру/проверю» и без делегирования/другого исполнителя; прямой адресат или названный субъект задачи; due — только дословный временной срок, не оценка дней, не условие и не «сейчас»). \
+             НИКОГДА не выдавай непринятые предложения («надо бы», «хорошо бы», «предлагаю»), отложенные темы, открытую неопределённость («неясно»), односторонние заявления без согласия, отклонённые встречные предложения, доводы сторон, вопросы, неподтверждённые оценки, гипотетические примеры, пожелания/жалобы, чужие кейсы, уже действующие статусы, действия, уже выполненные на самом созвоне, и отменённые пункты за решения или будущие задачи. \
              Не включай в Открытые вопросы то, на что уже ответили или что решили позже. \
              В обзорных разделах (включая Кратко) суммируй главные темы и итоги всей встречи, не дублируя дословно формулировки задач и решений. \
              Сохраняй числа, количество, роли и причины дословно по источнику и не додумывай сокращённые или нечёткие слова в сторонние бренды и внешние термины; {ref_hint_ru}"
@@ -90,7 +89,6 @@ fn synthesis_system_rules(
     system
 }
 
-/// Единый однопроходный синтез в компактный JSON со ссылками `turns` на номера реплик.
 pub fn build_single_pass(
     preset: &Preset,
     utterances: &[Utterance],
@@ -150,7 +148,6 @@ pub fn build_single_pass_with_nonce(
     })
 }
 
-/// Единый Stage 3 синтез (решения, задачи и непустые обзорные/статусные разделы) со ссылками `"E00".."E95"`.
 pub fn build_synthesis(
     preset: &Preset,
     plan: &ReconciledPlan,
