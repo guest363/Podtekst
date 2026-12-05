@@ -7,14 +7,14 @@ use crate::parse::ParsedItem;
 use crate::preset::{Preset, SectionRole};
 use crate::text::{self, Language, Transcript, Utterance};
 
-use super::evidence::cancelled_after;
+use super::evidence::{cancelled_after, CheckCtx};
 use super::rerank::{ItemEval, MAX_SOURCE_TURNS};
 use super::rules::{decision_topic, numbers_supported_with_speakers, strip_ungrounded_condition};
 
 // Двухсемейная сверка (действия и обзор/вопросы) ограничивает окно 3 смежными пунктами.
 pub const MAX_VERIFY_BATCH: usize = 3;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum VerifyKind {
     Decision,
     Task,
@@ -35,6 +35,8 @@ pub struct VerifyCandidate {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VerifyVerdict {
     pub id: usize,
+    /// Дословный фрагмент из реплик окна, найденный моделью до вердикта.
+    pub quote: Option<String>,
     pub confirmed: bool,
     pub uncertain: bool,
     pub note: Option<String>,
@@ -81,6 +83,8 @@ impl ClaimVerifier for NoVerifier {
 struct RawVerdict {
     #[serde(default)]
     id: usize,
+    #[serde(default)]
+    quote: Option<String>,
     status: String,
     #[serde(default)]
     assignee: Option<String>,
@@ -108,6 +112,7 @@ fn to_verdict(row: RawVerdict) -> VerifyVerdict {
     let uncertain = row.status.eq_ignore_ascii_case("uncertain");
     VerifyVerdict {
         id: row.id,
+        quote: clean_note(row.quote.as_deref()),
         confirmed: row.status.eq_ignore_ascii_case("confirmed"),
         uncertain,
         note: clean_note(row.note.as_deref()),
@@ -141,18 +146,71 @@ pub fn parse_verdicts_json(raw: &str) -> Result<Vec<VerifyVerdict>, String> {
     Ok(parsed.into_iter().map(to_verdict).collect())
 }
 
+/// Часть цитаты входит в окно дословно (после нормализации) либо не меньше 80 % её слов
+/// идут одним непрерывным фрагментом.
+fn quote_part_in_window(norm_part: &str, norm_window: &str, window_stems: &[String]) -> bool {
+    debug_assert!(!norm_part.is_empty());
+    if norm_window.contains(norm_part) {
+        return true;
+    }
+    let quote_stems: Vec<String> = norm_part.split_whitespace().map(text::stem_token).collect();
+    // Длина наибольшего общего непрерывного фрагмента по основам слов.
+    let mut best = 0usize;
+    let mut prev = vec![0usize; window_stems.len() + 1];
+    for stem in &quote_stems {
+        let mut cur = vec![0usize; window_stems.len() + 1];
+        for (col, window_stem) in window_stems.iter().enumerate() {
+            cur[col + 1] = if window_stem == stem {
+                prev[col] + 1
+            } else {
+                0
+            };
+            best = best.max(cur[col + 1]);
+        }
+        prev = cur;
+    }
+    best * 5 >= quote_stems.len() * 4 && best >= 3
+}
+
+/// Цитата сверки опирается на окно, когда каждая её часть входит в его реплики: модель
+/// соединяет пропуск многоточием, и обе половины обязаны быть дословными.
+pub(super) fn quote_in_window(
+    quote: &str,
+    window_turns: &[usize],
+    utterances: &[Utterance],
+) -> bool {
+    let norm_window = text::normalize(&join_texts(window_turns, utterances));
+    let window_stems: Vec<String> = norm_window
+        .split_whitespace()
+        .map(text::stem_token)
+        .collect();
+    let parts: Vec<String> = quote
+        .split('…')
+        .flat_map(|part| part.split("..."))
+        .map(text::normalize)
+        .filter(|part| !part.is_empty())
+        .collect();
+    !parts.is_empty()
+        && parts
+            .iter()
+            .all(|part| quote_part_in_window(part, &norm_window, &window_stems))
+}
+
 /// Пост-аудит вердикта LLM: отказ верификатора окончателен (не перекрывается
-/// эвристикой), а подтверждение дополнительно проверяется по числам, именам,
-/// дословному сроку и отменам (P10).
+/// эвристикой), а подтверждение дополнительно проверяется по цитате, числам, именам,
+/// дословному сроку и отменам (P10). Вердикт без цитаты (детерминированный верификатор)
+/// аудитом цитаты не проверяется.
 pub(super) fn audit_verdict(
     item: &ParsedItem,
     kind: VerifyKind,
     eval: &ItemEval,
     window_turns: &[usize],
     verdict: &VerifyVerdict,
-    utterances: &[Utterance],
-    known: &[String],
+    ctx: &CheckCtx<'_>,
 ) -> Option<SummaryItem> {
+    let utterances = ctx.transcript.utterances.as_slice();
+    let known = ctx.known;
+    let language = ctx.language;
     if !verdict.confirmed && !verdict.uncertain {
         return None;
     }
@@ -184,12 +242,6 @@ pub(super) fn audit_verdict(
         return None;
     }
 
-    let (confidence, confidence_note) = if verdict.uncertain {
-        (Some(ItemConfidence::Low), verdict.note.clone())
-    } else {
-        (Some(ItemConfidence::High), None)
-    };
-
     // После подтверждения оставляем структурный аудит чисел и отмен:
     // жёсткий фильтр имён до него резал валидные перефразы и фамилии.
     let audit_scope = if window_turns.is_empty() {
@@ -198,6 +250,23 @@ pub(super) fn audit_verdict(
         window_turns
     };
     let window_text = join_texts(audit_scope, utterances);
+    let quote_grounded = verdict
+        .quote
+        .as_deref()
+        .is_none_or(|quote| quote_in_window(quote, audit_scope, utterances));
+    let (confidence, confidence_note) = if verdict.uncertain {
+        (Some(ItemConfidence::Low), verdict.note.clone())
+    } else if quote_grounded {
+        (Some(ItemConfidence::High), None)
+    } else {
+        (
+            Some(ItemConfidence::Low),
+            Some(match language {
+                Language::En => "verifier quote not found in cited turns".to_owned(),
+                _ => "цитата сверки не найдена в опорных репликах".to_owned(),
+            }),
+        )
+    };
     let window_speakers: Vec<&str> = audit_scope
         .iter()
         .filter_map(|&i| utterances.get(i).map(|u| u.speaker.as_str()))
@@ -336,6 +405,8 @@ pub(super) fn audit_verdict(
                     .assignee
                     .as_deref()
                     .and_then(|raw| validate_candidate(raw, &window_text, &window_speakers))
+                    // Черновой исполнитель принимается, только если назван в репликах вердикта:
+                    // пустой ответ сверки по исполнителю не подменяется догадкой карты.
                     .or_else(|| {
                         item.task
                             .as_ref()

@@ -23,7 +23,7 @@ pub(super) fn map_max_events(detail: Detail, chars: usize, chunk_count: usize) -
     let (min_per_chunk, max_per_chunk) = match detail {
         Detail::Short => (4, 8),
         Detail::Normal => (5, 9),
-        Detail::Long => (5, 12),
+        Detail::Long => (5, 18),
     };
     target_total
         .div_ceil(chunk_count.max(1))
@@ -33,7 +33,7 @@ pub(super) fn map_max_events(detail: Detail, chars: usize, chunk_count: usize) -
 pub(super) fn map_max_tokens(max_events: usize) -> u32 {
     // Потолок с запасом на компактный JSON: при раннем EOS лишний запас стоит 0 мс,
     // а обрыв по max_tokens вызывает повторный прогон чанка.
-    ((max_events as u32) * 110 + 192).clamp(768, 1536)
+    ((max_events as u32) * 110 + 192).clamp(768, 2304)
 }
 
 pub(super) fn synthesis_max_tokens(detail: Detail, chars: usize) -> u32 {

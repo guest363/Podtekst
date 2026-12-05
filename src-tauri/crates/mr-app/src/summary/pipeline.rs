@@ -607,7 +607,8 @@ impl ClaimVerifier for BackendClaimVerifier<'_> {
         } else {
             prompt::verify_batch_grammar(candidates)
         };
-        let verify_max_tokens = (candidates.len() as u32).saturating_mul(160).max(256);
+        // Цитата перед статусом удлиняет каждый вердикт, поэтому буфер на пункт больше прежних 160.
+        let verify_max_tokens = (candidates.len() as u32).saturating_mul(224).max(256);
         let mut req = request(self.info, verify_prompt, verify_max_tokens, Some(grammar));
         req.req.temperature = 0.0;
         req.req.top_p = 1.0;

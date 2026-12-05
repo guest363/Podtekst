@@ -30,6 +30,7 @@ const CONTEXT_TURNS_BEFORE: usize = 4;
 
 /// Строит промпт Stage 1 JSON-карты с инвариантным префиксом для всех чанков
 /// (система, разделы, полный список спикеров, общий nonce задания) для попадания в `cache_prompt`.
+#[allow(clippy::too_many_arguments)]
 pub fn build_json_map(
     preset: &Preset,
     transcript: &Transcript,
@@ -107,6 +108,18 @@ pub fn build_json_map_slice(
                  (3) each party's key factual arguments, exact statutory/case citations, and exact figures/dates verbatim (if a spoken amount spans adjacent turns, combine both turns accurately instead of mangling digits). \
                  Keep each summary concise (50-120 chars, 1 atomic fact from 1-3 adjacent turns) and assign accurate section_id. Preceding context block is read-only.\n"
             ));
+            if has_dispute_sections(preset) {
+                user.push_str(concat!(
+                    "File events under the template sections:\n",
+                    "- substance — the subject of the dispute and the stated claims (who demands what from whom, for which period and in what amount — verbatim) ",
+                    "plus the stage of the proceedings; a claim is a party's demand, never a court decision;\n",
+                    "- parties — one event with the participants and their procedural roles (who is plaintiff, defendant, judge);\n",
+                    "- norms — references to statutes, rulings and court acts;\n",
+                    "- facts — each party's arguments with exact amounts and dates.\n",
+                    "Name participants by their speaker labels in every event. Role words belong only to the participants event and only ",
+                    "when a turn directly names a participant in that role; otherwise list the participants without roles. A scheduled next hearing date is a task event with assignee: null and due: date and time verbatim.\n"
+                ));
+            }
         } else {
             user.push_str(&format!(
                 "\nИзвлеки {range} главных событий из целевых реплик чанка в компактный JSON (если содержательных фактов нет и идёт светская беседа, верни \"events\": []), охватывая ВЕСЬ чанк от начала до конца (включая концовку), не останавливаясь на первой половине. \
@@ -115,6 +128,18 @@ pub fn build_json_map_slice(
                  (3) ключевые доводы каждой стороны, точные ссылки на статьи/постановления/судебные акты и точные суммы/даты дословно (если сумма разорвана между соседними репликами, сверяй обе реплики и не искажай разряды). \
                  Пиши summary телеграфно (50–120 символов, 1 событие = 1 атомарный факт из 1–3 смежных реплик) и указывай точный section_id. Контекст до чанка служит только для связности — из него события не дублируй.\n"
             ));
+            if has_dispute_sections(preset) {
+                user.push_str(concat!(
+                    "Распределяй события по разделам шаблона:\n",
+                    "- substance — предмет разбирательства и заявленные требования (кто, к кому, что, за какой период и в какой сумме — дословно) и стадия разбирательства; ",
+                    "это требования стороны, а не решение суда;\n",
+                    "- parties — одним событием состав участников и их процессуальные роли (кто истец, кто ответчик, кто судья);\n",
+                    "- norms — ссылки на статьи, постановления и судебные акты;\n",
+                    "- facts — доводы каждой стороны с точными суммами и датами.\n",
+                    "Во всех событиях называй участников метками спикеров. Слова ролей — только в событии состава участников и только ",
+                    "когда реплика прямо называет участника в этой роли; иначе перечисли участников без ролей. Назначенная дата следующего заседания — событие task с assignee: null и due — дата и время дословно.\n"
+                ));
+            }
         }
     } else if en {
         user.push_str(&format!(
@@ -153,6 +178,13 @@ pub fn build_json_map_slice(
         nonce: nonce.to_owned(),
         prompt_version: preset.prompt_version.clone().into_owned(),
     }
+}
+
+/// Пресет спора: разделы «Стороны и роли» и «Нормы и ссылки» требуют событий предмета, ролей и ссылок.
+fn has_dispute_sections(preset: &Preset) -> bool {
+    ["parties", "norms"]
+        .iter()
+        .all(|id| preset.sections.iter().any(|section| section.id == *id))
 }
 
 /// Единый nonce для всех чанков одной карты, чтобы префикс промпта совпадал побайтно.

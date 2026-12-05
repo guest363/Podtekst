@@ -144,12 +144,13 @@ pub(super) fn verify_all(
             }
             let window_text = joined_text(&window, utterances);
             let window_speakers = joined_speakers(&window, utterances);
-            // Явные галлюцинации чисел отсекаются до вызова LLM.
+            // Числа действий и вопросов сверяются жёстко; в обзорных пунктах расхождение понижает
+            // доверие в ground.
             if !numbers_supported_with_speakers(&item.text, &window_text, &window_speakers) {
-                if needs_support(section.role) {
+                if needs_support(section.role) || is_question_sec {
                     push_dropped_warning(section.role, warnings);
+                    results.insert(key, None);
                 }
-                results.insert(key, None);
                 continue;
             }
             pending.push(PendingReview {
@@ -163,14 +164,9 @@ pub(super) fn verify_all(
     }
 
     if !pending.is_empty() && verifier.is_active() {
-        // Единый пакет для обзора и вопросов сокращает число prefill-вызовов на CPU.
-        let kind_family = |kind: VerifyKind| match kind {
-            VerifyKind::Decision => 0u8,
-            VerifyKind::Task => 1,
-            VerifyKind::Question | VerifyKind::AttributedClaim => 2,
-        };
-        pending.sort_by_key(|p| (kind_family(p.kind), p.window.first().copied().unwrap_or(0)));
-        for group in pending.chunk_by(|a, b| kind_family(a.kind) == kind_family(b.kind)) {
+        // Виды не смешиваются: правило MODE для вопросов модель переносила на факты того же пакета.
+        pending.sort_by_key(|p| (p.kind, p.window.first().copied().unwrap_or(0)));
+        for group in pending.chunk_by(|a, b| a.kind == b.kind) {
             let batch_size = if matches!(
                 group[0].kind,
                 VerifyKind::Question | VerifyKind::AttributedClaim
@@ -199,9 +195,9 @@ pub(super) fn verify_all(
 
                 for (id, p) in chunk.iter().enumerate() {
                     let outcome = match by_id.get(&id) {
-                        Some(verdict) => audit_verdict(
-                            p.item, p.kind, p.eval, &p.window, verdict, utterances, known,
-                        ),
+                        Some(verdict) => {
+                            audit_verdict(p.item, p.kind, p.eval, &p.window, verdict, ctx)
+                        }
                         // Сбой или пропуск в ответе верификатора откатывается к эвристике, но с Low.
                         None => match p.kind {
                             VerifyKind::Decision => {

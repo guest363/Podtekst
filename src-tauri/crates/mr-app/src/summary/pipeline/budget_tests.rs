@@ -116,6 +116,10 @@ fn map_event_and_token_budgets_scale_with_recording_length() {
     assert!((9..=12).contains(&hour_ev), "hour_ev={hour_ev}");
     assert_eq!(long_ev, 5);
     assert!(long_ev * 16 <= mr_summarize::structured::reconcile::MAX_RECONCILED_EVENTS);
+    // Двухчастная получасовая встреча не голодает из-за потолка на чанк: 12 событий теряли предмет и требования.
+    let two_chunk_ev = map_max_events(Detail::Long, 29_000, 2);
+    assert_eq!(two_chunk_ev, 18);
+    assert!(map_max_tokens(two_chunk_ev) >= (two_chunk_ev * 110 + 192) as u32);
     assert!(map_max_tokens(hour_ev) >= 1024);
     assert_eq!(synthesis_max_tokens(Detail::Long, 57_000), 3584);
     assert_eq!(synthesis_max_tokens(Detail::Normal, 30_000), 2304);

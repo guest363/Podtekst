@@ -415,3 +415,45 @@ fn verify_prompt_unifies_system_and_deduplicates_excerpts_first() {
         .user
         .contains("не хватает лишь уточнения/атрибуции стороны"));
 }
+
+#[test]
+fn strict_verifier_rule_is_added_for_actions_only() {
+    use crate::grounding::{VerifyCandidate, VerifyKind};
+    let preset = preset::get("legal").unwrap();
+    let turns = utterances();
+    let cand = |kind: VerifyKind| VerifyCandidate {
+        id: 0,
+        kind,
+        text: "Требуют предоставить справки".into(),
+        model_assignee: None,
+        model_deadline: None,
+        window_turns: vec![0],
+    };
+    let strict = "Строгий юридический режим";
+    let claim = build_verify_with_nonce(
+        preset,
+        &turns,
+        &[cand(VerifyKind::AttributedClaim)],
+        Language::Ru,
+        "abcd",
+    );
+    assert!(!claim.system.contains(strict));
+    let question = build_verify_with_nonce(
+        preset,
+        &turns,
+        &[cand(VerifyKind::Question)],
+        Language::Ru,
+        "abcd",
+    );
+    assert!(!question.system.contains(strict));
+    let task = build_verify_with_nonce(
+        preset,
+        &turns,
+        &[cand(VerifyKind::Task)],
+        Language::Ru,
+        "abcd",
+    );
+    assert!(task.system.contains(strict));
+    // Сверка начинается с поиска опоры, а не с вердикта.
+    assert!(task.system.contains("Скопируй в quote"));
+}

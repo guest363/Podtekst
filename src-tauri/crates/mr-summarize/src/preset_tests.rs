@@ -54,9 +54,9 @@ fn prompt_versions_are_pinned() {
         assert!(p.prompt_version.starts_with(&format!("{}-v", p.id)));
         assert!(get(&p.id).is_some());
     }
-    assert_eq!(get("meeting").unwrap().prompt_version, "meeting-v8");
-    assert_eq!(get("universal").unwrap().prompt_version, "universal-v8");
-    assert_eq!(get("legal").unwrap().prompt_version, "legal-v8");
+    assert_eq!(get("meeting").unwrap().prompt_version, "meeting-v9");
+    assert_eq!(get("universal").unwrap().prompt_version, "universal-v9");
+    assert_eq!(get("legal").unwrap().prompt_version, "legal-v9");
     assert_eq!(get("spin").unwrap().prompt_version, "spin-v2");
     assert!(require("other").is_err());
 }

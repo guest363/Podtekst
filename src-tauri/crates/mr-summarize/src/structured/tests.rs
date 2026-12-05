@@ -811,3 +811,51 @@ fn reconcile_and_synthesis_demote_open_uncertainty_and_party_claims() {
     assert_eq!(decs.items.len(), 1);
     assert!(decs.items[0].text.contains("15 мая"));
 }
+
+#[test]
+fn dispute_presets_name_subject_roles_and_norms_in_map_prompt() {
+    let utterances = vec![
+        utt(0.0, "Ведущая", "Рассмотрим заявление и требования."),
+        utt(1.0, "Анна", "Прошу приобщить пояснения."),
+    ];
+    let transcript = Transcript {
+        utterances: utterances.clone(),
+    };
+    let nonce = map_nonce(&transcript);
+    let legal = preset::get("legal").unwrap();
+    let map_p = build_json_map(
+        legal,
+        &transcript,
+        Chunk { start: 0, end: 2 },
+        Language::Ru,
+        0,
+        8,
+        &nonce,
+    );
+    assert!(map_p
+        .user
+        .contains("предмет разбирательства и заявленные требования"));
+    assert!(map_p
+        .user
+        .contains("- parties — одним событием состав участников"));
+    assert!(map_p.user.contains("- norms — ссылки на статьи"));
+    assert!(map_p
+        .user
+        .contains("Во всех событиях называй участников метками спикеров"));
+    assert!(!map_p
+        .system
+        .contains("Распределяй события по разделам шаблона"));
+    // У остальных строгих пресетов нет разделов спора — их промпт не меняется.
+    let therapy = preset::get("psychology").unwrap();
+    let therapy_p = build_json_map(
+        therapy,
+        &transcript,
+        Chunk { start: 0, end: 2 },
+        Language::Ru,
+        0,
+        8,
+        &nonce,
+    );
+    assert!(!therapy_p.user.contains("parties"));
+    assert!(!therapy_p.user.contains("norms"));
+}

@@ -1106,6 +1106,7 @@ fn verdict_ok(
 ) -> VerifyVerdict {
     VerifyVerdict {
         id,
+        quote: None,
         confirmed: true,
         uncertain: false,
         note: None,
@@ -1118,6 +1119,7 @@ fn verdict_ok(
 fn verdict_rejected(id: usize) -> VerifyVerdict {
     VerifyVerdict {
         id,
+        quote: None,
         confirmed: false,
         uncertain: false,
         note: None,
@@ -1327,6 +1329,7 @@ fn batch_id_mismatch_triggers_single_item_reverify() {
         } else {
             Ok(vec![VerifyVerdict {
                 id: 0,
+                quote: None,
                 confirmed: false,
                 uncertain: true,
                 note: Some("нет точной даты".into()),
@@ -1647,13 +1650,22 @@ fn verify_grammar_bounds_int_list_and_fields() {
     assert!(g.contains("int-list ::="));
 
     let task_g = crate::prompt::verify_grammar(VerifyKind::Task);
-    assert!(task_g.contains("rejected ::= \"{\\\"status\\\":\\\"rejected\\\"}\""));
+    let rejected_rule =
+        "rejected ::= \"{\\\"quote\\\":\" quote \",\\\"status\\\":\\\"rejected\\\"}\"";
+    assert!(task_g.contains(rejected_rule));
+    // Точные правила фиксируют эскейпы: потеря двойного слэша перед status делает GBNF
+    // невалидным, и llama-server отклоняет каждый вызов сверки.
+    let confirmed_rule =
+        "confirmed ::= \"{\\\"quote\\\":\" quote \",\\\"status\\\":\\\"confirmed\\\",\\\"assignee\\\":\" opt-str \",\\\"deadline\\\":\" opt-str \",\\\"turns\\\":\" int-list \"}\"\n";
+    assert!(task_g.contains(confirmed_rule));
+    assert!(task_g.contains("root ::= rejected | confirmed | uncertain"));
+    assert!(task_g.contains("quote ::= \"\\\"\" char+ \"\\\"\""));
     assert!(task_g.contains("\\\"assignee\\\""));
     assert!(task_g.contains("\\\"deadline\\\""));
     assert!(!task_g.contains("ws ::="));
 
     let dec_g = crate::prompt::verify_grammar(VerifyKind::Decision);
-    assert!(dec_g.contains("rejected ::= \"{\\\"status\\\":\\\"rejected\\\"}\""));
+    assert!(dec_g.contains(rejected_rule));
     assert!(!dec_g.contains("\\\"assignee\\\""));
     assert!(!dec_g.contains("\\\"deadline\\\""));
 }
@@ -1955,6 +1967,8 @@ fn strict_protocol_verifies_unattributed_plain_claims_with_legal_rules() {
     assert_eq!(verified_texts.len(), 1);
     assert!(summary.sections.is_empty());
 
+    // Строгий режим отличает требования сторон от решений — он для пакетов действий; тезисы
+    // «Суть» сверяются по общему правилу судебных ролей.
     let verify_prompt = crate::prompt::build_verify_with_nonce(
         legal,
         &utterances,
@@ -1969,8 +1983,8 @@ fn strict_protocol_verifies_unattributed_plain_claims_with_legal_rules() {
         Language::Ru,
         "0123456789abcdef0123456789abcdef",
     );
-    assert!(verify_prompt.system.contains("Строгий юридический режим"));
-    assert!(verify_prompt.system.contains("оглашение требований"));
+    assert!(!verify_prompt.system.contains("Строгий юридический режим"));
+    assert!(verify_prompt.user.contains("При судебных/спорных ролях"));
 }
 
 #[test]
@@ -2039,7 +2053,7 @@ fn brief_stays_chronological_and_lexical_evidence_reaches_verifier_despite_low_b
 }
 
 #[test]
-fn balanced_meeting_verifies_plain_brief_and_drops_fabricated_numbers() {
+fn balanced_meeting_verifies_plain_brief_and_flags_fabricated_numbers() {
     let preset = crate::preset::get("meeting").unwrap();
     let transcript = Transcript {
         utterances: vec![
@@ -2055,7 +2069,9 @@ fn balanced_meeting_verifies_plain_brief_and_drops_fabricated_numbers() {
         "## Кратко\n\
          - Релиз перенесли на вторник с бюджетом 5 млн. [#0]\n\
          - Тестовый стенд уже полностью готов. [#1]\n\
-         - Релиз запланирован на 29 августа. [#0]\n",
+         - Релиз запланирован на 29 августа. [#0]\n\
+         ## Открытые вопросы\n\
+         - Успеет ли стенд к 3 сентября? [#1]\n",
         preset,
     )
     .unwrap();
@@ -2086,11 +2102,26 @@ fn balanced_meeting_verifies_plain_brief_and_drops_fabricated_numbers() {
         &mut verifier,
     );
     let brief = summary.sections.iter().find(|s| s.id == "brief").unwrap();
-    assert_eq!(brief.items.len(), 1);
+    assert_eq!(brief.items.len(), 2);
     assert!(brief.items[0].text.contains("5 млн"));
+    assert_eq!(brief.items[0].confidence, Some(ItemConfidence::High));
+    assert!(brief.items[1].text.contains("29 августа"));
+    assert_eq!(brief.items[1].confidence, Some(ItemConfidence::Low));
     assert!(seen_kinds
         .iter()
         .any(|(t, k)| t.contains("полностью готов") && *k == VerifyKind::AttributedClaim));
+    assert!(
+        seen_kinds
+            .iter()
+            .all(|(t, _)| !t.contains("29 августа") && !t.contains("3 сентября")),
+        "числа без опоры не доходят до сверки: {seen_kinds:?}"
+    );
+    // Вопрос — действие: число без опоры отсекает его, а не помечает.
+    assert!(summary
+        .sections
+        .iter()
+        .all(|s| s.items.iter().all(|item| !item.text.contains("3 сентября"))));
+    assert_eq!(summary.items_dropped, 2);
 }
 
 #[test]
@@ -2358,6 +2389,7 @@ fn conditional_deadline_is_rejected_while_verifier_null_recovers_named_subject()
             .iter()
             .map(|c| VerifyVerdict {
                 id: c.id,
+                quote: None,
                 confirmed: true,
                 uncertain: false,
                 note: None,
@@ -2463,6 +2495,42 @@ fn brief_survives_rejected_decision_and_cross_section_dedups_cleanly() {
     assert_eq!(tasks.items.len(), 1);
     assert!(tasks.items[0].text.contains("вводный разбор"));
     assert!(summary.sections.iter().all(|s| s.id != "questions"));
+}
+
+#[test]
+fn verbatim_repeat_across_narrative_sections_keeps_the_first_copy() {
+    let preset = crate::preset::get("legal").unwrap();
+    let transcript = Transcript {
+        utterances: vec![
+            u(0.0, "Судья", "Рассмотрим расчёт неустойки."),
+            u(1.0, "Истец", "Расчёт неустойки представляется завышенным."),
+            u(2.0, "Ответчик", "Товар был с браком."),
+        ],
+    };
+    let parsed = parse::parse(
+        "## Суть\n\
+         - Товар был с браком. [#2]\n\
+         ## Стороны и роли\n\
+         - Истец считает расчёт неустойки завышенным. [#1]\n\
+         ## Факты и доводы\n\
+         - Истец считает расчёт неустойки завышенным. [#1]\n\
+         - Ответчик указал на брак товара. [#2]\n",
+        preset,
+    )
+    .unwrap();
+    let summary = ground(&parsed, &transcript, preset, Detail::Normal, Language::Ru);
+    let count = |text: &str| {
+        summary
+            .sections
+            .iter()
+            .map(|s| s.items.iter().filter(|i| i.text.contains(text)).count())
+            .sum::<usize>()
+    };
+    assert_eq!(count("завышенным"), 1, "{:?}", summary.sections);
+    // Перефраз другой мысли в соседнем разделе остаётся.
+    assert_eq!(count("брак"), 2);
+    let parties = summary.sections.iter().find(|s| s.id == "parties").unwrap();
+    assert_eq!(parties.items.len(), 1);
 }
 
 #[test]
@@ -3161,10 +3229,16 @@ fn neighbor_rebuttal_and_high_bge_plain_compaction_keep_novel_nouns_verified() {
     );
     assert_eq!(
         batches.len(),
-        1,
-        "вопросы и спорные тезисы Кратко должны идти одним батчем: {batches:?}"
+        2,
+        "вопросы и тезисы Кратко идут раздельно: {batches:?}"
     );
-    let batch = &batches[0];
+    assert!(batches
+        .iter()
+        .all(|batch| { batch.iter().all(|(k, _, _)| *k == batch[0].0) }));
+    let batch = &batches
+        .iter()
+        .find(|batch| batch.iter().any(|(_, t, _)| t.contains("нехватка")))
+        .unwrap();
     let reb = batch
         .iter()
         .find(|(_, t, _)| t.contains("нехватка"))
@@ -3187,4 +3261,164 @@ fn neighbor_rebuttal_and_high_bge_plain_compaction_keep_novel_nouns_verified() {
     let brief = summary.sections.iter().find(|s| s.id == "brief").unwrap();
     assert_eq!(brief.items.len(), 1);
     assert!(brief.items[0].text.starts_with("Обсудили архитектуру"));
+}
+
+#[test]
+fn quote_in_window_accepts_verbatim_ellipsis_join_and_rejects_absent_text() {
+    let utterances = vec![
+        u(
+            0.0,
+            "Ведущая",
+            "Так решение 12 декабря 2024 года. Дополнительного решения не было.",
+        ),
+        u(
+            1.0,
+            "Ведущая",
+            "Значит, вам необходимо предоставить все сведения: как менялось положение. Несите справки за этот период.",
+        ),
+    ];
+    let quote =
+        |text: &str, turns: &[usize]| super::verify::quote_in_window(text, turns, &utterances);
+    assert!(quote("Так решение 12 декабря 2024 года.", &[0]));
+    assert!(quote("так Решение 12 Декабря 2024 Года", &[0]));
+    // Модель соединяет два дословных куска многоточием: обе половины должны найтись.
+    assert!(quote(
+        "вам необходимо предоставить все сведения... Несите справки за этот период",
+        &[1]
+    ));
+    assert!(quote(
+        "вам необходимо предоставить все сведения… Несите справки за этот период",
+        &[1]
+    ));
+    assert!(!quote("решение вступило в силу 12 ноября", &[0, 1]));
+    assert!(!quote("", &[0]));
+}
+
+#[test]
+fn confirmed_verdict_needs_quote_found_in_cited_turns() {
+    let transcript = Transcript {
+        utterances: vec![
+            u(0.0, "Борис", "Я подготовлю отчёт к пятнице."),
+            u(1.0, "Вера", "Я обновлю схему ко вторнику."),
+        ],
+    };
+    let preset = crate::preset::get("meeting").unwrap();
+    let parsed = parse::parse(
+        "## Задачи\n- Подготовить отчёт; Кто: Борис; Срок: к пятнице [#0]\n\
+         - Обновить схему; Кто: Вера; Срок: ко вторнику [#1]\n",
+        preset,
+    )
+    .unwrap();
+    let mut grounded = verdict_ok(0, Some("Борис"), Some("к пятнице"), vec![0]);
+    grounded.quote = Some("Я подготовлю отчёт к пятнице.".into());
+    let mut ungrounded = verdict_ok(0, Some("Вера"), Some("ко вторнику"), vec![1]);
+    ungrounded.quote = Some("схему обновим в следующем месяце".into());
+    let mut scorer = NoReranker;
+    let mut verifier = seq_verifier(vec![grounded, ungrounded]);
+    let summary = ground_with_verifier(
+        &parsed,
+        &transcript,
+        preset,
+        Detail::Normal,
+        Language::Ru,
+        &mut scorer,
+        &mut verifier,
+    );
+    let tasks = summary
+        .sections
+        .iter()
+        .find(|s| s.id == "tasks")
+        .expect("tasks");
+    assert_eq!(tasks.items.len(), 2, "{:?}", tasks.items);
+    assert_eq!(tasks.items[0].confidence, Some(ItemConfidence::High));
+    // Подтверждение без дословной опоры остаётся в итоге, но с низким доверием.
+    assert_eq!(tasks.items[1].confidence, Some(ItemConfidence::Low));
+    assert_eq!(
+        tasks.items[1].confidence_note.as_deref(),
+        Some("цитата сверки не найдена в опорных репликах")
+    );
+}
+
+#[test]
+fn unsupported_number_lowers_narrative_confidence_and_drops_actions() {
+    let transcript = Transcript {
+        utterances: vec![
+            u(0.0, "Ведущая", "Акт вступил в силу с семнадцатого ноября."),
+            u(1.0, "Борис", "Я подготовлю справки."),
+        ],
+    };
+    let preset = crate::preset::get("meeting").unwrap();
+    let parsed = parse::parse(
+        "## Кратко\n- Акт вступил в силу с 17.11.2026 [#0]\n\
+         ## Задачи\n- Подготовить 12 справок; Кто: Борис; Срок: срок не назван [#1]\n",
+        preset,
+    )
+    .unwrap();
+    let summary = ground_with_verifier(
+        &parsed,
+        &transcript,
+        preset,
+        Detail::Normal,
+        Language::Ru,
+        &mut NoReranker,
+        &mut seq_verifier(Vec::new()),
+    );
+    let brief: Vec<_> = summary
+        .sections
+        .iter()
+        .filter(|s| s.id == "brief")
+        .flat_map(|s| s.items.iter())
+        .collect();
+    assert_eq!(brief.len(), 1, "{:?}", summary.sections);
+    assert_eq!(brief[0].confidence, Some(ItemConfidence::Low));
+    assert!(summary.warnings.contains(&Warning::FactUnverified));
+    assert!(summary.warnings.contains(&Warning::ItemsDroppedUnsupported));
+    assert_eq!(summary.items_dropped, 1);
+}
+
+#[test]
+fn verifier_batches_never_mix_kinds() {
+    let transcript = Transcript {
+        utterances: vec![
+            u(0.0, "Борис", "Выделим 5 слотов."),
+            u(1.0, "Анна", "Кто обновит схему?"),
+        ],
+    };
+    let preset = crate::preset::get("meeting").unwrap();
+    let parsed = parse::parse(
+        "## Кратко\n- Борис предложил выделить 5 слотов [#0]\n\
+         ## Открытые вопросы\n- Кто обновит схему? [#1]\n",
+        preset,
+    )
+    .unwrap();
+    let seen = std::cell::RefCell::new(Vec::new());
+    let mut verifier = FnVerifier(|candidates: &[VerifyCandidate]| {
+        seen.borrow_mut()
+            .push(candidates.iter().map(|c| c.kind).collect::<Vec<_>>());
+        Ok(candidates
+            .iter()
+            .enumerate()
+            .map(|(id, _)| verdict_ok(id, None, None, vec![0]))
+            .collect())
+    });
+    let summary = ground_with_verifier(
+        &parsed,
+        &transcript,
+        preset,
+        Detail::Normal,
+        Language::Ru,
+        &mut NoReranker,
+        &mut verifier,
+    );
+    let batches = seen.borrow();
+    assert!(!batches.is_empty());
+    assert!(
+        batches
+            .iter()
+            .all(|kinds| kinds.windows(2).all(|pair| pair[0] == pair[1])),
+        "{batches:?}"
+    );
+    let asked: usize = batches.iter().map(Vec::len).sum();
+    assert_eq!(asked, 2, "{batches:?}");
+    drop(summary);
 }

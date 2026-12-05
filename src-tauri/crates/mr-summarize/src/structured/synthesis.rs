@@ -473,20 +473,20 @@ fn append_preset_guidance(out: &mut String, preset: &Preset, en: bool, has_actio
     if preset.protocol_mode == ProtocolMode::Strict {
         if en {
             out.push_str(
-                " Strict protocol: state the procedural stage, procedural rulings on motions, and true outcome explicitly in the overview (if a next date was set, no ruling on the merits was made — never present recited claims as a court decision); list exact procedural roles (plaintiff vs defendant vs judge) without attributing court statements to a party; keep a party's citations of prior rulings separate from findings of the current court; preserve verbatim amounts, dates, and statutory references.",
+                " Strict protocol: state the procedural stage, procedural rulings on motions, and true outcome explicitly in the overview (if a next date was set, no ruling on the merits was made — never present recited claims as a court decision); name participants by their speaker labels without attributing court statements to a party; state a participant's role in the roles section only when the participants event names it; keep a party's citations of prior rulings separate from findings of the current court; preserve verbatim amounts, dates, and statutory references.",
             );
             if has_action {
                 out.push_str(
-                    " Include all judge/chair requests for documents or evidence and scheduled next hearing dates in tasks; exclude actions already completed during this session and ongoing appeals in other courts.",
+                    " Include all judge/chair requests for documents or evidence and scheduled next hearing dates in tasks (who: null, due: date and time verbatim, action: \"hearing scheduled for …\"); exclude actions already completed during this session and ongoing appeals in other courts.",
                 );
             }
         } else {
             out.push_str(
-                " Строгий протокол: в сути явно укажи стадию процесса, процессуальные определения по ходатайствам и реальный итог (если назначена новая дата, решение по существу НЕ вынесено — не выдавай оглашение требований истца за решение суда); в ролях точно зафиксируй, кто истец, кто ответчик и кто судья, не приписывая реплики суда сторонам; отделяй ссылки сторон на прежние судебные акты от выводов текущего суда; дословно сохраняй суммы, даты, статьи и перечень документов, запрошенных судом.",
+                " Строгий протокол: в сути явно укажи стадию процесса, процессуальные определения по ходатайствам и реальный итог (если назначена новая дата, решение по существу НЕ вынесено — не выдавай оглашение требований истца за решение суда); называй участников метками спикеров и не приписывай реплики суда сторонам; роль участника указывай в разделе ролей, только если она названа в событии состава участников; отделяй ссылки сторон на прежние судебные акты от выводов текущего суда; дословно сохраняй суммы, даты, статьи и перечень документов, запрошенных судом.",
             );
             if has_action {
                 out.push_str(
-                    " Включи в задачи все требования суда представить документы/справки/копии и назначенную дату следующего заседания; не включай действия, уже выполненные на заседании, и уже идущее обжалование в другой инстанции.",
+                    " Включи в задачи все требования суда представить документы/справки/копии и назначенную дату следующего заседания (who: null, due — дата и время дословно, action — «назначено заседание на …»); не включай действия, уже выполненные на заседании, и уже идущее обжалование в другой инстанции.",
                 );
             }
         }

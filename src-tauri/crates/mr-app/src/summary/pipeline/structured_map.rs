@@ -27,6 +27,12 @@ pub(super) fn run_structured_map(
     let mut map_injection = 0usize;
 
     for (index, (prompt_req, chunk)) in plan.requests.into_iter().zip(plan.chunks).enumerate() {
+        // В map-reduce штраф за повтор бьёт по структурным токенам каждого следующего события:
+        // плотная часть встречи закрывалась списком из 8 событий вместо 12.
+        let mut prompt_req = prompt_req;
+        if chunk_count > 1 {
+            prompt_req.req.repeat_penalty = 1.0;
+        }
         ctx.cancel.check().map_err(map_backend)?;
         (ctx.on_event)(BackendEvent {
             phase: Phase::Map,

@@ -513,6 +513,31 @@ pub(super) fn dedupe_cross_section(sections: &mut [Vec<Scored>], specs: &[Parsed
         }
     }
 
+    let narrative_secs: Vec<usize> = specs
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| is_brief(s))
+        .map(|(i, _)| i)
+        .collect();
+    // Дословный повтор между обзорными разделами (одна фраза в «Сторонах» и «Фактах») читается
+    // как две мысли; остаётся копия в первом по шаблону разделе.
+    for (pos, &first) in narrative_secs.iter().enumerate() {
+        for &later in &narrative_secs[pos + 1..] {
+            for fi in 0..sections[first].len() {
+                if drop_set.contains(&(first, fi)) {
+                    continue;
+                }
+                for li in 0..sections[later].len() {
+                    if !drop_set.contains(&(later, li))
+                        && matches_dup(first, fi, later, li, 0.8, 0.8)
+                    {
+                        drop_set.insert((later, li));
+                    }
+                }
+            }
+        }
+    }
+
     let action_secs: Vec<usize> = specs
         .iter()
         .enumerate()
