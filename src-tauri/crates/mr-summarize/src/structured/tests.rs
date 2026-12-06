@@ -859,3 +859,14 @@ fn dispute_presets_name_subject_roles_and_norms_in_map_prompt() {
     assert!(!therapy_p.user.contains("parties"));
     assert!(!therapy_p.user.contains("norms"));
 }
+
+#[test]
+fn map_grammar_enum_literals_are_terminated_gbnf_strings() {
+    // Регресс: потеря закрывающей кавычки в литерале делала грамматику карты
+    // невалидной - llama-server отвечал 400 на каждый запрос, итоги падали.
+    let legal = preset::get("legal").unwrap();
+    let g = crate::structured::grammar::json_map_grammar(legal, 0, 18);
+    let expected = "narr-sec ::= \"\\\"substance\\\"\" | \"\\\"parties\\\"\" | \"\\\"facts\\\"\" | \"\\\"norms\\\"\" | \"\\\"questions\\\"\"";
+    assert!(g.contains(expected), "{g}");
+    // У meeting один раздел решений — правила enum для него не генерируются вовсе.
+}

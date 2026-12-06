@@ -9,6 +9,9 @@ use super::{
 pub(super) const REPAIR_RESERVE: u32 = 256;
 
 fn single_pass_max_chars(n_ctx: u32) -> usize {
+    // 30K-симв. потолок проверен корпусом: время -7%, но задачи -5 из 31 - 9B в
+    // одиночном проходе покрывает меньше хронологии. Держим 14K (map-reduce);
+    // 30K имеет смысл возвращать вместе с моделью, тянущей полный охват.
     14_000.min((n_ctx as usize).saturating_mul(2))
 }
 
@@ -36,12 +39,16 @@ pub(super) fn map_max_tokens(max_events: usize) -> u32 {
     ((max_events as u32) * 110 + 192).clamp(768, 2304)
 }
 
-pub(super) fn synthesis_max_tokens(detail: Detail, chars: usize) -> u32 {
+pub(super) fn synthesis_max_tokens(detail: Detail, chars: usize, n_ctx: u32) -> u32 {
+    // Полный проход длинной записи несёт все секции в одном выводе: 3584 обрезал
+    // задачи на 29K-симв. записях; недоиспользованный запас стоит ноль (ранний EOS).
+    // Половина контекста - защита слабых машин: вывод не съедает место промпта.
+    let long = 8000.min(n_ctx / 2);
     match detail {
-        Detail::Short => 1280,
-        Detail::Normal if chars >= 45_000 => 2816,
-        Detail::Normal => 2304,
-        Detail::Long => 3584,
+        Detail::Short => 1280.min(n_ctx / 2),
+        Detail::Normal if chars >= 45_000 => 2816.min(n_ctx / 2),
+        Detail::Normal => 2304.min(n_ctx / 2),
+        Detail::Long => long,
     }
 }
 

@@ -121,8 +121,10 @@ fn map_event_and_token_budgets_scale_with_recording_length() {
     assert_eq!(two_chunk_ev, 18);
     assert!(map_max_tokens(two_chunk_ev) >= (two_chunk_ev * 110 + 192) as u32);
     assert!(map_max_tokens(hour_ev) >= 1024);
-    assert_eq!(synthesis_max_tokens(Detail::Long, 57_000), 3584);
-    assert_eq!(synthesis_max_tokens(Detail::Normal, 30_000), 2304);
+    // Половина контекста ограничивает вывод на слабых машинах (CPU fallback 8K).
+    assert_eq!(synthesis_max_tokens(Detail::Long, 57_000, 24_576), 8000);
+    assert_eq!(synthesis_max_tokens(Detail::Long, 57_000, 8_192), 4096);
+    assert_eq!(synthesis_max_tokens(Detail::Normal, 30_000, 24_576), 2304);
 }
 
 #[test]

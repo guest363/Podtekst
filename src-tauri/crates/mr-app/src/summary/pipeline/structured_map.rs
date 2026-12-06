@@ -82,7 +82,7 @@ pub(super) fn run_structured_map(
         let mut req = request(
             ctx.info,
             prompt_s,
-            budget::synthesis_max_tokens(ctx.detail, chars),
+            budget::synthesis_max_tokens(ctx.detail, chars, ctx.info.n_ctx),
             Some(grammar_s),
         );
         req.req.temperature = 0.15;

@@ -75,7 +75,7 @@ fn push_common_json_primitives(out: &mut String) {
 fn enum_literals<'a>(items: impl Iterator<Item = &'a str>) -> String {
     let mut parts = Vec::new();
     for id in items {
-        parts.push(format!("\"\\\"{}\\\"", escape_gbnf(id)));
+        parts.push(format!("\"\\\"{}\\\"\"", escape_gbnf(id)));
     }
     if parts.is_empty() {
         "\"\\\"none\\\"\"".to_owned()

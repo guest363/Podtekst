@@ -375,15 +375,6 @@ pub fn generate(input: &GenerateInput, recording: bool) -> Result<StartOutcome, 
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
                         .phase;
-                    // TEMP-DIAG (не для коммита): код и внутренность ошибки в stderr.
-                    if let super::SummaryJobError::Internal(ref msg) = error {
-                        eprintln!("SUMMARY-INTERNAL-ERR: {msg}");
-                    }
-                    eprintln!(
-                        "SUMMARY-ERR: code={} phase={}",
-                        error.code(),
-                        phase
-                    );
                     emit_event(json!({
                         "type": "summary-error",
                         "job_id": worker_job.id,
