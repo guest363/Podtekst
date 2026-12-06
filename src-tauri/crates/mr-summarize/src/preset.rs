@@ -663,7 +663,7 @@ pub static PRESETS: [Preset; 10] = [
         sections: Cow::Borrowed(SPIN_SECTIONS),
         speaker_primary: Cow::Borrowed(&[]),
         speaker_secondary: Cow::Borrowed(&[]),
-        prompt_version: Cow::Borrowed("spin-v2"),
+        prompt_version: Cow::Borrowed("spin-v3"),
     },
     Preset {
         id: Cow::Borrowed("star"),
@@ -683,7 +683,7 @@ pub static PRESETS: [Preset; 10] = [
         sections: Cow::Borrowed(STAR_SECTIONS),
         speaker_primary: Cow::Borrowed(&[]),
         speaker_secondary: Cow::Borrowed(&[]),
-        prompt_version: Cow::Borrowed("star-v2"),
+        prompt_version: Cow::Borrowed("star-v3"),
     },
     Preset {
         id: Cow::Borrowed("soap"),
@@ -721,6 +721,10 @@ pub fn require(id: &str) -> Result<&'static Preset, SummaryError> {
 
 pub fn section<'a>(preset: &'a Preset, id: &str) -> Option<&'a SectionSpec> {
     preset.sections.iter().find(|s| s.id.as_ref() == id)
+}
+
+pub(crate) fn is_question_section(id: &str) -> bool {
+    matches!(id, "questions" | "open_topics")
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -784,18 +788,6 @@ impl Detail {
                     (14, 5, 4)
                 }
             }
-        }
-    }
-
-    pub fn max_items(self) -> usize {
-        self.item_budget(0).0
-    }
-
-    pub fn map_bullets(self) -> usize {
-        match self {
-            Self::Short => 3,
-            Self::Normal => 5,
-            Self::Long => 7,
         }
     }
 }

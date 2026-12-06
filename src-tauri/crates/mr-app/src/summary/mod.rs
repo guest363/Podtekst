@@ -202,7 +202,12 @@ pub(crate) fn rename_speaker_in_summary(
     if let Ok(raw) = std::fs::read_to_string(&paths.json) {
         if let Ok(mut artifact) = mr_summarize::artifact::parse_artifact(&raw) {
             if artifact.apply_speaker_rename(aliases, new_name, new_rev) {
-                let _ = store::write(&paths, &artifact);
+                if let Err(err) = store::write(&paths, &artifact) {
+                    crate::note!(
+                        "summary: не удалось пересохранить итог после переименования спикера: {}",
+                        err.code()
+                    );
+                }
             }
         }
     }

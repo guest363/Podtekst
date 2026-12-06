@@ -124,22 +124,25 @@ fn to_verdict(row: RawVerdict) -> VerifyVerdict {
 
 pub fn parse_verdicts_json(raw: &str) -> Result<Vec<VerifyVerdict>, String> {
     let trimmed = raw.trim();
-    if let Some(obj_start) = trimmed.find('{') {
-        if trimmed.find('[').is_none_or(|arr| obj_start < arr) {
-            let Some(obj_end) = trimmed.rfind('}') else {
-                return Err("в ответе сверки нет закрытого JSON-объекта".to_owned());
-            };
-            if obj_start > obj_end {
-                return Err("в ответе сверки повреждён JSON-объект".to_owned());
+    if let (Some(obj_start), Some(obj_end)) = (trimmed.find('{'), trimmed.rfind('}')) {
+        if obj_start <= obj_end && trimmed.find('[').is_none_or(|arr| obj_start < arr) {
+            if let Ok(row) = serde_json::from_str::<RawVerdict>(&trimmed[obj_start..=obj_end]) {
+                return Ok(vec![to_verdict(row)]);
             }
-            let row: RawVerdict = serde_json::from_str(&trimmed[obj_start..=obj_end])
-                .map_err(|e| format!("невалидный JSON сверки: {e}"))?;
-            return Ok(vec![to_verdict(row)]);
         }
     }
     let slice = match (trimmed.find('['), trimmed.rfind(']')) {
         (Some(start), Some(end)) if start <= end => &trimmed[start..=end],
-        _ => return Err("в ответе сверки нет JSON-ответа".to_owned()),
+        _ => {
+            if let (Some(obj_start), Some(obj_end)) = (trimmed.find('{'), trimmed.rfind('}')) {
+                if obj_start <= obj_end {
+                    let row: RawVerdict = serde_json::from_str(&trimmed[obj_start..=obj_end])
+                        .map_err(|e| format!("невалидный JSON сверки: {e}"))?;
+                    return Ok(vec![to_verdict(row)]);
+                }
+            }
+            return Err("в ответе сверки нет JSON-ответа".to_owned());
+        }
     };
     let parsed: Vec<RawVerdict> =
         serde_json::from_str(slice).map_err(|e| format!("невалидный JSON сверки: {e}"))?;
@@ -156,9 +159,11 @@ fn quote_part_in_window(norm_part: &str, norm_window: &str, window_stems: &[Stri
     let quote_stems: Vec<String> = norm_part.split_whitespace().map(text::stem_token).collect();
     // Длина наибольшего общего непрерывного фрагмента по основам слов.
     let mut best = 0usize;
-    let mut prev = vec![0usize; window_stems.len() + 1];
+    let width = window_stems.len() + 1;
+    let mut prev = vec![0usize; width];
+    let mut cur = vec![0usize; width];
     for stem in &quote_stems {
-        let mut cur = vec![0usize; window_stems.len() + 1];
+        cur[0] = 0;
         for (col, window_stem) in window_stems.iter().enumerate() {
             cur[col + 1] = if window_stem == stem {
                 prev[col] + 1
@@ -167,19 +172,15 @@ fn quote_part_in_window(norm_part: &str, norm_window: &str, window_stems: &[Stri
             };
             best = best.max(cur[col + 1]);
         }
-        prev = cur;
+        std::mem::swap(&mut prev, &mut cur);
     }
     best * 5 >= quote_stems.len() * 4 && best >= 3
 }
 
 /// Цитата сверки опирается на окно, когда каждая её часть входит в его реплики: модель
 /// соединяет пропуск многоточием, и обе половины обязаны быть дословными.
-pub(super) fn quote_in_window(
-    quote: &str,
-    window_turns: &[usize],
-    utterances: &[Utterance],
-) -> bool {
-    let norm_window = text::normalize(&join_texts(window_turns, utterances));
+pub(super) fn quote_in_window_text(quote: &str, window_text: &str) -> bool {
+    let norm_window = text::normalize(window_text);
     let window_stems: Vec<String> = norm_window
         .split_whitespace()
         .map(text::stem_token)
@@ -194,6 +195,15 @@ pub(super) fn quote_in_window(
         && parts
             .iter()
             .all(|part| quote_part_in_window(part, &norm_window, &window_stems))
+}
+
+#[cfg(test)]
+pub(super) fn quote_in_window(
+    quote: &str,
+    window_turns: &[usize],
+    utterances: &[Utterance],
+) -> bool {
+    quote_in_window_text(quote, &join_texts(window_turns, utterances))
 }
 
 /// Пост-аудит вердикта LLM: отказ верификатора окончателен (не перекрывается
@@ -253,7 +263,7 @@ pub(super) fn audit_verdict(
     let quote_grounded = verdict
         .quote
         .as_deref()
-        .is_none_or(|quote| quote_in_window(quote, audit_scope, utterances));
+        .is_none_or(|quote| quote_in_window_text(quote, &window_text));
     let (confidence, confidence_note) = if verdict.uncertain {
         (Some(ItemConfidence::Low), verdict.note.clone())
     } else if quote_grounded {
@@ -293,15 +303,12 @@ pub(super) fn audit_verdict(
             if verdict.uncertain
                 && verdict.note.as_deref().is_some_and(|n| {
                     let nn = text::normalize(n);
-                    [
-                        "не упомянут",
-                        "нет в",
-                        "отсутств",
-                        "not mentioned",
-                        "not in",
-                    ]
-                    .iter()
-                    .any(|m| text::contains_phrase_normalized(&nn, m))
+                    ["нет в", "not mentioned", "not in"]
+                        .iter()
+                        .any(|m| text::contains_phrase_normalized(&nn, m))
+                        || ["не упомянут", "отсутств"]
+                            .iter()
+                            .any(|m| text::contains_prefix_phrase_normalized(&nn, m))
                 })
             {
                 return None;
@@ -318,7 +325,7 @@ pub(super) fn audit_verdict(
         VerifyKind::Decision => {
             let topic = decision_topic(&final_text);
             let last = turns.iter().copied().max().unwrap_or(0);
-            if cancelled_after(last, &eval.context, &topic, utterances) {
+            if cancelled_after(last, &eval.context, &topic, &final_text, utterances) {
                 return None;
             }
             Some(SummaryItem {
@@ -367,10 +374,12 @@ pub(super) fn audit_verdict(
             } else {
                 window_speakers.clone()
             };
-            let mut named_fallback =
-                extract::assignee_from_task_text(&final_text, &window_text, &speaker_hints, known)
-                    .or_else(|| legal_party_from_text(&final_text, &window_text, utterances))
-                    .or_else(|| extract::vocative_assignee_in_turns(&turns, utterances, known));
+            let raw_task_assignee =
+                extract::assignee_from_task_text(&final_text, &window_text, &speaker_hints, known);
+            let mut named_fallback = raw_task_assignee
+                .clone()
+                .or_else(|| legal_party_from_text(&final_text, &window_text, utterances))
+                .or_else(|| extract::vocative_assignee_in_turns(&turns, utterances, known));
             if named_fallback
                 .as_deref()
                 .is_some_and(|a| text::normalize(a) == "я")
@@ -434,13 +443,7 @@ pub(super) fn audit_verdict(
                             })
                     })
                     .or_else(|| {
-                        extract::assignee_from_task_text(
-                            &final_text,
-                            &window_text,
-                            &speaker_hints,
-                            known,
-                        )
-                        .filter(|a| text::normalize(a) != "я" || ya_valid())
+                        raw_task_assignee.filter(|a| text::normalize(a) != "я" || ya_valid())
                     })
             };
             let (due_out, due_turn) = deadline::reconcile_in_window(
@@ -505,8 +508,13 @@ fn legal_party_from_text(
     let has_direct = norm_win
         .split_whitespace()
         .any(|w| extract::person_matches(w, first_word));
-    let opposite_in_win = (norm.starts_with("ист") && norm_win.contains("ответчик"))
-        || (norm.starts_with("ответ") && norm_win.contains("истц"));
+    let opposite_in_win = (norm.starts_with("ист")
+        && (text::contains_prefix_phrase_normalized(&norm_win, "ответчик")
+            || text::contains_prefix_phrase_normalized(&norm_win, "ответчиц")))
+        || (norm.starts_with("ответ")
+            && (text::contains_prefix_phrase_normalized(&norm_win, "истец")
+                || text::contains_prefix_phrase_normalized(&norm_win, "истц")
+                || text::contains_prefix_phrase_normalized(&norm_win, "истиц")));
     let second_person_addr = ["вы", "вам", "вас", "ваш"]
         .iter()
         .any(|m| text::contains_phrase_normalized(&norm_win, m));

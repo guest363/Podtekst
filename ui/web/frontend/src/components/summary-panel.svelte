@@ -10,16 +10,12 @@ import {
   generateSummary,
   loadSummary,
   pickPreset,
+  sameRecording,
+  stopSummaryPolling,
   summaryState,
-  toggleSummary,
   updateStaleSummary,
 } from '../lib/summary.svelte.ts'
-import {
-  summaryDuration,
-  summaryPreset,
-  summaryShortDate,
-  summaryWarnings,
-} from '../lib/summary-ui.ts'
+import { summaryPreset } from '../lib/summary-ui.ts'
 import { engine, transcript } from '../lib/transcript.svelte.ts'
 import SummaryPresetPicker from './summary-preset-picker.svelte'
 import SummaryResult from './summary-result.svelte'
@@ -51,7 +47,6 @@ let {
 }: Props = $props()
 
 let panelEl = $state<HTMLElement | null>(null)
-let toggleBtn = $state<HTMLButtonElement | null>(null)
 let pickerOpen = $state(false)
 let pickerAnchor = $state<HTMLElement | null>(null)
 let loadedFor = ''
@@ -64,12 +59,16 @@ $effect(() => {
   }
 })
 
+$effect(() => () => {
+  stopSummaryPolling()
+})
+
 const visible = $derived(
   !isAndroid &&
     settings.summaryFeature !== false &&
     transcript.hasText &&
     summaryState.capabilities?.summary_supported !== false &&
-    summaryState.blockReason !== 'no_text',
+    !(sameRecording(summaryState.file, file) && summaryState.blockReason === 'no_text'),
 )
 const classification = $derived(
   summaryState.phase === 'suggest' && !summaryState.record && summaryState.classification?.preset_id
@@ -87,7 +86,6 @@ const currentPreset = $derived(
     summaryState.presets,
   ),
 )
-const warnings = $derived(summaryState.record ? summaryWarnings(summaryState.record) : [])
 const hardBlock = $derived(
   summaryState.blockReason === 'too_short' ||
     summaryState.blockReason === 'unsupported' ||
@@ -136,16 +134,6 @@ const softBlockText = $derived.by(() => {
   }
   return ''
 })
-const barStatus = $derived.by(() => {
-  if (summaryState.phase === 'loading') return 'Загружаю итоги…'
-  if (summaryState.phase === 'generating') return `Собираю итоги… ${summaryState.pct}%`
-  if (summaryState.phase === 'error') return 'Не удалось собрать итоги'
-  if (summaryState.phase === 'confirm-sensitive') return 'Нужно подтверждение'
-  if (summaryState.phase === 'result' && summaryState.record) {
-    return `Готово · ${summaryShortDate(summaryState.record.created_at)} · ${summaryDuration(summaryState.record.duration_ms)}`
-  }
-  return ''
-})
 const liveText = $derived.by(() => {
   if (summaryState.phase === 'generating') return summaryState.stage || 'Собираю итоги'
   if (summaryState.phase === 'result' && summaryState.record) return 'Итоги готовы'
@@ -166,10 +154,6 @@ $effect(() => {
 
 const openPickerAt = (e: MouseEvent): void => {
   pickerAnchor = e.currentTarget instanceof HTMLElement ? e.currentTarget : null
-  pickerOpen = true
-}
-const openPicker = (): void => {
-  pickerAnchor = panelEl
   pickerOpen = true
 }
 const closePicker = (): void => {
@@ -195,14 +179,6 @@ const onWindowKey = (e: KeyboardEvent): void => {
     e.preventDefault()
     e.stopPropagation()
     cancelSensitive()
-    return
-  }
-  if (summaryState.expanded && panelEl?.contains(document.activeElement)) {
-    e.preventDefault()
-    e.stopPropagation()
-    toggleSummary()
-    // Кнопка «Открыть» появляется только после перерисовки свёрнутой панели.
-    void tick().then(() => toggleBtn?.focus())
   }
 }
 </script>
@@ -213,72 +189,46 @@ const onWindowKey = (e: KeyboardEvent): void => {
   <section
     class="summary-block"
     class:is-suggest={summaryState.phase === 'suggest' || summaryState.phase === 'loading'}
-    aria-labelledby="summary-title"
+    aria-label="Итоги встречи"
     aria-busy={summaryState.generating}
     bind:this={panelEl}
   >
-    {#if !summaryState.expanded}
-      <div class="summary-bar">
-        <div class="summary-head">
-          <h2 class="summary-title" id="summary-title">Итоги встречи</h2>
-          <button
-            type="button"
-            class="summary-toggle"
-            aria-expanded={summaryState.expanded}
-            aria-controls="summary-body"
-            bind:this={toggleBtn}
-            onclick={toggleSummary}
-          >
-            <span>{summaryState.expanded ? 'Свернуть' : 'Открыть'}</span>
-            <svg class="summary-toggle-icon" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-              <path d="m6 9 6 6 6-6"></path>
-            </svg>
-          </button>
-        </div>
-        {#if barStatus}
-          <div class="summary-status">{barStatus}</div>
-        {/if}
-      </div>
-    {/if}
-
-    {#if summaryState.expanded}
-      <div class="summary-body" id="summary-body">
-        {#if summaryState.notice && summaryState.phase !== 'generating'}
-          <div class="summary-notice">{summaryState.notice}</div>
-        {/if}
-        {#if softBlock && summaryState.phase === 'result'}
-          <div class="summary-blocked">{softBlockText}</div>
-        {/if}
-        {#if summaryState.phase === 'result' && summaryState.record}
-          <SummaryResult
-            record={summaryState.record}
-            {utterances}
-            {activeEvidenceKey}
-            {playingEvidenceKey}
-            stale={summaryState.stale}
-            sensitive={currentPreset?.sensitive ?? false}
-            caution={currentPreset?.caution ?? ''}
-            regenerateDisabled={!canRegenerate}
-            onregenerate={regenerate}
-            onupdate={updateStaleSummary}
-            onchange={openPicker}
-            oncopy={() => void copySummary()}
-            onexport={() => void exportSummary(transcriptMarkdown())}
-            {onselectevidence}
-            {ontoggleplay}
-          />
-        {:else if summaryState.phase === 'suggest' && !hardBlock}
-          <SummarySuggestion
-            {classification}
-            {canGenerate}
-            blockingText={softBlockText}
-            onopenpickerat={openPickerAt}
-          />
-        {:else}
-          <SummaryStage />
-        {/if}
-      </div>
-    {/if}
+    <div class="summary-body" id="summary-body">
+      {#if summaryState.notice && summaryState.phase !== 'generating'}
+        <div class="summary-notice">{summaryState.notice}</div>
+      {/if}
+      {#if softBlock && summaryState.phase === 'result'}
+        <div class="summary-blocked">{softBlockText}</div>
+      {/if}
+      {#if summaryState.phase === 'result' && summaryState.record}
+        <SummaryResult
+          record={summaryState.record}
+          {utterances}
+          {activeEvidenceKey}
+          {playingEvidenceKey}
+          stale={summaryState.stale}
+          sensitive={currentPreset?.sensitive ?? false}
+          caution={currentPreset?.caution ?? ''}
+          regenerateDisabled={!canRegenerate}
+          onregenerate={regenerate}
+          onupdate={updateStaleSummary}
+          onchange={openPickerAt}
+          oncopy={() => void copySummary()}
+          onexport={() => void exportSummary(transcriptMarkdown())}
+          {onselectevidence}
+          {ontoggleplay}
+        />
+      {:else if summaryState.phase === 'suggest' && !hardBlock}
+        <SummarySuggestion
+          {classification}
+          {canGenerate}
+          blockingText={softBlockText}
+          onopenpickerat={openPickerAt}
+        />
+      {:else}
+        <SummaryStage />
+      {/if}
+    </div>
 
     <div class="sr-only" aria-live="polite">{liveText}</div>
   </section>
@@ -299,11 +249,6 @@ const onWindowKey = (e: KeyboardEvent): void => {
     display: flex; flex-direction: column; gap: 8px; flex-shrink: 0;
     background: #fff; border: 1px solid var(--border-card);
     border-radius: var(--radius-inner); padding: 10px 12px; min-width: 0;
-  }
-  :global(.transcript-summary-wrap) .summary-title,
-  :global(.transcript-summary-wrap) .summary-toggle,
-  :global(.transcript-summary-wrap) .summary-status {
-    display: none;
   }
   :global(.transcript-summary-wrap) .summary-block {
     background: transparent;
@@ -350,31 +295,6 @@ const onWindowKey = (e: KeyboardEvent): void => {
     pointer-events: none;
   }
   .summary-block.is-suggest > * { position: relative; z-index: 1; }
-  .summary-bar { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
-  .summary-head {
-    display: flex; align-items: center; gap: 8px; flex-wrap: wrap; min-width: 0;
-  }
-  .summary-title {
-    font-size: 16px; font-weight: 800; letter-spacing: -0.02em;
-    color: var(--text-primary); margin: 0;
-  }
-  .summary-toggle {
-    display: inline-flex; align-items: center; gap: 4px;
-    margin-left: auto; border: 1px solid transparent; border-radius: var(--radius-pill);
-    background: transparent; color: var(--text-muted);
-    font: inherit; font-size: 12px; font-weight: 600; cursor: pointer;
-    padding: 5px 8px; text-decoration: none;
-    transition: color 200ms var(--ease-spring), background 200ms var(--ease-spring);
-  }
-  .summary-toggle:hover { color: var(--accent-blue); background: #f1f5f9; }
-  .summary-toggle-icon { transition: transform 200ms var(--ease-spring); }
-  .summary-toggle[aria-expanded="true"] .summary-toggle-icon { transform: rotate(180deg); }
-  .summary-toggle:focus-visible {
-    outline: 2px solid var(--accent-blue); outline-offset: 2px;
-  }
-  .summary-status {
-    font-size: 12px; color: var(--text-muted); font-variant-numeric: tabular-nums;
-  }
   .summary-body {
     display: flex; flex-direction: column; gap: 12px;
     max-height: min(38vh, 420px); overflow-y: auto; padding-right: 2px; min-height: 0;
@@ -397,11 +317,6 @@ const onWindowKey = (e: KeyboardEvent): void => {
     .summary-block { min-height: 104px; padding: 10px; }
     .summary-block.is-suggest { padding: 12px; }
     .summary-body { max-height: none; overflow: visible; padding-right: 0; }
-    .summary-head { align-items: flex-start; }
-    .summary-toggle { min-height: 40px; padding: 8px 2px; }
-  }
-  @media (prefers-reduced-motion: reduce) {
-    .summary-toggle { transition: none; }
   }
   @media print {
     .summary-block { display: none !important; }

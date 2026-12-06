@@ -1,123 +1,8 @@
 use crate::grounding::{VerifyCandidate, VerifyKind};
-use crate::preset::{Preset, ProtocolMode, SectionSpec};
+use crate::preset::{Preset, ProtocolMode};
 use crate::text::{Language, Utterance};
 
-use super::{append_speakers, data_block, new_nonce, sanitize_data, sanitize_field, Prompt};
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CitationMode {
-    Required,
-    Optional,
-}
-
-// Ограничение длины списка не даёт модели зациклиться на одной секции в рамках лимита.
-fn bounded_items(item: &str, max: usize) -> String {
-    let mut out = item.to_owned();
-    for _ in 1..max {
-        out = format!("{item} ({out})?");
-    }
-    out
-}
-
-/// Строит детерминированную GBNF-грамматику под заголовки и поля пресета,
-/// чтобы `llama-server` гарантировал валидный Markdown без повторного repair.
-pub fn markdown_grammar(preset: &Preset, language: Language, citations: CitationMode) -> String {
-    let sections: Vec<&SectionSpec> = preset.sections.iter().collect();
-    let has_task = sections.iter().any(|s| s.role.is_task());
-    let has_plain = sections.iter().any(|s| !s.role.is_task());
-    let mut out = String::with_capacity(512);
-    if preset.hide_empty {
-        out.push_str("root ::= (");
-        for i in 0..sections.len() {
-            if i > 0 {
-                out.push_str(" | ");
-            }
-            out.push_str(&format!("s{i}"));
-            for j in (i + 1)..sections.len() {
-                out.push_str(&format!(" s{j}?"));
-            }
-        }
-        out.push_str(")\n");
-    } else {
-        out.push_str("root ::=");
-        for i in 0..sections.len() {
-            out.push_str(&format!(" s{i}"));
-        }
-        out.push('\n');
-    }
-
-    let absent = if language == Language::En {
-        "- not discussed\\n"
-    } else {
-        "- не обсуждалось\\n"
-    };
-    for (i, sec) in sections.iter().enumerate() {
-        let raw_title = if language == Language::En {
-            sec.title_en.as_ref()
-        } else {
-            sec.title_ru.as_ref()
-        };
-        let title = escape_gbnf(&sanitize_field(raw_title));
-        let body = match (sec.role.is_task(), preset.hide_empty) {
-            (true, true) => "task-items".to_string(),
-            (true, false) => format!("(\"{absent}\" | task-items)"),
-            (false, true) => "plain-items".to_string(),
-            (false, false) => format!("(\"{absent}\" | plain-items)"),
-        };
-        out.push_str(&format!("s{i} ::= \"## {title}\\n\" {body} \"\\n\"?\n"));
-    }
-
-    let cite_ref = match citations {
-        CitationMode::Required => " cite",
-        CitationMode::Optional => " cite?",
-    };
-    if has_plain {
-        out.push_str(&format!(
-            "plain-items ::= {}\n",
-            bounded_items("plain-item", 10)
-        ));
-        out.push_str(&format!(
-            "plain-item ::= \"- \" item-text{cite_ref} \"\\n\"\n"
-        ));
-        out.push_str("item-text ::= lead [^\\r\\n\\[\\]]*\n");
-        out.push_str("lead ::= [^\\r\\n\\[\\] *•<-]\n");
-    }
-    if has_task {
-        out.push_str(&format!(
-            "task-items ::= {}\n",
-            bounded_items("task-item", 12)
-        ));
-        if language == Language::En {
-            out.push_str(&format!(
-                "task-item ::= \"- \" task-text \"; Who: \" field \"; Due: \" field{cite_ref} \"\\n\"\n"
-            ));
-        } else {
-            out.push_str(&format!(
-                "task-item ::= \"- \" task-text \"; Кто: \" field \"; Срок: \" field{cite_ref} \"\\n\"\n"
-            ));
-        }
-        out.push_str("task-text ::= task-lead [^\\r\\n\\[\\];]*\n");
-        out.push_str("field ::= field-lead [^\\r\\n\\[\\];]*\n");
-        out.push_str("task-lead ::= [^\\r\\n\\[\\]; *•<-]\n");
-        out.push_str("field-lead ::= [^\\r\\n\\[\\]; ]\n");
-    }
-    out.push_str("cite ::= \" [#\" num (\",#\" num (\",#\" num)?)? \"]\"\n");
-    out.push_str("num ::= [0-9] [0-9]? [0-9]? [0-9]? [0-9]?\n");
-    out
-}
-
-pub const VERIFY_GRAMMAR: &str = concat!(
-    "root ::= \"{\" ws \"\\\"status\\\":\" ws status \",\" ws ",
-    "\"\\\"assignee\\\":\" ws opt-str \",\" ws \"\\\"deadline\\\":\" ws opt-str \",\" ws ",
-    "\"\\\"turns\\\":\" ws int-list \",\" ws \"\\\"note\\\":\" ws opt-str ws \"}\"\n",
-    "status ::= \"\\\"confirmed\\\"\" | \"\\\"uncertain\\\"\" | \"\\\"rejected\\\"\"\n",
-    "opt-str ::= \"null\" | string\n",
-    "int-list ::= \"[\" ws (int (\",\" ws int (\",\" ws int)?)?)? ws \"]\"\n",
-    "int ::= [0-9] [0-9]? [0-9]? [0-9]? [0-9]?\n",
-    "string ::= \"\\\"\" char* \"\\\"\"\n",
-    "char ::= [^\"\\\\\\r\\n] | \"\\\\\" (\"\\\"\" | \"\\\\\" | \"/\" | \"b\" | \"f\" | \"n\" | \"r\" | \"t\")\n",
-    "ws ::= \" \"?\n",
-);
+use super::{append_speakers, data_block, sanitize_data, Prompt};
 
 /// Компактная GBNF-грамматика сверки: `quote` идёт до статуса, так что модель копирует
 /// опору из реплик раньше вердикта; `note` генерируется только для `uncertain`.
@@ -204,16 +89,6 @@ pub(crate) fn push_json_string_and_int(out: &mut String) {
     out.push_str("char ::= [^\"\\\\\\r\\n] | \"\\\\\" (\"\\\"\" | \"\\\\\" | \"/\" | \"b\" | \"f\" | \"n\" | \"r\" | \"t\")\n");
 }
 
-pub fn build_verify(
-    preset: &Preset,
-    utterances: &[Utterance],
-    candidates: &[VerifyCandidate],
-    language: Language,
-) -> Prompt {
-    let nonce = new_nonce(utterances);
-    build_verify_with_nonce(preset, utterances, candidates, language, &nonce)
-}
-
 fn verify_system_prompt(en: bool) -> &'static str {
     if en {
         "Check each ITEM in ITEMS against its [#turn | speaker] excerpts below it in three steps, following the MODE rule above DATA. \
@@ -270,19 +145,24 @@ fn has_legal_dispute_in_windows(candidates: &[VerifyCandidate], utterances: &[Ut
         .filter_map(|idx| utterances.get(idx))
         .any(|u| {
             let norm = crate::text::normalize(&u.text);
-            [
-                "суд",
-                "истец",
-                "истц",
-                "ответчик",
-                "ответчиц",
-                "ходатайств",
-                "plaintiff",
-                "defendant",
-                "court",
-            ]
-            .iter()
-            .any(|term| crate::text::contains_phrase_normalized(&norm, term))
+            ["суд", "истец", "plaintiff", "defendant", "court"]
+                .iter()
+                .any(|term| crate::text::contains_phrase_normalized(&norm, term))
+                || [
+                    "суда",
+                    "суду",
+                    "судом",
+                    "суде",
+                    "судь",
+                    "судебн",
+                    "истц",
+                    "истиц",
+                    "ответчик",
+                    "ответчиц",
+                    "ходатайств",
+                ]
+                .iter()
+                .any(|stem| crate::text::contains_prefix_phrase_normalized(&norm, stem))
         })
 }
 

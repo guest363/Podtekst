@@ -466,6 +466,7 @@ fn build_item_eval(
 // принимаются за представление роли.
 pub(super) fn role_cue(txt: &str) -> bool {
     let norm = text::normalize(txt);
+    let tokens: Vec<&str> = norm.split_whitespace().collect();
     [
         "суд",
         "истец",
@@ -482,7 +483,7 @@ pub(super) fn role_cue(txt: &str) -> bool {
         "меня зовут",
     ]
     .iter()
-    .any(|cue| text::stem_hit(&norm, cue))
+    .any(|cue| text::stem_hit_tokens(&norm, &tokens, cue))
 }
 
 pub(super) fn dialogue_window(
@@ -880,79 +881,5 @@ fn format_query(item: &ParsedItem) -> String {
         item.text.clone()
     } else {
         format!("{} ({})", item.text, extras.join(", "))
-    }
-}
-
-/// Локальный BM25-поиск наиболее релевантных реплик стенограммы по запросу.
-pub fn rank_relevant_turns(transcript: &Transcript, query: &str, limit: usize) -> Vec<usize> {
-    if limit == 0 || transcript.utterances.is_empty() {
-        return Vec::new();
-    }
-    let query_stems = text::stem_set(query);
-    let query_nums = super::rules::numeric_tokens(query);
-    if query_stems.is_empty() && query_nums.is_empty() {
-        return Vec::new();
-    }
-    let doc_stems: Vec<HashSet<String>> = transcript
-        .utterances
-        .iter()
-        .map(|u| text::stem_set(&u.text))
-        .collect();
-    let bm25 = Bm25Index::build(&doc_stems);
-    let mut scored: Vec<(usize, f64)> = transcript
-        .utterances
-        .iter()
-        .enumerate()
-        .filter_map(|(idx, u)| {
-            let base = bm25.score(&query_stems, &doc_stems[idx]);
-            let num_bonus = if !query_nums.is_empty()
-                && super::rules::numeric_tokens(&u.text)
-                    .intersection(&query_nums)
-                    .next()
-                    .is_some()
-            {
-                1.5
-            } else {
-                0.0
-            };
-            let total = base + num_bonus;
-            (total > 0.0).then_some((idx, total))
-        })
-        .collect();
-    scored.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-    scored.into_iter().take(limit).map(|(idx, _)| idx).collect()
-}
-
-#[cfg(test)]
-mod rank_tests {
-    use super::*;
-
-    #[test]
-    fn rank_relevant_turns_prefers_matching_topic_and_numbers() {
-        let t = Transcript {
-            utterances: vec![
-                Utterance {
-                    start: 0.0,
-                    end: 1.0,
-                    speaker: "Анна".into(),
-                    text: "Обсудили расписание встреч на месяц.".into(),
-                },
-                Utterance {
-                    start: 1.0,
-                    end: 2.0,
-                    speaker: "Борис".into(),
-                    text: "Лимит бюджета утвердили на уровне 512 тысяч.".into(),
-                },
-                Utterance {
-                    start: 2.0,
-                    end: 3.0,
-                    speaker: "Вера".into(),
-                    text: "Утвердили бюджет и лимит расходов.".into(),
-                },
-            ],
-        };
-        let ranked = rank_relevant_turns(&t, "Какой лимит бюджета 512?", 2);
-        assert_eq!(ranked[0], 1);
-        assert_eq!(ranked.len(), 2);
     }
 }

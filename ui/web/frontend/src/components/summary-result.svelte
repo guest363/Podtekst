@@ -56,6 +56,15 @@ const english = $derived(
 )
 const noAssignee = $derived(english ? 'unassigned' : 'не назначен')
 const noDeadline = $derived(english ? 'deadline not stated' : 'срок не назван')
+const turnsByKey = $derived.by(() => {
+  const map = new Map<string, number[]>()
+  for (const section of record.sections) {
+    for (let i = 0; i < section.items.length; i += 1) {
+      map.set(`${section.id}:${i}`, resolveItemTurns(section.items[i], utterances))
+    }
+  }
+  return map
+})
 </script>
 
 <div class="summary-result" data-summary-result>
@@ -137,8 +146,8 @@ const noDeadline = $derived(english ? 'deadline not stated' : 'срок не н�
         <h3 class="summary-heading" tabindex="-1">{section.title}</h3>
         <ul class="summary-items">
           {#each section.items as item, i (i)}
-            {@const turns = resolveItemTurns(item, utterances)}
             {@const itemKey = `${section.id}:${i}`}
+            {@const turns = turnsByKey.get(itemKey) ?? []}
             {@const isActive = activeEvidenceKey === itemKey}
             {@const isPlaying = playingEvidenceKey === itemKey}
             {@const isLowConfidence = item.confidence === 'low'}

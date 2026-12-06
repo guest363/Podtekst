@@ -1,6 +1,5 @@
-use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command};
+use std::process::Command;
 
 use sha2::{Digest, Sha256};
 
@@ -22,10 +21,6 @@ fn sha256_hex(bytes: &[u8]) -> String {
 pub(super) fn new_token() -> String {
     let seed = format!("{}{}", uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
     sha256_hex(seed.as_bytes())
-}
-
-pub(super) fn token_hash(token: &str) -> String {
-    sha256_hex(token.as_bytes())
 }
 
 pub(super) fn api_key_path() -> PathBuf {
@@ -139,7 +134,7 @@ pub(super) fn build_args(
     args
 }
 
-pub(super) fn prepend_lib_path(cmd: &mut Command, dir: &Path, extra: Option<&Path>) {
+pub(in crate::summary) fn prepend_lib_path(cmd: &mut Command, dir: &Path, extra: Option<&Path>) {
     let key = if cfg!(windows) {
         "PATH"
     } else if cfg!(target_os = "macos") {
@@ -160,39 +155,14 @@ pub(super) fn prepend_lib_path(cmd: &mut Command, dir: &Path, extra: Option<&Pat
 }
 
 #[cfg(windows)]
-pub(super) fn hide_window(cmd: &mut Command) {
+pub(in crate::summary) fn hide_window(cmd: &mut Command) {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     cmd.creation_flags(CREATE_NO_WINDOW);
 }
 
 #[cfg(not(windows))]
-pub(super) fn hide_window(_cmd: &mut Command) {}
-
-pub(super) fn spawn_stderr(mut child: Child) -> (Child, std::thread::JoinHandle<(u64, String)>) {
-    // stderr не логируется и не пишется на диск: поток дочитывается, длина и
-    // SHA-256 считаются, текст выбрасывается.
-    let mut stderr = child.stderr.take();
-    let handle = std::thread::spawn(move || {
-        let mut hasher = Sha256::new();
-        let mut bytes = 0u64;
-        if let Some(pipe) = stderr.as_mut() {
-            let mut buf = [0u8; 8192];
-            loop {
-                match pipe.read(&mut buf) {
-                    Ok(0) | Err(_) => break,
-                    Ok(n) => {
-                        bytes += n as u64;
-                        hasher.update(&buf[..n]);
-                    }
-                }
-            }
-        }
-        let digest = hasher.finalize();
-        (bytes, sha256_hex(digest.as_slice()))
-    });
-    (child, handle)
-}
+pub(in crate::summary) fn hide_window(_cmd: &mut Command) {}
 
 pub(super) fn map_ureq(error: ureq::Error) -> BackendError {
     match error {

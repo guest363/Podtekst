@@ -61,9 +61,10 @@ pub(super) fn fits(
     let input_tokens = backend
         .count_input_tokens(req, cancel)
         .map_err(map_backend)?;
+    let effective_ctx = backend.effective_n_ctx(req.n_ctx);
     Ok(
         u64::from(input_tokens) + u64::from(req.max_tokens) + u64::from(reserve)
-            <= u64::from(req.n_ctx),
+            <= u64::from(effective_ctx),
     )
 }
 
@@ -132,6 +133,7 @@ fn map_plan(
     }
     let max_events = map_max_events(ctx.detail, transcript.total_chars(), pending.len());
     let map_tokens = map_max_tokens(max_events);
+    let map_grammar = structured::json_map_grammar(preset, max_events);
     pending.reverse();
     let mut requests = Vec::new();
     let mut chunks = Vec::new();
@@ -143,20 +145,11 @@ fn map_plan(
             covered_end = chunk.end;
             continue;
         }
-        let grammar = structured::json_map_grammar(preset, 0, max_events);
         let mut candidate = request(
             ctx.info,
-            structured::build_json_map(
-                preset,
-                transcript,
-                chunk,
-                ctx.language,
-                0,
-                max_events,
-                &nonce,
-            ),
+            structured::build_json_map(preset, transcript, chunk, ctx.language, max_events, &nonce),
             map_tokens,
-            Some(grammar),
+            Some(map_grammar.clone()),
         );
         candidate.req.temperature = 0.15;
         if fits(backend, &candidate.req, ctx.cancel, REPAIR_RESERVE)? {
@@ -235,7 +228,7 @@ fn split_turn(
 ) -> Result<usize, SummaryJobError> {
     let text = turn.text.trim();
     let mid = split_point(text).ok_or(SummaryJobError::InvalidOutput)?;
-    let grammar = structured::json_map_grammar(preset, 0, max_events);
+    let grammar = structured::json_map_grammar(preset, max_events);
     let mut pending = vec![mid..text.len(), 0..mid];
     let mut consumed = 0;
     while let Some(range) = pending.pop() {
@@ -258,7 +251,6 @@ fn split_turn(
                 &[slice],
                 index,
                 ctx.language,
-                0,
                 max_events,
                 nonce,
             ),

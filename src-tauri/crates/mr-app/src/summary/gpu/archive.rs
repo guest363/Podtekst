@@ -69,8 +69,17 @@ fn extract_tar(archive: &Path, library: &str, target: &Path) -> Result<(), Strin
         return Err("распаковка tar не удалась".to_string());
     }
     let src = tmp.join(&entry);
-    std::fs::copy(&src, target).map_err(|e| format!("копия {library}: {e}"))?;
+    if src
+        .symlink_metadata()
+        .map(|m| m.file_type().is_symlink())
+        .unwrap_or(true)
+    {
+        let _ = std::fs::remove_dir_all(&tmp);
+        return Err(format!("{library} — симлинк, пакет отклонён"));
+    }
+    let copy_res = std::fs::copy(&src, target).map_err(|e| format!("копия {library}: {e}"));
     let _ = std::fs::remove_dir_all(&tmp);
+    copy_res?;
     Ok(())
 }
 

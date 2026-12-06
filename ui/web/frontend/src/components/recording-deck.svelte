@@ -3,6 +3,7 @@ import { onMount } from 'svelte'
 import type { OkResponse } from '../lib/api'
 import { baseName, isMobile, readJsonSafe } from '../lib/api'
 import { errText } from '../lib/guards.ts'
+import { recordings } from '../lib/recordings.svelte.ts'
 import {
   isScreenCaptureSupported,
   screenRecorder,
@@ -17,6 +18,7 @@ import {
   settings,
   syncAutoDetectStatus,
 } from '../lib/settings.svelte.ts'
+import { sameRecording } from '../lib/summary.svelte.ts'
 import { runChecks, system } from '../lib/system.svelte.ts'
 import { toast } from '../lib/toast.svelte.ts'
 import { engine, syncEngineFromStatus } from '../lib/transcript.svelte.ts'
@@ -75,6 +77,11 @@ let busyAria = $derived(engine.running ? 'Прогресс расшифровк�
 let busyFile = $derived(
   engine.running ? engine.file : engine.summaryRunning ? engine.summaryFile : '',
 )
+
+const openBusyRecording = (file: string): void => {
+  const match = recordings.items.find((r) => sameRecording(r.path, file))
+  openTranscript(match ? match.path : file, match?.is_video)
+}
 
 const hotkeyLabel = /Mac/i.test(navigator.userAgent) ? 'Cmd+Shift+R' : 'Ctrl+Shift+R'
 
@@ -296,14 +303,14 @@ onMount(() => {
             Расшифровка {engine.pct}%{#if engine.file} · <button
               type="button"
               class="deck-file-link"
-              onclick={() => openTranscript(engine.file)}
+              onclick={() => openBusyRecording(engine.file)}
               title="Перейти к расшифровке"
             >{baseName(engine.file)}</button>{/if}
           {:else if engine.summaryRunning}
             Сборка итогов {engine.summaryPct}%{#if engine.summaryFile} · <button
               type="button"
               class="deck-file-link"
-              onclick={() => openTranscript(engine.summaryFile)}
+              onclick={() => openBusyRecording(engine.summaryFile)}
               title="Перейти к расшифровке"
             >{baseName(engine.summaryFile)}</button>{/if}
           {:else if Object.keys(engine.downloading).length > 0}
@@ -435,7 +442,7 @@ onMount(() => {
           type="button"
           class="deck-transcribe clickable"
           aria-label={busyLabel}
-          onclick={() => openTranscript(busyFile)}
+          onclick={() => openBusyRecording(busyFile)}
           title={`Перейти к записи: ${baseName(busyFile)}`}
         >
           <div

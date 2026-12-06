@@ -19,6 +19,7 @@ import {
   loadRecordings,
   recordings,
 } from '../lib/recordings.svelte.ts'
+import { sameRecording } from '../lib/summary.svelte.ts'
 import { toast } from '../lib/toast.svelte.ts'
 import { engine } from '../lib/transcript.svelte.ts'
 import { on, openTranscript } from '../lib/ui.svelte.ts'
@@ -376,7 +377,7 @@ const saveRename = async (rec: RecordingItem): Promise<void> => {
         isQueued(rec.path) ||
         (engine.running && engine.file === rec.path) ||
         isActive(rec.path) ||
-        (engine.summaryRunning && engine.summaryFile === rec.path)}
+        (engine.summaryRunning && sameRecording(engine.summaryFile, rec.path))}
     {@const isRecPlaying = activeRec?.path === rec.path && isPlaying}
     {@const hit = search.trim() ? contentMatches.get(rec.path) : undefined}
     <div class="rec-item rec-card">
@@ -451,7 +452,7 @@ const saveRename = async (rec: RecordingItem): Promise<void> => {
             <span class="rec-meta">
                 {#if rec.duration_sec}{fmtClock(rec.duration_sec)} •
                 {/if}
-                {#if engine.summaryRunning && engine.summaryFile === rec.path}
+                {#if engine.summaryRunning && sameRecording(engine.summaryFile, rec.path)}
                     <span class="rec-state-running">Итоги {engine.summaryPct}%</span>
                 {:else if (engine.running && engine.file === rec.path) || isActive(rec.path)}
                     <span class="rec-state-running"
@@ -522,7 +523,7 @@ const saveRename = async (rec: RecordingItem): Promise<void> => {
                         class="btn-secondary btn-sm"
                         onclick={() => openTranscript(rec.path, rec.is_video)}
                     >
-                        {engine.summaryRunning && engine.summaryFile === rec.path
+                        {engine.summaryRunning && sameRecording(engine.summaryFile, rec.path)
                             ? `Итоги ${engine.summaryPct}%`
                             : "Смотреть ход"}
                     </button>

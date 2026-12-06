@@ -86,8 +86,8 @@ fn enum_literals<'a>(items: impl Iterator<Item = &'a str>) -> String {
 
 /// Компактная GBNF-грамматика Stage 1 JSON-карты с ветвлением полей по `kind`:
 /// исключает неиспользуемые `topics` и цепочки `null`-полей в большинстве событий.
-pub fn json_map_grammar(preset: &Preset, min_events: usize, max_events: usize) -> String {
-    let events = bounded_block_list("event", min_events.min(max_events), max_events.max(1));
+pub fn json_map_grammar(preset: &Preset, max_events: usize) -> String {
+    let events = bounded_block_list("event", 0, max_events.max(1));
     let dec_ids: Vec<&str> = preset
         .sections
         .iter()
@@ -167,17 +167,6 @@ pub fn json_map_grammar(preset: &Preset, min_events: usize, max_events: usize) -
     }
     push_common_json_primitives(&mut out);
     out
-}
-
-/// Единая GBNF-грамматика Stage 3 синтеза (решения, задачи и непустые описательные разделы):
-/// `min_items = 0` и пропуск пустых секций не вынуждают модель придумывать лишние пункты.
-pub fn synthesis_grammar(
-    preset: &Preset,
-    active_narr_ids: &[&str],
-    max_per_section: usize,
-) -> Option<String> {
-    let cap = max_per_section.clamp(1, 10);
-    build_synthesis_grammar(preset, active_narr_ids, 14, 16, &|_| cap, false)
 }
 
 pub fn synthesis_grammar_for(

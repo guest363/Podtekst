@@ -1,6 +1,5 @@
 import type {
   SummaryCancelResponse,
-  SummaryClassifyResponse,
   SummaryDetail,
   SummaryGenerateResponse,
   SummaryGpuStatus,
@@ -12,7 +11,13 @@ import { baseName } from './api'
 import { buildComposedMarkdown, downloadMarkdown } from './export.ts'
 import { errText } from './guards.ts'
 import { apiJson, isMockMode, SummaryApiError } from './summary-api.ts'
-import { finishGenerating, loadSummary, loadSummaryPresets, startTicker } from './summary-load.ts'
+import {
+  finishGenerating,
+  loadSummary,
+  loadSummaryPresets,
+  sameRecording,
+  startTicker,
+} from './summary-load.ts'
 import { summaryState } from './summary-state.svelte.ts'
 import { summaryErrorText, summaryPreset } from './summary-ui.ts'
 import { copyText, toast, toastConfirm } from './toast.svelte.ts'
@@ -62,17 +67,6 @@ export const removeSummaryGpu = async (): Promise<void> => {
   summaryState.gpu = d
 }
 
-export const classifySummary = async (force = false): Promise<void> => {
-  if (!summaryState.file || summaryState.capabilities?.classifier !== 'heuristic') return
-  const d = await apiJson<SummaryClassifyResponse>('/api/summary/classify', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ file: summaryState.file, force }),
-  })
-  summaryState.classification = d.classification
-  summaryState.sourceRev = d.source_rev || summaryState.sourceRev
-}
-
 const detail = (): SummaryDetail => {
   return summaryState.settings?.detail || 'normal'
 }
@@ -81,10 +75,12 @@ const presetFor = (id: string): SummaryPreset | null => {
   return summaryPreset(id, summaryState.presets)
 }
 
+let prevChosenPresetId = ''
+
 export const pickPreset = async (id: string): Promise<void> => {
+  const prev = summaryState.chosenPresetId
   summaryState.pendingDowngrade = false
   summaryState.pendingForce = false
-  summaryState.manualChoice = true
   summaryState.chosenPresetId = id
   summaryState.error = null
   if (
@@ -94,20 +90,18 @@ export const pickPreset = async (id: string): Promise<void> => {
       summaryState.blockReason !== 'model_download')
   ) {
     summaryState.phase = summaryState.record ? 'result' : 'suggest'
-    summaryState.expanded = true
     return
   }
   if (summaryState.model && !summaryState.model.is_installed) {
     summaryState.phase = 'suggest'
-    summaryState.expanded = true
     return
   }
   const preset = presetFor(id)
   if (preset?.sensitive) {
+    prevChosenPresetId = prev
     summaryState.pendingPresetId = id
     summaryState.pendingForce = Boolean(summaryState.record)
     summaryState.phase = 'confirm-sensitive'
-    summaryState.expanded = true
     return
   }
   await generateSummary(id, { replace: false })
@@ -118,6 +112,7 @@ export const confirmSensitive = (): void => {
   if (!id) return
   const allowDowngrade = summaryState.pendingDowngrade
   const force = summaryState.pendingForce
+  prevChosenPresetId = ''
   summaryState.pendingPresetId = ''
   summaryState.pendingDowngrade = false
   summaryState.pendingForce = false
@@ -135,8 +130,9 @@ export const cancelSensitive = (): void => {
   summaryState.pendingPresetId = ''
   summaryState.pendingDowngrade = false
   summaryState.pendingForce = false
+  summaryState.chosenPresetId = prevChosenPresetId || summaryState.record?.preset_id || ''
+  prevChosenPresetId = ''
   summaryState.phase = summaryState.record ? 'result' : 'suggest'
-  summaryState.expanded = true
 }
 
 export const generateSummary = async (
@@ -161,10 +157,12 @@ export const generateSummary = async (
       !allowUnsupported)
   ) {
     summaryState.phase = summaryState.record ? 'result' : 'suggest'
-    summaryState.expanded = true
     return
   }
-  if (!summaryState.presets.length) await loadSummaryPresets()
+  if (!summaryState.presets.length) {
+    await loadSummaryPresets()
+    if (!sameRecording(summaryState.file, file)) return
+  }
   const preset = presetFor(presetId)
   if (!preset) {
     summaryState.phase = 'error'
@@ -176,11 +174,11 @@ export const generateSummary = async (
     return
   }
   if (preset.sensitive && !opts.confirmSensitive) {
+    prevChosenPresetId = summaryState.chosenPresetId
     summaryState.pendingPresetId = presetId
     summaryState.pendingForce = opts.force === true || Boolean(summaryState.record)
     summaryState.chosenPresetId = presetId
     summaryState.phase = 'confirm-sensitive'
-    summaryState.expanded = true
     return
   }
   if (summaryState.record && !opts.replace && !opts.confirmSensitive) {
@@ -188,12 +186,16 @@ export const generateSummary = async (
       `Собрать итоги заново по шаблону «${preset.label}»? Текущий текст заменится.`,
       'Собрать',
       () => {
+        if (!sameRecording(summaryState.file, file)) return
         void generateSummary(presetId, { force: true, replace: true, confirmSensitive: true })
       },
     )
     return
   }
-  if (!summaryState.sourceRev) await loadSummary(file, { silent: true })
+  if (!summaryState.sourceRev) {
+    await loadSummary(file, { silent: true })
+    if (!sameRecording(summaryState.file, file)) return
+  }
   if (!summaryState.sourceRev) {
     summaryState.phase = 'error'
     summaryState.error = {
@@ -210,10 +212,8 @@ export const generateSummary = async (
   summaryState.error = null
   summaryState.notice = ''
   summaryState.phase = 'generating'
-  summaryState.expanded = true
   summaryState.generating = true
   summaryState.jobId = ''
-  summaryState.jobFile = file
   summaryState.stage = 'Собираю итоги…'
   summaryState.pct = 0
   summaryState.elapsedSec = 0
@@ -239,6 +239,16 @@ export const generateSummary = async (
         ...(preset.sensitive ? { confirm_sensitive: true } : {}),
       }),
     })
+    if (!sameRecording(summaryState.file, file)) {
+      if (d.cached) {
+        if (sameRecording(engine.summaryFile, file)) finishGenerating()
+      } else if (d.ok && d.job_id) {
+        engine.summaryRunning = true
+        engine.summaryFile = file
+        if (!isMockMode()) ensureStream()
+      }
+      return
+    }
     if (d.cached) {
       finishGenerating()
       await loadSummary(file, { openResult: true })
@@ -249,10 +259,14 @@ export const generateSummary = async (
     }
     summaryState.jobId = d.job_id
   } catch (e) {
+    const code = e instanceof SummaryApiError ? e.code : 'internal'
+    if (!sameRecording(summaryState.file, file)) {
+      if (sameRecording(engine.summaryFile, file)) finishGenerating()
+      toast(summaryErrorText(code, errText(e)), 'error')
+      return
+    }
     finishGenerating()
     summaryState.phase = 'error'
-    summaryState.expanded = true
-    const code = e instanceof SummaryApiError ? e.code : 'internal'
     summaryState.error = {
       code,
       message: summaryErrorText(code, errText(e)),
@@ -296,7 +310,6 @@ export const retrySummary = async (opts: { detail?: SummaryDetail } = {}): Promi
   if (!id) {
     summaryState.phase = 'suggest'
     summaryState.error = null
-    summaryState.expanded = true
     return
   }
   const preset = presetFor(id)
@@ -317,11 +330,12 @@ export const rebuildInOldFormat = async (): Promise<void> => {
     summaryState.classification?.preset_id ||
     summaryState.settings?.default_preset ||
     summaryState.record?.preset_id ||
+    summaryState.presets.find((p) => p.id === 'universal')?.id ||
+    summaryState.presets[0]?.id ||
     ''
   if (!id) {
     summaryState.phase = 'suggest'
     summaryState.error = null
-    summaryState.expanded = true
     return
   }
   summaryState.chosenPresetId = id
@@ -350,11 +364,6 @@ export const showPreviousResult = (): void => {
   if (!summaryState.record) return
   summaryState.phase = 'result'
   summaryState.error = null
-  summaryState.expanded = true
-}
-
-export const toggleSummary = (): void => {
-  summaryState.expanded = !summaryState.expanded
 }
 
 export const retryLoad = (): void => {
@@ -397,7 +406,7 @@ export const summaryRerankerPct = (): number | null => {
 
 export const downloadSummaryModel = (): void => {
   const model = summaryState.model
-  if (!model) return
+  if (!model || engine.downloading[model.id] !== undefined) return
   void downloadModel(model).then((ok) => {
     if (!ok) return
     if (summaryState.reranker && !summaryState.reranker.is_installed) {

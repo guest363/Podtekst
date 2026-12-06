@@ -54,6 +54,61 @@ impl Job {
 
 pub(super) static JOB: Mutex<Option<Arc<Job>>> = Mutex::new(None);
 
+struct LastError {
+    file: String,
+    job_id: String,
+    code: &'static str,
+    phase: &'static str,
+    retryable: bool,
+    at: Instant,
+}
+
+static LAST_ERROR: Mutex<Option<LastError>> = Mutex::new(None);
+const LAST_ERROR_TTL: Duration = Duration::from_secs(5 * 60);
+
+fn record_last_error(
+    file: String,
+    job_id: String,
+    code: &'static str,
+    phase: &'static str,
+    retryable: bool,
+) {
+    let mut guard = LAST_ERROR.lock().unwrap_or_else(|e| e.into_inner());
+    *guard = Some(LastError {
+        file,
+        job_id,
+        code,
+        phase,
+        retryable,
+        at: Instant::now(),
+    });
+}
+
+fn clear_last_error(file: &str) {
+    let mut guard = LAST_ERROR.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.as_ref().is_some_and(|e| e.file == file) {
+        *guard = None;
+    }
+}
+
+pub(super) fn last_error_json(file: &str) -> Option<Value> {
+    let mut guard = LAST_ERROR.lock().unwrap_or_else(|e| e.into_inner());
+    let entry = guard.as_ref()?;
+    if entry.at.elapsed() > LAST_ERROR_TTL {
+        *guard = None;
+        return None;
+    }
+    if entry.file != file {
+        return None;
+    }
+    Some(json!({
+        "job_id": entry.job_id,
+        "code": entry.code,
+        "phase": entry.phase,
+        "retryable": entry.retryable,
+    }))
+}
+
 pub(super) fn job_cell() -> std::sync::MutexGuard<'static, Option<Arc<Job>>> {
     JOB.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -240,6 +295,14 @@ pub fn generate(input: &GenerateInput, recording: bool) -> Result<StartOutcome, 
     }
     let paths = store::resolve(&input.file).map_err(ApiError::store)?;
     let reservation = reserve(paths.relative.clone())?;
+    #[cfg(not(target_os = "android"))]
+    if super::gpu::is_installing() {
+        return Err(ApiError::new(
+            409,
+            "gpu_installing",
+            "Устанавливается ускорение GPU. Дождитесь окончания.",
+        ));
+    }
     let source = super::cache::read(&paths).map_err(ApiError::store)?;
     if source.rev != input.source_rev {
         return Err(ApiError::new(
@@ -352,6 +415,7 @@ pub fn generate(input: &GenerateInput, recording: bool) -> Result<StartOutcome, 
             let result = run_pipeline(&worker_job, &spec, guard.threads);
             match result {
                 Ok(output) => {
+                    clear_last_error(&worker_job.file);
                     if !output.md_written {
                         crate::note!("summary: .summary.md не записался, JSON валиден");
                     }
@@ -375,6 +439,15 @@ pub fn generate(input: &GenerateInput, recording: bool) -> Result<StartOutcome, 
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
                         .phase;
+                    if !matches!(error, SummaryJobError::Cancelled) {
+                        record_last_error(
+                            worker_job.file.clone(),
+                            worker_job.id.clone(),
+                            error.code(),
+                            phase,
+                            error.retryable(),
+                        );
+                    }
                     emit_event(json!({
                         "type": "summary-error",
                         "job_id": worker_job.id,
@@ -394,6 +467,7 @@ pub fn generate(input: &GenerateInput, recording: bool) -> Result<StartOutcome, 
             "Внутренняя ошибка итогов. Повторите и посмотрите лог.",
         ));
     }
+    clear_last_error(&job.file);
     arm_timeout(reservation.disarm());
     Ok(StartOutcome::Started { job_id })
 }

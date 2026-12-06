@@ -59,3 +59,21 @@ fn empty_signal_is_explicit() {
     assert_eq!(c.preset_id, None, "{c:?}");
     assert!(c.signals.contains(&Signal::NoSignal));
 }
+
+#[test]
+fn cues_use_word_start_and_match_zhdem_after_yo_folding() {
+    let with_substrings = transcript(&[
+        (
+            "A",
+            "Я сказал коллегам и мы обсудили задачу, ждём доступ к стенду.",
+        ),
+        ("B", "Хорошо, ждём до вечера."),
+    ]);
+    let plain = transcript(&[
+        ("A", "Коллегам передали задачу, ждём доступ к стенду."),
+        ("B", "Хорошо, ждём до вечера."),
+    ]);
+    let c = classify(&with_substrings);
+    assert!(c.signals.contains(&Signal::Blockers));
+    assert_eq!(c.scores["legal"], classify(&plain).scores["legal"]);
+}

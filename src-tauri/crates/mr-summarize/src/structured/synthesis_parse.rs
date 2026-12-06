@@ -73,26 +73,26 @@ pub fn merge_synthesis(
     preset: &Preset,
     language: Language,
     plan: &ReconciledPlan,
+    utterances: &[Utterance],
     raw: &str,
 ) -> Result<ParsedSummary, SummaryError> {
     build_summary_from_json(
         preset,
         language,
         raw,
-        false,
+        !utterances.is_empty(),
         |refs, _turns, item_text, allow_far| {
-            let mut evidence = resolve_event_refs(refs, item_text, allow_far, plan);
-            if !allow_far {
-                evidence = crate::text::prune_far_turn_cluster(evidence, item_text, |t| {
-                    plan.events
-                        .iter()
-                        .filter(|ev| ev.turns.contains(&t))
-                        .map(|ev| ev.summary.as_str())
-                        .collect::<Vec<_>>()
-                        .join(" ")
-                });
-            }
-            (evidence, String::new(), Vec::new())
+            let evidence = resolve_event_refs(refs, item_text, allow_far, plan);
+            let support = evidence
+                .iter()
+                .filter_map(|&i| utterances.get(i).map(|u| u.text.as_str()))
+                .collect::<Vec<_>>()
+                .join(" ");
+            let speakers = evidence
+                .iter()
+                .filter_map(|&i| utterances.get(i).map(|u| u.speaker.as_str()))
+                .collect();
+            (evidence, support, speakers)
         },
     )
     .map(|mut parsed| {
@@ -177,7 +177,12 @@ fn build_summary_from_json<'a>(
         if text.is_empty() || super::parse_map::is_non_decision_statement(&text) {
             continue;
         }
-        if crate::parse::contains_injection(&text) {
+        if crate::parse::contains_injection(&text)
+            || dec
+                .condition
+                .as_deref()
+                .is_some_and(crate::parse::contains_injection)
+        {
             injection_flagged += 1;
             continue;
         }
@@ -219,7 +224,16 @@ fn build_summary_from_json<'a>(
         if action.is_empty() {
             continue;
         }
-        if crate::parse::contains_injection(&action) {
+        if crate::parse::contains_injection(&action)
+            || task
+                .who
+                .as_deref()
+                .is_some_and(crate::parse::contains_injection)
+            || task
+                .due
+                .as_deref()
+                .is_some_and(crate::parse::contains_injection)
+        {
             injection_flagged += 1;
             continue;
         }
@@ -265,7 +279,7 @@ fn build_summary_from_json<'a>(
                 injection_flagged += 1;
                 continue;
             }
-            let allow_far = !matches!(sec.section_id.as_str(), "questions" | "open_topics")
+            let allow_far = !crate::preset::is_question_section(&sec.section_id)
                 && sections
                     .iter()
                     .find(|s| s.id == sec.section_id)
@@ -334,11 +348,13 @@ pub fn fallback_parsed_from_events(
         }
         if let Some(target) = sections.iter_mut().find(|s| s.id == ev.section_id) {
             let role = target.role;
-            let mut text = ev.summary.clone();
+            let mut text = if role == SectionRole::Task {
+                ev.summary.clone()
+            } else {
+                normalize_non_task_semicolons(&ev.summary)
+            };
             if let Some(ref cond) = ev.condition {
-                if role == SectionRole::Decision
-                    && !text.to_lowercase().contains(&cond.to_lowercase())
-                {
+                if role == SectionRole::Decision && !condition_already_covered(&text, cond) {
                     let prefix = if en { "condition" } else { "условие" };
                     text = format!("{text} ({prefix}: {cond})");
                 }
@@ -354,6 +370,24 @@ pub fn fallback_parsed_from_events(
                 task,
                 evidence: ev.turns.clone(),
             });
+        }
+    }
+
+    if !preset.hide_empty {
+        let absent = if en {
+            "not discussed"
+        } else {
+            "не обсуждалось"
+        };
+        for section in &mut sections {
+            if section.items.is_empty() {
+                section.items.push(ParsedItem {
+                    text: absent.to_owned(),
+                    role: section.role,
+                    task: None,
+                    evidence: Vec::new(),
+                });
+            }
         }
     }
 

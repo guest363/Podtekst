@@ -12,10 +12,10 @@ use super::config;
 use super::runtime_locator::RuntimeInfo;
 use helpers::{
     api_key_path, build_args, hide_window, map_ureq, new_token, prepend_lib_path, reserve_port,
-    sanitize_output, spawn_stderr, token_hash, write_token, GpuArgs,
+    sanitize_output, write_token, GpuArgs,
 };
 
-mod helpers;
+pub(super) mod helpers;
 
 const IDLE_KILL: Duration = Duration::from_secs(120);
 /// Холодная загрузка 2.4 ГБ на занятой машине не укладывается в 10 с;
@@ -36,7 +36,6 @@ struct SidecarState {
     gpu_backend: Option<PathBuf>,
     token: String,
     token_path: PathBuf,
-    stderr: Option<std::thread::JoinHandle<(u64, String)>>,
 }
 
 static SIDECAR: OnceLock<Mutex<Option<SidecarState>>> = OnceLock::new();
@@ -289,7 +288,7 @@ impl SidecarBackend {
             .current_dir(&self.runtime.dir)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::piped());
+            .stderr(Stdio::null());
         prepend_lib_path(&mut cmd, &self.runtime.dir, self.gpu_backend.as_deref());
         if let Some(backend) = self.gpu_backend.as_deref() {
             cmd.env("GGML_BACKEND_PATH", backend);
@@ -297,21 +296,18 @@ impl SidecarBackend {
         hide_window(&mut cmd);
         let load_started = Instant::now();
         port_guard.release();
-        let child = cmd.spawn().map_err(|e| BackendError::Load(e.to_string()))?;
+        let mut child = cmd.spawn().map_err(|e| BackendError::Load(e.to_string()))?;
         let pid = child.id();
         let start = super::process::start_time(pid).unwrap_or_default();
-        let (mut child, stderr) = spawn_stderr(child);
         if let Err(e) = wait_health(&mut child, port, &token, cancel) {
             let _ = child.kill();
             let _ = child.wait();
-            let _ = stderr.join();
             let _ = std::fs::remove_file(&token_path);
             return Err(e);
         }
         if !props_ok(port, &token, &req.model_path, n_ctx) {
             let _ = child.kill();
             let _ = child.wait();
-            let _ = stderr.join();
             let _ = std::fs::remove_file(&token_path);
             return Err(BackendError::Load("props mismatch".to_string()));
         }
@@ -319,7 +315,6 @@ impl SidecarBackend {
         if let Err(error) = super::memory::check_peak(pid, n_ctx) {
             let _ = child.kill();
             let _ = child.wait();
-            let _ = stderr.join();
             let _ = std::fs::remove_file(&token_path);
             crate::note!("summary: post-load peak {} MiB", error_peak(&error));
             return Err(BackendError::Oom);
@@ -327,9 +322,6 @@ impl SidecarBackend {
         let record = super::process::PidRecord {
             pid,
             start_time: start,
-            port,
-            model_sha256: self.model_sha.clone(),
-            token_hash: token_hash(&token),
         };
         let _ = super::process::write_record(&record);
         let mut cell = sidecar_cell().lock().unwrap_or_else(|e| e.into_inner());
@@ -343,7 +335,6 @@ impl SidecarBackend {
             gpu_backend: self.gpu_backend.clone(),
             token,
             token_path,
-            stderr: Some(stderr),
         });
         drop(cell);
         self.probed = Some((port, req.model_path.clone(), n_ctx));
@@ -580,6 +571,11 @@ impl SummaryBackend for SidecarBackend {
                 crate::note!("summary: GPU generation crashed, CPU retry");
                 kill_current();
                 self.switch_to_cpu(req.n_ctx);
+                let n_ctx = self.effective_n_ctx(req.n_ctx);
+                let input_tokens = self.count_input_tokens(req, cancel)?;
+                if u64::from(input_tokens) + u64::from(req.max_tokens) > u64::from(n_ctx) {
+                    return Err(BackendError::Oom);
+                }
                 self.run_generate(req, cancel, on_event)
             }
             Err(error) => Err(error),
@@ -602,6 +598,10 @@ impl SummaryBackend for SidecarBackend {
     fn truncated_generations(&self) -> usize {
         self.truncated_generations
     }
+
+    fn effective_n_ctx(&self, requested: u32) -> u32 {
+        SidecarBackend::effective_n_ctx(self, requested)
+    }
 }
 
 fn kill_state(state: Option<SidecarState>) {
@@ -610,9 +610,6 @@ fn kill_state(state: Option<SidecarState>) {
     };
     let _ = state.child.kill();
     let _ = state.child.wait();
-    if let Some(handle) = state.stderr.take() {
-        let _ = handle.join();
-    }
     let _ = std::fs::remove_file(&state.token_path);
 }
 
@@ -684,7 +681,6 @@ pub(super) fn install_test_child(program: &str, args: &[&str]) -> u32 {
         gpu_backend: None,
         token: "test".to_string(),
         token_path,
-        stderr: None,
     });
     pid
 }

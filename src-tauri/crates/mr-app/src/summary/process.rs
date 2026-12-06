@@ -12,9 +12,6 @@ pub struct PidRecord {
     /// Платформенное время старта: clock ticks (Linux), timeval (macOS),
     /// FILETIME (Windows). Сравнивается точно, иначе чужой PID не трогаем.
     pub start_time: String,
-    pub port: u16,
-    pub model_sha256: String,
-    pub token_hash: String,
 }
 
 pub fn summary_dir() -> PathBuf {
@@ -191,6 +188,9 @@ fn process_name_impl(_pid: u32) -> Option<String> {
 
 /// Убиваем только свой sidecar: имя `llama-server` и точное время старта.
 pub fn should_reap(pid: u32, recorded_start: &str) -> bool {
+    if pid == 0 || pid > i32::MAX as u32 {
+        return false;
+    }
     let name = process_name(pid).map(|n| n.to_ascii_lowercase());
     let name_ok = name
         .as_deref()
@@ -203,7 +203,10 @@ pub fn should_reap(pid: u32, recorded_start: &str) -> bool {
 
 #[cfg(unix)]
 fn kill_pid(pid: u32) {
-    // SAFETY: отправляем SIGKILL конкретному PID; проверка имени уже прошла.
+    if pid == 0 || pid > i32::MAX as u32 {
+        return;
+    }
+    // SAFETY: отправляем SIGKILL конкретному PID > 0; проверка имени уже прошла.
     unsafe {
         libc::kill(pid as libc::pid_t, libc::SIGKILL);
     }

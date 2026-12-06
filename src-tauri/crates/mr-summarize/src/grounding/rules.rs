@@ -9,8 +9,13 @@ use std::collections::{BTreeSet, HashSet};
 /// Факт из соседней реплики — не выдумка: сводка законно склеивает контекст.
 /// `support` уже нормализован вызывающим: нормализация всего транскрипта на
 /// каждый пункт была квадратичной по размеру встречи.
-pub(super) fn hard_facts_supported(item: &str, known: &[String], support: &str) -> bool {
-    hard_facts_supported_with_speakers(item, known, support, &[])
+pub(super) fn hard_facts_supported(
+    item: &str,
+    known: &[String],
+    raw_support: &str,
+    support: &str,
+) -> bool {
+    hard_facts_supported_with_speakers(item, known, raw_support, support, &[])
 }
 
 /// Проверяет факты по тексту реплик, допуская имя спикера только в позиции
@@ -18,12 +23,13 @@ pub(super) fn hard_facts_supported(item: &str, known: &[String], support: &str) 
 pub(super) fn hard_facts_supported_with_speakers(
     item: &str,
     known: &[String],
+    raw_support: &str,
     text_support: &str,
     speakers: &[&str],
 ) -> bool {
     let mut word_nums: Option<HashSet<String>> = None;
     hard_facts(item, known).iter().all(|(fact, at_start)| {
-        fact_supported(fact, text_support, &mut word_nums)
+        fact_supported(fact, raw_support, text_support, &mut word_nums)
             || (*at_start
                 && speakers
                     .iter()
@@ -47,10 +53,26 @@ fn scrub_internal_markers(text: &str) -> String {
 
 fn hard_facts(text: &str, known: &[String]) -> Vec<(String, bool)> {
     let scrubbed = scrub_internal_markers(text);
+    let has_cyrillic = scrubbed
+        .chars()
+        .any(|c| ('\u{0400}'..='\u{04FF}').contains(&c));
     let mut facts = Vec::new();
-    for pattern in fact_patterns() {
+    let patterns = fact_patterns();
+    let last_idx = patterns.len() - 1;
+    for (idx, pattern) in patterns.iter().enumerate() {
         for m in pattern.find_iter(&scrubbed) {
-            facts.push((m.as_str().to_owned(), false));
+            let s = m.as_str();
+            // В чисто английском тексте обычные слова не бренды: проверяем только коды, аббревиатуры и имена.
+            if idx == last_idx
+                && !has_cyrillic
+                && !s
+                    .chars()
+                    .any(|c| c.is_ascii_digit() || c == '_' || c == '-')
+                && s.chars().filter(|c| c.is_ascii_uppercase()).count() < 2
+            {
+                continue;
+            }
+            facts.push((s.to_owned(), false));
         }
     }
     let words: Vec<&str> = scrubbed.split_whitespace().collect();
@@ -302,6 +324,7 @@ fn collect_word_numbers(norm: &str, out: &mut HashSet<String>) {
     let mut last_rank: u8 = u8::MAX;
     let mut last_mag: u8 = u8::MAX;
     let mut prev_digits: Option<u64> = None;
+    let mut prev_decimal = false;
     let mut half_pending = false;
     let flush = |total: &mut u64,
                  group: &mut u64,
@@ -322,7 +345,37 @@ fn collect_word_numbers(norm: &str, out: &mut HashSet<String>) {
         *last_rank = u8::MAX;
         *last_mag = u8::MAX;
     };
-    for token in norm.split_whitespace() {
+    for raw_chunk in norm.split(|c: char| c.is_whitespace() || matches!(c, '-' | '–' | '—' | '/'))
+    {
+        if raw_chunk.is_empty() {
+            continue;
+        }
+        let raw_token = raw_chunk;
+        let trimmed = raw_token.trim_matches(|c: char| !c.is_alphanumeric());
+        let is_decimal = trimmed.find(['.', ',']).is_some_and(|i| {
+            trimmed[..i].chars().all(|c| c.is_ascii_digit())
+                && !trimmed[..i].is_empty()
+                && trimmed[i + 1..].chars().all(|c| c.is_ascii_digit())
+                && !trimmed[i + 1..].is_empty()
+        });
+        if is_decimal {
+            flush(
+                &mut total,
+                &mut group,
+                &mut last_rank,
+                &mut last_mag,
+                &mut half_pending,
+                out,
+            );
+            prev_digits = None;
+            prev_decimal = true;
+            continue;
+        }
+        let ends_punct = raw_token
+            .trim_end_matches(['"', '»', ')', ']'])
+            .ends_with(['.', '!', '?', ';', ':', ',']);
+        let token_owned = text::normalize(trimmed);
+        let token = token_owned.as_str();
         if is_half_word(token) {
             flush(
                 &mut total,
@@ -333,6 +386,7 @@ fn collect_word_numbers(norm: &str, out: &mut HashSet<String>) {
                 out,
             );
             prev_digits = None;
+            prev_decimal = false;
             half_pending = true;
             continue;
         }
@@ -345,22 +399,28 @@ fn collect_word_numbers(norm: &str, out: &mut HashSet<String>) {
                 &mut half_pending,
                 out,
             );
-            prev_digits = token
-                .chars()
-                .all(|c| c.is_ascii_digit())
-                .then(|| token.parse::<u64>().ok())
-                .flatten();
+            prev_decimal = false;
+            prev_digits =
+                (!ends_punct && !token.is_empty() && token.chars().all(|c| c.is_ascii_digit()))
+                    .then(|| token.parse::<u64>().ok())
+                    .flatten();
             continue;
         };
         if token == "hundred" && group > 0 && group < 10 {
             group = group.saturating_mul(100);
             last_rank = 2;
             prev_digits = None;
+            prev_decimal = false;
             continue;
         }
         // Вставляем только итоговое собранное число на flush, чтобы «сто пятьдесят тысяч»
         // не подтверждало выдуманные «50» или «100».
         if val >= 1_000 {
+            if prev_decimal && group == 0 && !half_pending {
+                prev_decimal = false;
+                prev_digits = None;
+                continue;
+            }
             let mag = magnitude_rank(val);
             if mag >= last_mag {
                 flush(
@@ -387,6 +447,17 @@ fn collect_word_numbers(norm: &str, out: &mut HashSet<String>) {
             last_rank = 3;
             last_mag = mag;
             prev_digits = None;
+            prev_decimal = false;
+            if ends_punct {
+                flush(
+                    &mut total,
+                    &mut group,
+                    &mut last_rank,
+                    &mut last_mag,
+                    &mut half_pending,
+                    out,
+                );
+            }
             continue;
         }
         if half_pending {
@@ -400,6 +471,7 @@ fn collect_word_numbers(norm: &str, out: &mut HashSet<String>) {
             );
         }
         prev_digits = None;
+        prev_decimal = false;
         let rank = if val >= 100 {
             2
         } else if val >= 20 {
@@ -421,6 +493,16 @@ fn collect_word_numbers(norm: &str, out: &mut HashSet<String>) {
             );
             group = val;
             last_rank = rank;
+        }
+        if ends_punct {
+            flush(
+                &mut total,
+                &mut group,
+                &mut last_rank,
+                &mut last_mag,
+                &mut half_pending,
+                out,
+            );
         }
     }
     flush(
@@ -563,7 +645,7 @@ pub(crate) fn numbers_supported_with_speakers(item: &str, source: &str, speakers
         }
     }
     let norm_source = text::normalize(&clean_source);
-    collect_word_numbers(&norm_source, &mut numbers);
+    collect_word_numbers(&clean_source, &mut numbers);
 
     let grouped_ranges: Vec<(usize, usize)> = re_grouped
         .find_iter(&clean_item)
@@ -604,15 +686,61 @@ pub(crate) fn numbers_supported_with_speakers(item: &str, source: &str, speakers
         let token = m.as_str().trim().replace(',', ".");
         numbers.contains(&token)
             || range_parts_supported(&token, &numbers)
+            || date_token_supported(&token, &numbers, &norm_source)
             || time_token_supported_as_words(&token, &norm_source)
     });
     if !digits_ok {
         return false;
     }
     let norm_item = text::normalize(&clean_item);
-    norm_item
-        .split_whitespace()
-        .all(|tok| russian_ordinal_ge2(tok).is_none_or(|n| numbers.contains(&n.to_string())))
+    let item_words: Vec<&str> = norm_item.split_whitespace().collect();
+    item_words.iter().enumerate().all(|(i, tok)| {
+        if tok.starts_with("втор")
+            && item_words
+                .get(i + 1)
+                .is_some_and(|next| next.starts_with("половин"))
+        {
+            return true;
+        }
+        russian_ordinal_ge2(tok).is_none_or(|n| numbers.contains(&n.to_string()))
+    })
+}
+
+fn date_token_supported(token: &str, numbers: &HashSet<String>, norm_source: &str) -> bool {
+    const MONTHS: [&[&str]; 12] = [
+        &["январ", "january"],
+        &["феврал", "february"],
+        &["март", "march"],
+        &["апрел", "april"],
+        &["мая", "мае", "май", "маю", "may"],
+        &["июн", "june"],
+        &["июл", "july"],
+        &["август", "august"],
+        &["сентябр", "september"],
+        &["октябр", "october"],
+        &["ноябр", "november"],
+        &["декабр", "december"],
+    ];
+    let parts: Vec<&str> = token.split('.').collect();
+    if !(parts.len() == 2 || parts.len() == 3) {
+        return false;
+    }
+    let (Ok(day), Ok(month)) = (parts[0].parse::<u8>(), parts[1].parse::<u8>()) else {
+        return false;
+    };
+    if !(1..=31).contains(&day) || !(1..=12).contains(&month) {
+        return false;
+    }
+    let day_ok = numbers.contains(parts[0]) || numbers.contains(&day.to_string());
+    let month_ok = numbers.contains(parts[1])
+        || numbers.contains(&month.to_string())
+        || MONTHS[(month - 1) as usize]
+            .iter()
+            .any(|stem| text::contains_prefix_phrase_normalized(norm_source, stem));
+    let year_ok = parts.get(2).is_none_or(|y| {
+        y.len() == 4 && y.chars().all(|c| c.is_ascii_digit()) && numbers.contains(*y)
+    });
+    day_ok && month_ok && year_ok
 }
 
 fn time_token_supported_as_words(token: &str, norm_source: &str) -> bool {
@@ -624,10 +752,6 @@ fn time_token_supported_as_words(token: &str, norm_source: &str) -> bool {
     };
     if h > 23 || m > 59 || m_str.len() != 2 {
         return false;
-    }
-    let has_h = norm_source.contains(&format!("{h} час"));
-    if m == 0 && has_h || m > 0 && has_h && norm_source.contains(&format!("{m} мин")) {
-        return true;
     }
     // В речи время называют словами: «на одиннадцать часов», «в десять тридцать», «до восьми вечера».
     let tokens: Vec<&str> = norm_source.split_whitespace().collect();
@@ -740,11 +864,34 @@ pub(crate) fn find_date_time_turn(item_text: &str, utterances: &[Utterance]) -> 
 
 fn fact_supported(
     fact: &str,
+    raw_support: &str,
     normalized_support: &str,
     word_nums: &mut Option<HashSet<String>>,
 ) -> bool {
-    if fact.trim() == "%" {
-        return normalized_support.contains("процент") || normalized_support.contains('%');
+    match fact.trim() {
+        "%" => {
+            return raw_support.contains('%')
+                || normalized_support.contains("процент")
+                || normalized_support.contains("percent");
+        }
+        "₽" => {
+            return raw_support.contains('₽')
+                || normalized_support.contains("рубл")
+                || text::contains_phrase_normalized(normalized_support, "руб");
+        }
+        "$" => {
+            return raw_support.contains('$')
+                || normalized_support.contains("доллар")
+                || normalized_support.contains("dollar")
+                || text::contains_phrase_normalized(normalized_support, "usd");
+        }
+        "€" => {
+            return raw_support.contains('€')
+                || normalized_support.contains("евро")
+                || normalized_support.contains("euro")
+                || text::contains_phrase_normalized(normalized_support, "eur");
+        }
+        _ => {}
     }
     let normalized_fact = text::normalize(fact);
     if normalized_fact.is_empty() {
@@ -765,15 +912,14 @@ fn fact_supported(
             || (fact_len >= 5 && token.starts_with(&normalized_fact))
             || (tok_len >= 5 && normalized_fact.starts_with(token))
             || (fact_len >= 4 && fact_stem == stem_slice(token))
-            // Падеж меняет 4–5-й символ («Анна/Анну»), короткие имена — по общему началу.
-            || (name_like && common_prefix(&normalized_fact, token) >= if fact_len.min(tok_len) <= 4 { 3 } else { 4 })
+            || (name_like && crate::extract::person_token_matches(&normalized_fact, token))
     }) {
         return true;
     }
     if normalized_fact.chars().all(|c| c.is_ascii_digit()) {
         let nums = word_nums.get_or_insert_with(|| {
             let mut set = HashSet::new();
-            collect_word_numbers(normalized_support, &mut set);
+            collect_word_numbers(raw_support, &mut set);
             set
         });
         return nums.contains(&normalized_fact);
@@ -785,21 +931,20 @@ fn stem_slice(token: &str) -> &str {
     let Some(first) = token.chars().next() else {
         return "";
     };
-    let take = if first.is_ascii_alphabetic() {
-        4
-    } else if first.is_alphabetic() {
-        5
-    } else {
+    if first.is_ascii_alphabetic() {
+        // Латинские бренды («Postgres» vs «Postfix») нельзя резать до 4 символов: допускаем только множественное -s.
+        return token
+            .strip_suffix('s')
+            .filter(|s| s.len() >= 4)
+            .unwrap_or(token);
+    }
+    if !first.is_alphabetic() {
         return token;
-    };
-    match token.char_indices().nth(take) {
+    }
+    match token.char_indices().nth(5) {
         Some((byte_idx, _)) => &token[..byte_idx],
         None => token,
     }
-}
-
-fn common_prefix(a: &str, b: &str) -> usize {
-    a.chars().zip(b.chars()).take_while(|(a, b)| a == b).count()
 }
 
 pub(super) fn reversal_signal(text: &str) -> bool {
@@ -926,25 +1071,11 @@ pub(super) fn confirmed_decision(
                 && !decision_rejected(&utterances[previous].text)
         });
         (topical_approval || short_approval)
-            && !context.range(i + 1..).any(|&later| {
-                let update = &utterances[later].text;
-                decision_rejected(update)
-                    && (relates(update)
-                        || (later == i + 1
-                            && matches!(
-                                text::normalize(update).as_str(),
-                                "отменяем"
-                                    | "нет отменяем"
-                                    | "не принимаем"
-                                    | "не будем"
-                                    | "cancelled"
-                                    | "canceled"
-                            )))
-            })
+            && !super::evidence::cancelled_after(i, context, topic, "", utterances)
     })
 }
 
-fn has_explicit_condition_cue(clean: &str) -> bool {
+pub(super) fn has_explicit_condition_cue(clean: &str) -> bool {
     let norm = text::normalize(clean);
     if norm.is_empty() || norm.starts_with("если что") {
         return false;

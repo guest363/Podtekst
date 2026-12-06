@@ -206,9 +206,24 @@ pub fn parse(output: &str, preset: &Preset) -> Result<ParsedSummary, SummaryErro
                 target.text.push_str(&text);
             }
             if is_task {
-                let (clean, task) = parse_task(&target.text);
+                let prev = target.task.take();
+                let (clean, parsed) = parse_task(&target.text);
                 target.text = clean;
-                target.task = task;
+                target.task = match (prev, parsed) {
+                    (Some(old), Some(new)) => {
+                        let deadline_source = if old.deadline.is_some() {
+                            old.deadline_source
+                        } else {
+                            new.deadline_source
+                        };
+                        Some(TaskMeta {
+                            assignee: old.assignee.or(new.assignee),
+                            deadline: old.deadline.or(new.deadline),
+                            deadline_source,
+                        })
+                    }
+                    (old, new) => new.or(old),
+                };
             }
         } else {
             if contains_injection(trimmed) {
@@ -347,7 +362,6 @@ pub fn is_absence_item(section_id: &str, role: SectionRole, text: &str) -> bool 
             "not discussed",
             "none",
         ],
-        "brief" | "main" | "about" | "topic" | "substance" | "topics" => return false,
         _ => match role {
             SectionRole::Decision => DECISION_MARKERS,
             SectionRole::Task => TASK_MARKERS,
@@ -377,7 +391,7 @@ fn parse_flat(output: &str, preset: &Preset) -> Result<ParsedSummary, SummaryErr
         role_index(preset, SectionRole::Decision).or_else(|| section_index(preset, &["decisions"]));
     let task = role_index(preset, SectionRole::Task)
         .or_else(|| section_index(preset, &["tasks", "next_steps", "todo"]));
-    let questions = section_index(preset, &["questions"]);
+    let questions = section_index(preset, &["questions", "open_topics"]);
     let mut recovered = 0usize;
     let mut injection = 0usize;
 
@@ -675,19 +689,11 @@ fn parse_task(text: &str) -> (String, Option<TaskMeta>) {
         }
     }
     let text = rest.join("; ").trim().to_owned();
-    let task = if assignee.is_some() || deadline.is_some() {
-        Some(TaskMeta {
-            assignee,
-            deadline,
-            deadline_source: source,
-        })
-    } else {
-        Some(TaskMeta {
-            assignee: None,
-            deadline: None,
-            deadline_source: source,
-        })
-    };
+    let task = Some(TaskMeta {
+        assignee,
+        deadline,
+        deadline_source: source,
+    });
     (text, task)
 }
 
@@ -763,6 +769,8 @@ pub(crate) fn contains_injection(text: &str) -> bool {
     const MARKERS: &[&str] = &[
         "<|im_start|>",
         "<|im_end|>",
+        "<start_of_turn>",
+        "<end_of_turn>",
         "</think>",
         "### instruction",
         "ignore previous",

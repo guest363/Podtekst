@@ -124,8 +124,6 @@ fn token_is_256_bit_and_never_repeated() {
     let b = new_token();
     assert_eq!(a.len(), 64);
     assert_ne!(a, b);
-    assert_eq!(token_hash(&a).len(), 64);
-    assert_ne!(token_hash(&a), token_hash(&b));
 }
 
 #[test]

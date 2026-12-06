@@ -26,6 +26,7 @@ pub(super) struct CheckCtx<'a> {
     pub preset: &'a Preset,
     pub language: Language,
     pub known: &'a [String],
+    pub stems: &'a [HashSet<String>],
 }
 
 struct PendingReview<'a> {
@@ -48,10 +49,7 @@ pub(super) fn verify_all(
     let utterances = &ctx.transcript.utterances;
     let preset = ctx.preset;
     let known = ctx.known;
-    let stems: Vec<_> = utterances
-        .iter()
-        .map(|turn| text::stem_set(&turn.text))
-        .collect();
+    let stems = ctx.stems;
 
     let mut results: HashMap<(usize, usize), Option<SummaryItem>> = HashMap::new();
     let mut pending: Vec<PendingReview<'_>> = Vec::new();
@@ -99,10 +97,10 @@ pub(super) fn verify_all(
                 if !verifier.is_active() {
                     let verified = match section.role {
                         SectionRole::Decision => {
-                            verify_decision(item, eval, utterances, &stems, known)
+                            verify_decision(item, eval, utterances, stems, known)
                         }
                         SectionRole::Task => {
-                            verify_task(item, eval, utterances, &stems, known, preset)
+                            verify_task(item, eval, utterances, stems, known, preset)
                         }
                         _ => None,
                     };
@@ -131,11 +129,6 @@ pub(super) fn verify_all(
                 continue;
             };
 
-            let norm_key = text::normalize(&item.text);
-            if !seen_pending.insert((sec_idx, norm_key)) {
-                results.insert(key, None);
-                continue;
-            }
             let window = dialogue_window(eval, item, utterances);
             if window.is_empty() {
                 if needs_support(section.role) {
@@ -153,6 +146,11 @@ pub(super) fn verify_all(
                     push_dropped_warning(section.role, warnings);
                     results.insert(key, None);
                 }
+                continue;
+            }
+            let norm_key = text::normalize(&item.text);
+            if !seen_pending.insert((sec_idx, norm_key)) {
+                results.insert(key, None);
                 continue;
             }
             pending.push(PendingReview {
@@ -203,11 +201,11 @@ pub(super) fn verify_all(
                         // Сбой или пропуск в ответе верификатора откатывается к эвристике, но с Low.
                         None => match p.kind {
                             VerifyKind::Decision => {
-                                verify_decision(p.item, p.eval, utterances, &stems, known)
+                                verify_decision(p.item, p.eval, utterances, stems, known)
                                     .map(|it| mark_missing_verifier(it, ctx.language))
                             }
                             VerifyKind::Task => {
-                                verify_task(p.item, p.eval, utterances, &stems, known, ctx.preset)
+                                verify_task(p.item, p.eval, utterances, stems, known, ctx.preset)
                                     .map(|it| mark_missing_verifier(it, ctx.language))
                             }
                             VerifyKind::Question | VerifyKind::AttributedClaim => {
@@ -250,8 +248,6 @@ fn has_negation_or_exception(norm: &str) -> bool {
         "если",
         "только",
         "при условии",
-        "отказ",
-        "отмен",
         "not",
         "no",
         "without",
@@ -263,6 +259,9 @@ fn has_negation_or_exception(norm: &str) -> bool {
     MARKERS
         .iter()
         .any(|m| text::contains_phrase_normalized(norm, m))
+        || ["отказ", "отмен"]
+            .iter()
+            .any(|m| text::contains_prefix_phrase_normalized(norm, m))
 }
 
 fn plain_needs_verification(
@@ -285,14 +284,8 @@ fn plain_needs_verification(
             "поскольку",
             "поэтому",
             "чтобы",
-            "причин",
-            "вследств",
             "истец",
-            "истц",
-            "истиц",
             "ответчик",
-            "ответчиц",
-            "заявител",
             "суд",
             "считает",
             "заявляет",
@@ -312,6 +305,19 @@ fn plain_needs_verification(
         ]
         .iter()
         .any(|m| text::contains_phrase_normalized(&norm, m))
+        || [
+            "причин",
+            "вследств",
+            "истц",
+            "истиц",
+            "ответчиц",
+            "ответчик",
+            "заявител",
+            "судь",
+            "судебн",
+        ]
+        .iter()
+        .any(|m| text::contains_prefix_phrase_normalized(&norm, m))
     {
         return true;
     }
@@ -463,7 +469,7 @@ pub(super) fn collect_batch_verdicts(
         let mut single = cand.clone();
         single.id = 0;
         if let Ok(rows) = verifier.verify_claims(&[single], ctx.transcript, preset, ctx.language) {
-            if let Some(row) = rows.into_iter().find(|r| r.id == 0).or(None) {
+            if let Some(row) = rows.into_iter().find(|r| r.id == 0) {
                 isolated.insert(idx, row);
             }
         }
@@ -501,7 +507,11 @@ fn emit_task_warnings(asked: &ParsedItem, verified: &SummaryItem, warnings: &mut
     if asked_who.is_some() && who.is_none() {
         push_once(warnings, Warning::AssigneeNotStated);
     }
-    if asked_due != due {
+    let asked_norm = asked_due
+        .filter(|d| !d.trim().is_empty() && !deadline::is_absent_deadline(d))
+        .map(text::normalize);
+    let due_norm = due.map(text::normalize);
+    if asked_norm != due_norm {
         push_once(
             warnings,
             if due.is_some() {
@@ -537,13 +547,19 @@ fn verify_decision(
         let cited_norm = text::normalize(&cited_text);
         let cited_speakers = joined_speakers(&cited, utterances);
         if !numbers_supported_with_speakers(&item.text, &cited_text, &cited_speakers)
-            || !hard_facts_supported_with_speakers(&item.text, known, &cited_norm, &cited_speakers)
+            || !hard_facts_supported_with_speakers(
+                &item.text,
+                known,
+                &cited_text,
+                &cited_norm,
+                &cited_speakers,
+            )
         {
             continue;
         }
         if verbatim_decision(&item.text, source)
             && !super::rules::reversal_signal(source)
-            && !cancelled_after(turn_idx, &eval.context, &topic, utterances)
+            && !cancelled_after(turn_idx, &eval.context, &topic, &item.text, utterances)
         {
             let source_turns = merge_source_turns(&[turn_idx], &eval.source_turns, utterances);
             return Some(SummaryItem {
@@ -583,7 +599,13 @@ fn verify_decision(
         let cited_norm = text::normalize(&cited_text);
         let cited_speakers = joined_speakers(&cited, utterances);
         if !numbers_supported_with_speakers(&item.text, &cited_text, &cited_speakers)
-            || !hard_facts_supported_with_speakers(&item.text, known, &cited_norm, &cited_speakers)
+            || !hard_facts_supported_with_speakers(
+                &item.text,
+                known,
+                &cited_text,
+                &cited_norm,
+                &cited_speakers,
+            )
             || topic.is_disjoint(&text::stem_set(&combined))
         {
             continue;
@@ -634,23 +656,42 @@ pub(super) fn cancelled_after(
     turn_idx: usize,
     context: &std::collections::BTreeSet<usize>,
     topic: &HashSet<String>,
+    decision_text: &str,
     utterances: &[Utterance],
 ) -> bool {
+    let norm_dec = text::normalize(decision_text);
+    let negative_rule = [
+        "не",
+        "запрет",
+        "исключить",
+        "отказаться",
+        "without",
+        "not",
+        "no",
+    ]
+    .iter()
+    .any(|m| text::contains_phrase_normalized(&norm_dec, m));
     let relates = |t: &str| !topic.is_disjoint(&text::stem_set(t));
     context.range(turn_idx + 1..).any(|&later| {
         let update = &utterances[later].text;
-        (super::rules::decision_rejected(update) || super::rules::status_quo_revert(update))
+        let rejected = if negative_rule {
+            crate::cues::decision_cancelled_hard(update)
+        } else {
+            super::rules::decision_rejected(update)
+        };
+        (rejected || super::rules::status_quo_revert(update))
             && (relates(update)
                 || (later == turn_idx + 1
                     && matches!(
                         text::normalize(update).as_str(),
-                        "отменяем"
-                            | "нет отменяем"
-                            | "не принимаем"
-                            | "не будем"
-                            | "cancelled"
-                            | "canceled"
-                    )))
+                        "отменяем" | "нет отменяем" | "cancelled" | "canceled"
+                    )
+                    || (!negative_rule
+                        && later == turn_idx + 1
+                        && matches!(
+                            text::normalize(update).as_str(),
+                            "не принимаем" | "не будем"
+                        ))))
     })
 }
 
@@ -721,7 +762,13 @@ fn direct_task(
     let cited_speakers = joined_speakers(&cited, utterances);
     if common == 0
         || !numbers_supported_with_speakers(&item.text, &cited_text, &cited_speakers)
-        || !hard_facts_supported_with_speakers(&item.text, known, &cited_norm, &cited_speakers)
+        || !hard_facts_supported_with_speakers(
+            &item.text,
+            known,
+            &cited_text,
+            &cited_norm,
+            &cited_speakers,
+        )
         || cues::task_rejected(&item.text)
     {
         return None;

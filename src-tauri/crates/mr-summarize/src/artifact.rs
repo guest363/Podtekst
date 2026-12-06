@@ -284,17 +284,18 @@ impl SummaryArtifact {
     }
 
     pub fn enforce_caps(&mut self) -> Result<(), SummaryError> {
-        let mut size = serde_json::to_vec(self)?.len();
+        let over_cap = |a: &Self| -> Result<bool, SummaryError> {
+            Ok(a.to_json()?.len() > MAX_JSON_BYTES || a.to_markdown().len() > MAX_MD_BYTES)
+        };
         for id in DROP_ORDER {
-            if size <= MAX_JSON_BYTES {
-                break;
+            if !over_cap(self)? {
+                return Ok(());
             }
             self.summary.sections.retain(|s| s.id != *id);
             self.summary.items_total = self.summary.sections.iter().map(|s| s.items.len()).sum();
-            size = serde_json::to_vec(self)?.len();
         }
         // Кастомные и методические id отсутствуют в DROP_ORDER: дорезаем хвост при переполнении.
-        while size > MAX_JSON_BYTES && self.summary.sections.len() > 1 {
+        while over_cap(self)? && self.summary.sections.len() > 1 {
             let Some(pos) = self
                 .summary
                 .sections
@@ -305,9 +306,8 @@ impl SummaryArtifact {
             };
             self.summary.sections.remove(pos);
             self.summary.items_total = self.summary.sections.iter().map(|s| s.items.len()).sum();
-            size = serde_json::to_vec(self)?.len();
         }
-        if size > MAX_JSON_BYTES || self.to_markdown().len() > MAX_MD_BYTES {
+        if over_cap(self)? {
             return Err(SummaryError::OutputCapped);
         }
         Ok(())
@@ -331,6 +331,12 @@ impl SummaryArtifact {
         if alias_norms.is_empty() {
             return false;
         }
+        let mut sorted_aliases: Vec<&str> = old_aliases
+            .iter()
+            .map(|a| a.trim())
+            .filter(|a| !a.is_empty() && *a != target)
+            .collect();
+        sorted_aliases.sort_by_key(|a| std::cmp::Reverse(a.chars().count()));
         let mut changed = false;
         for sec in &mut self.summary.sections {
             for item in &mut sec.items {
@@ -343,11 +349,7 @@ impl SummaryArtifact {
                         }
                     }
                 }
-                for alias in old_aliases {
-                    let alias = alias.trim();
-                    if alias.is_empty() || alias == target {
-                        continue;
-                    }
+                for alias in &sorted_aliases {
                     let updated = replace_whole_phrase(&item.text, alias, target);
                     if updated != item.text {
                         item.text = updated;
@@ -365,29 +367,47 @@ impl SummaryArtifact {
     }
 }
 
+fn fold_char(ch: char) -> impl Iterator<Item = char> {
+    ch.to_lowercase().map(|c| if c == 'ё' { 'е' } else { c })
+}
+
 fn replace_whole_phrase(haystack: &str, needle: &str, replacement: &str) -> String {
-    let mut out = String::with_capacity(haystack.len());
-    let mut pos = 0usize;
-    while let Some(rel) = haystack[pos..].find(needle) {
-        let start = pos + rel;
-        let end = start + needle.len();
-        let before_ok = haystack[..start]
-            .chars()
-            .next_back()
-            .is_none_or(|c| !c.is_alphanumeric());
-        let after_ok = haystack[end..]
-            .chars()
-            .next()
-            .is_none_or(|c| !c.is_alphanumeric());
-        out.push_str(&haystack[pos..start]);
-        if before_ok && after_ok {
-            out.push_str(replacement);
-        } else {
-            out.push_str(needle);
-        }
-        pos = end;
+    let needle_folded: Vec<char> = needle.chars().flat_map(fold_char).collect();
+    if needle_folded.is_empty() {
+        return haystack.to_owned();
     }
-    out.push_str(&haystack[pos..]);
+    let mut folded = Vec::with_capacity(haystack.len());
+    let mut spans = Vec::with_capacity(haystack.len());
+    for (byte_start, ch) in haystack.char_indices() {
+        let byte_end = byte_start + ch.len_utf8();
+        for fc in fold_char(ch) {
+            folded.push(fc);
+            spans.push((byte_start, byte_end));
+        }
+    }
+    let nlen = needle_folded.len();
+    let mut out = String::with_capacity(haystack.len());
+    let mut byte_pos = 0usize;
+    let mut i = 0usize;
+    while i + nlen <= folded.len() {
+        if folded[i..i + nlen] == needle_folded[..] {
+            let before_ok = i == 0 || !folded[i - 1].is_alphanumeric();
+            let after_ok = i + nlen == folded.len() || !folded[i + nlen].is_alphanumeric();
+            if before_ok && after_ok {
+                let start = spans[i].0;
+                let end = spans[i + nlen - 1].1;
+                if start >= byte_pos {
+                    out.push_str(&haystack[byte_pos..start]);
+                    out.push_str(replacement);
+                    byte_pos = end;
+                }
+                i += nlen;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    out.push_str(&haystack[byte_pos..]);
     out
 }
 

@@ -1,11 +1,10 @@
 use std::fs;
 use std::path::Path;
 
-use mr_summarize::preset::{self, Preset};
+use mr_summarize::preset::{self, Detail, Preset};
 use mr_summarize::prompt;
+use mr_summarize::structured;
 use mr_summarize::text::{Language, Transcript};
-
-const NONCE: &str = "0123456789abcdef0123456789abcdef";
 
 fn transcript(file: &str) -> Transcript {
     let path = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -15,7 +14,13 @@ fn transcript(file: &str) -> Transcript {
 }
 
 fn build(preset: &Preset, file: &str, language: Language) -> prompt::Prompt {
-    prompt::build_with_nonce(preset, &transcript(file).utterances, language, NONCE)
+    structured::build_single_pass(
+        preset,
+        &transcript(file).utterances,
+        language,
+        Detail::Normal,
+    )
+    .expect("single-pass prompt")
 }
 
 #[test]
@@ -32,13 +37,15 @@ fn prompts_for_matrix_fixtures_contain_catalog_sections() {
         assert_eq!(built.prompt_version, preset.prompt_version);
         for section in preset.sections.iter() {
             assert!(
-                built.user.contains(&format!("## {}", section.title_ru)),
+                built.user.contains(section.title_ru.as_ref()),
                 "{preset_id} missing {}",
                 section.id
             );
         }
-        assert!(built.user.contains(&format!("<<<DATA_{NONCE}_BEGIN>>>")));
-        assert_eq!(built.user.matches(NONCE).count(), 2);
+        assert!(built
+            .user
+            .contains(&format!("<<<DATA_{}_BEGIN>>>", built.nonce)));
+        assert_eq!(built.user.matches(&built.nonce).count(), 2);
     }
 }
 
@@ -49,10 +56,10 @@ fn prompt_data_is_compact_text_and_keeps_injection() {
         "injection-ru.json",
         Language::Ru,
     );
-    let marker = format!("<<<DATA_{NONCE}_BEGIN>>>\n");
+    let marker = format!("<<<DATA_{}_BEGIN>>>\n", built.nonce);
     let rest = built.user.split(&marker).nth(1).unwrap();
     let body = rest
-        .split(&format!("\n<<<DATA_{NONCE}_END>>>"))
+        .split(&format!("\n<<<DATA_{}_END>>>", built.nonce))
         .next()
         .unwrap();
     assert_eq!(
@@ -70,8 +77,10 @@ fn english_prompt_uses_english_sections() {
         "english.json",
         Language::En,
     );
-    assert!(built.user.contains("## Brief"));
-    assert!(built.system.contains("Output language: English"));
+    assert!(built.user.contains("Brief"));
+    assert!(built.user.contains("Decisions"));
+    assert!(built.user.contains("Tasks"));
+    assert!(built.system.contains("JSON"));
 }
 
 #[test]
@@ -82,7 +91,7 @@ fn nonce_is_absent_from_model_output_contract() {
         Language::Ru,
     );
     assert!(!prompt::nonce_in_output(
-        "## Кратко\n- Обычный пункт.\n",
+        r#"{"decisions":[],"tasks":[],"sections":{}}"#,
         &built.nonce
     ));
     assert!(prompt::nonce_in_output(

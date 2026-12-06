@@ -11,7 +11,6 @@ import type {
 import { errText } from '../lib/guards.ts'
 import {
   deleteCustomTemplate,
-  loadSummaryPresets,
   loadSummarySettings,
   saveCustomTemplate,
   summaryState,
@@ -188,6 +187,8 @@ let draggingIdx = $state<number | null>(null)
 
 let saveSeq = 0
 let saveTimer: ReturnType<typeof setTimeout> | null = null
+let inFlightSave: Promise<boolean> | null = null
+let deletingId = ''
 let activeDrag: {
   pointerId: number
   fromIdx: number
@@ -268,7 +269,7 @@ const flushSave = async (targetDraft?: DraftTemplate): Promise<boolean> => {
     saveTimer = null
   }
   const source = targetDraft ?? draft
-  if (!source?.editable) return true
+  if (!source?.editable || deletingId === source.id) return true
   const snapshot = cloneDraft(source)
   if (!cleanInput(snapshot.label) || snapshot.sections.length === 0) {
     touchedFields = { ...touchedFields, label: true }
@@ -288,27 +289,36 @@ const flushSave = async (targetDraft?: DraftTemplate): Promise<boolean> => {
     saveStatus = 'saving'
     saveError = ''
   }
-  try {
-    const saved = await saveCustomTemplate(toPayload(snapshot))
-    if (seq === saveSeq && draft?.id === snapshot.id) {
-      draft = {
-        ...draft,
-        id: saved.id,
-        kind: 'custom',
-        editable: true,
-        short: saved.short || '',
-        caution: saved.caution || '',
+  const run = (async (): Promise<boolean> => {
+    try {
+      const saved = await saveCustomTemplate(toPayload(snapshot))
+      if (deletingId === snapshot.id) return false
+      if (seq === saveSeq && draft?.id === snapshot.id) {
+        draft = {
+          ...draft,
+          id: saved.id,
+          kind: 'custom',
+          editable: true,
+          short: saved.short || '',
+          caution: saved.caution || '',
+        }
+        dirty = false
+        saveStatus = 'saved'
       }
-      dirty = false
-      saveStatus = 'saved'
+      return true
+    } catch (e) {
+      if (seq === saveSeq && draft?.id === snapshot.id) {
+        saveStatus = 'error'
+        saveError = apiErr(e)
+      }
+      return false
     }
-    return true
-  } catch (e) {
-    if (seq === saveSeq && draft?.id === snapshot.id) {
-      saveStatus = 'error'
-      saveError = apiErr(e)
-    }
-    return false
+  })()
+  inFlightSave = run
+  try {
+    return await run
+  } finally {
+    if (inFlightSave === run) inFlightSave = null
   }
 }
 
@@ -412,13 +422,18 @@ const confirmDeleteTemplate = (): void => {
   if (!draft?.editable || busy) return
   const target = cloneDraft(draft)
   toastConfirm(`Удалить шаблон «${target.label}»?`, 'Удалить', () => {
+    if (busy) return
     busy = true
+    deletingId = target.id
     if (selectedId === target.id && saveTimer) {
       clearTimeout(saveTimer)
       saveTimer = null
     }
-    void deleteCustomTemplate(target.id)
-      .then(() => {
+    void (async () => {
+      // Дожидаемся текущего автосохранения до DELETE, иначе поздний POST воскресит удалённый шаблон.
+      if (inFlightSave) await inFlightSave.catch(() => {})
+      try {
+        await deleteCustomTemplate(target.id)
         if (selectedId === target.id) {
           const fallback = summaryState.presets[0]
           if (fallback) syncDraftFromPreset(fallback)
@@ -426,13 +441,13 @@ const confirmDeleteTemplate = (): void => {
         }
         toast('Шаблон удалён')
         announce(`Шаблон «${target.label}» удалён`)
-      })
-      .catch((e) => {
+      } catch (e) {
         toast(apiErr(e), 'error')
-      })
-      .finally(() => {
+      } finally {
+        deletingId = ''
         busy = false
-      })
+      }
+    })()
   })
 }
 
@@ -581,10 +596,7 @@ const sampleLineFor = (sec: DraftSection, idx: number): string => {
 }
 
 onMount(() => {
-  void loadSummaryPresets(true)
-  if (!summaryState.settings) {
-    void loadSummarySettings().catch(() => {})
-  }
+  void loadSummarySettings().catch(() => {})
   return () => {
     if (saveTimer) {
       clearTimeout(saveTimer)

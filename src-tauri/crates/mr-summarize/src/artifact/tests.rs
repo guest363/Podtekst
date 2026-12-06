@@ -119,3 +119,20 @@ fn apply_speaker_rename_updates_task_assignee_text_and_rev() {
     );
     assert_eq!(artifact.source.rev, "new-rev");
 }
+
+#[test]
+fn apply_speaker_rename_sorts_aliases_longest_first_and_folds_case_yo() {
+    let mut artifact =
+        parse_artifact(include_str!("../../tests/golden/summary-artifact.json")).unwrap();
+    artifact.summary.sections[0].items[0].text = "фёдор петров и ФЕДОР проверили отчёт.".to_owned();
+    let changed = artifact.apply_speaker_rename(
+        &["Федор".into(), "Федор Петров".into()],
+        "Участник А",
+        Some("rev-2"),
+    );
+    assert!(changed);
+    assert_eq!(
+        artifact.summary.sections[0].items[0].text,
+        "Участник А и Участник А проверили отчёт."
+    );
+}

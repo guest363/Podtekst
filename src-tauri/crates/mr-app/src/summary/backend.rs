@@ -78,6 +78,9 @@ pub trait SummaryBackend: Send {
     fn truncated_generations(&self) -> usize {
         0
     }
+    fn effective_n_ctx(&self, requested: u32) -> u32 {
+        requested
+    }
 }
 
 #[derive(Clone, Default)]

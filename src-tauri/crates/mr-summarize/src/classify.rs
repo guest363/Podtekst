@@ -4,15 +4,15 @@ use serde::{Deserialize, Serialize};
 
 use self::spec::{rule_matches, spec, Spec};
 use crate::error::SummaryError;
-use crate::preset::{self, SectionRole};
+use crate::preset;
 use crate::text::{self, Language, Style, Transcript};
 
 mod signals;
 mod spec;
 
-pub const HEURISTIC_VERSION: u32 = 1;
-pub const SPEC_VERSION: &str = "classify-spec.v1";
-pub const SPEC_SHA256: &str = "99745fa2467133c9cd0f8c6fcb2d0c3c5dc1da0a28385251eca41c011bf3a2d2";
+pub const HEURISTIC_VERSION: u32 = 2;
+pub const SPEC_VERSION: &str = "classify-spec.v2";
+pub const SPEC_SHA256: &str = "2f624eebcac6dbed10fee4ed5ab886b63be162b715f454dbfade35fee5df8e0a";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -100,8 +100,9 @@ pub fn validate_source(transcript: &Transcript) -> Result<SourceCheck, SummaryEr
 pub fn classify(transcript: &Transcript) -> Classification {
     let spec = spec();
     let metrics = metrics(transcript);
+    let full_text = transcript.full_text();
     let window = text::lexical_window(
-        &transcript.full_text(),
+        &full_text,
         spec.lexical_window.max_chars,
         spec.lexical_window.head_chars,
         spec.lexical_window.middle_chars,
@@ -127,7 +128,7 @@ pub fn classify(transcript: &Transcript) -> Classification {
     let ranked = rank(spec, &scores);
     let (top_id, top_score) = &ranked[0];
     let (_second_id, second_score) = &ranked[1];
-    let margin = top_score.saturating_sub(*second_score);
+    let mut margin = top_score.saturating_sub(*second_score);
     let mut confidence_level = confidence(spec, *top_score, margin);
     let mut ambiguous =
         *top_score >= spec.scoring.ambiguous.top_gte && margin <= spec.scoring.ambiguous.margin_lte;
@@ -145,8 +146,8 @@ pub fn classify(transcript: &Transcript) -> Classification {
                 .find(|(id, _)| id != "meeting")
                 .map(|(_, score)| *score)
                 .unwrap_or(0);
-            let new_margin = meeting.saturating_sub(next);
-            confidence_level = confidence(spec, meeting, new_margin);
+            margin = meeting.saturating_sub(next);
+            confidence_level = confidence(spec, meeting, margin);
         }
     }
 
@@ -174,10 +175,13 @@ pub fn classify(transcript: &Transcript) -> Classification {
             let score = scores.get(id).copied().unwrap_or(0);
             let next = ranked
                 .iter()
-                .find(|(candidate, _)| candidate != id)
+                .find(|(candidate, _)| {
+                    candidate != id && !preset::get(candidate).is_some_and(|p| p.sensitive)
+                })
                 .map(|(_, value)| *value)
                 .unwrap_or(0);
-            confidence_level = confidence(spec, score, score.saturating_sub(next));
+            margin = score.saturating_sub(next);
+            confidence_level = confidence(spec, score, margin);
         }
     }
     if primary.is_none() {
@@ -195,7 +199,7 @@ pub fn classify(transcript: &Transcript) -> Classification {
     let signals = signals::signals(spec, &normalized, &tokens, &metrics, &base_scores);
 
     let language = text::language_with(
-        &transcript.full_text(),
+        &full_text,
         spec.language.ru_cyrillic_ratio_gte,
         spec.language.en_latin_ratio_gte,
         spec.language.en_cyrillic_ratio_lt,
@@ -290,8 +294,14 @@ fn cue_score(spec: &Spec, preset_id: &str, normalized: &str, metrics: &Metrics) 
     let Some(cues) = spec.cues.get(preset_id) else {
         return 0;
     };
-    let a = cues.a.iter().any(|cue| normalized.contains(cue));
-    let b = cues.b.iter().any(|cue| normalized.contains(cue));
+    let a = cues
+        .a
+        .iter()
+        .any(|cue| text::contains_prefix_phrase_normalized(normalized, cue));
+    let b = cues
+        .b
+        .iter()
+        .any(|cue| text::contains_prefix_phrase_normalized(normalized, cue));
     let role = cues.role_labels.iter().any(|label| {
         metrics.speakers.iter().any(|speaker| {
             text::normalize(speaker)
@@ -364,21 +374,6 @@ pub fn spec_sha256() -> String {
 
 pub fn stopwords_sha256() -> String {
     spec::stopwords_sha256()
-}
-
-pub fn spec_metadata() -> (&'static str, u32) {
-    (spec().spec_version.as_str(), spec().heuristic_version)
-}
-
-pub fn universal_id() -> &'static str {
-    spec().universal_preset.as_str()
-}
-
-pub fn section_role(preset_id: &str, section_id: &str) -> SectionRole {
-    preset::get(preset_id)
-        .and_then(|p| preset::section(p, section_id))
-        .map(|s| s.role)
-        .unwrap_or(SectionRole::Plain)
 }
 
 #[cfg(test)]

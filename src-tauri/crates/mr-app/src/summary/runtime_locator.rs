@@ -149,11 +149,24 @@ fn candidate_dirs() -> Vec<PathBuf> {
 
 pub fn locate() -> Result<&'static RuntimeInfo, RuntimeError> {
     static CACHE: OnceLock<RuntimeInfo> = OnceLock::new();
+    static NEGATIVE: OnceLock<std::sync::Mutex<Option<(Instant, RuntimeError)>>> = OnceLock::new();
+    const NEGATIVE_TTL: Duration = Duration::from_secs(10);
     if let Some(info) = CACHE.get() {
         return Ok(info);
     }
-    let info = discover()?;
-    Ok(CACHE.get_or_init(|| info))
+    let neg = NEGATIVE.get_or_init(|| std::sync::Mutex::new(None));
+    if let Some((at, err)) = neg.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+        if at.elapsed() < NEGATIVE_TTL {
+            return Err(err.clone());
+        }
+    }
+    match discover() {
+        Ok(info) => Ok(CACHE.get_or_init(|| info)),
+        Err(err) => {
+            *neg.lock().unwrap_or_else(|e| e.into_inner()) = Some((Instant::now(), err.clone()));
+            Err(err)
+        }
+    }
 }
 
 fn discover() -> Result<RuntimeInfo, RuntimeError> {
@@ -197,25 +210,12 @@ pub fn list_devices_with_backend(
     dir: &Path,
     backend: Option<&Path>,
 ) -> Result<String, RuntimeError> {
-    let mut cmd = probe_with_env(exe, dir);
+    let mut cmd = Command::new(exe);
+    cmd.current_dir(dir);
+    super::sidecar::helpers::prepend_lib_path(&mut cmd, dir, backend);
+    super::sidecar::helpers::hide_window(&mut cmd);
     if let Some(backend) = backend {
         cmd.env("GGML_BACKEND_PATH", backend);
-        if let Some(parent) = backend.parent() {
-            let key = if cfg!(target_os = "macos") {
-                "DYLD_LIBRARY_PATH"
-            } else {
-                "LD_LIBRARY_PATH"
-            };
-            let prev = std::env::var(key).unwrap_or_default();
-            let joined = if prev.is_empty() {
-                parent.to_string_lossy().to_string()
-            } else {
-                format!("{}:{prev}", parent.to_string_lossy())
-            };
-            cmd.env(key, joined);
-        }
-    }
-    if backend.is_some() {
         // Тип Vulkan-устройства (`uma: 0|1`) есть только в debug-логе.
         cmd.arg("-v");
     }
@@ -249,18 +249,9 @@ struct Probe {
 
 fn probe_with_env(exe: &Path, dir: &Path) -> Command {
     let mut cmd = Command::new(exe);
-    let lib_key = if cfg!(target_os = "macos") {
-        "DYLD_LIBRARY_PATH"
-    } else {
-        "LD_LIBRARY_PATH"
-    };
-    let prev = std::env::var(lib_key).unwrap_or_default();
-    let joined = if prev.is_empty() {
-        dir.to_string_lossy().to_string()
-    } else {
-        format!("{}:{prev}", dir.to_string_lossy())
-    };
-    cmd.env(lib_key, joined);
+    cmd.current_dir(dir);
+    super::sidecar::helpers::prepend_lib_path(&mut cmd, dir, None);
+    super::sidecar::helpers::hide_window(&mut cmd);
     cmd
 }
 

@@ -43,10 +43,6 @@ impl Transcript {
     pub fn total_chars(&self) -> usize {
         self.non_empty_texts().map(|t| t.chars().count()).sum()
     }
-
-    pub fn lexical_window(&self) -> String {
-        lexical_window(&self.full_text(), 24_000, 10_000, 8_000, 6_000)
-    }
 }
 
 pub fn lexical_window(full: &str, max: usize, head: usize, middle: usize, tail: usize) -> String {
@@ -54,7 +50,7 @@ pub fn lexical_window(full: &str, max: usize, head: usize, middle: usize, tail: 
     if chars.len() <= max {
         return full.to_owned();
     }
-    let mid_start = chars.len() / 2 - middle / 2;
+    let mid_start = (chars.len() / 2).saturating_sub(middle / 2);
     let mid_end = mid_start + middle;
     let head_s: String = chars[..head.min(chars.len())].iter().collect();
     let middle_s: String = chars[mid_start..mid_end.min(chars.len())].iter().collect();
@@ -189,6 +185,17 @@ fn edit_distance_is_one(a: &str, b: &str) -> bool {
     let bc: Vec<char> = b.chars().collect();
     let diff = ac.len().abs_diff(bc.len());
     if diff > 1 || ac.is_empty() || bc.is_empty() {
+        return false;
+    }
+    // Падежные окончания русских имён («Сергея»/«Сергей», «Олега»/«Олег») отличаются в конце:
+    // исправляем только внутренние опечатки корня с общим хвостом >= 2 символов.
+    let suffix_match = ac
+        .iter()
+        .rev()
+        .zip(bc.iter().rev())
+        .take_while(|(x, y)| x == y)
+        .count();
+    if suffix_match < 2 {
         return false;
     }
     if diff == 0 {
@@ -381,14 +388,51 @@ fn push_respelled_token(
     out.push_str(&token[end..]);
 }
 
-/// Вхождение маркера по границам слов: «беру» не срабатывает на «наберу».
-pub fn contains_phrase(text: &str, phrase: &str) -> bool {
-    contains_phrase_normalized(&normalize(text), phrase)
+fn is_normalized(input: &str) -> bool {
+    let mut prev_space = true;
+    for ch in input.chars() {
+        if ch == ' ' {
+            if prev_space {
+                return false;
+            }
+            prev_space = true;
+            continue;
+        }
+        let ok = if ch.is_ascii() {
+            ch.is_ascii_lowercase() || ch.is_ascii_digit()
+        } else {
+            ch != 'ё' && ch.is_lowercase() && ch.is_alphanumeric()
+        };
+        if !ok {
+            return false;
+        }
+        prev_space = false;
+    }
+    !prev_space
 }
 
 pub fn contains_phrase_normalized(normalized: &str, phrase: &str) -> bool {
+    if is_normalized(phrase) {
+        return phrase_in(normalized, phrase);
+    }
     let phrase = normalize(phrase);
     !phrase.is_empty() && phrase_in(normalized, &phrase)
+}
+
+pub fn contains_prefix_phrase_normalized(normalized: &str, prefix_phrase: &str) -> bool {
+    let owned;
+    let needle = if is_normalized(prefix_phrase) {
+        prefix_phrase
+    } else {
+        owned = normalize(prefix_phrase);
+        &owned
+    };
+    if needle.is_empty() {
+        return false;
+    }
+    normalized
+        .match_indices(needle)
+        .any(|(start, _)| start == 0 || normalized.as_bytes()[start - 1] == b' ')
 }
 
 pub fn language_of(text: &str) -> Language {
@@ -701,6 +745,42 @@ mod tests {
         assert_eq!(
             fixed.utterances[0].text,
             "Проверяем ClickHouse и разворот Подтекст."
+        );
+    }
+
+    #[test]
+    fn respell_never_clobbers_russian_name_inflections() {
+        let speakers = [
+            "Сергей",
+            "Иван",
+            "Олег",
+            "Михаил",
+            "Екатерина",
+            "Мария",
+            "Артём",
+            "Денис",
+        ];
+        let utterances = speakers
+            .iter()
+            .enumerate()
+            .map(|(i, s)| Utterance {
+                start: i as f64,
+                end: i as f64 + 1.0,
+                speaker: (*s).into(),
+                text: String::new(),
+            })
+            .chain(std::iter::once(Utterance {
+                start: 10.0,
+                end: 11.0,
+                speaker: "Олег".into(),
+                text: "Закрыли претензии к Сергею, у Сергея отпуск; передали Ивану, спрашивали Михаила и Артёма про задачи для Екатерины, Марии и Дениса.".into(),
+            }))
+            .collect();
+        let src = Transcript { utterances };
+        let fixed = respell_transcript(&src);
+        assert_eq!(
+            fixed.utterances.last().unwrap().text,
+            src.utterances.last().unwrap().text
         );
     }
 }

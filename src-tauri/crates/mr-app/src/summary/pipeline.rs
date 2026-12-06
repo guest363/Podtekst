@@ -5,8 +5,8 @@ use mr_summarize::artifact::{
     Timings, Warning,
 };
 use mr_summarize::{
-    classify, parse, preset, prompt, text, ClaimVerifier, Detail, NoReranker, PairScorer,
-    SummaryError, Transcript, VerifyCandidate, VerifyVerdict,
+    parse, preset, prompt, text, ClaimVerifier, Detail, NoReranker, PairScorer, Transcript,
+    VerifyCandidate, VerifyVerdict,
 };
 
 use super::backend::{
@@ -52,29 +52,32 @@ pub fn run(
     on_event: &mut dyn FnMut(BackendEvent),
 ) -> Result<PipelineOutput, super::SummaryJobError> {
     let started = Instant::now();
-    let source = std::fs::read_to_string(&spec.paths.transcript)
-        .map_err(|_| super::SummaryJobError::NoTranscript)?;
-    let raw_transcript =
-        Transcript::from_json(&source).map_err(|_| super::SummaryJobError::NoText)?;
-    let check = classify::validate_source(&raw_transcript).map_err(|e| match e {
-        SummaryError::TooShort { .. } => super::SummaryJobError::TooShort,
+    let source = super::cache::read(&spec.paths).map_err(|e| match e {
+        super::store::StoreError::TooShort => super::SummaryJobError::TooShort,
+        super::store::StoreError::NoTranscript => super::SummaryJobError::NoTranscript,
         _ => super::SummaryJobError::NoText,
     })?;
+    let raw_transcript = &source.transcript;
     let preset_owned = super::catalog::resolve_preset(&spec.preset_id)
         .ok_or(super::SummaryJobError::InvalidPreset)?;
     let preset = &preset_owned;
-    let rev = mr_summarize::artifact::source_rev(&raw_transcript.utterances);
+    let rev = source.rev.clone();
     let hotwords = crate::config::effective_hotwords();
     let transcript =
-        mr_summarize::text::respell_transcript_with_hotwords(&raw_transcript, &hotwords);
+        mr_summarize::text::respell_transcript_with_hotwords(raw_transcript, &hotwords);
+    let respelled_rev = if hotwords.is_empty() {
+        rev.clone()
+    } else {
+        mr_summarize::artifact::source_rev(&transcript.utterances)
+    };
     let language = mr_summarize::text::language_of(&transcript.full_text());
     let output_language = if language == text::Language::En {
         text::Language::En
     } else {
         text::Language::Ru
     };
-    let classification = classify::classify(&raw_transcript);
-    let info = backend.probe().map_err(map_backend)?;
+    let (classification, _) = super::cache::classify_cached(&source);
+    let mut info = backend.probe().map_err(map_backend)?;
     cancel.check().map_err(map_backend)?;
 
     on_event(BackendEvent {
@@ -91,7 +94,7 @@ pub fn run(
     let chars = transcript.total_chars();
     let max_tokens = effective_max_tokens(spec.detail, chars);
     let mut warnings: Vec<Warning> = Vec::new();
-    if check.short {
+    if source.short {
         warnings.push(Warning::ShortSource);
     }
     if super::memory::logical_cores() < 4 {
@@ -109,6 +112,20 @@ pub fn run(
     let mut coverage = 1.0f64;
     let mut chunk_count = 1usize;
     let mut reduce_levels = 0usize;
+    let plan = {
+        let ctx = GenCtx {
+            info: &info,
+            detail: spec.detail,
+            max_tokens,
+            cancel,
+            on_event: &mut *on_event,
+            retry: &mut retry,
+            language,
+        };
+        budget::plan(backend, preset, &transcript, chars, &ctx)?
+    };
+    // Повторный probe подхватывает урезанный контекст после аварийного отката с GPU на CPU.
+    info = backend.probe().map_err(map_backend)?;
     let mut ctx = GenCtx {
         info: &info,
         detail: spec.detail,
@@ -118,7 +135,6 @@ pub fn run(
         retry: &mut retry,
         language,
     };
-    let plan = budget::plan(backend, preset, &transcript, chars, &ctx)?;
     let prepare_load_ms = backend.last_load_ms();
     let prepare_ms = (prepare_started.elapsed().as_millis() as u64).saturating_sub(prepare_load_ms);
     let generate_started = Instant::now();
@@ -140,9 +156,9 @@ pub fn run(
             truncated = coverage < 1.0;
             chunk_count = plan.requests.len();
             reduce_levels = 1;
-            let cache_key = if chunk_count > 1 && info.runtime != "fake" {
+            let cache_key = if !spec.force && chunk_count > 1 && info.runtime != "fake" {
                 Some(super::cache::reconciled_key(
-                    &rev,
+                    &respelled_rev,
                     preset,
                     spec.detail,
                     output_language,
@@ -240,7 +256,7 @@ pub fn run(
         && !parsed_had_decisions
         && (info.runtime == "fake" || parsed.parser_recovered > 0);
     if let Some(last_request) = last_request.filter(|_| thin || decision_missed) {
-        let repair = repair_request(&last_request.req, thin, decision_missed);
+        let repair = repair_request(&last_request.req, thin, decision_missed, output_language);
         let repaired = match budget::fits(backend, &repair, cancel, 0) {
             Ok(true) => {
                 ctx.retry.retries += 1;
@@ -323,6 +339,7 @@ pub fn run(
     if decision_cue && decisions_empty(&grounded) {
         warnings.push(Warning::DecisionMissed);
     }
+    let final_info = backend.probe().unwrap_or_else(|_| info.clone());
     let load_ms = backend.last_load_ms();
     let generation_elapsed = generate_started.elapsed().as_millis() as u64;
     let generate_ms = generation_elapsed
@@ -345,7 +362,7 @@ pub fn run(
         schema_minor: mr_summarize::artifact::SCHEMA_MINOR,
         id: super::id::new_job_id(),
         generated_at: now.clone(),
-        source: mr_summarize::artifact::source_info(&raw_transcript, rev),
+        source: mr_summarize::artifact::source_info(raw_transcript, rev),
         classification: ArtifactClassification::from_classification(
             &classification,
             now,
@@ -355,8 +372,8 @@ pub fn run(
         detail: spec.detail,
         output_language,
         generator: Generator {
-            runtime: info.runtime.clone(),
-            runtime_commit: if info.runtime == "fake" {
+            runtime: final_info.runtime.clone(),
+            runtime_commit: if final_info.runtime == "fake" {
                 "fake".to_string()
             } else {
                 RUNTIME_COMMIT.to_string()
@@ -370,8 +387,8 @@ pub fn run(
             },
             model_sha256: spec.model_sha.clone(),
             quant: config::model_quant().to_string(),
-            context: info.n_ctx,
-            threads: info.threads,
+            context: final_info.n_ctx,
+            threads: final_info.threads,
             temperature: 0.2,
             top_p: 0.9,
             repeat_penalty: 1.05,
@@ -502,7 +519,8 @@ fn parse_single_pass_output(
     language: text::Language,
     utterances: &[mr_summarize::Utterance],
 ) -> Result<parse::ParsedSummary, mr_summarize::SummaryError> {
-    if raw.trim_start().starts_with('{') {
+    let trimmed = raw.trim_start();
+    if trimmed.starts_with('{') || trimmed.starts_with("```") && trimmed.contains('{') {
         mr_summarize::structured::parse_single_pass_json(preset, language, utterances, raw)
     } else {
         parse::parse(raw, preset)
@@ -526,7 +544,9 @@ fn generate_with_retry(
     // Плоский ответ и оборванный JSON со спасёнными секциями разбираются без повторного прогона,
     // но если поток оборвался по max_tokens и ответ пустой/частичный — запускаем retry.
     let truncated_single = backend.last_truncated();
-    match parse_single_pass_output(&out, preset, output_language, &transcript.utterances) {
+    let first_parsed =
+        parse_single_pass_output(&out, preset, output_language, &transcript.utterances);
+    match first_parsed {
         Ok(mut parsed) if !truncated_single => {
             if injected {
                 mark_injection(&mut parsed);
@@ -536,54 +556,63 @@ fn generate_with_retry(
                 prompt: prompt_request,
             })
         }
-        Ok(_) | Err(_) => {
-            let structured_single = prompt_request
-                .req
-                .grammar
-                .as_deref()
-                .is_some_and(|g| g.contains("\"turns\""));
-            let repair = if structured_single {
-                PromptRequest {
-                    req: structured_map::diagnostic_repair_req(
-                        &prompt_request.req,
-                        truncated_single,
-                        output_language,
-                    ),
-                    nonce: prompt_request.nonce.clone(),
-                }
-            } else {
-                let repair_prompt = prompt::build_repair(preset, ctx.language, &out);
-                let grammar =
-                    prompt::markdown_grammar(preset, ctx.language, prompt::CitationMode::Optional);
-                let mut req = request(ctx.info, repair_prompt, ctx.max_tokens, Some(grammar));
-                req.req.seed = 43;
-                req
+        salvaged => {
+            let repair = PromptRequest {
+                req: structured_map::diagnostic_repair_req(
+                    &prompt_request.req,
+                    truncated_single,
+                    output_language,
+                ),
+                nonce: prompt_request.nonce.clone(),
             };
             if !budget::fits(backend, &repair.req, ctx.cancel, budget::REPAIR_RESERVE)? {
+                if let Ok(mut parsed) = salvaged {
+                    if injected {
+                        mark_injection(&mut parsed);
+                    }
+                    return Ok(Generated {
+                        parsed,
+                        prompt: prompt_request,
+                    });
+                }
                 return Err(super::SummaryJobError::InvalidOutput);
             }
             ctx.retry.retries += 1;
             ctx.retry.reason = Some("invalid_output".to_string());
-            let (repaired, injected) = screen_output(
+            let (repaired, injected2) = screen_output(
                 backend
                     .generate(&repair.req, ctx.cancel, ctx.on_event)
                     .map_err(map_backend)?,
                 &repair.nonce,
             );
-            let mut parsed = parse_single_pass_output(
+            match parse_single_pass_output(
                 &repaired,
                 preset,
                 output_language,
                 &transcript.utterances,
-            )
-            .map_err(|_| super::SummaryJobError::InvalidOutput)?;
-            if injected {
-                mark_injection(&mut parsed);
+            ) {
+                Ok(mut parsed) => {
+                    if injected2 {
+                        mark_injection(&mut parsed);
+                    }
+                    Ok(Generated {
+                        parsed,
+                        prompt: repair,
+                    })
+                }
+                Err(_) => {
+                    if let Ok(mut parsed) = salvaged {
+                        if injected {
+                            mark_injection(&mut parsed);
+                        }
+                        return Ok(Generated {
+                            parsed,
+                            prompt: prompt_request,
+                        });
+                    }
+                    Err(super::SummaryJobError::InvalidOutput)
+                }
             }
-            Ok(Generated {
-                parsed,
-                prompt: repair,
-            })
         }
     }
 }
@@ -732,17 +761,27 @@ fn build_pair_scorer(runtime: &str) -> Box<dyn PairScorer> {
     Box::new(NoReranker)
 }
 
-fn repair_request(req: &GenerateRequest, thin: bool, decision_missed: bool) -> GenerateRequest {
+fn repair_request(
+    req: &GenerateRequest,
+    thin: bool,
+    decision_missed: bool,
+    language: text::Language,
+) -> GenerateRequest {
     let mut retry = request_seed(req, 43);
+    let en = language == text::Language::En;
     if thin {
-        retry.prompt.push_str(
-            "\n\nПредыдущий ответ был слишком коротким. Верни минимум два содержательных пункта, если в источнике есть факты; не добавляй факты.",
-        );
+        retry.prompt.push_str(if en {
+            "\n\nPrevious output was too short. Return at least two substantive items if the source contains facts; do not invent facts."
+        } else {
+            "\n\nПредыдущий ответ был слишком коротким. Верни минимум два содержательных пункта, если в источнике есть факты; не добавляй факты."
+        });
     }
     if decision_missed {
-        retry.prompt.push_str(
-            "\n\nВ источнике есть явное решение. Заполни секцию решений, если есть явно принятое решение. Приведи его дословно и укажи номера опорных реплик.",
-        );
+        retry.prompt.push_str(if en {
+            "\n\nThe source contains an explicit decision. Fill the decisions section with the adopted decision and supporting turn IDs."
+        } else {
+            "\n\nВ источнике есть явное решение. Заполни секцию решений, если есть явно принятое решение. Приведи его дословно и укажи номера опорных реплик."
+        });
     }
     retry
 }
@@ -756,8 +795,6 @@ fn effective_max_tokens(detail: Detail, chars: usize) -> u32 {
         _ => base,
     }
 }
-
-const SUMMARY_PRESENCE_PENALTY: f64 = 0.25;
 
 fn request(
     info: &BackendInfo,
@@ -774,7 +811,9 @@ fn request(
             temperature: 0.2,
             top_p: 0.9,
             repeat_penalty: 1.05,
-            presence_penalty: Some(SUMMARY_PRESENCE_PENALTY),
+            // На длинных многочанковых встречах presence_penalty > 0 вытесняет конкретные
+            // имена и термины в пользу общих фраз и провоцирует смысловые подмены.
+            presence_penalty: None,
             seed: 42,
             n_ctx: info.n_ctx,
             threads: info.threads,

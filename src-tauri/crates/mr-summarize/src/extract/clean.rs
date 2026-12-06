@@ -77,14 +77,31 @@ pub(crate) fn clean_task_text(source: &str, deadline: Option<&str>) -> String {
     text
 }
 
+fn lower_char_offsets(text: &str) -> (String, Vec<usize>) {
+    let mut lower = String::with_capacity(text.len());
+    let mut offsets = Vec::with_capacity(text.len() + 1);
+    for (byte_idx, ch) in text.char_indices() {
+        for lc in ch.to_lowercase() {
+            lower.push(lc);
+            offsets.push(byte_idx);
+        }
+    }
+    offsets.push(text.len());
+    (lower, offsets)
+}
+
 fn strip_trailing_discourse(text: &str) -> String {
     let trimmed =
         text.trim_end_matches(|c: char| c.is_whitespace() || matches!(c, '.' | '!' | '?' | '…'));
-    let lower = trimmed.to_lowercase();
+    let (lower, offsets) = lower_char_offsets(trimmed);
     for suffix in TRAILING_DISCOURSE {
-        if lower.ends_with(suffix) {
-            let cut = trimmed.len() - suffix.len();
-            return trimmed[..cut]
+        if let Some(pos) = lower
+            .len()
+            .checked_sub(suffix.len())
+            .filter(|_| lower.ends_with(suffix))
+        {
+            let cut_byte = offsets[lower[..pos].chars().count()];
+            return trimmed[..cut_byte]
                 .trim_end_matches(|c: char| {
                     c.is_whitespace() || matches!(c, ',' | ';' | ':' | '-' | '—')
                 })
@@ -95,7 +112,7 @@ fn strip_trailing_discourse(text: &str) -> String {
 }
 
 fn map_self_taking(text: &str) -> String {
-    let lower = text.to_lowercase();
+    let (lower, offsets) = lower_char_offsets(text);
     for (noun, verb) in [
         ("проверку", "проверить"),
         ("подготовку", "подготовить"),
@@ -104,14 +121,19 @@ fn map_self_taking(text: &str) -> String {
         if !lower.starts_with(noun) {
             continue;
         }
-        let rest = text[noun.len()..].trim_start();
-        let rest_lower = rest.to_lowercase();
+        let rest_start = offsets[noun.chars().count()];
+        let rest = text[rest_start..].trim_start();
+        let (rest_lower, rest_offsets) = lower_char_offsets(rest);
         let Some(position) = rest_lower.find("беру на себя") else {
             continue;
         };
-        let before = rest[..position]
+        let before_chars = rest_lower[..position].chars().count();
+        let phrase_chars = "беру на себя".chars().count();
+        let before_end = rest_offsets[before_chars];
+        let after_start = rest_offsets[before_chars + phrase_chars];
+        let before = rest[..before_end]
             .trim_end_matches(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | ':'));
-        let after = rest[position + "беру на себя".len()..]
+        let after = rest[after_start..]
             .trim_start_matches(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | ':'));
         let mut out = capitalize(verb);
         if !before.is_empty() {
@@ -135,11 +157,14 @@ fn strip_trailing_deadline(text: &str, deadline: &str) -> String {
     if deadline_key.is_empty() {
         return text.to_owned();
     }
-    let lower = text.to_lowercase();
+    let (lower, offsets) = lower_char_offsets(text);
     let Some(position) = lower.rfind("срок") else {
         return text.to_owned();
     };
-    let tail = text[position + "срок".len()..]
+    let pos_chars = lower[..position].chars().count();
+    let orig_pos = offsets[pos_chars];
+    let after_word = offsets[pos_chars + "срок".chars().count()];
+    let tail = text[after_word..]
         .trim_matches(|c: char| c.is_whitespace() || matches!(c, '—' | '-' | ':' | '.'));
     let Some(last) = text::normalize(tail)
         .split_whitespace()
@@ -151,7 +176,7 @@ fn strip_trailing_deadline(text: &str, deadline: &str) -> String {
     if text::stem_token(&last) != deadline_key {
         return text.to_owned();
     }
-    text[..position]
+    text[..orig_pos]
         .trim_end_matches(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | ':' | '-' | '—'))
         .to_owned()
 }

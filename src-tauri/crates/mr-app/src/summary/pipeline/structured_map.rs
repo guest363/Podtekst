@@ -25,13 +25,20 @@ pub(super) fn run_structured_map(
     let reconciled = if let Some(cached) =
         reconcile_cache_key.and_then(super::super::cache::get_reconciled)
     {
-        cached
+        parser_recovered = cached.parser_recovered;
+        map_injection = cached.injection_flagged;
+        for w in cached.warnings {
+            if !warnings.contains(&w) {
+                warnings.push(w);
+            }
+        }
+        cached.plan
     } else {
         let chunk_count = plan.requests.len();
         let total_turns = transcript.utterances.len();
-        let mut all_topics = Vec::new();
         let mut all_events = Vec::new();
         let mut empty_chunks = 0usize;
+        let mut stage1_warnings = Vec::new();
 
         for (index, (prompt_req, chunk)) in plan.requests.into_iter().zip(plan.chunks).enumerate() {
             // В map-reduce штраф за повтор бьёт по структурным токенам каждого следующего события:
@@ -52,23 +59,33 @@ pub(super) fn run_structured_map(
             if chunk_out.events.is_empty() {
                 empty_chunks += 1;
             }
-            all_topics.extend(chunk_out.topics);
             all_events.extend(chunk_out.events);
         }
 
         if empty_chunks * 10 > chunk_count * 3 {
-            warnings.push(Warning::CoverageLow);
+            stage1_warnings.push(Warning::CoverageLow);
+            if !warnings.contains(&Warning::CoverageLow) {
+                warnings.push(Warning::CoverageLow);
+            }
         }
         if all_events.is_empty() {
             return Err(SummaryJobError::InvalidOutput);
         }
 
-        let built = structured::reconcile_map_events(all_topics, all_events, transcript, preset);
+        let built = structured::reconcile_map_events(all_events, transcript, preset);
         if built.events.is_empty() {
             return Err(SummaryJobError::InvalidOutput);
         }
         if let Some(key) = reconcile_cache_key {
-            super::super::cache::put_reconciled(key.to_owned(), built.clone());
+            super::super::cache::put_reconciled(
+                key.to_owned(),
+                super::super::cache::CachedReconciled {
+                    plan: built.clone(),
+                    warnings: stage1_warnings,
+                    parser_recovered,
+                    injection_flagged: map_injection,
+                },
+            );
         }
         built
     };
@@ -114,9 +131,15 @@ pub(super) fn run_structured_map(
         warnings.push(Warning::InjectionSuspected);
     }
 
-    let merged = raw_synth
-        .as_deref()
-        .map(|raw| structured::merge_synthesis(preset, output_language, &reconciled, raw));
+    let merged = raw_synth.as_deref().map(|raw| {
+        structured::merge_synthesis(
+            preset,
+            output_language,
+            &reconciled,
+            &transcript.utterances,
+            raw,
+        )
+    });
 
     match merged {
         Some(Ok(mut parsed)) => {
@@ -145,7 +168,6 @@ pub(super) fn run_structured_map(
 }
 
 struct ChunkOutcome {
-    topics: Vec<String>,
     events: Vec<structured::MapEvent>,
     injected: usize,
     recovered: usize,
@@ -168,7 +190,6 @@ fn run_map_chunk(
         structured::parse_map_response_salvaged(&clean, index, chunk.start, chunk.end, total_turns)
     {
         return Ok(ChunkOutcome {
-            topics: res.topics,
             events: res.events,
             injected: total_inj + res.injection_flagged,
             recovered: 0,
@@ -192,7 +213,6 @@ fn run_map_chunk(
             total_turns,
         ) {
             return Ok(ChunkOutcome {
-                topics: res2.topics,
                 events: res2.events,
                 injected: total_inj + res2.injection_flagged,
                 recovered: 1,
@@ -201,7 +221,6 @@ fn run_map_chunk(
     }
 
     Ok(ChunkOutcome {
-        topics: Vec::new(),
         events: Vec::new(),
         injected: total_inj,
         recovered: 1,
@@ -210,7 +229,9 @@ fn run_map_chunk(
 
 fn is_complete_json_object(raw: &str) -> bool {
     let trimmed = raw.trim();
-    trimmed.starts_with('{') && trimmed.ends_with('}')
+    trimmed.starts_with('{')
+        && trimmed.ends_with('}')
+        && serde_json::from_str::<serde_json::Value>(trimmed).is_ok()
 }
 
 pub(super) fn diagnostic_repair_req(
@@ -246,7 +267,7 @@ fn generate_json_call(
     let truncated = backend.last_truncated();
     let (clean, leaked) = screen_output(raw, &prompt_req.nonce);
     let mut injected = usize::from(leaked);
-    if is_complete_json_object(&clean)
+    if (!truncated && is_complete_json_object(&clean))
         || (allow_salvage_without_retry && structured::has_salvageable_synthesis(&clean))
     {
         return Ok((Some(clean), injected));
@@ -258,9 +279,10 @@ fn generate_json_call(
         let raw2 = backend
             .generate(&retry_req, ctx.cancel, ctx.on_event)
             .map_err(map_backend)?;
+        let truncated2 = backend.last_truncated();
         let (clean2, leaked2) = screen_output(raw2, &prompt_req.nonce);
         injected += usize::from(leaked2);
-        if is_complete_json_object(&clean2) {
+        if !truncated2 && is_complete_json_object(&clean2) {
             return Ok((Some(clean2), injected));
         }
         let best = if clean2.len() > clean.len() {

@@ -133,3 +133,59 @@ fn single_pass_ceiling_scales_with_context() {
     assert_eq!(single_pass_max_chars(16_384), 14_000);
     assert_eq!(single_pass_max_chars(32_768), 14_000);
 }
+
+struct NarrowCtxBackend(FakeBackend);
+
+impl SummaryBackend for NarrowCtxBackend {
+    fn probe(
+        &mut self,
+    ) -> Result<crate::summary::backend::BackendInfo, crate::summary::backend::BackendError> {
+        self.0.probe()
+    }
+
+    fn effective_n_ctx(&self, requested: u32) -> u32 {
+        requested.min(2_048)
+    }
+
+    fn count_input_tokens(
+        &mut self,
+        req: &GenerateRequest,
+        cancel: &CancelToken,
+    ) -> Result<u32, crate::summary::backend::BackendError> {
+        self.0.count_input_tokens(req, cancel)
+    }
+
+    fn generate(
+        &mut self,
+        req: &GenerateRequest,
+        cancel: &CancelToken,
+        on_event: &mut dyn FnMut(crate::summary::backend::BackendEvent),
+    ) -> Result<String, crate::summary::backend::BackendError> {
+        self.0.generate(req, cancel, on_event)
+    }
+
+    fn shutdown(&mut self) {
+        self.0.shutdown();
+    }
+}
+
+#[test]
+fn fits_respects_effective_backend_context_cap() {
+    let mut backend = NarrowCtxBackend(FakeBackend::new("ok"));
+    let req = GenerateRequest {
+        model_path: std::path::PathBuf::new(),
+        system: "sys".into(),
+        prompt: "x".repeat(4_000),
+        max_tokens: 1_024,
+        temperature: 0.0,
+        top_p: 0.9,
+        repeat_penalty: 1.0,
+        presence_penalty: None,
+        seed: 42,
+        n_ctx: 16_384,
+        threads: 4,
+        stop: vec![],
+        grammar: None,
+    };
+    assert!(!fits(&mut backend, &req, &CancelToken::new(), 0).unwrap());
+}

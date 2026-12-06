@@ -1067,37 +1067,6 @@ fn backchannel_does_not_confirm_decision() {
     }
 }
 
-#[test]
-fn render_partial_roundtrips_tasks_and_citations() {
-    let preset = crate::preset::get("meeting").unwrap();
-    let summary = run(
-        "meeting",
-        "## Задачи\n- Подготовить отчёт [#0]\n",
-        vec![u(0.0, "Борис", "Борис подготовит отчёт до среды.")],
-    );
-    let rendered = super::render_partial(&summary.sections, Language::Ru);
-    assert!(
-        rendered.contains("Кто: Борис; Срок: до среды [#0]"),
-        "{rendered}"
-    );
-    let reparsed = parse::parse(&rendered, preset).unwrap();
-    let task_item = &reparsed
-        .sections
-        .iter()
-        .find(|s| s.id == "tasks")
-        .unwrap()
-        .items[0];
-    assert_eq!(task_item.evidence, vec![0]);
-    assert_eq!(
-        task_item.task.as_ref().unwrap().assignee.as_deref(),
-        Some("Борис")
-    );
-    assert_eq!(
-        task_item.task.as_ref().unwrap().deadline.as_deref(),
-        Some("до среды")
-    );
-}
-
 fn verdict_ok(
     id: usize,
     assignee: Option<&str>,
@@ -1571,11 +1540,17 @@ fn collect_batch_verdicts_retries_on_err_and_marks_decision_task_low_on_miss() {
     };
     let preset = crate::preset::get("meeting").unwrap();
     let known = crate::extract::speaker_names(&transcript.utterances);
+    let stems: Vec<_> = transcript
+        .utterances
+        .iter()
+        .map(|u| crate::text::stem_set(&u.text))
+        .collect();
     let ctx = evidence::CheckCtx {
         transcript: &transcript,
         preset,
         language: Language::Ru,
         known: &known,
+        stems: &stems,
     };
     let batch = vec![
         VerifyCandidate {
@@ -1644,11 +1619,6 @@ fn collect_batch_verdicts_retries_on_err_and_marks_decision_task_low_on_miss() {
 
 #[test]
 fn verify_grammar_bounds_int_list_and_fields() {
-    let g = crate::prompt::VERIFY_GRAMMAR;
-    assert!(g.starts_with("root ::= \"{\""));
-    assert!(!g.contains("\\\"id\\\""));
-    assert!(g.contains("int-list ::="));
-
     let task_g = crate::prompt::verify_grammar(VerifyKind::Task);
     let rejected_rule =
         "rejected ::= \"{\\\"quote\\\":\" quote \",\\\"status\\\":\\\"rejected\\\"}\"";

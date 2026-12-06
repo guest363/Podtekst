@@ -460,4 +460,24 @@ fn refusal_phrases_are_treated_as_absence_in_generic_sections() {
         SectionRole::Plain,
         "I couldn't produce."
     ));
+    assert!(is_absence_item(
+        "brief",
+        SectionRole::Plain,
+        "не обсуждалось"
+    ));
+}
+
+#[test]
+fn task_continuation_preserves_previously_parsed_assignee_and_deadline() {
+    let parsed = parse(
+        "## Задачи\n- Подготовить отчёт; Кто: Анна; Срок: до пятницы\n  с разбивкой по кварталам\n",
+        p("meeting"),
+    )
+    .unwrap();
+    let tasks = parsed.sections.iter().find(|s| s.id == "tasks").unwrap();
+    assert_eq!(tasks.items.len(), 1);
+    let task = tasks.items[0].task.as_ref().unwrap();
+    assert_eq!(task.assignee.as_deref(), Some("Анна"));
+    assert_eq!(task.deadline.as_deref(), Some("до пятницы"));
+    assert!(tasks.items[0].text.contains("кварталам"));
 }

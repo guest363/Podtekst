@@ -142,8 +142,8 @@ fn patterns() -> &'static [Regex] {
             // Полная дата — с годом; без года день должен быть > 12 (иначе
             // не отличить от дроби) или стоять после предлога срока.
             r"\b(0?[1-9]|[12]\d|3[01])[./-](0?[1-9]|1[0-2])[./-](\d{2}|\d{4})\b",
-            r"\b(1[3-9]|[23]\d)[./-](0?[1-9]|1[0-2])\b",
-            r"\b(до|к|ко|на)\s+(0[1-9]|[12]\d|3[01])[./-](0?[1-9]|1[0-2])\b",
+            r"\b(1[3-9]|2\d|3[01])[./-](0?[1-9]|1[0-2])\b",
+            r"\b(до|к|ко|на)\s+(0?[1-9]|[12]\d|3[01])[./-](0[1-9]|1[0-2])\b",
             r"\b\d{1,2}\s+(января|февраля|марта|апреля|мая|июня|июля|августа|сентября|октября|ноября|декабря)(?:\s+\d{4}(?:\s*(?:года|г\.?))?)?(?:,?\s*(?:в|на)\s+\d{1,2}(?:[:.]\d{2}|\s*час(?:а|ов)?(?:\s*\d{1,2}\s*минут)?))?\b",
             r"\b\d{1,2}(st|nd|rd|th)?\s+(of\s+)?(january|february|march|april|may|june|july|august|september|october|november|december)\b",
             ordinal_date.as_str(),
@@ -151,7 +151,7 @@ fn patterns() -> &'static [Regex] {
             r"\b(?:в|до|к)\s+(?:(?:начал[еу]|середин[еы]|конц[еу])\s+)?(январ[еяю]|феврал[еяю]|март[еау]|апрел[еяю]|ма[еяю]|июн[еяю]|июл[еяю]|август[еау]|сентябр[еяю]|октябр[еяю]|ноябр[еяю]|декабр[еяю])\b",
             r"\b(january|february|march|april|may|june|july|august|september|october|november|december)\s+\d{1,2}(st|nd|rd|th)?(,?\s*\d{4})?\b",
             r"\b(до|к)\s+\d{1,2}[:.]\d{2}\b",
-            r"\b(до конца (квартала|года)|в (первом|втором|третьем|четвёртом) квартале|(?:к|до|в)\s+Q[1-4])\b",
+            r"\b(до конца (квартала|года)|в (первом|втором|третьем|четв[её]ртом) квартале|(?:к|до|в)\s+Q[1-4])\b",
             r"\b(end of (the )?(quarter|year)|in (the )?(first|second|third|fourth) quarter|(?:by|before|in|until)\s+Q[1-4])\b",
         ]
         .iter()
@@ -293,40 +293,40 @@ fn topical_turns_in_scope(
     if item_stems.is_empty() || turns.len() <= 1 {
         return turns.to_vec();
     }
-    let overlap_at = |idx: usize| -> usize {
-        utterances
-            .get(idx)
-            .map(|u| {
-                item_stems
-                    .intersection(&crate::text::stem_set(&u.text))
-                    .count()
-            })
-            .unwrap_or(0)
-    };
-    let Some(&best_turn) = turns
+    let scored: Vec<(usize, usize, usize)> = turns
         .iter()
-        .filter(|&&idx| overlap_at(idx) > 0)
-        .max_by(|&&a, &&b| overlap_at(a).cmp(&overlap_at(b)).then_with(|| b.cmp(&a)))
+        .copied()
+        .map(|idx| {
+            utterances
+                .get(idx)
+                .map(|u| {
+                    let stems = crate::text::stem_set(&u.text);
+                    let overlap = item_stems.intersection(&stems).count();
+                    (idx, overlap, stems.len())
+                })
+                .unwrap_or((idx, 0, 0))
+        })
+        .collect();
+    let Some(&(best_turn, best_overlap, _)) = scored
+        .iter()
+        .filter(|(_, ov, _)| *ov > 0)
+        .max_by(|(a_idx, a_ov, _), (b_idx, b_ov, _)| a_ov.cmp(b_ov).then_with(|| b_idx.cmp(a_idx)))
     else {
         return turns.to_vec();
     };
-    let mut out: Vec<usize> = turns
-        .iter()
-        .copied()
-        .filter(|&idx| {
-            !(idx + 4 < best_turn && overlap_at(idx) * 2 < overlap_at(best_turn))
-                && (overlap_at(idx) > 0
-                    || (idx > best_turn
-                        && utterances
-                            .get(idx)
-                            .is_some_and(|u| crate::text::stem_set(&u.text).len() <= 4)))
+    let mut filtered: Vec<(usize, usize)> = scored
+        .into_iter()
+        .filter(|&(idx, ov, len)| {
+            !(idx + 4 < best_turn && ov * 2 < best_overlap)
+                && (ov > 0 || (idx > best_turn && len <= 4))
         })
+        .map(|(idx, ov, _)| (idx, ov))
         .collect();
-    out.sort_by(|&a, &b| overlap_at(b).cmp(&overlap_at(a)).then_with(|| a.cmp(&b)));
-    if out.is_empty() {
+    filtered.sort_by(|(a_idx, a_ov), (b_idx, b_ov)| b_ov.cmp(a_ov).then_with(|| a_idx.cmp(b_idx)));
+    if filtered.is_empty() {
         vec![best_turn]
     } else {
-        out
+        filtered.into_iter().map(|(idx, _)| idx).collect()
     }
 }
 
@@ -517,14 +517,15 @@ pub fn reconcile_in_window(
             continue;
         }
         first_explicit.get_or_insert(clean);
+        let mut cand_stems = context_stems.clone();
         for d_stem in temporal_stems(clean) {
-            context_stems.remove(&d_stem);
+            cand_stems.remove(&d_stem);
         }
         if let Some((out, turn)) = confirm_candidate_in_turns(
             clean,
             &narrow,
             task_text,
-            &context_stems,
+            &cand_stems,
             source_turns,
             utterances,
         )
@@ -533,7 +534,7 @@ pub fn reconcile_in_window(
                 clean,
                 &expanded,
                 task_text,
-                &context_stems,
+                &cand_stems,
                 source_turns,
                 utterances,
             )
@@ -543,14 +544,15 @@ pub fn reconcile_in_window(
     }
 
     if let Some(in_text) = find_in_text(task_text) {
+        let mut text_stems = context_stems.clone();
         for d_stem in temporal_stems(&in_text.phrase) {
-            context_stems.remove(&d_stem);
+            text_stems.remove(&d_stem);
         }
         if let Some((out, turn)) = confirm_candidate_in_turns(
             &in_text.phrase,
             &narrow,
             task_text,
-            &context_stems,
+            &text_stems,
             source_turns,
             utterances,
         )
@@ -559,7 +561,7 @@ pub fn reconcile_in_window(
                 &in_text.phrase,
                 &expanded,
                 task_text,
-                &context_stems,
+                &text_stems,
                 source_turns,
                 utterances,
             )

@@ -348,6 +348,13 @@ export type SummaryBlockReason =
   | 'too_short'
   | 'no_text'
 
+export type SummaryLastError = {
+  job_id: string
+  code: string
+  phase: string
+  retryable: boolean
+}
+
 export type SummaryResponse = {
   ok: boolean
   state: SummaryStateName
@@ -359,6 +366,7 @@ export type SummaryResponse = {
   reranker?: SummaryRerankerInfo | null
   busy: SummaryBusy | null
   active: SummaryActive | null
+  last_error?: SummaryLastError | null
   capabilities: SummaryCapabilities
   limits: SummaryLimits
   block_reason: SummaryBlockReason | null
@@ -368,14 +376,12 @@ export type SummaryPresetsResponse = {
   ok: boolean
   catalog_version: number
   presets: SummaryPreset[]
-  system_prompt_base?: string
 }
 
 export type SummarySettingsResponse = {
   ok: boolean
   settings: SummarySettings
   presets: SummaryPreset[]
-  system_prompt_base?: string
   model: SummaryModelInfo | null
   reranker?: SummaryRerankerInfo | null
   capabilities: SummaryCapabilities

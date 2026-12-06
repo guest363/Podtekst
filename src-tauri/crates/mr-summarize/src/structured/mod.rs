@@ -11,17 +11,13 @@ pub mod reconcile;
 pub mod synthesis;
 pub mod synthesis_parse;
 
-pub use grammar::{
-    json_map_grammar, single_pass_grammar, synthesis_grammar, synthesis_grammar_for,
-};
+pub use grammar::{json_map_grammar, single_pass_grammar, synthesis_grammar_for};
 pub use parse_map::{
     clean_event_text, parse_map_response_salvaged, EventKind, MapEvent, MapParseResult,
     ReconciledEvent, ReconciledPlan,
 };
 pub use reconcile::reconcile_map_events;
-pub use synthesis::{
-    active_narrative_sections, build_single_pass, build_single_pass_with_nonce, build_synthesis,
-};
+pub use synthesis::{active_narrative_sections, build_single_pass, build_synthesis};
 pub use synthesis_parse::{
     fallback_parsed_from_events, has_salvageable_synthesis, merge_synthesis, parse_single_pass_json,
 };
@@ -30,13 +26,11 @@ const CONTEXT_TURNS_BEFORE: usize = 4;
 
 /// Строит промпт Stage 1 JSON-карты с инвариантным префиксом для всех чанков
 /// (система, разделы, полный список спикеров, общий nonce задания) для попадания в `cache_prompt`.
-#[allow(clippy::too_many_arguments)]
 pub fn build_json_map(
     preset: &Preset,
     transcript: &Transcript,
     chunk: Chunk,
     language: Language,
-    min_events: usize,
     max_events: usize,
     nonce: &str,
 ) -> Prompt {
@@ -48,7 +42,6 @@ pub fn build_json_map(
         &transcript.utterances[start..end],
         start,
         language,
-        min_events,
         max_events,
         nonce,
     )
@@ -63,17 +56,14 @@ pub fn build_json_map_slice(
     target_slice: &[Utterance],
     turn_offset: usize,
     language: Language,
-    min_events: usize,
     max_events: usize,
     nonce: &str,
 ) -> Prompt {
     let en = language == Language::En;
-    // Нижний порог 0 - это «до N событий», а не «0–N»: пустой список допустим для болтовни.
-    let range = match (en, min_events) {
-        (true, 0) => format!("up to {max_events}"),
-        (false, 0) => format!("до {max_events}"),
-        (true, _) => format!("{min_events}-{max_events}"),
-        (false, _) => format!("{min_events}–{max_events}"),
+    let range = if en {
+        format!("up to {max_events}")
+    } else {
+        format!("до {max_events}")
     };
     let system = map_system_prompt(preset, en);
 
