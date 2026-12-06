@@ -371,8 +371,22 @@ def score(case: dict, artifact: dict) -> tuple[Counter, dict]:
 def assess(case: dict, artifact: dict, wall: float | None) -> dict:
     counts, notes = score(case, artifact)
     provenance, summary = artifact["provenance"], artifact["summary"]
+    found = found_ids(case, notes)
+    total_turns = len(case["dialogue"])
+    tail_cutoff = total_turns * 0.6
+    tail_entries = [
+        entry
+        for kind in KINDS
+        for entry in case["expect"].get(kind, [])
+        if entry.get("turns") and max(entry["turns"]) >= tail_cutoff
+    ]
+    tail_expected = len(tail_entries)
+    tail_found = sum(1 for entry in tail_entries if entry["id"] in found)
     return {
         **{metric: counts[metric] for metric in COUNTERS},
+        "tail_expected": tail_expected,
+        "tail_found": tail_found,
+        "tail_recall": round(tail_found / tail_expected, 3) if tail_expected else None,
         "wall_sec": wall,
         "chars": artifact["source"]["chars"],
         "turns": artifact["source"]["utterances"],
@@ -381,6 +395,7 @@ def assess(case: dict, artifact: dict, wall: float | None) -> dict:
         "items_total": summary["items_total"],
         "items_dropped": provenance["items_dropped"],
         "parser_recovered": provenance["parser_recovered"],
+        "truncated_generations": provenance.get("truncated_generations", 0),
         "warnings": summary["warnings"],
         "detail": artifact["detail"],
         "generator": artifact["generator"],
@@ -652,6 +667,7 @@ def main() -> int:
     parser.add_argument("--passes", type=int, default=1, help="число прогонов корпуса")
     parser.add_argument("--parallel", type=int, default=0, help="сколько прогонов идти одновременно, по умолчанию по памяти")
     parser.add_argument("--only", default="", help="id кейсов через запятую; сверка с baseline пропускается")
+    parser.add_argument("--corpus-dir", type=Path, default=CORPUS, help="каталог с кейсами (по умолчанию corpus/)")
     parser.add_argument("--out", type=Path, help="каталог прогона, по умолчанию runs/<время>")
     parser.add_argument("--timeout", type=int, default=1800)
     parser.add_argument("--startup-timeout", type=int, default=120)
@@ -674,7 +690,8 @@ def main() -> int:
             parser.error(f"нет {name}: {path}")
     matrix = None if args.score else matrix_module()
     only = {name.strip() for name in args.only.split(",") if name.strip()}
-    paths = [path for path in sorted(CORPUS.glob("*.json")) if not only or path.stem in only]
+    corpus_dir = args.corpus_dir.resolve()
+    paths = [path for path in sorted(corpus_dir.glob("*.json")) if not only or path.stem in only]
     if not paths:
         parser.error("нет кейсов для прогона")
     cases = [load_case(path) for path in paths]
@@ -696,6 +713,11 @@ def main() -> int:
     if not results:
         parser.error("нет кейсов для оценки")
     totals = {metric: sum(row[metric] for row in results.values()) for metric in COUNTERS}
+    tail_expected = sum(row["passes"][0]["tail_expected"] for row in results.values())
+    tail_found = sum(
+        sum(p["tail_found"] for p in row["passes"]) / len(row["passes"])
+        for row in results.values()
+    )
     digest = corpus_sha256()
     for case_id, row in results.items():
         describe(case_id, row)
@@ -703,6 +725,8 @@ def main() -> int:
             notes = {key: row[key] for key in ("never", "flaky", "misplaced_ids", "extra_texts", "traps_hit_ids", "meta_bad", "warnings")}
             print("  " + json.dumps(notes, ensure_ascii=False))
     print_totals(totals)
+    if tail_expected:
+        print(f"{'tail_recall':18s} {num(tail_found):>6}/{num(tail_expected):<6} {100 * tail_found / tail_expected:5.1f}%")
     if len(passes) > 1:
         print("шум между прогонами (sd): " + " ".join(f"{m}={noise[m]:g}" for m in (*BETTER_HIGH, *BETTER_LOW) if noise[m]))
 
@@ -726,7 +750,7 @@ def main() -> int:
         write_baseline(results, totals, noise, digest, len(passes), reranker)
         print(f"baseline обновлён: {BASELINE}")
         return 0
-    if only or not BASELINE.is_file():
+    if only or corpus_dir != CORPUS or not BASELINE.is_file():
         return 0
     baseline = json.loads(BASELINE.read_text(encoding="utf-8"))
     detail = sorted({row["detail"] for row in results.values()})

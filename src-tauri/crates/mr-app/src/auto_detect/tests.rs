@@ -665,7 +665,7 @@ fn browser_and_messenger_handle_muted_calls_and_short_speech_without_youtube_fal
     }
     assert!(d_short
         .tick(
-            t0 + Duration::from_secs(48),
+            t0 + Duration::from_secs(64),
             AutoDetectMode::Auto,
             DetectionCapability::Process,
             &[],
@@ -674,7 +674,7 @@ fn browser_and_messenger_handle_muted_calls_and_short_speech_without_youtube_fal
         .is_empty());
     assert_eq!(
         d_short.tick(
-            t0 + Duration::from_secs(50),
+            t0 + Duration::from_secs(66),
             AutoDetectMode::Auto,
             DetectionCapability::Process,
             &[],
@@ -745,5 +745,57 @@ fn debounce_keeps_active_candidate_when_client_order_changes() {
             idle_ctx(),
         ),
         vec![DetectorAction::StartAutoRecording { slug: "zoom" }]
+    );
+}
+
+#[test]
+fn browser_call_waits_longer_cooldown_before_stopping() {
+    let mut d = Detector::new();
+    let t0 = Instant::now();
+    let chrome = [client(21, "chrome.exe", true)];
+
+    assert!(d
+        .tick(
+            t0,
+            AutoDetectMode::Auto,
+            DetectionCapability::Process,
+            &chrome,
+            idle_ctx(),
+        )
+        .is_empty());
+    assert_eq!(
+        d.tick(
+            t0 + Duration::from_secs(2),
+            AutoDetectMode::Auto,
+            DetectionCapability::Process,
+            &chrome,
+            idle_ctx(),
+        ),
+        vec![DetectorAction::StartAutoRecording { slug: "chrome" }]
+    );
+
+    let rec_ctx = TickContext {
+        is_recording: true,
+        is_auto_recording: true,
+        ..idle_ctx()
+    };
+    assert!(d
+        .tick(
+            t0 + Duration::from_secs(20),
+            AutoDetectMode::Auto,
+            DetectionCapability::Process,
+            &[],
+            rec_ctx,
+        )
+        .is_empty());
+    assert_eq!(
+        d.tick(
+            t0 + Duration::from_secs(28),
+            AutoDetectMode::Auto,
+            DetectionCapability::Process,
+            &[],
+            rec_ctx,
+        ),
+        vec![DetectorAction::StopAutoRecording { slug: "chrome" }]
     );
 }

@@ -9,6 +9,7 @@ use super::{BackendEvent, Phase, SummaryBackend};
 
 /// Выполняет структурированный конвейер Stage 1 JSON-карты, Stage 2 очистки
 /// и единого Stage 3 синтеза.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn run_structured_map(
     backend: &mut dyn SummaryBackend,
     preset: &preset::Preset,
@@ -17,49 +18,60 @@ pub(super) fn run_structured_map(
     output_language: text::Language,
     ctx: &mut GenCtx<'_>,
     warnings: &mut Vec<Warning>,
+    reconcile_cache_key: Option<&str>,
 ) -> Result<ParsedSummary, SummaryJobError> {
-    let chunk_count = plan.requests.len();
-    let total_turns = transcript.utterances.len();
-    let mut all_topics = Vec::new();
-    let mut all_events = Vec::new();
-    let mut empty_chunks = 0usize;
     let mut parser_recovered = 0usize;
     let mut map_injection = 0usize;
+    let reconciled = if let Some(cached) =
+        reconcile_cache_key.and_then(super::super::cache::get_reconciled)
+    {
+        cached
+    } else {
+        let chunk_count = plan.requests.len();
+        let total_turns = transcript.utterances.len();
+        let mut all_topics = Vec::new();
+        let mut all_events = Vec::new();
+        let mut empty_chunks = 0usize;
 
-    for (index, (prompt_req, chunk)) in plan.requests.into_iter().zip(plan.chunks).enumerate() {
-        // В map-reduce штраф за повтор бьёт по структурным токенам каждого следующего события:
-        // плотная часть встречи закрывалась списком из 8 событий вместо 12.
-        let mut prompt_req = prompt_req;
-        if chunk_count > 1 {
-            prompt_req.req.repeat_penalty = 1.0;
+        for (index, (prompt_req, chunk)) in plan.requests.into_iter().zip(plan.chunks).enumerate() {
+            // В map-reduce штраф за повтор бьёт по структурным токенам каждого следующего события:
+            // плотная часть встречи закрывалась списком из 8 событий вместо 12.
+            let mut prompt_req = prompt_req;
+            if chunk_count > 1 {
+                prompt_req.req.repeat_penalty = 1.0;
+            }
+            ctx.cancel.check().map_err(map_backend)?;
+            (ctx.on_event)(BackendEvent {
+                phase: Phase::Map,
+                tokens_done: index as u32,
+                tokens_total: chunk_count as u32,
+            });
+            let chunk_out = run_map_chunk(backend, &prompt_req, chunk, index, total_turns, ctx)?;
+            map_injection += chunk_out.injected;
+            parser_recovered += chunk_out.recovered;
+            if chunk_out.events.is_empty() {
+                empty_chunks += 1;
+            }
+            all_topics.extend(chunk_out.topics);
+            all_events.extend(chunk_out.events);
         }
-        ctx.cancel.check().map_err(map_backend)?;
-        (ctx.on_event)(BackendEvent {
-            phase: Phase::Map,
-            tokens_done: index as u32,
-            tokens_total: chunk_count as u32,
-        });
-        let chunk_out = run_map_chunk(backend, &prompt_req, chunk, index, total_turns, ctx)?;
-        map_injection += chunk_out.injected;
-        parser_recovered += chunk_out.recovered;
-        if chunk_out.events.is_empty() {
-            empty_chunks += 1;
+
+        if empty_chunks * 10 > chunk_count * 3 {
+            warnings.push(Warning::CoverageLow);
         }
-        all_topics.extend(chunk_out.topics);
-        all_events.extend(chunk_out.events);
-    }
+        if all_events.is_empty() {
+            return Err(SummaryJobError::InvalidOutput);
+        }
 
-    if empty_chunks * 10 > chunk_count * 3 {
-        warnings.push(Warning::CoverageLow);
-    }
-    if all_events.is_empty() {
-        return Err(SummaryJobError::InvalidOutput);
-    }
-
-    let reconciled = structured::reconcile_map_events(all_topics, all_events, transcript, preset);
-    if reconciled.events.is_empty() {
-        return Err(SummaryJobError::InvalidOutput);
-    }
+        let built = structured::reconcile_map_events(all_topics, all_events, transcript, preset);
+        if built.events.is_empty() {
+            return Err(SummaryJobError::InvalidOutput);
+        }
+        if let Some(key) = reconcile_cache_key {
+            super::super::cache::put_reconciled(key.to_owned(), built.clone());
+        }
+        built
+    };
 
     (ctx.on_event)(BackendEvent {
         phase: Phase::Reduce,
@@ -86,7 +98,13 @@ pub(super) fn run_structured_map(
             Some(grammar_s),
         );
         req.req.temperature = 0.15;
-        generate_json_call(backend, req, ctx, ctx.detail == Detail::Short)?
+        generate_json_call(
+            backend,
+            req,
+            ctx,
+            ctx.detail == Detail::Short,
+            output_language,
+        )?
     } else {
         (None, 0)
     };
@@ -195,11 +213,29 @@ fn is_complete_json_object(raw: &str) -> bool {
     trimmed.starts_with('{') && trimmed.ends_with('}')
 }
 
+pub(super) fn diagnostic_repair_req(
+    base: &super::GenerateRequest,
+    truncated: bool,
+    language: text::Language,
+) -> super::GenerateRequest {
+    let mut req = request_seed(base, 43);
+    req.temperature = 0.1;
+    let hint = match (truncated, language == text::Language::En) {
+        (true, true) => "\nPrevious output hit token limit. Keep items terse and omit minor details so JSON closes cleanly.",
+        (true, false) => "\nПредыдущий ответ оборвался по лимиту. Формулируй пункты сжато без лишних пояснений, чтобы JSON закрылся полностью.",
+        (false, true) => "\nPrevious output was invalid JSON. Return strictly valid complete JSON matching the schema.",
+        (false, false) => "\nПредыдущий ответ содержал невалидный JSON. Верни строго корректный завершённый JSON по схеме.",
+    };
+    req.prompt.push_str(hint);
+    req
+}
+
 fn generate_json_call(
     backend: &mut dyn SummaryBackend,
     prompt_req: PromptRequest,
     ctx: &mut GenCtx<'_>,
     allow_salvage_without_retry: bool,
+    language: text::Language,
 ) -> Result<(Option<String>, usize), SummaryJobError> {
     if !budget::fits(backend, &prompt_req.req, ctx.cancel, budget::REPAIR_RESERVE)? {
         return Ok((None, 0));
@@ -207,6 +243,7 @@ fn generate_json_call(
     let raw = backend
         .generate(&prompt_req.req, ctx.cancel, ctx.on_event)
         .map_err(map_backend)?;
+    let truncated = backend.last_truncated();
     let (clean, leaked) = screen_output(raw, &prompt_req.nonce);
     let mut injected = usize::from(leaked);
     if is_complete_json_object(&clean)
@@ -215,7 +252,7 @@ fn generate_json_call(
         return Ok((Some(clean), injected));
     }
 
-    let retry_req = request_seed(&prompt_req.req, 43);
+    let retry_req = diagnostic_repair_req(&prompt_req.req, truncated, language);
     if budget::fits(backend, &retry_req, ctx.cancel, 0).unwrap_or(false) {
         ctx.retry.retries += 1;
         let raw2 = backend
@@ -238,4 +275,37 @@ fn generate_json_call(
         return Ok((Some(clean), injected));
     }
     Ok((None, injected))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::GenerateRequest;
+    use super::diagnostic_repair_req;
+    use mr_summarize::text::Language;
+
+    #[test]
+    fn diagnostic_repair_distinguishes_truncation_from_malformed_json() {
+        let base = GenerateRequest {
+            model_path: Default::default(),
+            system: String::new(),
+            prompt: "p".into(),
+            max_tokens: 512,
+            temperature: 0.2,
+            top_p: 0.9,
+            repeat_penalty: 1.05,
+            presence_penalty: Some(0.25),
+            seed: 42,
+            n_ctx: 8192,
+            threads: 4,
+            stop: Vec::new(),
+            grammar: None,
+        };
+        let trunc = diagnostic_repair_req(&base, true, Language::Ru);
+        assert_eq!(trunc.seed, 43);
+        assert_eq!(trunc.temperature, 0.1);
+        assert!(trunc.prompt.contains("оборвался по лимиту"));
+
+        let bad = diagnostic_repair_req(&base, false, Language::En);
+        assert!(bad.prompt.contains("invalid JSON"));
+    }
 }

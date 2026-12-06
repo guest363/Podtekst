@@ -2,7 +2,9 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::{Mutex, OnceLock};
 use std::time::UNIX_EPOCH;
 
-use mr_summarize::{classify, Classification, Transcript};
+use mr_summarize::{
+    classify, preset, structured::ReconciledPlan, text, Classification, Detail, Transcript,
+};
 
 use super::store::{Paths, StoreError};
 
@@ -115,6 +117,64 @@ pub fn classify_cached(source: &Source) -> (Classification, bool) {
     (result, false)
 }
 
+type ReconciledKey = String;
+
+fn reconciled_cache() -> &'static Mutex<HashMap<ReconciledKey, ReconciledPlan>> {
+    static CACHE: OnceLock<Mutex<HashMap<ReconciledKey, ReconciledPlan>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn reconciled_order() -> &'static Mutex<VecDeque<ReconciledKey>> {
+    static ORDER: OnceLock<Mutex<VecDeque<ReconciledKey>>> = OnceLock::new();
+    ORDER.get_or_init(|| Mutex::new(VecDeque::new()))
+}
+
+pub fn reconciled_key(
+    rev: &str,
+    preset: &preset::Preset,
+    detail: Detail,
+    output_language: text::Language,
+    model_sha: &str,
+    n_ctx: u32,
+) -> ReconciledKey {
+    let sections: Vec<&str> = preset.sections.iter().map(|s| s.id.as_ref()).collect();
+    format!(
+        "{rev}|{}|{}|{}|{}|{:?}|{}|{model_sha}|{n_ctx}|{}",
+        preset.id,
+        preset.prompt_version,
+        preset.ignore_chatter,
+        preset.protocol_mode == preset::ProtocolMode::Strict,
+        detail,
+        output_language.as_str(),
+        sections.join(",")
+    )
+}
+
+pub fn get_reconciled(key: &str) -> Option<ReconciledPlan> {
+    reconciled_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(key)
+        .cloned()
+}
+
+pub fn put_reconciled(key: ReconciledKey, plan: ReconciledPlan) {
+    reconciled_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(key.clone(), plan);
+    let mut order = reconciled_order().lock().unwrap_or_else(|e| e.into_inner());
+    order.push_back(key);
+    while order.len() > 16 {
+        if let Some(old) = order.pop_front() {
+            reconciled_cache()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&old);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -144,5 +204,37 @@ mod tests {
         let (b, hit) = classify_cached(&other);
         assert!(!hit);
         assert_eq!(a.preset_id, b.preset_id);
+    }
+
+    #[test]
+    fn reconciled_cache_hits_and_isolates_key() {
+        let meeting = preset::get("meeting").unwrap();
+        let k1 = reconciled_key(
+            "rev-r1",
+            meeting,
+            Detail::Normal,
+            text::Language::Ru,
+            "sha",
+            16_384,
+        );
+        let k2 = reconciled_key(
+            "rev-r1",
+            meeting,
+            Detail::Long,
+            text::Language::Ru,
+            "sha",
+            16_384,
+        );
+        assert_ne!(k1, k2);
+        assert!(get_reconciled(&k1).is_none());
+        let plan = ReconciledPlan {
+            topics: vec!["тема".into()],
+            events: Vec::new(),
+            cancelled: Vec::new(),
+            by_id: HashMap::new(),
+        };
+        put_reconciled(k1.clone(), plan.clone());
+        assert_eq!(get_reconciled(&k1), Some(plan));
+        assert!(get_reconciled(&k2).is_none());
     }
 }

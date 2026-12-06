@@ -331,14 +331,22 @@ pub(super) fn audit_verdict(
             })
         }
         VerifyKind::Task => {
+            let collapsed = crate::prompt::is_diarization_collapsed(utterances, ctx.preset);
             let turns_text = join_texts(&turns, utterances);
-            let turns_speakers: Vec<&str> = turns
-                .iter()
-                .filter_map(|&i| utterances.get(i).map(|u| u.speaker.as_str()))
-                .collect();
+            let turns_speakers: Vec<&str> = if collapsed {
+                Vec::new()
+            } else {
+                turns
+                    .iter()
+                    .filter_map(|&i| utterances.get(i).map(|u| u.speaker.as_str()))
+                    .collect()
+            };
             let task_stems = text::stem_set(&format!("{final_text} {turns_text}"));
-            let takeover_turn =
-                find_self_takeover_turn(&turns, window_turns, &task_stems, utterances);
+            let takeover_turn = if collapsed {
+                None
+            } else {
+                find_self_takeover_turn(&turns, window_turns, &task_stems, utterances)
+            };
             if let Some(tk) = takeover_turn {
                 if !turns.contains(&tk) {
                     if turns.len() >= MAX_SOURCE_TURNS {
@@ -354,29 +362,34 @@ pub(super) fn audit_verdict(
                     }
                 }
             }
-            let mut named_fallback = extract::assignee_from_task_text(
-                &final_text,
-                &window_text,
-                &window_speakers,
-                known,
-            )
-            .or_else(|| legal_party_from_text(&final_text, &window_text, utterances))
-            .or_else(|| extract::vocative_assignee_in_turns(&turns, utterances, known));
+            let speaker_hints: Vec<&str> = if collapsed {
+                Vec::new()
+            } else {
+                window_speakers.clone()
+            };
+            let mut named_fallback =
+                extract::assignee_from_task_text(&final_text, &window_text, &speaker_hints, known)
+                    .or_else(|| legal_party_from_text(&final_text, &window_text, utterances))
+                    .or_else(|| extract::vocative_assignee_in_turns(&turns, utterances, known));
             if named_fallback
                 .as_deref()
                 .is_some_and(|a| text::normalize(a) == "я")
             {
                 named_fallback = None;
             }
-            let ya_valid =
-                || named_fallback.is_none() && ya_self_committed(&turns, window_turns, utterances);
+            let ya_valid = || {
+                !collapsed
+                    && named_fallback.is_none()
+                    && ya_self_committed(&turns, window_turns, utterances)
+            };
             let validate_candidate = |raw: &str, txt: &str, spk: &[&str]| -> Option<String> {
                 let clean =
                     strip_turn_prefix(raw.trim().trim_matches(['*', '"', '«', '»', '.']).trim());
                 if text::normalize(clean) == "я" {
                     return ya_valid().then(|| "Я".to_owned());
                 }
-                validate_assignee(raw, txt, spk, known)
+                let spk_scope: &[&str] = if collapsed { &[] } else { spk };
+                validate_assignee(raw, txt, spk_scope, known)
                     .or_else(|| legal_party_from_text(clean, &window_text, utterances))
             };
             let assignee = if let Some(tk) = takeover_turn {
@@ -424,7 +437,7 @@ pub(super) fn audit_verdict(
                         extract::assignee_from_task_text(
                             &final_text,
                             &window_text,
-                            &window_speakers,
+                            &speaker_hints,
                             known,
                         )
                         .filter(|a| text::normalize(a) != "я" || ya_valid())

@@ -184,6 +184,203 @@ fn phrase_in(haystack: &str, needle: &str) -> bool {
     false
 }
 
+fn edit_distance_is_one(a: &str, b: &str) -> bool {
+    let ac: Vec<char> = a.chars().collect();
+    let bc: Vec<char> = b.chars().collect();
+    let diff = ac.len().abs_diff(bc.len());
+    if diff > 1 || ac.is_empty() || bc.is_empty() {
+        return false;
+    }
+    if diff == 0 {
+        return ac.iter().zip(&bc).filter(|(x, y)| x != y).count() == 1;
+    }
+    let (short, long) = if ac.len() < bc.len() {
+        (&ac[..], &bc[..])
+    } else {
+        (&bc[..], &ac[..])
+    };
+    let (mut i, mut j, mut skipped) = (0usize, 0usize, false);
+    while i < short.len() && j < long.len() {
+        if short[i] == long[j] {
+            i += 1;
+            j += 1;
+        } else if skipped {
+            return false;
+        } else {
+            skipped = true;
+            j += 1;
+        }
+    }
+    true
+}
+
+fn preserve_initial_case(template: &str, replacement: &str) -> String {
+    let first_upper = template.chars().next().is_some_and(char::is_uppercase);
+    if !first_upper {
+        return replacement.to_owned();
+    }
+    let mut out = String::with_capacity(replacement.len());
+    for (idx, ch) in replacement.chars().enumerate() {
+        if idx == 0 {
+            out.extend(ch.to_uppercase());
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn respell_word(
+    core: &str,
+    speaker_vocab: &[(String, String)],
+    aliases: &[(String, String)],
+) -> Option<String> {
+    const PREFIX_FIXES: &[(&str, &str)] = &[
+        ("постгрис", "постгрес"),
+        ("кубирнет", "кубернет"),
+        ("кабернет", "кубернет"),
+    ];
+    let lower = core.to_lowercase();
+    for (wrong, right) in PREFIX_FIXES {
+        if let Some(suffix) = lower.strip_prefix(wrong) {
+            return Some(preserve_initial_case(core, &format!("{right}{suffix}")));
+        }
+    }
+    let norm = normalize(core);
+    for (alias_norm, canon) in aliases {
+        if &norm == alias_norm {
+            return Some(canon.clone());
+        }
+    }
+    // Сопоставляем только слова с заглавной буквы длиной >= 5, чтобы не трогать обычную лексику.
+    let first_upper = core.chars().next().is_some_and(char::is_uppercase);
+    if !first_upper || core.chars().count() < 5 || speaker_vocab.is_empty() {
+        return None;
+    }
+    let first = norm.chars().next()?;
+    let mut matched: Option<&str> = None;
+    for (canon, canon_norm) in speaker_vocab {
+        if canon_norm == &norm {
+            return None;
+        }
+        if !canon_norm.starts_with(first) {
+            continue;
+        }
+        if edit_distance_is_one(&norm, canon_norm) {
+            if matched.is_some() {
+                return None;
+            }
+            matched = Some(canon.as_str());
+        }
+    }
+    matched.map(ToOwned::to_owned)
+}
+
+/// Мягко нормализует частые ASR-опечатки имён спикеров и ИТ-терминов в копии стенограммы,
+/// не изменяя исходные реплики на диске.
+pub fn respell_transcript(transcript: &Transcript) -> Transcript {
+    respell_transcript_with_hotwords(transcript, &[])
+}
+
+/// Дополняет словарь нормализации персональными и пресетными hotwords вида `алиас => Термин`
+/// или каноничными терминами.
+pub fn respell_transcript_with_hotwords(
+    transcript: &Transcript,
+    hotwords: &[String],
+) -> Transcript {
+    let mut seen_norm = HashSet::new();
+    let mut vocab: Vec<(String, String)> = Vec::new();
+    let mut push_canon = |raw: &str| {
+        for raw_word in raw.split_whitespace() {
+            let trimmed = raw_word.trim_matches(|c: char| !c.is_alphabetic());
+            if trimmed.chars().count() < 4
+                || !trimmed.chars().next().is_some_and(char::is_uppercase)
+            {
+                continue;
+            }
+            let norm = normalize(trimmed);
+            if !norm.is_empty() && seen_norm.insert(norm.clone()) {
+                vocab.push((trimmed.to_owned(), norm));
+            }
+        }
+    };
+    for u in &transcript.utterances {
+        push_canon(&u.speaker);
+    }
+    let mut aliases: Vec<(String, String)> = Vec::new();
+    for entry in hotwords {
+        if let Some((alias, canon)) = entry.split_once("=>") {
+            let alias_norm = normalize(alias);
+            let canon = canon.trim();
+            if !alias_norm.is_empty() && !alias_norm.contains(' ') && !canon.is_empty() {
+                aliases.push((alias_norm, canon.to_owned()));
+            }
+            push_canon(canon);
+        } else {
+            push_canon(entry);
+        }
+    }
+
+    let utterances = transcript
+        .utterances
+        .iter()
+        .map(|u| {
+            let mut out = String::with_capacity(u.text.len());
+            let mut pos = 0usize;
+            for (idx, ch) in u.text.char_indices() {
+                if !ch.is_whitespace() {
+                    continue;
+                }
+                if pos < idx {
+                    push_respelled_token(&u.text[pos..idx], &vocab, &aliases, &mut out);
+                }
+                out.push(ch);
+                pos = idx + ch.len_utf8();
+            }
+            if pos < u.text.len() {
+                push_respelled_token(&u.text[pos..], &vocab, &aliases, &mut out);
+            }
+            Utterance {
+                start: u.start,
+                end: u.end,
+                speaker: u.speaker.clone(),
+                text: out,
+            }
+        })
+        .collect();
+    Transcript { utterances }
+}
+
+fn push_respelled_token(
+    token: &str,
+    vocab: &[(String, String)],
+    aliases: &[(String, String)],
+    out: &mut String,
+) {
+    let start_byte = token
+        .char_indices()
+        .find(|(_, c)| c.is_alphabetic())
+        .map(|(i, _)| i);
+    let Some(start) = start_byte else {
+        out.push_str(token);
+        return;
+    };
+    let end = token
+        .char_indices()
+        .rev()
+        .find(|(_, c)| c.is_alphabetic())
+        .map(|(i, c)| i + c.len_utf8())
+        .unwrap_or(token.len());
+    out.push_str(&token[..start]);
+    let core = &token[start..end];
+    if let Some(fixed) = respell_word(core, vocab, aliases) {
+        out.push_str(&fixed);
+    } else {
+        out.push_str(core);
+    }
+    out.push_str(&token[end..]);
+}
+
 /// Вхождение маркера по границам слов: «беру» не срабатывает на «наберу».
 pub fn contains_phrase(text: &str, phrase: &str) -> bool {
     contains_phrase_normalized(&normalize(text), phrase)
@@ -458,5 +655,52 @@ mod tests {
         .unwrap();
         assert_eq!(t.utterances.len(), 1);
         assert_eq!(t.utterances[0].text, "ok");
+    }
+
+    #[test]
+    fn respell_fixes_capitalized_speaker_typos_and_tech_terms() {
+        let src = Transcript {
+            utterances: vec![
+                Utterance {
+                    start: 0.0,
+                    end: 1.0,
+                    speaker: "Борис".into(),
+                    text: "Барис проверил баг и миграцию Постгриса.".into(),
+                },
+                Utterance {
+                    start: 1.0,
+                    end: 2.0,
+                    speaker: "Кирилл".into(),
+                    text: "Керилл даст доступ к Кубирнетису, а борис внизу не трогаем.".into(),
+                },
+            ],
+        };
+        let fixed = respell_transcript(&src);
+        assert_eq!(
+            fixed.utterances[0].text,
+            "Борис проверил баг и миграцию Постгреса."
+        );
+        assert_eq!(
+            fixed.utterances[1].text,
+            "Кирилл даст доступ к Кубернетису, а борис внизу не трогаем."
+        );
+    }
+
+    #[test]
+    fn respell_applies_hotword_aliases_and_canonical_terms() {
+        let src = Transcript {
+            utterances: vec![Utterance {
+                start: 0.0,
+                end: 1.0,
+                speaker: "Анна".into(),
+                text: "Проверяем кликхаус и разворот Подтикст.".into(),
+            }],
+        };
+        let hotwords = vec!["кликхаус => ClickHouse".to_string(), "Подтекст".to_string()];
+        let fixed = respell_transcript_with_hotwords(&src, &hotwords);
+        assert_eq!(
+            fixed.utterances[0].text,
+            "Проверяем ClickHouse и разворот Подтекст."
+        );
     }
 }

@@ -157,6 +157,7 @@ fn completion_body_enables_prompt_cache() {
         temperature: 0.2,
         top_p: 0.9,
         repeat_penalty: 1.08,
+        presence_penalty: None,
         seed: 42,
         stop: vec![],
         grammar: Some("root ::= \"ok\"".to_string()),
@@ -199,4 +200,19 @@ fn switch_to_cpu_caps_context_and_clears_gpu_state() {
     assert_eq!(backend.gpu_backend, None);
     assert_eq!(backend.gpu_integrated, None);
     assert!(backend.effective_n_ctx(32_768) <= config::CONTEXT_STANDARD_RAM_TOKENS);
+}
+
+#[test]
+fn read_stream_with_meta_captures_finish_reason_length() {
+    let data = "data: {\"choices\":[{\"delta\":{\"content\":\"part\"},\"finish_reason\":\"length\"}]}\ndata: [DONE]\n";
+    let (text, reason) = read_stream_with_meta(
+        std::io::Cursor::new(data),
+        16,
+        1024,
+        &CancelToken::new(),
+        &mut |_| {},
+    )
+    .unwrap();
+    assert_eq!(text, "part");
+    assert_eq!(reason.as_deref(), Some("length"));
 }

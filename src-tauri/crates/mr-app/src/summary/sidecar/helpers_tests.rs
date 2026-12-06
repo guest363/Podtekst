@@ -142,3 +142,9 @@ fn sanitize_keeps_english_word_thinking_in_body() {
     let text = "## Brief\n- We are thinking about the launch.\n";
     assert_eq!(sanitize_output(text), text.trim());
 }
+
+#[test]
+fn sanitize_drops_unclosed_think_block() {
+    let text = "<think>internal reasoning cut off by max_tokens";
+    assert_eq!(sanitize_output(text), "");
+}

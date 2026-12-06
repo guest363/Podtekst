@@ -307,9 +307,15 @@ pub fn is_absence_item(section_id: &str, role: SectionRole, text: &str) -> bool 
         "не упоминалось",
         "не применимо",
         "информация отсутствует",
+        "не удалось составить",
+        "не удалось сформировать",
+        "недостаточно данных для итогов",
         "none",
         "not discussed",
         "n/a",
+        "i couldn t produce",
+        "could not generate",
+        "no speech was captured",
     ];
     let markers: &[&str] = match section_id {
         "decisions" => DECISION_MARKERS,

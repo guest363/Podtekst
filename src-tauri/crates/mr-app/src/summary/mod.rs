@@ -188,6 +188,26 @@ pub fn invalidate_model_cache() {
     MODEL_GEN.fetch_add(1, Ordering::SeqCst);
 }
 
+pub(crate) fn rename_speaker_in_summary(
+    parent: &std::path::Path,
+    stem: &str,
+    aliases: &[String],
+    new_name: &str,
+    new_rev: Option<&str>,
+) {
+    let paths = store::summary_paths(parent, stem, stem.to_string());
+    if !paths.json.is_file() {
+        return;
+    }
+    if let Ok(raw) = std::fs::read_to_string(&paths.json) {
+        if let Ok(mut artifact) = mr_summarize::artifact::parse_artifact(&raw) {
+            if artifact.apply_speaker_rename(aliases, new_name, new_rev) {
+                let _ = store::write(&paths, &artifact);
+            }
+        }
+    }
+}
+
 pub(super) fn model_generation() -> u64 {
     MODEL_GEN.load(Ordering::SeqCst)
 }

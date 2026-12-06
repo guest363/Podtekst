@@ -96,7 +96,42 @@ const noDeadline = $derived(english ? 'deadline not stated' : 'срок не н�
     </div>
   {/if}
 
-  {#each record.sections as section (section.id)}
+{#snippet itemBody(
+  item: SummaryItem,
+  isLowConfidence: boolean,
+  confidenceNote: string | undefined,
+  turns: number[],
+)}
+  <span class="summary-bullet" aria-hidden="true">•</span>
+  <span class="summary-text">
+    {#each renderInline(item.text) as seg}
+      {#if seg.kind === 'bold'}
+        <strong>{seg.value}</strong>
+      {:else if seg.kind === 'code'}
+        <code>{seg.value}</code>
+      {:else}{seg.value}{/if}
+    {/each}
+    {#if item.role === 'task'}
+      <span class="summary-task">
+        — {item.task?.assignee || noAssignee}, {item.task?.deadline || noDeadline}
+      </span>
+    {/if}
+    {#if isLowConfidence}
+      <span class="summary-low-badge">
+        неточно{confidenceNote ? `: ${confidenceNote}` : ''}
+      </span>
+    {/if}
+    {#if turns.length > 0}
+      <span class="summary-timecode">
+        {fmtClockShort(utterances[turns[0]]?.start ?? 0)}{turns.length > 1
+          ? ` · ${turns.length} репл.`
+          : ''}
+      </span>
+    {/if}
+  </span>
+{/snippet}
+
+{#each record.sections as section (section.id)}
     {#if section.items.length > 0}
       <section class="summary-section">
         <h3 class="summary-heading" tabindex="-1">{section.title}</h3>
@@ -122,26 +157,7 @@ const noDeadline = $derived(english ? 'deadline not stated' : 'срок не н�
                     : 'Подсветить реплики в расшифровке'}
                   onclick={() => onselectevidence?.(section.id, i, item, turns)}
                 >
-                  <span class="summary-bullet" aria-hidden="true">•</span>
-                  <span class="summary-text">
-                    {#each renderInline(item.text) as seg}
-                      {#if seg.kind === 'bold'}
-                        <strong>{seg.value}</strong>
-                      {:else if seg.kind === 'code'}
-                        <code>{seg.value}</code>
-                      {:else}{seg.value}{/if}
-                    {/each}
-                    {#if item.role === 'task'}
-                      <span class="summary-task">
-                        — {item.task?.assignee || noAssignee}, {item.task?.deadline || noDeadline}
-                      </span>
-                    {/if}
-                    <span class="summary-timecode">
-                      {fmtClockShort(utterances[turns[0]]?.start ?? 0)}{turns.length > 1
-                        ? ` · ${turns.length} репл.`
-                        : ''}
-                    </span>
-                  </span>
+                  {@render itemBody(item, isLowConfidence, confidenceNote, turns)}
                 </button>
                 <button
                   type="button"
@@ -164,21 +180,7 @@ const noDeadline = $derived(english ? 'deadline not stated' : 'срок не н�
                   {/if}
                 </button>
               {:else}
-                <span class="summary-bullet" aria-hidden="true">•</span>
-                <span class="summary-text">
-                  {#each renderInline(item.text) as seg}
-                    {#if seg.kind === 'bold'}
-                      <strong>{seg.value}</strong>
-                    {:else if seg.kind === 'code'}
-                      <code>{seg.value}</code>
-                    {:else}{seg.value}{/if}
-                  {/each}
-                  {#if item.role === 'task'}
-                    <span class="summary-task">
-                      — {item.task?.assignee || noAssignee}, {item.task?.deadline || noDeadline}
-                    </span>
-                  {/if}
-                </span>
+                {@render itemBody(item, isLowConfidence, confidenceNote, turns)}
               {/if}
             </li>
           {/each}
@@ -490,6 +492,16 @@ const noDeadline = $derived(english ? 'deadline not stated' : 'срок не н�
   }
   .summary-task {
     color: var(--text-muted);
+  }
+  .summary-low-badge {
+    display: inline-block;
+    margin-left: 6px;
+    padding: 0 5px;
+    border-radius: 4px;
+    background: #f5ebd1;
+    color: #7c5812;
+    font-size: 11px;
+    line-height: 1.5;
   }
   .summary-meta {
     border-top: 1px solid var(--border-soft);

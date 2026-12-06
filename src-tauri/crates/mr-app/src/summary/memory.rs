@@ -61,6 +61,15 @@ pub fn logical_cores() -> usize {
 
 const UMA_CRITICAL_FREE_MB: u64 = 512;
 
+pub fn required_free_mb_with_reranker(context_tokens: u32, include_reranker: bool) -> u64 {
+    let base = config::required_free_mb_for(context_tokens);
+    if include_reranker {
+        base.saturating_add(config::reranker_required_free_mb())
+    } else {
+        base
+    }
+}
+
 /// Предзапуск: жёсткий total и свободная память. Если тот же sidecar уже
 /// загружен, свободную память не проверяем — иначе второй job на 16 ГиБ
 /// получал бы low_memory при живом sidecar в RSS.
@@ -86,6 +95,16 @@ pub fn precheck(sidecar_loaded: bool) -> Result<GuardInfo, MemoryError> {
                     required_mb,
                     context_tokens,
                 });
+            }
+            let reranker_ready = super::catalog::reranker_dir().is_some();
+            let with_reranker = required_free_mb_with_reranker(context_tokens, reranker_ready);
+            if reranker_ready && available < with_reranker {
+                log::warn!(
+                    target: "summary.memory",
+                    available_mb = available,
+                    required_with_reranker_mb = with_reranker;
+                    "ev=summary.memory.reranker_tight"
+                );
             }
         }
         // Память неизвестна — отказывать не за что, поэтому только warning.

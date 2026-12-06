@@ -3,13 +3,22 @@ use std::time::{Duration, Instant};
 
 use mr_audio::capture::{ActiveAudioClient, DetectionCapability};
 
-use super::apps::{matched_clients, MatchedApp, GENERIC_CALL};
+use super::apps::{matched_clients, AppKind, MatchedApp, GENERIC_CALL};
 use crate::config::AutoDetectMode;
 
 const START_DEBOUNCE_TICKS: u8 = 2;
 const START_DEBOUNCE_MIN: Duration = Duration::from_secs(2);
 const STOP_COOLDOWN: Duration = Duration::from_secs(10);
+const BROWSER_STOP_COOLDOWN: Duration = Duration::from_secs(25);
 const SUPPRESS_RELEASE: Duration = Duration::from_secs(10);
+
+fn stop_cooldown(app: MatchedApp) -> Duration {
+    if app.kind == AppKind::Browser {
+        BROWSER_STOP_COOLDOWN
+    } else {
+        STOP_COOLDOWN
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct PromptInfo {
@@ -203,7 +212,7 @@ impl Detector {
                 };
                 return Vec::new();
             }
-            if now.saturating_duration_since(last_seen) >= STOP_COOLDOWN {
+            if now.saturating_duration_since(last_seen) >= stop_cooldown(app) {
                 self.phase = Phase::Idle;
                 return vec![DetectorAction::StopAutoRecording { slug: app.slug }];
             }

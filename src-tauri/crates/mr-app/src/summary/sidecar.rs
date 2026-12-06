@@ -149,6 +149,8 @@ pub struct SidecarBackend {
     /// Потолок контекста после аварийного переключения с GPU на CPU.
     ctx_cap: Option<u32>,
     load_ms: u64,
+    last_truncated: bool,
+    truncated_generations: usize,
     http_tokens: ureq::Agent,
     http_generate: ureq::Agent,
     probed: Option<(u16, PathBuf, u32)>,
@@ -177,6 +179,8 @@ impl SidecarBackend {
             gpu_integrated,
             ctx_cap: None,
             load_ms: 0,
+            last_truncated: false,
+            truncated_generations: 0,
             http_tokens: ureq::AgentBuilder::new()
                 .timeout_connect(Duration::from_secs(2))
                 .timeout_read(Duration::from_secs(30))
@@ -382,7 +386,14 @@ impl SidecarBackend {
         });
         let cap = stream_cap(req.max_tokens);
         let reader = BufReader::new(response.into_reader().take(cap as u64 + 1));
-        let text = read_stream(reader, req.max_tokens, cap, cancel, on_event)?;
+        let (text, finish_reason) =
+            read_stream_with_meta(reader, req.max_tokens, cap, cancel, on_event)?;
+        let truncated = finish_reason.as_deref() == Some("length");
+        self.last_truncated = truncated;
+        if truncated {
+            self.truncated_generations += 1;
+            crate::note!("summary: completion truncated by max_tokens (finish_reason=length)");
+        }
         Ok(sanitize_output(&text))
     }
 }
@@ -413,6 +424,9 @@ fn completion_body(req: &GenerateRequest, include_grammar: bool) -> serde_json::
         "return_progress": true,
         "sse_ping_interval": 30,
     });
+    if let Some(pp) = req.presence_penalty {
+        body["presence_penalty"] = serde_json::json!(pp);
+    }
     if include_grammar {
         if let Some(grammar) = req.grammar.as_deref() {
             body["grammar"] = serde_json::Value::String(grammar.to_owned());
@@ -421,6 +435,7 @@ fn completion_body(req: &GenerateRequest, include_grammar: bool) -> serde_json::
     body
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn read_stream<R: BufRead>(
     reader: R,
     max_tokens: u32,
@@ -428,10 +443,21 @@ fn read_stream<R: BufRead>(
     cancel: &CancelToken,
     on_event: &mut dyn FnMut(BackendEvent),
 ) -> Result<String, BackendError> {
+    read_stream_with_meta(reader, max_tokens, cap, cancel, on_event).map(|(text, _)| text)
+}
+
+fn read_stream_with_meta<R: BufRead>(
+    reader: R,
+    max_tokens: u32,
+    cap: usize,
+    cancel: &CancelToken,
+    on_event: &mut dyn FnMut(BackendEvent),
+) -> Result<(String, Option<String>), BackendError> {
     let mut text = String::new();
     let mut bytes = 0usize;
     let mut done = 0u32;
     let mut prefilled = 0u64;
+    let mut finish_reason: Option<String> = None;
     let mut finished = false;
     for line in reader.lines() {
         cancel.check()?;
@@ -462,6 +488,12 @@ fn read_stream<R: BufRead>(
                 tokens_total: max_tokens,
             });
         }
+        if let Some(reason) = value
+            .pointer("/choices/0/finish_reason")
+            .and_then(|v| v.as_str())
+        {
+            finish_reason = Some(reason.to_owned());
+        }
         if let Some(delta) = value
             .pointer("/choices/0/delta/content")
             .and_then(|v| v.as_str())
@@ -485,7 +517,7 @@ fn read_stream<R: BufRead>(
         tokens_done: max_tokens,
         tokens_total: max_tokens,
     });
-    Ok(text)
+    Ok((text, finish_reason))
 }
 
 fn error_peak(error: &super::memory::MemoryError) -> u64 {
@@ -561,6 +593,14 @@ impl SummaryBackend for SidecarBackend {
 
     fn last_load_ms(&self) -> u64 {
         self.load_ms
+    }
+
+    fn last_truncated(&self) -> bool {
+        self.last_truncated
+    }
+
+    fn truncated_generations(&self) -> usize {
+        self.truncated_generations
     }
 }
 

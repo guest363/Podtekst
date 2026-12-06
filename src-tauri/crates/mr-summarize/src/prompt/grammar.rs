@@ -366,7 +366,8 @@ pub fn build_verify_with_nonce(
             }
             let spk = sanitize_data(&u.speaker.split_whitespace().collect::<Vec<_>>().join(" "));
             let txt = sanitize_data(&u.text.split_whitespace().collect::<Vec<_>>().join(" "));
-            body.push_str(&format!("[#{} | {}]: {}\n", turn_idx, spk, txt));
+            body.push_str(&crate::prompt::format_turn_line(turn_idx, &spk, &txt));
+            body.push('\n');
         }
     }
     user.push_str(&data_block(nonce, body.trim_end()));

@@ -95,9 +95,9 @@ pub(super) fn dedupe(items: &mut Vec<Scored>, role: SectionRole, lexical_shared:
         let cand_nums = super::rules::numeric_tokens(&candidate.item.text);
         let duplicate = kept.iter_mut().enumerate().find(|(index, existing)| {
             let shared_turn = shares_source_turn(&candidate.item, &existing.item);
+            let ex_nums = &kept_nums[*index];
             if !shared_turn {
                 // Пункты из разных реплик с разными явными числами (этап 1 vs 2) — не дубли.
-                let ex_nums = &kept_nums[*index];
                 if !cand_nums.is_empty() && !ex_nums.is_empty() && cand_nums != *ex_nums {
                     return false;
                 }
@@ -107,11 +107,11 @@ pub(super) fn dedupe(items: &mut Vec<Scored>, role: SectionRole, lexical_shared:
             if j >= 0.8 {
                 return true;
             }
+            let inter = tokens.intersection(other).count();
+            let containment = inter as f64 / tokens.len().min(other.len()).max(1) as f64;
             if !lexical_shared || !shared_turn || tokens.is_empty() || other.is_empty() {
                 return false;
             }
-            let inter = tokens.intersection(other).count();
-            let containment = inter as f64 / tokens.len().min(other.len()).max(1) as f64;
             if role == SectionRole::Status {
                 inter >= 3 && (containment >= 0.60 || j >= 0.45)
             } else {

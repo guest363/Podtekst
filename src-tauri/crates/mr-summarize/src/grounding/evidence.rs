@@ -101,7 +101,9 @@ pub(super) fn verify_all(
                         SectionRole::Decision => {
                             verify_decision(item, eval, utterances, &stems, known)
                         }
-                        SectionRole::Task => verify_task(item, eval, utterances, &stems, known),
+                        SectionRole::Task => {
+                            verify_task(item, eval, utterances, &stems, known, preset)
+                        }
                         _ => None,
                     };
                     emit_outcome_warnings(section.role, item, &verified, warnings);
@@ -205,7 +207,7 @@ pub(super) fn verify_all(
                                     .map(|it| mark_missing_verifier(it, ctx.language))
                             }
                             VerifyKind::Task => {
-                                verify_task(p.item, p.eval, utterances, &stems, known)
+                                verify_task(p.item, p.eval, utterances, &stems, known, ctx.preset)
                                     .map(|it| mark_missing_verifier(it, ctx.language))
                             }
                             VerifyKind::Question | VerifyKind::AttributedClaim => {
@@ -658,10 +660,12 @@ fn verify_task(
     utterances: &[Utterance],
     stems: &[HashSet<String>],
     known: &[String],
+    preset: &Preset,
 ) -> Option<SummaryItem> {
     if utterances.is_empty() || eval.candidates.is_empty() || cues::task_rejected(&item.text) {
         return None;
     }
+    let collapsed = crate::prompt::is_diarization_collapsed(utterances, preset);
     let item_stems = text::stem_set(&item.text);
     let ordered = prioritized_turns(eval, &item_stems, stems);
 
@@ -669,7 +673,7 @@ fn verify_task(
         if item_stems.is_disjoint(&stems[turn_idx]) {
             continue;
         }
-        if let Some(verified) = direct_task(item, turn_idx, utterances, known) {
+        if let Some(verified) = direct_task(item, turn_idx, utterances, known, collapsed) {
             let source_turns = merge_source_turns(&[turn_idx], &eval.source_turns, utterances);
             return Some(SummaryItem {
                 source_turns,
@@ -704,6 +708,7 @@ fn direct_task(
     turn_idx: usize,
     utterances: &[Utterance],
     known: &[String],
+    collapsed: bool,
 ) -> Option<SummaryItem> {
     let turn = &utterances[turn_idx];
     let source = &turn.text;
@@ -735,7 +740,13 @@ fn direct_task(
         })
     })?;
 
-    let mut assignee = extract::assignee_for(source, None, Some(&turn.speaker), known, kind);
+    let mut assignee = extract::assignee_for(
+        source,
+        None,
+        if collapsed { None } else { Some(&turn.speaker) },
+        known,
+        kind,
+    );
     if assignee.is_none() {
         for &ev_idx in cited.iter().skip(1) {
             let ev = &utterances[ev_idx];
@@ -747,7 +758,7 @@ fn direct_task(
                 if let Some(who) = extract::assignee_for(
                     &ev.text,
                     Some(&ev.text),
-                    Some(&ev.speaker),
+                    if collapsed { None } else { Some(&ev.speaker) },
                     known,
                     ev_kind,
                 ) {
@@ -756,6 +767,13 @@ fn direct_task(
                 }
             }
         }
+    }
+    if collapsed
+        && assignee
+            .as_deref()
+            .is_some_and(|a| text::normalize(a) == "я")
+    {
+        assignee = None;
     }
     let local_due_turns: Vec<usize> = cited
         .iter()

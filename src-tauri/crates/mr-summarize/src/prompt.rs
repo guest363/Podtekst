@@ -172,11 +172,39 @@ pub(crate) fn data_block(nonce: &str, body: &str) -> String {
     format!("\n<<<DATA_{nonce}_BEGIN>>>\n{body}\n<<<DATA_{nonce}_END>>>\n")
 }
 
+pub(crate) fn is_diarization_collapsed(utterances: &[Utterance], preset: &Preset) -> bool {
+    if preset.id == "lecture" {
+        return false;
+    }
+    let non_empty: Vec<&Utterance> = utterances
+        .iter()
+        .filter(|u| !u.text.trim().is_empty())
+        .collect();
+    if non_empty.len() < 6 {
+        return false;
+    }
+    let mut distinct = std::collections::HashSet::new();
+    for u in non_empty {
+        let spk = crate::text::normalize(&u.speaker);
+        if !spk.is_empty() {
+            distinct.insert(spk);
+        }
+    }
+    distinct.len() <= 1
+}
+
 pub(crate) fn sanitize_data(text: &str) -> String {
-    text.replace("<|im_start|>", "< |im_start| >")
+    let clean = replace_ascii_ci(text, "<think>", "< think >");
+    let clean = replace_ascii_ci(&clean, "</think>", "< /think >");
+    clean
+        .replace("<|im_start|>", "< |im_start| >")
         .replace("<|im_end|>", "< |im_end| >")
         .replace("<start_of_turn>", "< start_of_turn >")
         .replace("<end_of_turn>", "< end_of_turn >")
+}
+
+pub(crate) fn format_turn_line(index: usize, speaker: &str, text: &str) -> String {
+    format!("[#{index} | {speaker}]: {text}")
 }
 
 const COALESCE_GAP_SEC: f64 = 3.0;
@@ -261,7 +289,7 @@ pub(crate) fn format_transcript_turns<'a>(
             cur_chars += text_chars + 1;
             cur_turns += 1;
         } else {
-            lines.push(format!("[#{index} | {speaker}]: {text}"));
+            lines.push(format_turn_line(index, &speaker, &text));
             prev_speaker = speaker;
             cur_chars = text_chars;
             cur_turns = 1;
@@ -320,6 +348,30 @@ pub(crate) fn append_speakers(user: &mut String, utterances: &[Utterance], langu
                 "Внимание: анонимная метка вроде «Собеседник 1» может относиться к разным участникам — различай их по обращениям в репликах, не смешивай разных людей и не приписывай неподтверждённые фамилии.\n",
             );
         }
+    }
+}
+
+pub(crate) fn append_collapse_guard(
+    user: &mut String,
+    preset: &Preset,
+    utterances: &[Utterance],
+    language: Language,
+) {
+    let has_ya = crate::extract::speaker_names(utterances)
+        .into_iter()
+        .any(|s| matches!(crate::text::normalize(&s).as_str(), "я" | "me"));
+    if is_diarization_collapsed(utterances, preset) {
+        user.push_str(if language == Language::En {
+            "One-mic notice: all turns share one label — never assign tasks from speaker label or \"Me\" unless a person is explicitly named in the spoken text.\n"
+        } else {
+            "Внимание (один канал): все реплики помечены одним спикером — не выводи исполнителя из метки спикера или «Я», ставь исполнителя только если имя прямо названо в тексте.\n"
+        });
+    } else if !has_ya && !utterances.is_empty() {
+        user.push_str(if language == Language::En {
+            "Do not use \"Me\" or \"I\" as an assignee.\n"
+        } else {
+            "Не указывай «Я» в качестве исполнителя.\n"
+        });
     }
 }
 

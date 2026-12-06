@@ -99,6 +99,7 @@ pub fn build_json_map_slice(
         ));
     }
     append_speakers(&mut user, all_utterances, language);
+    crate::prompt::append_collapse_guard(&mut user, preset, all_utterances, language);
     if preset.protocol_mode == ProtocolMode::Strict {
         if en {
             user.push_str(&format!(
@@ -148,7 +149,8 @@ pub fn build_json_map_slice(
              (2) every unconditional one-off personal commitment or direct assignment (including direct chair or lead assignments -> \"task\"; assignee: committing speaker with explicit \"I will/take/check\" self-commitment ONLY and never when \"Я\" delegates \"you...\" or gives an example, direct addressee, or named subject; never a 1-word echo, work estimate, completed in-meeting action, hypothetical example, or \"ready only if...\" readiness; due strictly temporal, never conditions); \
              (3) 2-3 major facts, risks, blockers, or voiced open questions. \
              Keep each summary telegraphic (<=120 chars, 1 atomic topic from 1-3 adjacent turns; never stitch unrelated topics). \
-             Keep numbers, counts, roles, and causes literal from speech — never expand clipped/garbled spoken terms into unstated outside brand/product names. Preceding context block is read-only.\n"
+             Keep numbers, counts, roles, and causes literal from speech — never expand clipped/garbled spoken terms into unstated outside brand/product names. Preceding context block is read-only. \
+             NEVER record meta-comments about segment boundaries, cutoffs, or missing continuation (e.g. \"the chunk ends before...\") as questions or facts.\n"
         ));
     } else {
         user.push_str(&format!(
@@ -157,7 +159,8 @@ pub fn build_json_map_slice(
              (2) все безусловные личные обязательства и прямые поручения на будущее (включая прямые поручения ведущего -> «task»; assignee: взявший спикер с явным «я сделаю/беру/проверю» — НИКОГДА не ставь «Я» при делегировании «ты/у тебя» или примере — прямой адресат или названный субъект задачи; без однословных эхо-вставок, оценок трудоёмкости, уже сделанного на встрече, гипотетических примеров и «готов только если...»; due — только временной срок, не условие); \
              (3) 2–3 ключевых факта, риска, блокера или реально озвученных открытых вопроса. \
              Пиши summary телеграфно (до 120 символов, 1 событие = 1 атомарная мысль из 1–3 смежных реплик; не склеивай разные темы). \
-             Сохраняй числа, количество, роли и причины близко к словам спикера — не додумывай сокращённые или нечёткие слова в сторонние бренды и внешние термины. Контекст до чанка служит только для связности — из него события не дублируй.\n"
+             Сохраняй числа, количество, роли и причины близко к словам спикера — не додумывай сокращённые или нечёткие слова в сторонние бренды и внешние термины. Контекст до чанка служит только для связности — из него события не дублируй. \
+             НИКОГДА не записывай в события или вопросы мета-комментарии о границах фрагмента, обрыве текста или конце чанка.\n"
         ));
     }
 
@@ -265,7 +268,7 @@ fn append_fenced_context_before(
         chars += line_len;
         let spk = sanitize_data(&compact_ws(&utterances[idx].speaker));
         let txt = sanitize_data(&compact_ws(text));
-        prev_lines.push(format!("[#{idx} | {spk}]: {txt}"));
+        prev_lines.push(crate::prompt::format_turn_line(idx, &spk, &txt));
     }
     if prev_lines.is_empty() {
         return;

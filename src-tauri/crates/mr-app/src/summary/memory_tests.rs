@@ -25,3 +25,11 @@ fn low_system_message_uses_manifest_ram_threshold() {
     let msg = MemoryError::LowSystem { total_mb: 8192 }.user_message();
     assert!(msg.contains("16 ГБ ОЗУ"), "{msg}");
 }
+
+#[test]
+fn required_free_accounts_for_reranker_when_enabled() {
+    let llm_only = required_free_mb_with_reranker(16_384, false);
+    let with_rerank = required_free_mb_with_reranker(16_384, true);
+    assert!(with_rerank > llm_only);
+    assert_eq!(with_rerank - llm_only, config::reranker_required_free_mb());
+}

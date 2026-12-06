@@ -442,3 +442,22 @@ fn task_parser_cleans_comma_or_duplicate_meta_and_rejects_now_deadline() {
     assert_eq!(anon_tasks.items[0].task.as_ref().unwrap().assignee, None);
     assert_eq!(anon_tasks.items[1].task.as_ref().unwrap().assignee, None);
 }
+
+#[test]
+fn refusal_phrases_are_treated_as_absence_in_generic_sections() {
+    assert!(is_absence_item(
+        "questions",
+        SectionRole::Plain,
+        "не обсуждалось"
+    ));
+    assert!(is_absence_item(
+        "summary",
+        SectionRole::Plain,
+        "Не удалось составить."
+    ));
+    assert!(is_absence_item(
+        "summary",
+        SectionRole::Plain,
+        "I couldn't produce."
+    ));
+}

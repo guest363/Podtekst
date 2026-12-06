@@ -31,6 +31,7 @@ pub struct GenerateRequest {
     pub temperature: f64,
     pub top_p: f64,
     pub repeat_penalty: f64,
+    pub presence_penalty: Option<f64>,
     pub seed: u64,
     pub n_ctx: u32,
     pub threads: u32,
@@ -69,6 +70,12 @@ pub trait SummaryBackend: Send {
     ) -> Result<String, BackendError>;
     fn shutdown(&mut self);
     fn last_load_ms(&self) -> u64 {
+        0
+    }
+    fn last_truncated(&self) -> bool {
+        false
+    }
+    fn truncated_generations(&self) -> usize {
         0
     }
 }

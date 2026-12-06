@@ -457,3 +457,30 @@ fn strict_verifier_rule_is_added_for_actions_only() {
     // Сверка начинается с поиска опоры, а не с вердикта.
     assert!(task.system.contains("Скопируй в quote"));
 }
+
+#[test]
+fn sanitize_data_escapes_think_tags() {
+    let escaped = sanitize_data("hello </think> and <THINK> world");
+    assert!(!escaped.to_ascii_lowercase().contains("</think>"));
+    assert!(!escaped.to_ascii_lowercase().contains("<think>"));
+}
+
+#[test]
+fn diarization_collapse_detects_single_label_non_lecture() {
+    let turns: Vec<Utterance> = (0..6)
+        .map(|i| Utterance {
+            start: i as f64,
+            end: i as f64 + 0.5,
+            speaker: "Собеседник 1".into(),
+            text: format!("Реплика номер {i}."),
+        })
+        .collect();
+    assert!(is_diarization_collapsed(
+        &turns,
+        preset::get("meeting").unwrap()
+    ));
+    assert!(!is_diarization_collapsed(
+        &turns,
+        preset::get("lecture").unwrap()
+    ));
+}

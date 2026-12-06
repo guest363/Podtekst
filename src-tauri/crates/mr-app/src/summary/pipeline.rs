@@ -1,8 +1,8 @@
 use std::time::Instant;
 
 use mr_summarize::artifact::{
-    ArtifactClassification, Generator, PresetInfo, Provenance, SourceInfo, SummaryArtifact,
-    SummaryBody, Timings, Warning,
+    ArtifactClassification, Generator, PresetInfo, Provenance, SummaryArtifact, SummaryBody,
+    Timings, Warning,
 };
 use mr_summarize::{
     classify, parse, preset, prompt, text, ClaimVerifier, Detail, NoReranker, PairScorer,
@@ -54,22 +54,26 @@ pub fn run(
     let started = Instant::now();
     let source = std::fs::read_to_string(&spec.paths.transcript)
         .map_err(|_| super::SummaryJobError::NoTranscript)?;
-    let transcript = Transcript::from_json(&source).map_err(|_| super::SummaryJobError::NoText)?;
-    let check = classify::validate_source(&transcript).map_err(|e| match e {
+    let raw_transcript =
+        Transcript::from_json(&source).map_err(|_| super::SummaryJobError::NoText)?;
+    let check = classify::validate_source(&raw_transcript).map_err(|e| match e {
         SummaryError::TooShort { .. } => super::SummaryJobError::TooShort,
         _ => super::SummaryJobError::NoText,
     })?;
     let preset_owned = super::catalog::resolve_preset(&spec.preset_id)
         .ok_or(super::SummaryJobError::InvalidPreset)?;
     let preset = &preset_owned;
-    let rev = mr_summarize::artifact::source_rev(&transcript.utterances);
+    let rev = mr_summarize::artifact::source_rev(&raw_transcript.utterances);
+    let hotwords = crate::config::effective_hotwords();
+    let transcript =
+        mr_summarize::text::respell_transcript_with_hotwords(&raw_transcript, &hotwords);
     let language = mr_summarize::text::language_of(&transcript.full_text());
     let output_language = if language == text::Language::En {
         text::Language::En
     } else {
         text::Language::Ru
     };
-    let classification = classify::classify(&transcript);
+    let classification = classify::classify(&raw_transcript);
     let info = backend.probe().map_err(map_backend)?;
     cancel.check().map_err(map_backend)?;
 
@@ -136,6 +140,18 @@ pub fn run(
             truncated = coverage < 1.0;
             chunk_count = plan.requests.len();
             reduce_levels = 1;
+            let cache_key = if chunk_count > 1 && info.runtime != "fake" {
+                Some(super::cache::reconciled_key(
+                    &rev,
+                    preset,
+                    spec.detail,
+                    output_language,
+                    &spec.model_sha,
+                    info.n_ctx,
+                ))
+            } else {
+                None
+            };
             let parsed = structured_map::run_structured_map(
                 backend,
                 preset,
@@ -144,6 +160,7 @@ pub fn run(
                 output_language,
                 &mut ctx,
                 &mut warnings,
+                cache_key.as_deref(),
             )?;
             (parsed, None)
         }
@@ -320,6 +337,7 @@ pub fn run(
     warnings.sort_by_key(|w| format!("{w:?}"));
     warnings.dedup();
 
+    let truncated_generations = backend.truncated_generations();
     let total_ms = started.elapsed().as_millis() as u64;
     let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
     let mut artifact = SummaryArtifact {
@@ -327,14 +345,7 @@ pub fn run(
         schema_minor: mr_summarize::artifact::SCHEMA_MINOR,
         id: super::id::new_job_id(),
         generated_at: now.clone(),
-        source: SourceInfo {
-            schema: 1,
-            rev,
-            utterances: transcript.non_empty_texts().count(),
-            chars,
-            language,
-            duration_sec: duration(&transcript),
-        },
+        source: mr_summarize::artifact::source_info(&raw_transcript, rev),
         classification: ArtifactClassification::from_classification(
             &classification,
             now,
@@ -392,6 +403,7 @@ pub fn run(
             parser_retries: retry.retries,
             parser_recovered: grounded.parser_recovered,
             retry_reason: retry.reason,
+            truncated_generations,
         },
     };
     artifact
@@ -511,9 +523,11 @@ fn generate_with_retry(
             .map_err(map_backend)?,
         &prompt_request.nonce,
     );
-    // Плоский ответ и оборванный JSON со спасёнными секциями разбираются без повторного прогона.
+    // Плоский ответ и оборванный JSON со спасёнными секциями разбираются без повторного прогона,
+    // но если поток оборвался по max_tokens и ответ пустой/частичный — запускаем retry.
+    let truncated_single = backend.last_truncated();
     match parse_single_pass_output(&out, preset, output_language, &transcript.utterances) {
-        Ok(mut parsed) => {
+        Ok(mut parsed) if !truncated_single => {
             if injected {
                 mark_injection(&mut parsed);
             }
@@ -522,7 +536,7 @@ fn generate_with_retry(
                 prompt: prompt_request,
             })
         }
-        Err(_) => {
+        Ok(_) | Err(_) => {
             let structured_single = prompt_request
                 .req
                 .grammar
@@ -530,7 +544,11 @@ fn generate_with_retry(
                 .is_some_and(|g| g.contains("\"turns\""));
             let repair = if structured_single {
                 PromptRequest {
-                    req: request_seed(&prompt_request.req, 43),
+                    req: structured_map::diagnostic_repair_req(
+                        &prompt_request.req,
+                        truncated_single,
+                        output_language,
+                    ),
                     nonce: prompt_request.nonce.clone(),
                 }
             } else {
@@ -613,6 +631,7 @@ impl ClaimVerifier for BackendClaimVerifier<'_> {
         req.req.temperature = 0.0;
         req.req.top_p = 1.0;
         req.req.repeat_penalty = 1.0;
+        req.req.presence_penalty = None;
         if !budget::fits(self.backend, &req.req, self.cancel, 0).unwrap_or(false) {
             return Err("verify prompt exceeds context".to_string());
         }
@@ -738,6 +757,8 @@ fn effective_max_tokens(detail: Detail, chars: usize) -> u32 {
     }
 }
 
+const SUMMARY_PRESENCE_PENALTY: f64 = 0.25;
+
 fn request(
     info: &BackendInfo,
     prompt: mr_summarize::prompt::Prompt,
@@ -753,6 +774,7 @@ fn request(
             temperature: 0.2,
             top_p: 0.9,
             repeat_penalty: 1.05,
+            presence_penalty: Some(SUMMARY_PRESENCE_PENALTY),
             seed: 42,
             n_ctx: info.n_ctx,
             threads: info.threads,
@@ -767,19 +789,6 @@ fn request_seed(req: &GenerateRequest, seed: u64) -> GenerateRequest {
     let mut retry = req.clone();
     retry.seed = seed;
     retry
-}
-
-fn duration(transcript: &Transcript) -> f64 {
-    let end = transcript.utterances.iter().map(|u| u.end).reduce(f64::max);
-    let start = transcript
-        .utterances
-        .iter()
-        .map(|u| u.start)
-        .reduce(f64::min);
-    match (end, start) {
-        (Some(end), Some(start)) => (end - start).max(0.0),
-        _ => 0.0,
-    }
 }
 
 #[cfg(test)]

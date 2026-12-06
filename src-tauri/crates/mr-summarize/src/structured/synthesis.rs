@@ -99,6 +99,22 @@ pub fn build_single_pass(
     build_single_pass_with_nonce(preset, utterances, language, detail, &nonce)
 }
 
+fn effective_cap_hint(detail: Detail, utterances: &[Utterance]) -> usize {
+    let total_chars: usize = utterances
+        .iter()
+        .map(|u| u.text.trim().chars().count())
+        .sum();
+    match detail {
+        Detail::Short => 3,
+        Detail::Normal if total_chars < 6_000 => 4,
+        Detail::Normal if total_chars >= 18_000 => 7,
+        Detail::Normal => 6,
+        Detail::Long if total_chars < 8_000 => 6,
+        Detail::Long if total_chars < 18_000 => 8,
+        Detail::Long => 9,
+    }
+}
+
 pub fn build_single_pass_with_nonce(
     preset: &Preset,
     utterances: &[Utterance],
@@ -115,11 +131,7 @@ pub fn build_single_pass_with_nonce(
         .any(|s| matches!(s.role, SectionRole::Decision | SectionRole::Task));
     let en = language == Language::En;
     let system = synthesis_system_rules(preset, en, has_action, true);
-    let cap_hint = match detail {
-        Detail::Short => 3,
-        Detail::Normal => 6,
-        Detail::Long => 9,
-    };
+    let cap_hint = effective_cap_hint(detail, utterances);
 
     let mut user = String::new();
     append_section_list(&mut user, preset.sections.iter(), en);
@@ -129,6 +141,7 @@ pub fn build_single_pass_with_nonce(
         format!("Собирай до {cap_hint} ёмких пунктов на раздел.\n")
     });
     append_speakers(&mut user, utterances, language);
+    crate::prompt::append_collapse_guard(&mut user, preset, utterances, language);
     let total = utterances
         .iter()
         .filter(|u| !u.text.trim().is_empty())
@@ -167,11 +180,7 @@ pub fn build_synthesis(
 
     let en = language == Language::En;
     let nonce = new_nonce(utterances);
-    let cap_hint = match detail {
-        Detail::Short => 3,
-        Detail::Normal => 6,
-        Detail::Long => 9,
-    };
+    let cap_hint = effective_cap_hint(detail, utterances);
     let system = synthesis_system_rules(preset, en, has_dec || has_task, false);
 
     let mut user = String::new();
@@ -195,6 +204,7 @@ pub fn build_synthesis(
         }
     }
     append_speakers(&mut user, utterances, language);
+    crate::prompt::append_collapse_guard(&mut user, preset, utterances, language);
 
     let decisions_raw: Vec<&ReconciledEvent> = if has_dec {
         plan.events

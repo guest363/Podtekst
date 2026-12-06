@@ -220,6 +220,10 @@ pub struct Generator {
     pub timings_ms: Timings,
 }
 
+fn is_zero_usize(value: &usize) -> bool {
+    *value == 0
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Provenance {
     pub mode: String,
@@ -230,6 +234,8 @@ pub struct Provenance {
     pub parser_retries: usize,
     pub parser_recovered: usize,
     pub retry_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub truncated_generations: usize,
 }
 
 impl Default for Provenance {
@@ -243,6 +249,7 @@ impl Default for Provenance {
             parser_retries: 0,
             parser_recovered: 0,
             retry_reason: None,
+            truncated_generations: 0,
         }
     }
 }
@@ -305,6 +312,83 @@ impl SummaryArtifact {
         }
         Ok(())
     }
+
+    pub fn apply_speaker_rename(
+        &mut self,
+        old_aliases: &[String],
+        new_name: &str,
+        new_source_rev: Option<&str>,
+    ) -> bool {
+        let target = new_name.trim();
+        if target.is_empty() || old_aliases.is_empty() {
+            return false;
+        }
+        let alias_norms: Vec<String> = old_aliases
+            .iter()
+            .map(|a| crate::text::normalize(a))
+            .filter(|n| !n.is_empty())
+            .collect();
+        if alias_norms.is_empty() {
+            return false;
+        }
+        let mut changed = false;
+        for sec in &mut self.summary.sections {
+            for item in &mut sec.items {
+                if let Some(task) = item.task.as_mut() {
+                    if let Some(assignee) = task.assignee.as_ref() {
+                        let norm = crate::text::normalize(assignee);
+                        if alias_norms.contains(&norm) && assignee != target {
+                            task.assignee = Some(target.to_owned());
+                            changed = true;
+                        }
+                    }
+                }
+                for alias in old_aliases {
+                    let alias = alias.trim();
+                    if alias.is_empty() || alias == target {
+                        continue;
+                    }
+                    let updated = replace_whole_phrase(&item.text, alias, target);
+                    if updated != item.text {
+                        item.text = updated;
+                        changed = true;
+                    }
+                }
+            }
+        }
+        if let Some(rev) = new_source_rev {
+            if changed && self.source.rev != rev {
+                self.source.rev = rev.to_owned();
+            }
+        }
+        changed
+    }
+}
+
+fn replace_whole_phrase(haystack: &str, needle: &str, replacement: &str) -> String {
+    let mut out = String::with_capacity(haystack.len());
+    let mut pos = 0usize;
+    while let Some(rel) = haystack[pos..].find(needle) {
+        let start = pos + rel;
+        let end = start + needle.len();
+        let before_ok = haystack[..start]
+            .chars()
+            .next_back()
+            .is_none_or(|c| !c.is_alphanumeric());
+        let after_ok = haystack[end..]
+            .chars()
+            .next()
+            .is_none_or(|c| !c.is_alphanumeric());
+        out.push_str(&haystack[pos..start]);
+        if before_ok && after_ok {
+            out.push_str(replacement);
+        } else {
+            out.push_str(needle);
+        }
+        pos = end;
+    }
+    out.push_str(&haystack[pos..]);
+    out
 }
 
 pub fn source_rev(utterances: &[Utterance]) -> String {
