@@ -62,8 +62,9 @@ if [ "$(head -n 1 CLAUDE.md | tr -d '[:space:]')" != "@AGENTS.md" ]; then
 fi
 
 # Битая ссылка уводит агента в пустоту: проверяются md-ссылки всех инструкций.
-scan=(AGENTS.md CONTEXT.md CONTRIBUTING.md docs/architecture.md docs/ai/code-style.md
-  docs/ai/workflow.md docs/ai/agents-template.md .agent/rules/audio-record.md)
+scan=(AGENTS.md CONTEXT.md docs/BUILDING.md docs/CLI.md docs/MODELS.md
+  docs/architecture.md docs/ai/code-style.md docs/ai/workflow.md
+  docs/ai/agents-template.md .agent/rules/audio-record.md)
 bad_links=""
 for f in "${scan[@]}"; do
   [ -f "$f" ] || continue
