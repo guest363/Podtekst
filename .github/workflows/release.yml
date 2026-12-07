@@ -109,7 +109,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           toolchain: "1.99" # закреплён rust-toolchain.toml; MSRV по lock-файлу — 1.92 (ort)
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: 22
       - name: Build frontend (Svelte)
@@ -178,7 +178,7 @@ jobs:
         with:
           toolchain: "1.99"
           targets: aarch64-linux-android
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: 22
       - name: Decode Android release keystore
@@ -707,7 +707,7 @@ jobs:
       - name: Release notes present
         run: test -s ".github/release-notes/${{ needs.meta.outputs.tag }}.md"
       - name: Release
-        uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3
+        uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3
         with:
           name: Подтекст ${{ needs.meta.outputs.tag }}
           tag_name: ${{ needs.meta.outputs.tag }}
