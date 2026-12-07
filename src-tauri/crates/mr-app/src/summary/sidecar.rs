@@ -771,7 +771,7 @@ pub fn arm_idle_monitor() {
     });
 }
 
-#[cfg(all(test, unix, not(target_os = "android")))]
+#[cfg(all(test, unix))]
 pub(super) fn install_test_child(program: &str, args: &[&str]) -> u32 {
     let child = Command::new(program)
         .args(args)
@@ -796,7 +796,7 @@ pub(super) fn install_test_child(program: &str, args: &[&str]) -> u32 {
     pid
 }
 
-#[cfg(all(test, unix, not(target_os = "android")))]
+#[cfg(all(test, unix))]
 pub(super) fn test_state_pid() -> Option<u32> {
     sidecar_cell()
         .lock()

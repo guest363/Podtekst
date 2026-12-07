@@ -46,7 +46,7 @@ const handleFiles = async (files: FileList | File[]) => {
         count += 1
         await startTranscription(data.path)
       } else {
-        // Сервер объясняет отказ (>4 ГБ, видео на Android, ошибка записи) —
+        // Сервер объясняет отказ (>4 ГБ, ошибка записи) —
         // иначе пользователь уверен, что пакет принят целиком.
         failed += 1
         toast(data?.error || `Файл «${file.name}» не принят`, 'error')

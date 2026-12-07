@@ -2,7 +2,7 @@
 
 Версии выпускаются тегами `vMAJOR.MINOR.PATCH`. Push тега запускает
 `.github/workflows/release.yml`: он собирает standalone-бинарники и Tauri-бандлы
-для Linux/macOS/Windows, APK для Android, проверяет пакеты смоуками и создаёт
+для Linux/macOS/Windows, проверяет пакеты смоуками и создаёт
 GitHub Release.
 
 ## 1. Подготовка версии
@@ -55,7 +55,7 @@ git status --short
 - [ ] `git status --porcelain` пуст;
 - [ ] CI на `main` зелёный;
 - [ ] ссылки в `README.md` и `SECURITY.md` ведут на `guest363/podtekst`;
-- [ ] в `git ls-files` нет личных данных, логов, APK и моделей;
+- [ ] в `git ls-files` нет личных данных, логов, бинарников и моделей;
 - [ ] `THIRD_PARTY_LICENSES.md` обновлён;
 - [ ] `CHANGELOG.md` содержит секцию версии;
 - [ ] `./scripts/components.sh lint` проходит без ошибок;
@@ -83,7 +83,7 @@ git push origin v0.8.0
 После push:
 
 1. Откройте **Actions** → workflow **release**.
-2. Дождитесь завершения `meta`, `build-tauri`, `build-android`, четырёх
+2. Дождитесь завершения `meta`, `build-tauri`, трёх
    смоуков `smoke-*`, `manifest`, `publish` и `verify-published`.
 3. Проверьте **Releases**: тег, заметки, артефакты, `latest.json` и
    `SHA256SUMS`.
@@ -144,22 +144,6 @@ workflow с `::error::`, а не собирает релиз без автооб
 означает, что уже установленные копии больше не смогут обновляться: им
 придётся один раз скачать пакет вручную.
 
-### Android release keystore
-
-Для подписанного release APK можно настроить четыре секрета (если не заданы —
-workflow собирает APK с debug-подписью и предупреждением в логе):
-
-* `ANDROID_KEYSTORE_BASE64` - base64 от release keystore;
-* `ANDROID_KEYSTORE_PASSWORD` - пароль хранилища;
-* `ANDROID_KEY_ALIAS` - alias ключа;
-* `ANDROID_KEY_PASSWORD` - пароль ключа.
-
-Workflow декодирует keystore в `$RUNNER_TEMP` и передаёт Gradle пути через
-`ANDROID_KEYSTORE_PATH`, `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS`,
-`ANDROID_KEY_PASSWORD`. При push тега их отсутствие останавливает сборку до
-публикации (debug-ключ публично известен); ручной `workflow_dispatch` собирает
-APK с debug-подписью и предупреждением в логе.
-
 ## 5. Сухой прогон
 
 ```bash
@@ -167,7 +151,7 @@ gh workflow run release.yml
 ```
 
 Можно запускать на ветке: если ref не тег, тег берётся из версии
-`mr-app/Cargo.toml` (`v0.4.1`). Прогон собирает пакеты, прогоняет четыре
+`mr-app/Cargo.toml` (`v0.4.1`). Прогон собирает пакеты, прогоняет три
 смоука, собирает и проверяет `latest.json`, `SHA256SUMS` и подписи, но не
 публикует релиз: `workflow_dispatch` не публикует никогда. Для
 `workflow_dispatch` отсутствие ссылки на `docs/UNSIGNED-INSTALL.md` в

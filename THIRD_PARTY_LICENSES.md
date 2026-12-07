@@ -636,8 +636,6 @@ copyright-уведомления пакетов - в upstream-репозитор
 * **llama.cpp / llama-server** - MIT, https://github.com/ggml-org/llama.cpp
 * **ONNX Runtime** - MIT, https://github.com/microsoft/onnxruntime/blob/main/LICENSE
 * **Svelte runtime** - MIT, https://github.com/sveltejs/svelte
-* **AndroidX / Material / Kotlin** - Apache-2.0, https://developer.android.com/jetpack/androidx
-* **Gradle wrapper** - Apache-2.0, https://gradle.org/license/
 
 ### Системные библиотеки Linux (AppImage, DEB, RPM)
 

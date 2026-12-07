@@ -481,12 +481,6 @@ pub(crate) fn run_http_server(state: Arc<Mutex<RecordingState>>, port: u16) -> b
                 let _ = request.respond(tiny_http::Response::empty(204));
                 return;
             }
-            // Android: 501, а не 404 — клиент отличает неподдерживаемую функцию от битого URL.
-            #[cfg(target_os = "android")]
-            if path.starts_with("/api/summary") {
-                summary_api::unsupported(request);
-                return;
-            }
             if (method == tiny_http::Method::Get || method == tiny_http::Method::Head)
                 && path.starts_with("/audio/")
             {
@@ -893,18 +887,14 @@ pub(crate) fn run_http_server(state: Arc<Mutex<RecordingState>>, port: u16) -> b
                     // Тело не нужно: читаем не больше строки, чтобы клиент не ждал.
                     drain_small_body(&mut request);
                     match crate::diagnostics::collect(false) {
-                        Ok(path) => {
-                            let shared = crate::diagnostics::share(&path);
-                            json_response(
-                                request,
-                                json!({
-                                    "ok": true,
-                                    "path": path.to_string_lossy(),
-                                    "shared": shared,
-                                }),
-                                200,
-                            )
-                        }
+                        Ok(path) => json_response(
+                            request,
+                            json!({
+                                "ok": true,
+                                "path": path.to_string_lossy(),
+                            }),
+                            200,
+                        ),
                         Err(e) => json_response(request, json!({"ok": false, "error": e}), 500),
                     }
                 }

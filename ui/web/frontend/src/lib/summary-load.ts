@@ -176,7 +176,7 @@ export const loadSummary = async (
   } catch (e) {
     if (id !== loadSeq || isAbortError(e)) return
     const code = e instanceof SummaryApiError ? e.code : 'internal'
-    if (code === 'summary_disabled' || code === 'summary_unsupported') {
+    if (code === 'summary_disabled') {
       settings.summaryFeature = false
       summaryState.phase = 'idle'
       return

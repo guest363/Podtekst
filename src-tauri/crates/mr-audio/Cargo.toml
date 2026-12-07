@@ -17,8 +17,8 @@ symphonia.workspace = true
 # OGG/Opus (Telegram-голосовые): symphonia 0.5 знает контейнер, но не декодер.
 opus-decoder.workspace = true
 
-# Linux (libpulse) и Android (libaaudio) грузятся в рантайме через dlopen.
-[target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies]
+# Linux (libpulse) грузится в рантайме через dlopen.
+[target.'cfg(target_os = "linux")'.dependencies]
 libc.workspace = true
 
 # Windows: WASAPI (микрофон + loopback системного звука). Крейт уже в графе

@@ -1,6 +1,5 @@
 <script lang="ts">
 import { onMount } from 'svelte'
-import { isMobile } from '../lib/api'
 import {
   ackCrash,
   collectDiagnostics,
@@ -60,7 +59,7 @@ const copySummary = async (): Promise<void> => {
     </div>
     <div class="crash-actions">
       <button class="btn-secondary btn-sm" onclick={() => void collectDiagnostics()}>
-        {isMobile ? 'Собрать и отправить' : 'Собрать отчёт'}
+        Собрать отчёт
       </button>
       <button class="btn-secondary btn-sm" onclick={() => void openTarget('crashes')}>
         Открыть папку

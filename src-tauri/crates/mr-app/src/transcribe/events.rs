@@ -159,7 +159,6 @@ impl Drop for RunningGuard {
         *current_file_cell()
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = String::new();
-        mr_audio::capture::foreground_processing_stop();
     }
 }
 
@@ -291,7 +290,6 @@ pub fn enqueue_transcription(audio_path: PathBuf, opts: TranscribeOptions) -> (b
         DRAINED.fetch_add(cleared, Ordering::Relaxed);
     }
 
-    mr_audio::capture::foreground_processing_start();
     emit(
         serde_json::json!({"type": "stage", "pct": 0, "message": "Подготовка к расшифровке…", "file": cur_str}),
     );

@@ -10,17 +10,11 @@ const CUDA_VRAM_HEADROOM_BYTES: u64 = 512 * 1024 * 1024;
 #[cfg(any(feature = "ort-cuda", test))]
 const MIN_CUDA_MEM_LIMIT_BYTES: u64 = 1024 * 1024 * 1024;
 
-#[cfg(any(all(target_os = "android", feature = "ort-nnapi"), test))]
-pub(super) const NNAPI_DEVICE_GPU: i32 = 3;
-#[cfg(any(all(target_os = "android", feature = "ort-nnapi"), test))]
-pub(super) const NNAPI_DEVICE_ACCELERATOR: i32 = 4;
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExecutionProviderKind {
     Cuda,
     DirectMl,
     CoreMl,
-    Nnapi,
     Cpu,
 }
 
@@ -30,7 +24,6 @@ impl ExecutionProviderKind {
             Self::Cuda => "cuda",
             Self::DirectMl => "directml",
             Self::CoreMl => "coreml",
-            Self::Nnapi => "nnapi",
             Self::Cpu => "cpu",
         }
     }
@@ -58,7 +51,6 @@ pub struct AccelInfo {
     pub cuda_vram_bytes: u64,
     pub dml_adapter: Option<AdapterInfo>,
     pub coreml_available: bool,
-    pub nnapi_device_name: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -66,7 +58,6 @@ struct ProviderAvailability {
     cuda: bool,
     directml: bool,
     coreml: bool,
-    nnapi: bool,
 }
 
 #[cfg(any(
@@ -94,20 +85,12 @@ pub(super) struct CudaDeviceCandidate {
     pub(super) name: String,
 }
 
-#[cfg(any(all(target_os = "android", feature = "ort-nnapi"), test))]
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct NnapiDeviceCandidate {
-    pub(super) device_type: i32,
-    pub(super) name: String,
-}
-
 impl AccelInfo {
     fn availability(&self) -> ProviderAvailability {
         ProviderAvailability {
             cuda: self.cuda_device_id.is_some(),
             directml: self.dml_adapter.is_some(),
             coreml: self.coreml_available,
-            nnapi: self.nnapi_device_name.is_some(),
         }
     }
 
@@ -120,7 +103,7 @@ fn candidate_providers(
     profile: SessionProfile,
     avail: ProviderAvailability,
 ) -> Vec<ExecutionProviderKind> {
-    let mut out = Vec::with_capacity(5);
+    let mut out = Vec::with_capacity(4);
     match profile {
         SessionProfile::CpuOnly => {}
         SessionProfile::GpuPreferred => {
@@ -132,9 +115,6 @@ fn candidate_providers(
             }
             if avail.coreml {
                 out.push(ExecutionProviderKind::CoreMl);
-            }
-            if avail.nnapi {
-                out.push(ExecutionProviderKind::Nnapi);
             }
         }
         SessionProfile::CudaPreferred => {
@@ -204,33 +184,6 @@ pub(super) fn select_best_cuda_device(
         .cloned()
 }
 
-#[cfg(any(all(target_os = "android", feature = "ort-nnapi"), test))]
-pub(super) fn select_nnapi_device(devices: &[NnapiDeviceCandidate]) -> Option<String> {
-    devices
-        .iter()
-        .filter_map(|d| {
-            // Эталонная CPU-реализация NNAPI медленнее штатных ядер ORT на CPU.
-            if d.name.eq_ignore_ascii_case("nnapi-reference") {
-                return None;
-            }
-            let priority = match d.device_type {
-                NNAPI_DEVICE_ACCELERATOR => 2u8,
-                NNAPI_DEVICE_GPU => 1u8,
-                _ => return None,
-            };
-            Some((priority, d.name.trim()))
-        })
-        .rev()
-        .max_by_key(|(priority, _)| *priority)
-        .map(|(_, name)| {
-            if name.is_empty() {
-                "NNAPI".to_string()
-            } else {
-                format!("NNAPI ({name})")
-            }
-        })
-}
-
 pub fn detected_accel() -> &'static AccelInfo {
     static INFO: OnceLock<AccelInfo> = OnceLock::new();
     INFO.get_or_init(|| {
@@ -240,7 +193,6 @@ pub fn detected_accel() -> &'static AccelInfo {
             .as_deref()
             .or_else(|| info.dml_adapter.as_ref().map(|a| a.name.as_str()))
             .or_else(|| info.coreml_available.then_some("Apple CoreML"))
-            .or(info.nnapi_device_name.as_deref())
             .unwrap_or("none");
         let active_id = info
             .cuda_device_id
@@ -256,7 +208,6 @@ pub fn detected_accel() -> &'static AccelInfo {
             cuda = info.cuda_device_id.is_some(),
             directml = info.dml_adapter.is_some(),
             coreml = info.coreml_available,
-            nnapi = info.nnapi_device_name.is_some(),
             adapter = active_name,
             device_id = active_id,
             vram_mb = vram_bytes / (1024 * 1024);
@@ -351,55 +302,11 @@ mod tests {
     }
 
     #[test]
-    fn nnapi_selection_prefers_accelerator_and_ignores_cpu() {
-        let only_cpu = [
-            NnapiDeviceCandidate {
-                device_type: 2,
-                name: "nnapi-reference".to_string(),
-            },
-            NnapiDeviceCandidate {
-                device_type: 1,
-                name: "other-cpu".to_string(),
-            },
-        ];
-        assert!(select_nnapi_device(&only_cpu).is_none());
-
-        let mixed = [
-            NnapiDeviceCandidate {
-                device_type: 2,
-                name: "nnapi-reference".to_string(),
-            },
-            NnapiDeviceCandidate {
-                device_type: NNAPI_DEVICE_GPU,
-                name: "qti-gpu".to_string(),
-            },
-            NnapiDeviceCandidate {
-                device_type: NNAPI_DEVICE_ACCELERATOR,
-                name: "qti-htp".to_string(),
-            },
-        ];
-        assert_eq!(
-            select_nnapi_device(&mixed).as_deref(),
-            Some("NNAPI (qti-htp)")
-        );
-
-        let gpu_only = [NnapiDeviceCandidate {
-            device_type: NNAPI_DEVICE_GPU,
-            name: "mali-gpu".to_string(),
-        }];
-        assert_eq!(
-            select_nnapi_device(&gpu_only).as_deref(),
-            Some("NNAPI (mali-gpu)")
-        );
-    }
-
-    #[test]
     fn candidate_providers_follow_profile_and_priority() {
         let all = ProviderAvailability {
             cuda: true,
             directml: true,
             coreml: true,
-            nnapi: true,
         };
         assert_eq!(
             candidate_providers(SessionProfile::CpuOnly, all),
@@ -411,27 +318,12 @@ mod tests {
                 ExecutionProviderKind::Cuda,
                 ExecutionProviderKind::DirectMl,
                 ExecutionProviderKind::CoreMl,
-                ExecutionProviderKind::Nnapi,
                 ExecutionProviderKind::Cpu,
             ]
         );
         assert_eq!(
             candidate_providers(SessionProfile::CudaPreferred, all),
             vec![ExecutionProviderKind::Cuda, ExecutionProviderKind::Cpu]
-        );
-        let nnapi_only = ProviderAvailability {
-            cuda: false,
-            directml: false,
-            coreml: false,
-            nnapi: true,
-        };
-        assert_eq!(
-            candidate_providers(SessionProfile::GpuPreferred, nnapi_only),
-            vec![ExecutionProviderKind::Nnapi, ExecutionProviderKind::Cpu]
-        );
-        assert_eq!(
-            candidate_providers(SessionProfile::CudaPreferred, nnapi_only),
-            vec![ExecutionProviderKind::Cpu]
         );
     }
 }

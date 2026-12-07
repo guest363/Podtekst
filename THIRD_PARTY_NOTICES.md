@@ -34,7 +34,6 @@
 `src-tauri/crates/mr-app/summary-runtime-manifest.json`. Релизные сборки
 включают только pruned runtime и текст лицензии
 (`LICENSES/llama.cpp-LICENSE.txt`); веса модели остаются отдельной загрузкой.
-Android не содержит ни runtime, ни весов.
 
 ## Тестовые фикстуры
 
@@ -54,9 +53,6 @@ WAV-файлы `src-tauri/crates/mr-ml/tests/fixtures/speaker*.wav` - офици
   https://github.com/microsoft/onnxruntime/blob/main/LICENSE.
 * **Web UI** - собственный код проекта; Svelte runtime (MIT) входит в
   собранный `ui/web/static/js/app.js`, исходники Svelte - https://github.com/sveltejs/svelte.
-* **Android-сборка** - AndroidX, Material Components и Kotlin (Apache-2.0),
-  https://developer.android.com/jetpack/androidx .
-* **Gradle wrapper** - Apache-2.0, https://gradle.org/license/ .
 
 ## Системные библиотеки Linux (AppImage, DEB, RPM)
 

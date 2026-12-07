@@ -11,7 +11,6 @@ fn threads_cap_and_floor() {
     assert_eq!(batch_threads(20), 12);
 }
 
-#[cfg(not(target_os = "android"))]
 #[test]
 fn uma_low_available_memory_triggers_peak_error() {
     let gib = 1024 * 1024 * 1024;

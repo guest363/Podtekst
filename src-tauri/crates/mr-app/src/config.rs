@@ -217,22 +217,13 @@ pub(crate) fn save_dir() -> PathBuf {
         let _ = std::fs::create_dir_all(&p);
         return p;
     }
-    #[cfg(any(target_os = "android", target_os = "ios"))]
-    {
-        let p = app_data_dir().join("Recordings");
-        let _ = std::fs::create_dir_all(&p);
-        p
-    }
-    #[cfg(not(any(target_os = "android", target_os = "ios")))]
-    {
-        // На Windows HOME нет — записи падали бы в CWD; там домашняя папка в USERPROFILE.
-        let home = std::env::var("HOME")
-            .or_else(|_| std::env::var("USERPROFILE"))
-            .unwrap_or_else(|_| ".".to_string());
-        let p = PathBuf::from(home).join("Recordings");
-        let _ = std::fs::create_dir_all(&p);
-        p
-    }
+    // На Windows HOME нет — записи падали бы в CWD; там домашняя папка в USERPROFILE.
+    let home = std::env::var("HOME")
+        .or_else(|_| std::env::var("USERPROFILE"))
+        .unwrap_or_else(|_| ".".to_string());
+    let p = PathBuf::from(home).join("Recordings");
+    let _ = std::fs::create_dir_all(&p);
+    p
 }
 
 pub(crate) fn shellexpand(s: &str) -> String {

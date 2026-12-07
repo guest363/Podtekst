@@ -351,7 +351,6 @@ pub(crate) fn notify_recording_state(is_recording: bool) {
 
 static RECORDING_ACTIVE: AtomicBool = AtomicBool::new(false);
 static RECORDING_AUTO: AtomicBool = AtomicBool::new(false);
-#[cfg(not(any(target_os = "android", target_os = "ios")))]
 static LIFECYCLE_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
 
 /// Факт записи без доступа к состоянию: замена бинарников ffmpeg не должна
@@ -364,12 +363,10 @@ pub(crate) fn is_auto_recording() -> bool {
     RECORDING_AUTO.load(Ordering::SeqCst)
 }
 
-#[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub(crate) fn is_lifecycle_in_flight() -> bool {
     LIFECYCLE_IN_FLIGHT.load(Ordering::SeqCst)
 }
 
-#[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub(crate) fn clear_auto_started() {
     RECORDING_AUTO.store(false, Ordering::SeqCst);
 }
@@ -382,7 +379,6 @@ fn lifecycle<R>(
 ) -> R {
     static SERIAL: Mutex<()> = Mutex::new(());
     let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
-    #[cfg(not(any(target_os = "android", target_os = "ios")))]
     LIFECYCLE_IN_FLIGHT.store(true, Ordering::SeqCst);
     let taken = std::mem::take(&mut *state.lock().unwrap_or_else(|e| e.into_inner()));
     let mut slot = StateSlot { state, taken };
@@ -398,7 +394,6 @@ impl Drop for StateSlot<'_> {
     fn drop(&mut self) {
         let taken = std::mem::take(&mut self.taken);
         *self.state.lock().unwrap_or_else(|e| e.into_inner()) = taken;
-        #[cfg(not(any(target_os = "android", target_os = "ios")))]
         LIFECYCLE_IN_FLIGHT.store(false, Ordering::SeqCst);
     }
 }
@@ -516,13 +511,9 @@ pub(crate) fn start_recording_inner(
     let session_id = new_session_id();
     let catalog = mr_audio::capture::devices();
     let has_system = catalog.default_system.is_some();
-    // Android и платформы без второго канала (на macOS — без BlackHole) не
-    // могут писать split: он дал бы канал из нулей и зря удвоил файл и VAD.
-    let mode = if cfg!(target_os = "android") || !has_system {
-        "mix"
-    } else {
-        mode
-    };
+    // Платформы без второго канала (например, macOS без BlackHole) не могут
+    // писать split: он дал бы канал из нулей и зря удвоил файл и VAD.
+    let mode = if !has_system { "mix" } else { mode };
     let dir = save_dir();
     let _ = std::fs::create_dir_all(&dir);
     let started = now_secs();
@@ -939,11 +930,8 @@ fn start_recording_notified(st: &mut RecordingState, auto: bool) -> serde_json::
     let mode = crate::configured_record_mode();
     let res = start_recording_inner(st, &mode, false);
     if res.get("ok").and_then(|x| x.as_bool()) == Some(true) {
-        #[cfg(not(any(target_os = "android", target_os = "ios")))]
         let effective_auto = auto
             && crate::config::configured_auto_detect_mode() == crate::config::AutoDetectMode::Auto;
-        #[cfg(any(target_os = "android", target_os = "ios"))]
-        let effective_auto = false;
         RECORDING_AUTO.store(effective_auto, Ordering::SeqCst);
         if !effective_auto {
             crate::auto_detect::on_manual_start();
@@ -1000,7 +988,6 @@ pub(crate) fn stop_recording_with_notify(state: &Arc<Mutex<RecordingState>>) -> 
     lifecycle(state, |st| stop_recording_notified(st, false))
 }
 
-#[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub(crate) fn start_recording_auto(state: &Arc<Mutex<RecordingState>>) -> serde_json::Value {
     lifecycle(state, |st| {
         if st.is_recording
@@ -1012,7 +999,6 @@ pub(crate) fn start_recording_auto(state: &Arc<Mutex<RecordingState>>) -> serde_
     })
 }
 
-#[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub(crate) fn stop_recording_auto(state: &Arc<Mutex<RecordingState>>) -> serde_json::Value {
     lifecycle(state, |st| {
         if !st.is_recording || !is_auto_recording() {

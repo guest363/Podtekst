@@ -3,9 +3,7 @@ use std::path::{Path, PathBuf};
 use serde_json::json;
 
 use super::json_response;
-use super::media::{
-    header_value, inside_save_dir, is_media_ext, is_video_path, safe_file_name, video_supported,
-};
+use super::media::{header_value, inside_save_dir, is_media_ext, safe_file_name};
 use crate::config::save_dir;
 
 const SIDECAR_SUFFIXES: [&str; 6] = [
@@ -300,14 +298,6 @@ pub(super) fn handle_upload(mut request: tiny_http::Request) {
     }
     let raw = header_value(&request, "X-Filename").unwrap_or_else(|| "uploaded_media".to_string());
     let fname = safe_file_name(raw.trim());
-    if !video_supported() && is_video_path(Path::new(&fname)) {
-        json_response(
-            request,
-            json!({"ok": false, "error": "На Android видео не поддерживается. Выберите аудиофайл (MP3, WAV, M4A, OGG, FLAC)."}),
-            400,
-        );
-        return;
-    }
     let dir = save_dir();
     let _ = std::fs::create_dir_all(&dir);
     let dest = crate::recording::unique_media_path(&dir, &fname);
@@ -418,14 +408,6 @@ pub(super) fn handle_upload(mut request: tiny_http::Request) {
     );
 }
 pub(super) fn handle_extract_audio(request: tiny_http::Request, body: serde_json::Value) {
-    if !video_supported() {
-        json_response(
-            request,
-            json!({"ok": false, "error": "Извлечение звука из видео недоступно на Android"}),
-            501,
-        );
-        return;
-    }
     let media = body
         .get("file")
         .and_then(|v| v.as_str())

@@ -1,15 +1,7 @@
 <script lang="ts">
 import { tick } from 'svelte'
 import type { SummaryItem } from '../lib/api'
-import {
-  baseName,
-  fmtClock,
-  fmtClockShort,
-  isAndroid,
-  isMobile,
-  pluralSpeakers,
-  pluralUtterances,
-} from '../lib/api'
+import { baseName, fmtClock, fmtClockShort, pluralSpeakers, pluralUtterances } from '../lib/api'
 import { exportDocx, exportSubtitles, printTranscript } from '../lib/export.ts'
 import { peopleState } from '../lib/people.svelte.ts'
 import { isQueued } from '../lib/queue.svelte.ts'
@@ -120,8 +112,7 @@ $effect(() => {
 })
 
 let summaryAvailable = $derived(
-  !isAndroid &&
-    settings.summaryFeature !== false &&
+  settings.summaryFeature !== false &&
     transcript.hasText &&
     summaryState.capabilities?.summary_supported !== false &&
     !(
@@ -681,7 +672,7 @@ const onWindowKey = (e: KeyboardEvent): void => {
           </span>
         </button>
 
-        {#if transcript.extractVisible && !isMobile}
+        {#if transcript.extractVisible}
           <button class="btn-secondary btn-sm desktop-only-btn" onclick={() => void extractMp3(ui.currentTranscriptPath)}>
             Извлечь MP3
           </button>

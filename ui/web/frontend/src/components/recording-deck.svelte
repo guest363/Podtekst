@@ -1,14 +1,10 @@
 <script lang="ts">
 import { onMount } from 'svelte'
 import type { OkResponse } from '../lib/api'
-import { baseName, isMobile, readJsonSafe } from '../lib/api'
+import { baseName, readJsonSafe } from '../lib/api'
 import { errText } from '../lib/guards.ts'
 import { recordings } from '../lib/recordings.svelte.ts'
-import {
-  isScreenCaptureSupported,
-  screenRecorder,
-  toggleScreenCapture,
-} from '../lib/screen-recorder.svelte.ts'
+import { screenRecorder, toggleScreenCapture } from '../lib/screen-recorder.svelte.ts'
 import {
   clearAutoDetectPrompt,
   hasSystemAudio,
@@ -222,7 +218,7 @@ const pollLevels = async (): Promise<void> => {
       screenRecorder.active = d.screen_recording
     }
     if (typeof d.screen_supported === 'boolean') {
-      screenSupported = d.screen_supported && !isMobile
+      screenSupported = d.screen_supported
     }
     if (typeof d.system_audio_permission === 'boolean') {
       systemAudioPermission = d.system_audio_permission
@@ -241,7 +237,7 @@ const pollLevels = async (): Promise<void> => {
     if (d.device) {
       micName = d.device.mic_name || 'Недоступен'
       micMuted = !!d.device.mic_muted
-      if (typeof d.device.has_system_audio === 'boolean' && !isMobile) {
+      if (typeof d.device.has_system_audio === 'boolean') {
         settings.systemAudio = d.device.has_system_audio
       }
     } else {
@@ -261,7 +257,6 @@ const onWindowHotkey = (e: KeyboardEvent): void => {
 }
 
 onMount(() => {
-  screenSupported = isScreenCaptureSupported()
   // Рекурсивный setTimeout вместо setInterval: при ответе дольше 400 мс
   // опросы наслаивались, а в скрытом окне хватало одного тика в 2 с.
   let statusTimer: ReturnType<typeof setTimeout> | null = null
@@ -324,7 +319,7 @@ onMount(() => {
       </span>
 
       <div class="deck-chips">
-        {#if !isMobile && screenSupported}
+        {#if screenSupported}
           <button
             type="button"
             class="clean-chip {screenRecorder.enabled ? 'active' : ''}"
@@ -373,38 +368,36 @@ onMount(() => {
           </div>
         {/if}
 
-        {#if !isMobile}
+        <button
+          type="button"
+          class="clean-chip {micMuted ? 'warn' : ''}"
+          disabled={isRecording || probingMic || system.checksLoading}
+          onclick={() => void probeMic()}
+          title={micMuted ? 'Микрофон выключен в системе' : `Микрофон: ${micName}. Нажмите для проверки`}
+        >
+          <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"/>
+            <path d="M19 10v2a7 7 0 0 1-14 0v-2"/>
+            <line x1="12" y1="19" x2="12" y2="22"/>
+          </svg>
+          <span class="mic-name-text">
+            {probingMic ? 'Проверка…' : micMuted ? 'Микрофон заглушен' : micName}
+          </span>
+        </button>
+
+        {#if hasSystemAudio()}
           <button
             type="button"
-            class="clean-chip {micMuted ? 'warn' : ''}"
-            disabled={isRecording || probingMic || system.checksLoading}
-            onclick={() => void probeMic()}
-            title={micMuted ? 'Микрофон выключен в системе' : `Микрофон: ${micName}. Нажмите для проверки`}
+            class="clean-chip {settings.recordMode === 'split' ? 'active' : ''}"
+            disabled={isRecording}
+            aria-pressed={settings.recordMode === 'split'}
+            onclick={() => void setRecordMode(settings.recordMode === 'split' ? 'mix' : 'split')}
+            title={settings.recordMode === 'split'
+              ? 'Встреча · 2 канала (микрофон и собеседники раздельно)'
+              : 'Обычная · 1 канал (только микрофон)'}
           >
-            <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-              <path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"/>
-              <path d="M19 10v2a7 7 0 0 1-14 0v-2"/>
-              <line x1="12" y1="19" x2="12" y2="22"/>
-            </svg>
-            <span class="mic-name-text">
-              {probingMic ? 'Проверка…' : micMuted ? 'Микрофон заглушен' : micName}
-            </span>
+            <span>{settings.recordMode === 'split' ? 'Встреча · 2 кан.' : 'Обычная · 1 кан.'}</span>
           </button>
-
-          {#if hasSystemAudio()}
-            <button
-              type="button"
-              class="clean-chip {settings.recordMode === 'split' ? 'active' : ''}"
-              disabled={isRecording}
-              aria-pressed={settings.recordMode === 'split'}
-              onclick={() => void setRecordMode(settings.recordMode === 'split' ? 'mix' : 'split')}
-              title={settings.recordMode === 'split'
-                ? 'Встреча · 2 канала (микрофон и собеседники раздельно)'
-                : 'Обычная · 1 канал (только микрофон)'}
-            >
-              <span>{settings.recordMode === 'split' ? 'Встреча · 2 кан.' : 'Обычная · 1 кан.'}</span>
-            </button>
-          {/if}
         {/if}
 
         <button
@@ -417,7 +410,7 @@ onMount(() => {
           <span>Авторасшифровка: {settings.autoTranscribe ? 'Вкл' : 'Выкл'}</span>
         </button>
 
-        {#if !isMobile && settings.autoDetectSupported}
+        {#if settings.autoDetectSupported}
           <button
             type="button"
             class="clean-chip"
@@ -498,9 +491,7 @@ onMount(() => {
         <span class="deck-timer {isRecording ? 'recording' : ''}" aria-label="Время записи">
           {timerText}
         </span>
-        {#if !isMobile}
-          <span class="deck-hotkey" title="Глобальный хоткей">{hotkeyLabel}</span>
-        {/if}
+        <span class="deck-hotkey" title="Глобальный хоткей">{hotkeyLabel}</span>
       </div>
 
       <div class="deck-bottom-right">

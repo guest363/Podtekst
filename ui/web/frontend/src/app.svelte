@@ -14,7 +14,7 @@ import Toasts from './components/toasts.svelte'
 import TranscriptPage from './components/transcript-page.svelte'
 import UpdateModal from './components/update-modal.svelte'
 import type { OkResponse } from './lib/api'
-import { isAndroid, isCoreModel, isMobile, readJsonSafe, remainingMb } from './lib/api'
+import { isCoreModel, readJsonSafe, remainingMb } from './lib/api'
 import { errText, readLocal } from './lib/guards.ts'
 import { loadPeople, peopleState } from './lib/people.svelte.ts'
 import { loadQueue, queueState } from './lib/queue.svelte.ts'
@@ -100,7 +100,7 @@ const openDiagnostics = (): void => {
 }
 
 $effect(() => {
-  if (settings.summaryFeature === true && !isAndroid) {
+  if (settings.summaryFeature === true) {
     void loadSummaryPresets()
   }
 })
@@ -336,7 +336,7 @@ onMount(() => {
           {/if}
         </button>
 
-        {#if settings.summaryFeature === true && !isAndroid}
+        {#if settings.summaryFeature === true}
           <button
             type="button"
             class="sidebar-btn"
@@ -517,7 +517,7 @@ onMount(() => {
           <div class="card dict-page-card">
             <Dictionary />
           </div>
-        {:else if ui.activeTab === 'templates' && settings.summaryFeature === true && !isAndroid}
+        {:else if ui.activeTab === 'templates' && settings.summaryFeature === true}
           <div class="card templates-page-card">
             <Templates />
           </div>
@@ -592,7 +592,7 @@ onMount(() => {
           <span>Словарь</span>
         </button>
 
-        {#if settings.summaryFeature === true && !isAndroid}
+        {#if settings.summaryFeature === true}
           <button
             type="button"
             class="mobile-tab-btn"
@@ -692,11 +692,7 @@ onMount(() => {
             <div class="intro-step-tag">Аудиозахват</div>
             <div class="intro-step-heading">Запись встреч и заметок в один клик</div>
             <p class="intro-step-text">
-              {#if isMobile}
-                На телефоне приложение пишет звук через микрофон и работает в фоновом режиме даже при выключенном экране.
-              {:else}
-                На компьютере поддерживается раздельная запись микрофона и системного звука собеседников (горячая клавиша: <kbd class="intro-kbd">Ctrl+Shift+R</kbd> или <kbd class="intro-kbd">Cmd+Shift+R</kbd>).
-              {/if}
+              На компьютере поддерживается раздельная запись микрофона и системного звука собеседников (горячая клавиша: <kbd class="intro-kbd">Ctrl+Shift+R</kbd> или <kbd class="intro-kbd">Cmd+Shift+R</kbd>).
             </p>
             <div class="intro-fact-box">
               <span class="intro-fact-title">Готово к работе сразу:</span>

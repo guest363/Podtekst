@@ -9,18 +9,10 @@ fn link_clang_rt_on_apple() {
     if env::var("CARGO_CFG_TARGET_VENDOR").as_deref() != Ok("apple") {
         return;
     }
-    let os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
-    let platform = match os.as_str() {
-        "macos" => "osx",
-        "ios" => {
-            if env::var("CARGO_CFG_TARGET_ABI").as_deref() == Ok("sim") {
-                "iossim"
-            } else {
-                "ios"
-            }
-        }
-        _ => return,
-    };
+    if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("macos") {
+        return;
+    }
+    let platform = "osx";
     let Some(dir) = resource_dir() else {
         println!("cargo:warning=clang resource dir not found; ONNX Runtime may fail to link");
         return;

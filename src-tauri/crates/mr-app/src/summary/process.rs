@@ -42,7 +42,7 @@ pub fn read_record() -> Option<PidRecord> {
 
 /// Часть `/proc/<pid>/stat` после `comm`: поле 22 (starttime) лежит по
 /// индексу 19, потому что поля 1–2 уже разобраны.
-#[cfg(any(target_os = "linux", target_os = "android"))]
+#[cfg(target_os = "linux")]
 pub fn parse_linux_starttime(stat: &str) -> Option<u64> {
     let close = stat.rfind(')')?;
     let mut rest = stat.get(close + 1..)?.split_whitespace();
@@ -53,7 +53,7 @@ pub fn start_time(pid: u32) -> Option<String> {
     start_time_impl(pid)
 }
 
-#[cfg(any(target_os = "linux", target_os = "android"))]
+#[cfg(target_os = "linux")]
 fn start_time_impl(pid: u32) -> Option<String> {
     let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
     parse_linux_starttime(&stat).map(|v| v.to_string())
@@ -110,18 +110,7 @@ fn start_time_impl(pid: u32) -> Option<String> {
     }
 }
 
-#[cfg(not(any(
-    windows,
-    target_os = "linux",
-    target_os = "android",
-    target_os = "macos",
-    target_os = "ios"
-)))]
-fn start_time_impl(_pid: u32) -> Option<String> {
-    None
-}
-
-#[cfg(target_os = "ios")]
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
 fn start_time_impl(_pid: u32) -> Option<String> {
     None
 }
@@ -130,14 +119,14 @@ fn process_name(pid: u32) -> Option<String> {
     process_name_impl(pid)
 }
 
-#[cfg(any(target_os = "linux", target_os = "android"))]
+#[cfg(target_os = "linux")]
 fn process_name_impl(pid: u32) -> Option<String> {
     std::fs::read_to_string(format!("/proc/{pid}/comm"))
         .ok()
         .map(|s| s.trim().to_string())
 }
 
-#[cfg(any(target_os = "macos", target_os = "ios"))]
+#[cfg(target_os = "macos")]
 fn process_name_impl(pid: u32) -> Option<String> {
     let mut buf = [0u8; 256];
     // SAFETY: буфер и его длина валидны.
@@ -175,13 +164,7 @@ fn process_name_impl(pid: u32) -> Option<String> {
     }
 }
 
-#[cfg(not(any(
-    windows,
-    target_os = "linux",
-    target_os = "android",
-    target_os = "macos",
-    target_os = "ios"
-)))]
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
 fn process_name_impl(_pid: u32) -> Option<String> {
     None
 }
@@ -245,7 +228,7 @@ pub fn cleanup_orphans() {
 mod tests {
     use super::*;
 
-    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[cfg(target_os = "linux")]
     #[test]
     fn stat_starttime_survives_spaces_and_parens_in_comm() {
         // Поле 22 — 999; после `comm` идут поля 3.., поэтому индекс 19.

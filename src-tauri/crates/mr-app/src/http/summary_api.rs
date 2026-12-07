@@ -51,19 +51,6 @@ fn read_json(request: &mut tiny_http::Request) -> Result<Value, ApiError> {
         .map_err(|_| ApiError::new(400, "invalid_request", "Некорректный запрос итогов."))
 }
 
-/// Android: 501, никогда 404 — клиент отличает неподдерживаемую функцию от битого URL.
-pub(super) fn unsupported(request: tiny_http::Request) {
-    json_response(
-        request,
-        json!({
-            "ok": false,
-            "code": "summary_unsupported",
-            "error": "Итоги на этом устройстве не поддерживаются.",
-        }),
-        501,
-    );
-}
-
 pub(super) fn dispatch(
     mut request: tiny_http::Request,
     method: &tiny_http::Method,
@@ -71,10 +58,6 @@ pub(super) fn dispatch(
     query: &str,
     recording: bool,
 ) {
-    if !summary::supported() {
-        unsupported(request);
-        return;
-    }
     let get = matches!(method, tiny_http::Method::Get);
     let post = matches!(method, tiny_http::Method::Post);
     let delete = matches!(method, tiny_http::Method::Delete);

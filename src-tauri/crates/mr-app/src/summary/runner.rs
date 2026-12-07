@@ -7,7 +7,6 @@ use super::backend::{BackendEvent, Phase, SummaryBackend};
 use super::fake;
 use super::job::{job_cell, Job};
 use super::pipeline;
-#[cfg(not(target_os = "android"))]
 use super::sidecar;
 use super::{activity_finish, backend, emit_event, SummaryJobError};
 
@@ -31,7 +30,6 @@ impl Drop for JobFinish {
         if owned {
             activity_finish();
         }
-        #[cfg(not(target_os = "android"))]
         sidecar::arm_idle_monitor();
     }
 }
@@ -71,12 +69,9 @@ pub(super) fn run_pipeline(
 /// иначе llama-server продолжает считать токены после ухода job. Kill идёт до
 /// `JobFinish::drop`, поэтому слот и счётчик освобождаются после join ребёнка.
 pub(super) fn cancel_sidecar(job: &Arc<Job>) {
-    #[cfg(not(target_os = "android"))]
     if job.cancel.is_cancelled() {
         sidecar::kill_current();
     }
-    #[cfg(target_os = "android")]
-    let _ = job;
 }
 
 fn stage_progress(
@@ -137,7 +132,6 @@ fn stage(job: &Arc<Job>, event: BackendEvent) {
     emit_event(event);
 }
 
-#[cfg(not(target_os = "android"))]
 fn open_backend(model_sha: String, threads: u32) -> Result<sidecar::SidecarBackend, String> {
     let cpu = super::runtime_locator::locate().map_err(|e| format!("Runtime не найден: {e:?}"))?;
     let gpu = if super::config::load().gpu == super::config::GpuMode::Auto {
@@ -176,16 +170,7 @@ fn open_real_backend(
     spec: &pipeline::JobSpec,
     threads: u32,
 ) -> Result<Box<dyn SummaryBackend>, SummaryJobError> {
-    #[cfg(not(target_os = "android"))]
-    {
-        Ok(Box::new(
-            open_backend(spec.model_sha.clone(), threads)
-                .map_err(|_| SummaryJobError::ModelLoad)?,
-        ))
-    }
-    #[cfg(target_os = "android")]
-    {
-        let _ = (spec, threads);
-        Err(SummaryJobError::ModelLoad)
-    }
+    Ok(Box::new(
+        open_backend(spec.model_sha.clone(), threads).map_err(|_| SummaryJobError::ModelLoad)?,
+    ))
 }

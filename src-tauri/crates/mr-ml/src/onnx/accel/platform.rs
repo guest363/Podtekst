@@ -114,16 +114,10 @@ fn probe_cuda_runtime_windows() -> bool {
     }
 }
 
-#[cfg(any(
-    all(target_os = "linux", feature = "ort-cuda"),
-    all(target_os = "android", feature = "ort-nnapi")
-))]
+#[cfg(all(target_os = "linux", feature = "ort-cuda"))]
 struct DlHandle(*mut libc::c_void);
 
-#[cfg(any(
-    all(target_os = "linux", feature = "ort-cuda"),
-    all(target_os = "android", feature = "ort-nnapi")
-))]
+#[cfg(all(target_os = "linux", feature = "ort-cuda"))]
 impl DlHandle {
     fn open(name: &core::ffi::CStr) -> Option<Self> {
         // SAFETY: нуль-терминированное имя или путь к разделяемой библиотеке.
@@ -135,16 +129,12 @@ impl DlHandle {
         }
     }
 
-    #[cfg(all(target_os = "linux", feature = "ort-cuda"))]
     fn pin(self) {
         let _ = core::mem::ManuallyDrop::new(self);
     }
 }
 
-#[cfg(any(
-    all(target_os = "linux", feature = "ort-cuda"),
-    all(target_os = "android", feature = "ort-nnapi")
-))]
+#[cfg(all(target_os = "linux", feature = "ort-cuda"))]
 impl Drop for DlHandle {
     fn drop(&mut self) {
         if !self.0.is_null() {
@@ -156,10 +146,7 @@ impl Drop for DlHandle {
     }
 }
 
-#[cfg(any(
-    all(target_os = "linux", feature = "ort-cuda"),
-    all(target_os = "android", feature = "ort-nnapi")
-))]
+#[cfg(all(target_os = "linux", feature = "ort-cuda"))]
 macro_rules! dlsym_fn {
     ($handle:expr, $sym:expr, $ty:ty) => {{
         // SAFETY: валидный дескриптор `dlopen` и нуль-терминированное имя экспортируемого символа.
@@ -288,73 +275,6 @@ fn probe_cuda_runtime_linux() -> Option<Vec<DlHandle>> {
     Some(loaded)
 }
 
-#[cfg(all(target_os = "android", feature = "ort-nnapi"))]
-fn probe_nnapi_android() -> Option<String> {
-    if !<ort::ep::NNAPI as ort::ep::ExecutionProvider>::is_available().unwrap_or(false) {
-        return None;
-    }
-    let lib = DlHandle::open(c"libneuralnetworks.so")?;
-    // Символы перечисления устройств NNAPI появились в Android API 29; на API 24–28 уходим в CPU.
-    let (Some(get_count), Some(get_dev), Some(get_type), Some(get_name)) = (
-        dlsym_fn!(
-            lib,
-            c"ANeuralNetworks_getDeviceCount",
-            unsafe extern "C" fn(*mut u32) -> i32
-        ),
-        dlsym_fn!(
-            lib,
-            c"ANeuralNetworks_getDevice",
-            unsafe extern "C" fn(u32, *mut *mut libc::c_void) -> i32
-        ),
-        dlsym_fn!(
-            lib,
-            c"ANeuralNetworksDevice_getType",
-            unsafe extern "C" fn(*const libc::c_void, *mut i32) -> i32
-        ),
-        dlsym_fn!(
-            lib,
-            c"ANeuralNetworksDevice_getName",
-            unsafe extern "C" fn(*const libc::c_void, *mut *const std::ffi::c_char) -> i32
-        ),
-    ) else {
-        return None;
-    };
-    let mut count = 0u32;
-    // SAFETY: `count` — валидный указатель на стек.
-    if unsafe { get_count(&mut count) } != 0 || count == 0 {
-        return None;
-    }
-    let mut candidates = Vec::with_capacity(count.min(32) as usize);
-    for idx in 0..count.min(32) {
-        let mut dev: *mut libc::c_void = core::ptr::null_mut();
-        // SAFETY: `idx < count`, указатель заполняется библиотекой NNAPI.
-        if unsafe { get_dev(idx, &mut dev) } != 0 || dev.is_null() {
-            continue;
-        }
-        let mut dev_type = 0i32;
-        // SAFETY: ненулевой указатель на `ANeuralNetworksDevice`.
-        if unsafe { get_type(dev, &mut dev_type) } != 0 {
-            continue;
-        }
-        let mut name_ptr: *const std::ffi::c_char = core::ptr::null();
-        // SAFETY: `getName` записывает статическую нуль-терминированную C-строку процесса.
-        let name = if unsafe { get_name(dev, &mut name_ptr) } == 0 && !name_ptr.is_null() {
-            // SAFETY: статическая C-строка устройства NNAPI.
-            unsafe { core::ffi::CStr::from_ptr(name_ptr) }
-                .to_string_lossy()
-                .trim()
-                .to_string()
-        } else {
-            String::new()
-        };
-        candidates.push(super::NnapiDeviceCandidate {
-            device_type: dev_type,
-            name,
-        });
-    }
-    super::select_nnapi_device(&candidates)
-}
-
 pub(super) fn detect_accel() -> AccelInfo {
     #[cfg(all(
         target_os = "windows",
@@ -416,17 +336,11 @@ pub(super) fn detect_accel() -> AccelInfo {
     #[cfg(not(all(target_os = "macos", feature = "ort-coreml")))]
     let coreml_available = false;
 
-    #[cfg(all(target_os = "android", feature = "ort-nnapi"))]
-    let nnapi_device_name = probe_nnapi_android();
-    #[cfg(not(all(target_os = "android", feature = "ort-nnapi")))]
-    let nnapi_device_name = None;
-
     AccelInfo {
         cuda_device_id,
         cuda_device_name,
         cuda_vram_bytes,
         dml_adapter,
         coreml_available,
-        nnapi_device_name,
     }
 }

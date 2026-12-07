@@ -31,31 +31,8 @@ pub(crate) fn opener_url(url: &str) {
     }
     #[cfg(target_os = "macos")]
     let _ = std::process::Command::new("open").arg(url).spawn();
-    // Android: системный intent VIEW. xdg-open в APK нет.
-    #[cfg(target_os = "android")]
-    let _ = std::process::Command::new("/system/bin/am")
-        .args(["start", "-a", "android.intent.action.VIEW", "-d", url])
-        .spawn();
-    #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "android")))]
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     let _ = std::process::Command::new("xdg-open").arg(url).spawn();
-}
-#[cfg(feature = "tauri-ui")]
-#[cfg_attr(
-    any(target_os = "android", target_os = "ios"),
-    tauri::mobile_entry_point
-)]
-pub fn mobile_main() {
-    logging::init();
-    logging::claim_owner();
-    crash::install_hook();
-    let state = Arc::new(Mutex::new(recording::RecordingState::default()));
-    cleanup_stale_files();
-    summary::init();
-    ipc::expect_ui();
-    let code = crate::tauri_shell::run_tauri_window(state, crate::cli::DEFAULT_HTTP_PORT, true);
-    summary::shutdown();
-    logging::shutdown();
-    exit_now(code);
 }
 
 #[doc(hidden)]

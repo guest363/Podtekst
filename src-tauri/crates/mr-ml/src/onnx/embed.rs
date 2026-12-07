@@ -249,7 +249,6 @@ fn should_spawn_workers(target_workers: usize, batch_count: usize, total_windows
     target_workers > 1 && batch_count >= target_workers && total_windows >= target_workers * 2
 }
 
-#[cfg_attr(any(target_os = "android", target_os = "ios"), allow(dead_code))]
 fn default_workers(logical_cpus: usize) -> usize {
     match logical_cpus {
         0..=7 => 1,
@@ -259,19 +258,11 @@ fn default_workers(logical_cpus: usize) -> usize {
 }
 
 fn default_cpu_workers() -> usize {
-    #[cfg(any(target_os = "android", target_os = "ios"))]
-    {
-        // Экономия RAM на мобильных [P5].
-        1
-    }
-    #[cfg(not(any(target_os = "android", target_os = "ios")))]
-    {
-        default_workers(
-            std::thread::available_parallelism()
-                .map(|n| n.get())
-                .unwrap_or(1),
-        )
-    }
+    default_workers(
+        std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1),
+    )
 }
 
 /// Только для замеров (`MR_DIAR_BENCH=1`): `MR_EMBED_WORKERS=2` — число CPU-сессий.

@@ -49,8 +49,7 @@ fn pack_for_target() -> Option<&'static Pack> {
 }
 
 pub fn supported() -> bool {
-    cfg!(target_os = "macos")
-        || (!cfg!(target_os = "android") && !cfg!(target_os = "ios") && pack_for_target().is_some())
+    cfg!(target_os = "macos") || pack_for_target().is_some()
 }
 
 fn bundled() -> bool {

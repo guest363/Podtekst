@@ -2399,7 +2399,6 @@ dependencies = [
  "clap",
  "fs2",
  "hound",
- "jni 0.22.4",
  "libc",
  "log",
  "lzma-rust2 0.26.0",

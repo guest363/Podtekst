@@ -833,17 +833,6 @@ export const speakerTint = (_name: string): string => {
   return '#ffffff'
 }
 
-declare const __IS_MOBILE_BUILD__: boolean
-
-export const isMobile: boolean =
-  (typeof __IS_MOBILE_BUILD__ !== 'undefined' && __IS_MOBILE_BUILD__) ||
-  (typeof navigator !== 'undefined' && /Android|iPhone|iPad|iPod/i.test(navigator.userAgent))
-
-// Итоги скрываем только там, где их нет в ядре (Android); iOS-браузер
-// должен видеть мобильный flow, а не пустой экран.
-export const isAndroid: boolean =
-  typeof navigator !== 'undefined' && /Android/i.test(navigator.userAgent)
-
 export const pluralSpeakers = (n: number): string => {
   const mod10 = n % 10
   const mod100 = n % 100

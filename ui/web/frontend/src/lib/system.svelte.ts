@@ -22,7 +22,7 @@ type CrashesResponse = OkResponse & {
   items?: CrashItem[]
   unacknowledged?: number
 }
-type DiagnosticsResponse = OkResponse & { shared?: boolean; path?: string }
+type DiagnosticsResponse = OkResponse & { path?: string }
 
 export type CheckFix = {
   kind: string
@@ -434,10 +434,6 @@ export const collectDiagnostics = async (): Promise<void> => {
       await fetch('/api/diagnostics', { method: 'POST' }),
     )
     if (d.ok === false) throw new Error(String(d.error || 'Не удалось собрать отчёт'))
-    if (d.shared === true) {
-      toast('Отчёт готов. Выберите, куда его отправить.')
-      return
-    }
     toast(`Отчёт диагностики сохранён: ${String(d.path || '')}`)
   } catch (e) {
     toast(`Отчёт не собрался: ${errText(e)}`, 'error')

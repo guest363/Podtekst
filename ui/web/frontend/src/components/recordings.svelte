@@ -5,7 +5,6 @@ import {
   displayRecTitle,
   fmtClock,
   formatRecDate,
-  isMobile,
   parseRecDate,
   pluralRecords,
   pluralSpeakers,
@@ -67,8 +66,7 @@ const PAGE_SIZE = 25
 let visibleLimit = $state(PAGE_SIZE)
 let sentinelEl = $state<HTMLDivElement | null>(null)
 
-// На телефоне видео не импортируется (нет ffmpeg) и не показывается.
-const items = $derived(isMobile ? recordings.items.filter((r) => !r.is_video) : recordings.items)
+const items = $derived(recordings.items)
 
 const filterByRange = (
   list: RecordingItem[],
@@ -674,9 +672,7 @@ const saveRename = async (rec: RecordingItem): Promise<void> => {
 >
     <div class="card-header rec-card-header">
         <div class="rec-header-left">
-            <span class="card-title"
-                >{isMobile ? "Записи" : "Записи и видео"}</span
-            >
+            <span class="card-title">Записи и видео</span>
             <div class="rec-cal-wrap">
                 <button
                     type="button"
@@ -760,9 +756,7 @@ const saveRename = async (rec: RecordingItem): Promise<void> => {
             <input
                 type="file"
                 bind:this={uploadInput}
-                accept={isMobile
-                    ? "audio/*,.mp3,.wav,.m4a,.ogg,.flac,.aac,.opus"
-                    : "audio/*,video/*,.mp4,.mkv,.mov,.avi,.webm,.m4v,.mp3,.wav,.m4a,.ogg,.flac"}
+                accept="audio/*,video/*,.mp4,.mkv,.mov,.avi,.webm,.m4v,.mp3,.wav,.m4a,.ogg,.flac"
                 hidden
                 onchange={() => {
                     const f = uploadInput?.files?.[0];
@@ -789,12 +783,8 @@ const saveRename = async (rec: RecordingItem): Promise<void> => {
             <div class="empty-note">
                 Записей пока нет
                 <span class="empty-sub">
-                    {#if isMobile}
-                        Поддерживаются аудиофайлы: MP3, WAV, M4A, OGG, FLAC.
-                    {:else}
-                        Перетащите файл записи сюда или нажмите «Выбрать файл»
-                        (MP3, WAV, MP4, MKV, MOV).
-                    {/if}
+                    Перетащите файл записи сюда или нажмите «Выбрать файл»
+                    (MP3, WAV, MP4, MKV, MOV).
                 </span>
             </div>
         {:else if mainFiltered.length === 0}

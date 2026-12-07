@@ -1,8 +1,7 @@
-#[cfg(any(target_os = "linux", target_os = "android"))]
+#[cfg(target_os = "linux")]
 pub(crate) fn available_bytes() -> Option<u64> {
     let host = parse_mem_available(&std::fs::read_to_string("/proc/meminfo").ok()?);
-    // Android и контейнеры живут в cgroup: /proc/meminfo показывает память
-    // хоста, и preflight пропускает файл, который потом убивает LMK.
+    // В контейнерах cgroup /proc/meminfo показывает память хоста, а не лимит контейнера.
     match (host, cgroup_available()) {
         (Some(host), Some(cgroup)) => Some(host.min(cgroup)),
         (host, cgroup) => host.or(cgroup),
@@ -10,7 +9,7 @@ pub(crate) fn available_bytes() -> Option<u64> {
 }
 
 /// Свободно по лимиту cgroup v2 (`memory.max` − `memory.current`).
-#[cfg(any(target_os = "linux", target_os = "android"))]
+#[cfg(target_os = "linux")]
 fn cgroup_available() -> Option<u64> {
     let read = |name: &str| -> Option<u64> {
         let text = std::fs::read_to_string(format!("/sys/fs/cgroup/{name}")).ok()?;
@@ -21,14 +20,14 @@ fn cgroup_available() -> Option<u64> {
     Some(max.saturating_sub(current))
 }
 
-#[cfg(any(target_os = "linux", target_os = "android"))]
+#[cfg(target_os = "linux")]
 fn parse_mem_available(text: &str) -> Option<u64> {
     let line = text.lines().find(|l| l.starts_with("MemAvailable:"))?;
     let kb: u64 = line.split_whitespace().nth(1)?.parse().ok()?;
     Some(kb * 1024)
 }
 
-#[cfg(any(target_os = "linux", target_os = "android"))]
+#[cfg(target_os = "linux")]
 pub(crate) fn total_bytes() -> Option<u64> {
     let text = std::fs::read_to_string("/proc/meminfo").ok()?;
     let line = text.lines().find(|l| l.starts_with("MemTotal:"))?;
@@ -36,7 +35,7 @@ pub(crate) fn total_bytes() -> Option<u64> {
     Some(kb * 1024)
 }
 
-#[cfg(any(target_os = "macos", target_os = "ios"))]
+#[cfg(target_os = "macos")]
 pub(crate) fn available_bytes() -> Option<u64> {
     // `_SC_AVPHYS_PAGES` на macOS считает только совсем свободные страницы:
     // после работы любой программы он показывает единицы гигабайт, и часовая
@@ -67,7 +66,7 @@ pub(crate) fn available_bytes() -> Option<u64> {
     }
 }
 
-#[cfg(any(target_os = "macos", target_os = "ios"))]
+#[cfg(target_os = "macos")]
 pub(crate) fn total_bytes() -> Option<u64> {
     let mut total: u64 = 0;
     let mut len = std::mem::size_of::<u64>();
@@ -107,24 +106,12 @@ pub(crate) fn total_bytes() -> Option<u64> {
     }
 }
 
-#[cfg(not(any(
-    target_os = "linux",
-    target_os = "android",
-    target_os = "macos",
-    target_os = "ios",
-    windows
-)))]
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 pub(crate) fn available_bytes() -> Option<u64> {
     None
 }
 
-#[cfg(not(any(
-    target_os = "linux",
-    target_os = "android",
-    target_os = "macos",
-    target_os = "ios",
-    windows
-)))]
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 pub(crate) fn total_bytes() -> Option<u64> {
     None
 }
@@ -188,7 +175,7 @@ fn parse_vm_hwm_kb(text: &str) -> Option<u64> {
 }
 
 #[cfg(test)]
-#[cfg(any(target_os = "linux", target_os = "android"))]
+#[cfg(target_os = "linux")]
 mod tests {
     use super::*;
 

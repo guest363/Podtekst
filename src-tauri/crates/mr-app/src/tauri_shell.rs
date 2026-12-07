@@ -1,16 +1,10 @@
 //! HTTP-ядро того же процесса (`http://127.0.0.1:<port>`), поэтому Web UI
 //! работает без изменений (относительные `/api/*`). Глобальная горячая клавиша
-//! Мобильные сборки (Android/iOS): окно + HTTP-ядро. Трей, меню, глобальные
-//! клавиши, автостарт, апдейтер и single-instance — десктоп-эксклюзивы Tauri,
-//! на мобильных таргетах этих API нет, поэтому они за cfg-гейтами.
 
 #[cfg(feature = "tauri-ui")]
 use std::sync::{Arc, Mutex};
 
-#[cfg(all(
-    feature = "tauri-ui",
-    not(any(target_os = "android", target_os = "ios"))
-))]
+#[cfg(feature = "tauri-ui")]
 use tauri::menu::{Menu, MenuItem};
 #[cfg(feature = "tauri-ui")]
 use tauri::{Manager, RunEvent};
@@ -32,10 +26,7 @@ pub(crate) const WINDOW_MIN_H: f64 = 560.0;
 
 pub(crate) const UI_BUILD_MARKER: &str = "PODTEKST_TAURI_UI_BUILD_V1";
 
-#[cfg(all(
-    feature = "tauri-ui",
-    not(any(target_os = "android", target_os = "ios"))
-))]
+#[cfg(feature = "tauri-ui")]
 fn toggle_recording(state: &Arc<Mutex<RecordingState>>) {
     // Пункт меню и хоткей приходят в главный (UI) поток. Старт/стоп занимает
     // секунды (устройства, финализация, ffmpeg) — уводим в рабочий поток.
@@ -57,10 +48,7 @@ fn finalize_recording_on_exit(app: &tauri::AppHandle<tauri::Wry>) {
     }
 }
 
-#[cfg(all(
-    feature = "tauri-ui",
-    not(any(target_os = "android", target_os = "ios"))
-))]
+#[cfg(feature = "tauri-ui")]
 fn register_tauri_shortcut(app: &tauri::AppHandle<tauri::Wry>) -> Result<(), String> {
     use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
     app.global_shortcut()
@@ -156,10 +144,7 @@ fn setup_gnome_shortcut() -> Result<(), String> {
     Ok(())
 }
 
-#[cfg(all(
-    feature = "tauri-ui",
-    not(any(target_os = "android", target_os = "ios"))
-))]
+#[cfg(feature = "tauri-ui")]
 fn setup_global_shortcut(app: &tauri::AppHandle<tauri::Wry>) -> bool {
     #[cfg(target_os = "linux")]
     if is_wayland() && is_gnome() {
@@ -226,10 +211,8 @@ pub fn run_tauri_window(state: Arc<Mutex<RecordingState>>, http_port: u16, visib
     }
 
     let url = format!("http://127.0.0.1:{http_port}");
-    let builder = tauri::Builder::default().manage(state.clone());
-    // Десктоп-плагины: на мобильных их API не существует.
-    #[cfg(not(any(target_os = "android", target_os = "ios")))]
-    let builder = builder
+    let builder = tauri::Builder::default()
+        .manage(state.clone())
         .plugin(tauri_plugin_single_instance::init(
             |app: &tauri::AppHandle<tauri::Wry>, args: Vec<String>, _cwd: String| {
                 let show = !args.iter().any(|a| a == "--hide" || a == "--tray");
@@ -253,8 +236,7 @@ pub fn run_tauri_window(state: Arc<Mutex<RecordingState>>, http_port: u16, visib
         .plugin(tauri_plugin_global_shortcut::Builder::new().build());
     let app = builder
         .on_window_event(|win, event| {
-            // Закрытие окна = свернуть, а не выйти (десктоп: выход — через меню
-            // трея; на мобильных система сама прибивает процесс).
+            // Закрытие окна = свернуть, а не выйти (выход — через меню трея).
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
                 let _ = win.hide();
                 api.prevent_close();
@@ -262,21 +244,11 @@ pub fn run_tauri_window(state: Arc<Mutex<RecordingState>>, http_port: u16, visib
         })
         .setup(move |app| {
             // HTTP-сервер стартует раньше окна: отдаём ему handle для самообновления.
-            #[cfg(not(any(target_os = "android", target_os = "ios")))]
             crate::http::update::set_app(app.handle().clone());
 
-            // Мобильные платформы: каталог данных даёт система (файлы приложения).
-            // Прописываем его ДО первого обращения конфига — save_dir, модели
-            // и паки читают app_data_dir лениво через env.
-            #[cfg(any(target_os = "android", target_os = "ios"))]
-            if let Ok(dir) = app.path().app_data_dir() {
-                std::env::set_var("PODTEKST_DATA_DIR", &dir);
-                std::env::set_var("MEETING_RECORDER_DATA_DIR", &dir);
-            }
             // Папка поиска ffmpeg должна учесть уже установленный env.
             mr_audio::tools::set_extra_bin_dir(crate::config::app_data_dir().join("bin"));
 
-            #[cfg(not(any(target_os = "android", target_os = "ios")))]
             {
                 let open = MenuItem::with_id(app, "open", "Открыть окно", true, None::<&str>)?;
                 let toggle =
@@ -380,7 +352,6 @@ pub fn run_tauri_window(state: Arc<Mutex<RecordingState>>, http_port: u16, visib
                             if let Some(win) = h.get_webview_window("main") {
                                 if cmd == "SHOW" {
                                     let _ = win.show();
-                                    #[cfg(not(any(target_os = "android", target_os = "ios")))]
                                     let _ = win.unminimize();
                                     let _ = win.set_focus();
                                 } else {
@@ -425,57 +396,6 @@ pub fn run_tauri_window(state: Arc<Mutex<RecordingState>>, http_port: u16, visib
                     .build()
             {
                 crate::note!("не удалось создать окно: {e}");
-            }
-            // Android: без foreground service микрофон глушится при погасшем
-            // экране. Регистрируем JNI-мост заранее — им пользуются запись и
-            // расшифровка из фоновых потоков.
-            #[cfg(target_os = "android")]
-            if let Some(win) = app.get_webview_window("main") {
-                let (tx, rx) = std::sync::mpsc::channel();
-                if win
-                    .with_webview(move |webview| {
-                        let _ = tx.send(webview.jni_handle());
-                    })
-                    .is_ok()
-                {
-                    if let Ok(handle) = rx.recv_timeout(std::time::Duration::from_secs(2)) {
-                        mr_audio::capture::set_foreground_handler(Box::new(
-                            move |processing, start| {
-                                handle.exec(move |env, activity, _| {
-                                    let method = match (start, processing) {
-                                        (false, true) => "stopProcessingService",
-                                        (false, false) => "stopRecordingService",
-                                        (true, true) => "startProcessingService",
-                                        (true, false) => "startRecordingService",
-                                    };
-                                    if let Err(e) = env.call_method(activity, method, "()V", &[]) {
-                                        // Ошибка JNI оставляет Java-исключение в потоке;
-                                        // без clear следующая JNI-операция роняет процесс.
-                                        let _ = env.exception_clear();
-                                        crate::note!("[ANDROID] {method}: {e}");
-                                    }
-                                });
-                            },
-                        ));
-                        crate::diagnostics::set_share_handler(Box::new(move |path| {
-                            let path = path.to_string_lossy().into_owned();
-                            handle.exec(move |env, activity, _| {
-                                let Ok(jpath) = env.new_string(&path) else {
-                                    return;
-                                };
-                                if let Err(e) = env.call_method(
-                                    activity,
-                                    "shareFile",
-                                    "(Ljava/lang/String;)V",
-                                    &[(&jpath).into()],
-                                ) {
-                                    let _ = env.exception_clear();
-                                    crate::note!("[ANDROID] shareFile: {e}");
-                                }
-                            });
-                        }));
-                    }
-                }
             }
             Ok(())
         })

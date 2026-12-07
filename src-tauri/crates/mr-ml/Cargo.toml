@@ -19,11 +19,10 @@ unicode-normalization.workspace = true
 default = []
 onnx = ["dep:ort"]
 # Аппаратные Execution Providers (опционально; при недоступности — CPU-fallback):
-# ort-cuda (Linux/Windows), ort-directml (Windows), ort-coreml (macOS), ort-nnapi (Android).
+# ort-cuda (Linux/Windows), ort-directml (Windows), ort-coreml (macOS).
 ort-cuda = ["onnx", "ort/cuda", "ort/copy-dylibs"]
 ort-directml = ["onnx", "ort/directml", "ort/copy-dylibs"]
 ort-coreml = ["onnx", "ort/coreml"]
-ort-nnapi = ["onnx", "ort/nnapi"]
 
 # ONNX-тесты без required-features компилируются и линкуются пустыми при запуске без --features onnx.
 [[test]]
@@ -37,7 +36,7 @@ required-features = ["onnx"]
 [target.'cfg(target_os = "windows")'.dependencies]
 windows = { version = "0.101", default-features = false, features = ["Win32_Foundation", "Win32_Graphics_Dxgi", "Win32_System_LibraryLoader"] }
 
-[target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies]
+[target.'cfg(target_os = "linux")'.dependencies]
 libc.workspace = true
 
 [dependencies.ort]

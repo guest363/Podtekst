@@ -72,21 +72,10 @@ fn parse_pipe_overlap(spec: &str) -> Option<OverlapFlags> {
 }
 
 fn default_pipe_overlap(logical_cpus: usize) -> OverlapFlags {
-    #[cfg(any(target_os = "android", target_os = "ios"))]
-    {
-        let _ = logical_cpus;
-        OverlapFlags {
-            decode: false,
-            diar: false,
-        }
-    }
-    #[cfg(not(any(target_os = "android", target_os = "ios")))]
-    {
-        let enable = logical_cpus >= 4;
-        OverlapFlags {
-            decode: enable,
-            diar: enable,
-        }
+    let enable = logical_cpus >= 4;
+    OverlapFlags {
+        decode: enable,
+        diar: enable,
     }
 }
 
@@ -842,7 +831,7 @@ mod tests {
 
     #[test]
     fn default_pipe_overlap_matches_platform_and_cpu_threshold() {
-        let expected_4 = !cfg!(any(target_os = "android", target_os = "ios"));
+        let expected_4 = true;
         assert_eq!(
             default_pipe_overlap(1),
             OverlapFlags {

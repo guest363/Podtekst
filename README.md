@@ -11,7 +11,7 @@
 [![Release](https://img.shields.io/github/v/release/guest363/podtekst)](https://github.com/guest363/podtekst/releases)
 [![Rust](https://img.shields.io/badge/rust-1.92+-orange.svg)](rust-toolchain.toml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
-[![Platforms: Linux | macOS | Windows | Android](https://img.shields.io/badge/platform-Linux%20%7C%20macOS%20%7C%20Windows%20%7C%20Android-lightgrey.svg)](#поддерживаемые-платформы)
+[![Platforms: Linux | macOS | Windows](https://img.shields.io/badge/platform-Linux%20%7C%20macOS%20%7C%20Windows-lightgrey.svg)](#поддерживаемые-платформы)
 
 ---
 
@@ -80,11 +80,10 @@
 | **Linux** (PipeWire / PulseAudio) | Да (микрофон + система) | Да (протестировано) | Да (GNOME Shell / PipeWire) | Да | Да (CPU / Vulkan) | Готов к работе |
 | **Windows** (10 / 11, x64) | Да (WASAPI: микрофон + системный звук) | Да (протестировано) | Да (ffmpeg gdigrab; ставится из настроек) | Да | Да (CPU / Vulkan) | Готов к работе |
 | **macOS** (Apple Silicon, 13.4+) | Да (CoreAudio: микрофон; ScreenCaptureKit: системный звук) | Реализовано (не тестировалось; на macOS < 14.2 только уведомления) | Да (ffmpeg avfoundation; ставится из настроек) | Да | Да (CPU / Metal) | Готов к работе |
-| **Android** (7.0+, ARM64) | Только микрофон | Нет | Нет | Только аудио (без видео) | Нет (высокие требования к памяти) | Экспериментально (смотрите [ANDROID.md](ANDROID.md)) |
 
 > Готовые пакеты доступны на вкладке [Releases](https://github.com/guest363/podtekst/releases).
 
-Метрики речи работают локально на всех платформах: на Android доступны без локальных итогов, просодия зависит от качества записи.
+Метрики речи работают локально на всех поддерживаемых платформах. Мобильная сборка под Android не поддерживается: локальная транскрибация аудио на телефоне сейчас занимает слишком много времени и не имеет практического смысла (плюс на Android недоступны захват системного звука звонков и локальные итоги).
 
 ---
 
@@ -95,7 +94,6 @@
 - **Linux:** `.AppImage`
 - **macOS:** `.dmg` (или запуск через `run.command`)
 - **Windows:** `.exe` (NSIS-установщик; SmartScreen может показать предупреждение: смотрите [docs/UNSIGNED-INSTALL.md](docs/UNSIGNED-INSTALL.md))
-- **Android:** `.apk` (пакет для архитектуры ARM64)
 
 #### macOS: если после установки «невозможно открыть»
 
@@ -314,7 +312,6 @@ cd podtekst
 
 - [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md) - решение проблем со звуком, разрешениями и сбором отчётов;
 - [ROADMAP.md](ROADMAP.md) - планы развития и будущие возможности;
-- [ANDROID.md](ANDROID.md) - сборка и особенности мобильной версии;
 - [docs/UNSIGNED-INSTALL.md](docs/UNSIGNED-INSTALL.md) - установка сборок без подписи Apple и Microsoft;
 - [docs/RELEASING.md](docs/RELEASING.md) - релизный цикл и публикация версий;
 - [PRIVACY.md](PRIVACY.md) - политика конфиденциальности и локальности данных;

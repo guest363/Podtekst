@@ -61,7 +61,6 @@ Silero VAD v6, PyAnnote 3.0, ERes2NetV2 192-dim — всё локально, б�
 | Метрики речи, F0, качество записи | `src-tauri/crates/mr-metrics/AGENTS.md` |
 | Метрики словаря и hotwords (Rust) | `src-tauri/crates/mr-eval/README.md` |
 | Web UI (Svelte 5 + Vite + TS) | `ui/web/frontend/AGENTS.md` |
-| Android (AAudio, Foreground Service) | `ANDROID.md` |
 | Релиз и публикация версий | `docs/RELEASING.md` |
 | CI: тесты, бинарники, Tauri-бандлы | `.github/workflows/release.yml` |
 

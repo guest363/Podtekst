@@ -33,8 +33,6 @@ mod tests;
 
 use config::configured_record_mode;
 
-#[cfg(feature = "tauri-ui")]
-pub use boot::mobile_main;
 pub(crate) use boot::opener_url;
 pub use boot::run_cli;
 #[cfg(debug_assertions)]

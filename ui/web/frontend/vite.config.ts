@@ -16,19 +16,12 @@ const readRecentChangelog = (limit = 7): string => {
   }
 }
 
-const isMobilePlatform = Boolean(
-  process.env.TAURI_ENV_PLATFORM === 'android' ||
-    process.env.TAURI_ENV_PLATFORM === 'ios' ||
-    process.env.MOBILE === '1',
-)
-
 // Локальное окно Tauri: та же раздача, что раньше (диск → вшитый fallback в Rust).
 // Имена детерминированы (без хешей): CDN-кэширования нет, а Rust-манифест и диффы
 // остаются статическими. Новым файлам — дописать include_bytes в mr-app/src/main.rs.
 export default defineConfig({
   plugins: [svelte()],
   define: {
-    __IS_MOBILE_BUILD__: JSON.stringify(isMobilePlatform),
     __RECENT_CHANGELOG__: JSON.stringify(readRecentChangelog()),
   },
   base: '/',

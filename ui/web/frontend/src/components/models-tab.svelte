@@ -1,6 +1,6 @@
 <script lang="ts">
 import type { ModelInfo } from '../lib/api'
-import { isAndroid, isMobile, remainingMb } from '../lib/api'
+import { remainingMb } from '../lib/api'
 import {
   downloadFfmpeg,
   ffmpeg,
@@ -23,7 +23,7 @@ type PresetKey = 'min' | 'std' | 'full'
 
 let activePreset = $state<PresetKey | null>(null)
 
-const summaryVisible = $derived(settings.summaryFeature === true && !isAndroid)
+const summaryVisible = $derived(settings.summaryFeature === true)
 const coreReady = $derived(system.snapshot?.models?.core_ready === true)
 const visibleModels = $derived(
   settings.models.filter((m) => m.kind !== 'summary' && m.kind !== 'reranker'),
@@ -77,9 +77,7 @@ const isStdModel = (m: ModelInfo): boolean => {
 const needsDownload = (m: ModelInfo): boolean =>
   !m.is_installed || Boolean(m.has_update || m.needs_reinstall)
 
-const ffmpegNeedsInstall = $derived(
-  !isMobile && ffmpeg.known && (!ffmpeg.available || ffmpeg.canUpdate),
-)
+const ffmpegNeedsInstall = $derived(ffmpeg.known && (!ffmpeg.available || ffmpeg.canUpdate))
 const gpuNeedsInstall = $derived(
   Boolean(
     summaryVisible &&
@@ -250,11 +248,9 @@ if (!system.snapshot) void loadSystem()
     </div>
     <div class="row-start">
       <button class="btn-secondary btn-sm" onclick={() => void loadModels()}>Обновить список</button>
-      {#if !isMobile}
-        <button class="btn-secondary btn-sm" onclick={() => void openTarget('models')}>
-          Папка моделей
-        </button>
-      {/if}
+      <button class="btn-secondary btn-sm" onclick={() => void openTarget('models')}>
+        Папка моделей
+      </button>
     </div>
   </div>
 
@@ -301,9 +297,7 @@ if (!system.snapshot) void loadSystem()
             <span class="preset-size">~{presetSizeText('std')}</span>
           </div>
           <div class="help-text">
-            {isMobile
-              ? 'Словарь терминов и узнавание спикеров.'
-              : 'Словарь терминов, узнавание спикеров и импорт видео.'}
+            Словарь терминов, узнавание спикеров и импорт видео.
           </div>
         </div>
         <div>
@@ -364,16 +358,13 @@ if (!system.snapshot) void loadSystem()
 
       <div class="section-head">
         <span class="section-title">2. Спикеры и медиа</span>
-        <span class="help-text">
-          {isMobile ? 'Разделение голосов и отпечатки' : 'Разделение голосов и импорт видео'}
-        </span>
+        <span class="help-text">Разделение голосов и импорт видео</span>
       </div>
       <div class="item-list">
         {#each speakerModels as m (m.id)}
           {@render modelRow(m)}
         {/each}
-        {#if !isMobile}
-          <div class="item-row">
+        <div class="item-row">
             <div class="item-main">
               <div class="item-title-line">
                 <span class="rec-name">ffmpeg + ffprobe</span>
@@ -442,16 +433,9 @@ if (!system.snapshot) void loadSystem()
               {/if}
             </div>
           </div>
-        {/if}
       </div>
     {/if}
   </div>
-
-  {#if isAndroid}
-    <div class="help-text">
-      На Android ffmpeg не используется: запись экрана и импорт видео недоступны.
-    </div>
-  {/if}
 
   {#if summaryVisible}
     <SummarySettingsTab />

@@ -8,14 +8,11 @@ pub(crate) fn capability_str(cap: DetectionCapability) -> &'static str {
     }
 }
 
-#[cfg(not(any(target_os = "android", target_os = "ios")))]
 mod apps;
-#[cfg(not(any(target_os = "android", target_os = "ios")))]
 mod detector;
-#[cfg(all(test, not(any(target_os = "android", target_os = "ios"))))]
+#[cfg(test)]
 mod tests;
 
-#[cfg(not(any(target_os = "android", target_os = "ios")))]
 mod desktop_runtime {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Condvar, Mutex, OnceLock};
@@ -225,40 +222,7 @@ mod desktop_runtime {
     }
 }
 
-#[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub(crate) use desktop_runtime::{
-    dismiss_prompt, notify_mode_changed, on_manual_start, on_manual_stop, start, status_snapshot,
-    stop,
-};
-
-#[cfg(any(target_os = "android", target_os = "ios"))]
-mod mobile_stub {
-    use std::sync::{Arc, Mutex};
-
-    use serde_json::{json, Value};
-
-    use crate::recording::RecordingState;
-
-    pub(crate) fn status_snapshot() -> Value {
-        json!({
-            "supported": false,
-            "capability": "unsupported",
-            "mode": "off",
-            "auto_recording": crate::recording::is_auto_recording(),
-            "prompt": Value::Null,
-        })
-    }
-
-    pub(crate) fn start(_state: Arc<Mutex<RecordingState>>) {}
-    pub(crate) fn stop() {}
-    pub(crate) fn notify_mode_changed() {}
-    pub(crate) fn on_manual_start() {}
-    pub(crate) fn on_manual_stop() {}
-    pub(crate) fn dismiss_prompt() {}
-}
-
-#[cfg(any(target_os = "android", target_os = "ios"))]
-pub(crate) use mobile_stub::{
     dismiss_prompt, notify_mode_changed, on_manual_start, on_manual_stop, start, status_snapshot,
     stop,
 };

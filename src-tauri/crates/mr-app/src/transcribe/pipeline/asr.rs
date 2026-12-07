@@ -38,15 +38,7 @@ fn parse_bool_flag(spec: &str) -> Option<bool> {
 }
 
 fn default_asr_parallel(logical_cpus: usize) -> bool {
-    #[cfg(any(target_os = "android", target_os = "ios"))]
-    {
-        let _ = logical_cpus;
-        false
-    }
-    #[cfg(not(any(target_os = "android", target_os = "ios")))]
-    {
-        logical_cpus >= 6
-    }
+    logical_cpus >= 6
 }
 
 fn asr_parallel_enabled() -> bool {
@@ -847,7 +839,7 @@ mod tests {
 
     #[test]
     fn default_asr_parallel_matches_platform_and_cpu_threshold() {
-        let expected_6 = !cfg!(any(target_os = "android", target_os = "ios"));
+        let expected_6 = true;
         assert!(!default_asr_parallel(1));
         assert!(!default_asr_parallel(4));
         assert!(!default_asr_parallel(5));

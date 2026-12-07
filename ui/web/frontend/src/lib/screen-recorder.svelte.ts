@@ -6,27 +6,13 @@ export type ScreenRecorderState = {
   enabled: boolean
   active: boolean
   error: string | null
-  supported: boolean
 }
 
 export const screenRecorder = $state<ScreenRecorderState>({
   enabled: false,
   active: false,
   error: null,
-  supported: true,
 })
-
-export const isScreenCaptureSupported = (): boolean => {
-  if (typeof window === 'undefined') return false
-  if (typeof navigator !== 'undefined' && /Android|iPhone|iPad|iPod/i.test(navigator.userAgent)) {
-    return false
-  }
-  return screenRecorder.supported
-}
-
-export const updateScreenSupport = (supported: boolean): void => {
-  screenRecorder.supported = supported
-}
 
 export const toggleScreenCapture = (): boolean => {
   screenRecorder.enabled = !screenRecorder.enabled

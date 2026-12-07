@@ -121,7 +121,7 @@ impl SileroVad {
         self.process_all_with(samples, |_, _| {})
     }
 
-    /// То же с прогрессом и пропуском цифровой тишины. На Android один
+    /// То же с прогрессом и пропуском цифровой тишины. На слабом CPU один
     /// inference на окно 32 мс — главный тормоз часовых записей; окна полной
     /// тишины не отправляем в ONNX, а сразу считаем неречевыми.
     pub fn process_all_with<F>(&mut self, samples: &[f32], progress: F) -> Result<Vec<f32>, String>

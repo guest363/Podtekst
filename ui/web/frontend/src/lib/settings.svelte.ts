@@ -1,5 +1,5 @@
 import type { ModelInfo, SummarySettingsResponse, Voicepack } from './api'
-import { isMobile, readJsonSafe } from './api'
+import { readJsonSafe } from './api'
 import { errText, isRecord } from './guards.ts'
 import { loadPeople } from './people.svelte.ts'
 import { summaryState } from './summary-state.svelte.ts'
@@ -127,13 +127,6 @@ export const syncAutoDetectStatus = (raw: unknown): void => {
 }
 
 export const loadAutoDetect = async (): Promise<void> => {
-  if (isMobile) {
-    settings.autoDetectSupported = false
-    settings.autoDetectCapability = 'unsupported'
-    settings.autoDetectMode = 'off'
-    settings.autoDetectPrompt = null
-    return
-  }
   try {
     const d = await readJsonSafe<AutoDetectResponse>(await fetch('/api/record/auto_detect'))
     syncAutoDetectStatus(d)
@@ -211,7 +204,7 @@ export const loadSummaryFeature = async (): Promise<void> => {
   try {
     const d = await readJsonSafe<SummaryFeatureProbe>(await fetch('/api/summary/settings'))
     if (d?.ok === false) {
-      settings.summaryFeature = !(d.code === 'summary_disabled' || d.code === 'summary_unsupported')
+      settings.summaryFeature = d.code !== 'summary_disabled'
       return
     }
     if (d?.settings) summaryState.settings = d.settings
@@ -256,11 +249,6 @@ export const setAutoTranscribe = async (enabled: boolean): Promise<void> => {
 }
 
 export const loadRecordMode = async (): Promise<void> => {
-  if (isMobile) {
-    settings.platform = 'android'
-    settings.recordMode = 'mix'
-    return
-  }
   try {
     const st = await readJsonSafe<StatusResponse>(await fetch('/api/status'))
     if (typeof st.platform === 'string') settings.platform = st.platform
@@ -287,7 +275,7 @@ export const loadRecordMode = async (): Promise<void> => {
 }
 
 export const hasSystemAudio = (): boolean => {
-  return settings.systemAudio && !isMobile
+  return settings.systemAudio
 }
 
 export const setRecordMode = async (mode: 'split' | 'mix'): Promise<boolean> => {

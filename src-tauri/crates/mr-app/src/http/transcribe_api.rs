@@ -1,8 +1,6 @@
 use serde_json::json;
 
 use super::media::{inside_save_dir, resolve_media_path};
-#[cfg(feature = "onnx")]
-use super::media::{is_video_path, video_supported};
 use super::{json_response, query_param};
 use crate::config::{app_data_dir, save_dir};
 
@@ -264,14 +262,6 @@ pub(super) fn handle_transcribe_start(request: tiny_http::Request, body: serde_j
         json_response(
             request,
             json!({"ok": false, "error": "Файл вне папки записей"}),
-            400,
-        );
-        return;
-    }
-    if !video_supported() && is_video_path(&audio) {
-        json_response(
-            request,
-            json!({"ok": false, "error": "На Android видео не поддерживается. Импортируйте аудиофайл."}),
             400,
         );
         return;

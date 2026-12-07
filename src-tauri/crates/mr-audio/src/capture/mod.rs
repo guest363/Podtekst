@@ -26,40 +26,6 @@ mod windows;
 #[cfg(target_os = "macos")]
 mod macos;
 
-#[cfg(target_os = "android")]
-mod android;
-
-type ForegroundHandler = Box<dyn Fn(bool, bool) + Send + Sync>;
-
-static FOREGROUND_HANDLER: std::sync::OnceLock<std::sync::Mutex<Option<ForegroundHandler>>> =
-    std::sync::OnceLock::new();
-
-pub fn set_foreground_handler(handler: ForegroundHandler) {
-    let slot = FOREGROUND_HANDLER.get_or_init(|| std::sync::Mutex::new(None));
-    if let Ok(mut guard) = slot.lock() {
-        *guard = Some(handler);
-    }
-}
-
-pub(crate) fn foreground_service(processing: bool, start: bool) {
-    let Some(slot) = FOREGROUND_HANDLER.get() else {
-        return;
-    };
-    if let Ok(guard) = slot.lock() {
-        if let Some(handler) = guard.as_ref() {
-            handler(processing, start);
-        }
-    }
-}
-
-pub fn foreground_processing_start() {
-    foreground_service(true, true);
-}
-
-pub fn foreground_processing_stop() {
-    foreground_service(true, false);
-}
-
 pub use detect::{
     active_audio_clients, detection_capability, ActiveAudioClient, CaptureState,
     DetectionCapability,
@@ -110,14 +76,9 @@ pub struct CaptureStream {
 impl CaptureStream {
     /// Контракт запуска: немедленная ошибка, если ОС не смогла стартовать захват
     /// (защита от записи тишины).
-    // На платформах без живого бэкенда (android/ios) вызовов нет — это норма.
+    // На платформах без живого бэкенда вызовов нет — это норма.
     #[cfg_attr(
-        not(any(
-            target_os = "linux",
-            target_os = "windows",
-            target_os = "macos",
-            target_os = "android"
-        )),
+        not(any(target_os = "linux", target_os = "windows", target_os = "macos")),
         allow(dead_code)
     )]
     pub(crate) fn spawn<F>(path: PathBuf, worker: F) -> Result<Self>
@@ -248,16 +209,7 @@ pub fn devices() -> DeviceCatalog {
     {
         macos::devices()
     }
-    #[cfg(target_os = "android")]
-    {
-        android::devices()
-    }
-    #[cfg(not(any(
-        target_os = "linux",
-        target_os = "windows",
-        target_os = "macos",
-        target_os = "android"
-    )))]
+    #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
     {
         DeviceCatalog {
             platform: std::env::consts::OS.to_string(),
@@ -337,16 +289,7 @@ fn start_stream(
     {
         macos::start_stream(kind, device, path, rate)
     }
-    #[cfg(target_os = "android")]
-    {
-        android::start_stream(kind, device, path, rate)
-    }
-    #[cfg(not(any(
-        target_os = "linux",
-        target_os = "windows",
-        target_os = "macos",
-        target_os = "android"
-    )))]
+    #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
     {
         let _ = (kind, device, path, rate);
         Err(AudioError::Other(format!(

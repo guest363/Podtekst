@@ -11,7 +11,6 @@ use super::config::{self};
 use super::memory;
 use super::pipeline;
 use super::runner::{run_pipeline, JobFinish};
-#[cfg(not(target_os = "android"))]
 use super::sidecar;
 use super::store;
 use super::{
@@ -267,7 +266,6 @@ pub fn generate(input: &GenerateInput, recording: bool) -> Result<StartOutcome, 
             "Идёт расшифровка. Итоги можно собрать после её окончания.",
         ));
     }
-    #[cfg(not(target_os = "android"))]
     if super::gpu::is_installing() {
         return Err(ApiError::new(
             409,
@@ -295,7 +293,6 @@ pub fn generate(input: &GenerateInput, recording: bool) -> Result<StartOutcome, 
     }
     let paths = store::resolve(&input.file).map_err(ApiError::store)?;
     let reservation = reserve(paths.relative.clone())?;
-    #[cfg(not(target_os = "android"))]
     if super::gpu::is_installing() {
         return Err(ApiError::new(
             409,
@@ -375,10 +372,7 @@ pub fn generate(input: &GenerateInput, recording: bool) -> Result<StartOutcome, 
         }
         sha
     };
-    #[cfg(not(target_os = "android"))]
     let sidecar_loaded = sidecar::loaded_model_sha().as_deref() == Some(model_sha.as_str());
-    #[cfg(target_os = "android")]
-    let sidecar_loaded = false;
     // Fake-режим существует только в debug и не грузит модель: проверки
     // памяти и диска относятся к настоящему sidecar, поэтому здесь они
     // только ломали бы контрактные тесты на слабых CI-раннерах.
@@ -509,7 +503,6 @@ fn arm_timeout(job: Arc<Job>) {
         job.cancel.cancel();
         std::thread::sleep(Duration::from_secs(2));
         if is_current(&job.id) {
-            #[cfg(not(target_os = "android"))]
             sidecar::kill_current();
         }
         return;
@@ -527,7 +520,6 @@ pub fn cancel(job_id: &str) -> bool {
                 // в 2 с, поэтому через 1 с добиваем sidecar.
                 std::thread::sleep(Duration::from_secs(1));
                 if is_current(&id) {
-                    #[cfg(not(target_os = "android"))]
                     sidecar::kill_current();
                 }
             });
@@ -551,7 +543,6 @@ fn cancel_active() {
     if !is_current(&job.id) {
         return;
     }
-    #[cfg(not(target_os = "android"))]
     sidecar::kill_current();
 }
 
@@ -563,6 +554,6 @@ pub fn cancel_for_recording() {
     cancel_active();
 }
 
-#[cfg(all(test, unix, not(target_os = "android")))]
+#[cfg(all(test, unix))]
 #[path = "job_tests.rs"]
 mod tests;

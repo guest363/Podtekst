@@ -1,15 +1,9 @@
 mod source;
 
-#[cfg(all(
-    feature = "tauri-ui",
-    not(any(target_os = "android", target_os = "ios"))
-))]
+#[cfg(feature = "tauri-ui")]
 mod self_update;
 
-#[cfg(not(all(
-    feature = "tauri-ui",
-    not(any(target_os = "android", target_os = "ios"))
-)))]
+#[cfg(not(feature = "tauri-ui"))]
 mod self_update {
     use serde_json::{json, Value};
 
@@ -305,10 +299,7 @@ pub(crate) fn available_for_status() -> bool {
     self_update::available()
 }
 
-#[cfg(all(
-    feature = "tauri-ui",
-    not(any(target_os = "android", target_os = "ios"))
-))]
+#[cfg(feature = "tauri-ui")]
 pub(crate) fn set_app(app: tauri::AppHandle) {
     self_update::set_app(app);
 }

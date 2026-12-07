@@ -1,62 +1,17 @@
-#![cfg_attr(target_os = "android", allow(dead_code))]
-
 mod backend;
 mod cache;
 pub mod catalog;
 pub mod config;
 #[cfg(any(debug_assertions, test))]
 mod fake;
-#[cfg(not(target_os = "android"))]
 pub mod gpu;
-#[cfg(target_os = "android")]
-pub mod gpu {
-    use serde_json::{json, Value};
-
-    use super::ApiError;
-
-    pub fn status_json() -> Value {
-        json!({
-            "supported": false,
-            "installed": false,
-            "installing": false,
-            "reason": "unsupported",
-        })
-    }
-
-    pub fn install() -> Result<(), ApiError> {
-        Err(ApiError::new(
-            501,
-            "gpu_unsupported",
-            "Ускорение GPU на этой платформе не поддерживается.",
-        ))
-    }
-
-    pub fn cancel() -> bool {
-        false
-    }
-
-    pub fn remove() -> Result<Value, ApiError> {
-        Err(ApiError::new(
-            501,
-            "gpu_unsupported",
-            "Ускорение GPU на этой платформе не поддерживается.",
-        ))
-    }
-
-    pub(super) fn cached_integrated_uma() -> Option<bool> {
-        None
-    }
-}
 mod id;
 mod job;
 mod memory;
 mod pipeline;
-#[cfg(not(target_os = "android"))]
 mod process;
 mod runner;
-#[cfg(not(target_os = "android"))]
 mod runtime_locator;
-#[cfg(not(target_os = "android"))]
 mod sidecar;
 mod store;
 pub mod templates;
@@ -163,11 +118,8 @@ static INIT: OnceLock<()> = OnceLock::new();
 
 pub fn init() {
     INIT.get_or_init(|| {
-        #[cfg(not(target_os = "android"))]
-        {
-            process::cleanup_orphans();
-            sidecar::arm_idle_monitor();
-        }
+        process::cleanup_orphans();
+        sidecar::arm_idle_monitor();
         // Первая проверка SHA-256 модели (~2.4 ГБ, 2–6 с) не должна случаться
         // на HTTP-потоке первого /api/summary: греем кэш в фоне при старте.
         std::thread::spawn(|| {
@@ -179,7 +131,6 @@ pub fn init() {
 }
 
 pub fn shutdown() {
-    #[cfg(not(target_os = "android"))]
     sidecar::kill_current();
     pipeline::clear_reranker_cache();
 }
@@ -218,21 +169,14 @@ pub(super) fn model_generation() -> u64 {
 }
 
 pub fn supported() -> bool {
-    !cfg!(target_os = "android")
+    true
 }
 
 pub fn runtime_ready() -> bool {
-    if !supported() || backend::fake_mode().is_some() {
-        return supported();
+    if backend::fake_mode().is_some() {
+        return true;
     }
-    #[cfg(not(target_os = "android"))]
-    {
-        runtime_locator::locate().is_ok()
-    }
-    #[cfg(target_os = "android")]
-    {
-        false
-    }
+    runtime_locator::locate().is_ok()
 }
 
 pub fn block_reason(recording: bool) -> Option<&'static str> {
@@ -296,13 +240,6 @@ pub fn system_block() -> Value {
 }
 
 pub fn ensure_enabled() -> Result<(), ApiError> {
-    if !supported() {
-        return Err(ApiError::new(
-            501,
-            "summary_unsupported",
-            "Итоги на этом устройстве не поддерживаются.",
-        ));
-    }
     if !config::enabled() {
         return Err(ApiError::new(
             503,

@@ -1,6 +1,6 @@
 <script lang="ts">
 import { onMount } from 'svelte'
-import { fmtClock, isMobile } from '../lib/api'
+import { fmtClock } from '../lib/api'
 import { settings, statusBadge } from '../lib/settings.svelte.ts'
 import type { CheckFix, JournalSession, SystemCheck } from '../lib/system.svelte.ts'
 import {
@@ -220,20 +220,18 @@ const crashKind = (): string => {
       <button
         class="btn-primary btn-sm"
         disabled={system.checksLoading}
-        onclick={() => void runChecks(!isMobile && probeAudio)}
+        onclick={() => void runChecks(probeAudio)}
       >
         {system.checksLoading ? 'Проверяю…' : 'Проверить систему'}
       </button>
       <button class="btn-secondary btn-sm" disabled={system.loading} onclick={refresh}>
         {system.loading ? '…' : 'Обновить'}
       </button>
-      {#if !isMobile}
-        <label class="setting-check system-probe-inline">
-          <input type="checkbox" bind:checked={probeAudio} />
-          <span class="setting-switch" aria-hidden="true"></span>
-          <span>Тест микрофона короткой записью</span>
-        </label>
-      {/if}
+      <label class="setting-check system-probe-inline">
+        <input type="checkbox" bind:checked={probeAudio} />
+        <span class="setting-switch" aria-hidden="true"></span>
+        <span>Тест микрофона короткой записью</span>
+      </label>
     </div>
   </div>
 
@@ -264,43 +262,35 @@ const crashKind = (): string => {
         <span class="system-val system-path" title={snap?.paths?.recordings}>
           {snap?.paths?.recordings || '—'}
         </span>
-        {#if !isMobile}
-          <button class="btn-secondary btn-xs" onclick={() => void openTarget('recordings')}>
-            Открыть
-          </button>
-        {/if}
+        <button class="btn-secondary btn-xs" onclick={() => void openTarget('recordings')}>
+          Открыть
+        </button>
       </div>
       <div class="system-path-row">
         <span class="system-key">Данные</span>
         <span class="system-val system-path" title={snap?.paths?.data}>
           {snap?.paths?.data || '—'}
         </span>
-        {#if !isMobile}
-          <button class="btn-secondary btn-xs" onclick={() => void openTarget('data')}>
-            Открыть
-          </button>
-        {/if}
+        <button class="btn-secondary btn-xs" onclick={() => void openTarget('data')}>
+          Открыть
+        </button>
       </div>
       {#if snap?.log?.path}
         <div class="system-path-row">
           <span class="system-key">Лог</span>
           <span class="system-val system-path" title={snap.log.path}>{snap.log.path}</span>
-          {#if !isMobile}
-            <button class="btn-secondary btn-xs" onclick={() => void openTarget('logs')}>
-              Открыть
-            </button>
-          {/if}
+          <button class="btn-secondary btn-xs" onclick={() => void openTarget('logs')}>
+            Открыть
+          </button>
         </div>
       {/if}
     </div>
-    {#if !isMobile}
-      <div class="path-chips pt-1">
-        <button class="chip-btn" onclick={() => void openTarget('logs')}>Папка логов</button>
-        <button class="chip-btn" onclick={() => void openTarget('models')}>Папка моделей</button>
-        <button class="chip-btn" onclick={() => void openTarget('crashes')}>Папка сбоев</button>
-        <button class="chip-btn" onclick={() => void openTarget('diagnostics')}>Диагностика</button>
-      </div>
-    {/if}
+    <div class="path-chips pt-1">
+      <button class="chip-btn" onclick={() => void openTarget('logs')}>Папка логов</button>
+      <button class="chip-btn" onclick={() => void openTarget('models')}>Папка моделей</button>
+      <button class="chip-btn" onclick={() => void openTarget('crashes')}>Папка сбоев</button>
+      <button class="chip-btn" onclick={() => void openTarget('diagnostics')}>Диагностика</button>
+    </div>
   </div>
 
   <div class="system-section">
@@ -353,13 +343,11 @@ const crashKind = (): string => {
 
     <div class="row-start pt-2">
       <button class="btn-secondary btn-sm" onclick={() => void collectDiagnostics()}>
-        {isMobile ? 'Собрать и отправить отчёт' : 'Собрать отчёт для поддержки'}
+        Собрать отчёт для поддержки
       </button>
-      {#if !isMobile}
-        <button class="btn-secondary btn-sm" onclick={() => void openTarget('logs')}>
-          Открыть папку логов
-        </button>
-      {/if}
+      <button class="btn-secondary btn-sm" onclick={() => void openTarget('logs')}>
+        Открыть папку логов
+      </button>
     </div>
   </div>
 </div>

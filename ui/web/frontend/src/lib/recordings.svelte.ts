@@ -1,5 +1,5 @@
 import type { OkResponse, RecordingItem } from './api'
-import { encPath, isMobile, isVideoPath, readJsonSafe } from './api'
+import { encPath, isVideoPath, readJsonSafe } from './api'
 import { errText } from './guards.ts'
 import { toast } from './toast.svelte.ts'
 import { emit, openTranscript } from './ui.svelte.ts'
@@ -31,13 +31,6 @@ export const loadRecordings = async (): Promise<void> => {
 }
 
 export const handleFileUpload = async (file: File, btn: HTMLButtonElement): Promise<void> => {
-  if (isMobile && isVideoPath(file.name)) {
-    toast(
-      'На телефоне видео не поддерживается. Выберите аудиофайл: MP3, WAV, M4A, OGG или FLAC.',
-      'error',
-    )
-    return
-  }
   const oldText = btn.textContent
   btn.textContent = 'Загрузка…'
   btn.disabled = true
@@ -85,10 +78,6 @@ export const deleteRecording = async (rec: RecordingItem): Promise<boolean> => {
 }
 
 export const extractMp3 = async (rawPath: string): Promise<void> => {
-  if (isMobile) {
-    toast('Извлечение MP3 из видео недоступно на телефоне', 'error')
-    return
-  }
   try {
     const r = await fetch('/api/media/extract_audio', {
       method: 'POST',

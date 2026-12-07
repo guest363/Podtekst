@@ -14,7 +14,7 @@
 | P11 (комментарии) | `./scripts/p11-diff.sh --check` в `verify.sh` | смысл «зачем» — на ревью |
 | P12 (Zero-Leak) | CI `hygiene`, gitleaks, шаблон PR | тексты вне git |
 | P9 (контракты) | тесты контрактов и форматов | совместимость по смыслу |
-| P5 (кроссплатформенность) | CI: Linux, macOS, Android; release-бандлы | ручные сценарии устройств |
+| P5 (кроссплатформенность) | CI: Linux, macOS; release-бандлы | ручные сценарии устройств |
 | Стиль фронта | `yarn lint`, `yarn check` (Biome, svelte-check) | разметка и `<style>` в `.svelte` |
 | P1–P4, P6–P8, P10 | тесты, CI, ревью | архитектурные границы и размер diff |
 

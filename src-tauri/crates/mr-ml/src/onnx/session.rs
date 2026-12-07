@@ -251,24 +251,6 @@ impl OrtSession {
                     Err("CoreML EP не включён в сборку".to_string())
                 }
             }
-            ExecutionProviderKind::Nnapi => {
-                #[cfg(feature = "ort-nnapi")]
-                {
-                    let ep = ort::ep::nnapi::NNAPI::default()
-                        .with_disable_cpu(true)
-                        .build()
-                        .error_on_failure();
-                    let builder = builder
-                        .with_execution_providers([ep])
-                        .map_err(|e| e.to_string())?;
-                    Ok((builder, accel.nnapi_device_name.clone()))
-                }
-                #[cfg(not(feature = "ort-nnapi"))]
-                {
-                    let _ = (builder, accel);
-                    Err("NNAPI EP не включён в сборку".to_string())
-                }
-            }
         }
     }
 

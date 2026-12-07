@@ -20,19 +20,6 @@ pub(super) fn is_video_ext(ext: &str) -> bool {
     VIDEO_EXTS.contains(&ext)
 }
 
-pub(super) fn is_video_path(p: &Path) -> bool {
-    p.extension()
-        .map(|e| e.to_string_lossy().to_lowercase())
-        .map(|e| is_video_ext(&e))
-        .unwrap_or(false)
-}
-
-/// Android: видео требует внешнего ffmpeg, которого в APK нет. UI скрывает
-/// импорт видео, а сервер дополнительно отклоняет такие файлы.
-pub(super) fn video_supported() -> bool {
-    !cfg!(target_os = "android")
-}
-
 /// Верхняя граница кэшей листинга: без неё удалённые записи оставались в памяти навсегда.
 const CACHE_LIMIT: usize = 4096;
 

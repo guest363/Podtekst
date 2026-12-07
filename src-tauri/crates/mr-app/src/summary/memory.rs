@@ -18,7 +18,6 @@ pub enum MemoryError {
         context_tokens: u32,
     },
     /// После загрузки пик превысил бюджет — kill, артефакта нет (SSE oom).
-    #[cfg(not(target_os = "android"))]
     Peak { peak_mb: u64 },
 }
 
@@ -40,7 +39,6 @@ impl MemoryError {
                     "Не хватает свободной памяти для контекста {ctx_k}K: нужно не меньше {required_gb:.1} ГБ свободно. Закройте приложения и повторите."
                 )
             }
-            #[cfg(not(target_os = "android"))]
             Self::Peak { .. } => {
                 "Не хватило памяти для модели итогов. Закройте приложения или выберите «Кратко»."
                     .to_string()
@@ -122,7 +120,6 @@ pub fn precheck(sidecar_loaded: bool) -> Result<GuardInfo, MemoryError> {
 
 /// Пост-загрузочный пик. Платформы без дешёвого чтения возвращают None,
 /// и тогда guard не блокирует (лучше, чем ложный отказ).
-#[cfg(not(target_os = "android"))]
 pub fn check_peak(pid: u32, n_ctx: u32) -> Result<(), MemoryError> {
     check_peak_with_uma(
         pid,
@@ -132,7 +129,6 @@ pub fn check_peak(pid: u32, n_ctx: u32) -> Result<(), MemoryError> {
     )
 }
 
-#[cfg(not(target_os = "android"))]
 fn check_peak_with_uma(
     pid: u32,
     n_ctx: u32,

@@ -1,7 +1,6 @@
 <script lang="ts">
 import { tick } from 'svelte'
 import type { SummaryItem, Utterance } from '../lib/api'
-import { isAndroid } from '../lib/api'
 import { settings } from '../lib/settings.svelte.ts'
 import {
   cancelSensitive,
@@ -64,8 +63,7 @@ $effect(() => () => {
 })
 
 const visible = $derived(
-  !isAndroid &&
-    settings.summaryFeature !== false &&
+  settings.summaryFeature !== false &&
     transcript.hasText &&
     summaryState.capabilities?.summary_supported !== false &&
     !(sameRecording(summaryState.file, file) && summaryState.blockReason === 'no_text'),
