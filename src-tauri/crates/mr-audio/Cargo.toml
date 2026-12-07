@@ -24,7 +24,7 @@ libc.workspace = true
 # Windows: WASAPI (микрофон + loopback системного звука). Крейт уже в графе
 # через Tauri — новой тяжёлой зависимости не добавляем.
 [target.'cfg(target_os = "windows")'.dependencies]
-windows = { version = "0.62", features = [
+windows = { version = "0.101", features = [
     "Win32_Devices_FunctionDiscovery",
     "Win32_Foundation",
     "Win32_Media_Audio",
