@@ -118,6 +118,7 @@ pub fn ground_with_verifier(
         preset,
         language,
         known: &known,
+        stems: &stems,
     };
     let mut verified_map =
         evidence::verify_all(parsed, &evals, &check_ctx, verifier, &mut warnings);
@@ -220,7 +221,12 @@ pub fn ground_with_verifier(
                     }
                     let window = dialogue_window(eval, item, &transcript.utterances);
                     let facts_ok = if window.is_empty() {
-                        hard_facts_supported(&checked_item.text, &known, &normalized_support)
+                        hard_facts_supported(
+                            &checked_item.text,
+                            &known,
+                            &support,
+                            &normalized_support,
+                        )
                     } else {
                         // Локальное окно исключает ложные совпадения имён и чисел из других частей длинной встречи.
                         let local_text = window
@@ -245,6 +251,7 @@ pub fn ground_with_verifier(
                             hard_facts_supported_with_speakers(
                                 &checked_item.text,
                                 &known,
+                                &local_text,
                                 &local_norm,
                                 &local_speakers,
                             )
@@ -375,116 +382,6 @@ fn calibrate_confidence(item: &mut SummaryItem, eval: &ItemEval, language: Langu
         item.confidence = Some(ItemConfidence::High);
         item.confidence_note = None;
     }
-}
-
-/// Готовит только повествовательные секции (`Plain`/`Status`) чанка для `reduce`
-/// за O(чанк): отсекает оргшум и битые ссылки без повторного заземления всего транскрипта.
-pub fn render_parsed_narrative(
-    parsed: &ParsedSummary,
-    preset: &Preset,
-    max_turns: usize,
-    language: Language,
-) -> String {
-    let mut out = String::new();
-    for section in &parsed.sections {
-        if !matches!(section.role, SectionRole::Plain | SectionRole::Status) {
-            continue;
-        }
-        let items: Vec<_> = section
-            .items
-            .iter()
-            .filter(|item| {
-                !preset.ignore_chatter || !crate::noise::is_housekeeping_item(&item.text)
-            })
-            .collect();
-        if items.is_empty() {
-            continue;
-        }
-        if !out.is_empty() {
-            out.push('\n');
-        }
-        let title = preset::section(preset, &section.id)
-            .map(|s| {
-                if language == Language::En {
-                    s.title_en.as_ref()
-                } else {
-                    s.title_ru.as_ref()
-                }
-            })
-            .unwrap_or(section.title.as_str());
-        out.push_str("## ");
-        out.push_str(title);
-        out.push('\n');
-        for item in items {
-            out.push_str("- ");
-            out.push_str(item.text.trim());
-            let valid_refs: Vec<usize> = item
-                .evidence
-                .iter()
-                .copied()
-                .filter(|&i| i < max_turns)
-                .take(3)
-                .collect();
-            if !valid_refs.is_empty() {
-                out.push_str(" [");
-                for (i, turn) in valid_refs.iter().enumerate() {
-                    if i > 0 {
-                        out.push(',');
-                    }
-                    out.push('#');
-                    out.push_str(&turn.to_string());
-                }
-                out.push(']');
-            }
-            out.push('\n');
-        }
-    }
-    out
-}
-
-/// Форматирует заземлённые секции чанка в чистый Markdown с цитатами `[#i]`
-/// для входа в `reduce`, чтобы свёртка не видела шум и выдумки из сырого map.
-pub fn render_partial(sections: &[SummarySection], language: Language) -> String {
-    let mut out = String::new();
-    for section in sections {
-        if section.items.is_empty() {
-            continue;
-        }
-        if !out.is_empty() {
-            out.push('\n');
-        }
-        out.push_str("## ");
-        out.push_str(&section.title);
-        out.push('\n');
-        for item in &section.items {
-            out.push_str("- ");
-            out.push_str(item.text.trim());
-            if let Some(task) = item.task.as_ref() {
-                if language == Language::En {
-                    let who = task.assignee.as_deref().unwrap_or("not assigned");
-                    let due = task.deadline.as_deref().unwrap_or("no deadline");
-                    out.push_str(&format!("; Who: {who}; Due: {due}"));
-                } else {
-                    let who = task.assignee.as_deref().unwrap_or("не назначен");
-                    let due = task.deadline.as_deref().unwrap_or("срок не назван");
-                    out.push_str(&format!("; Кто: {who}; Срок: {due}"));
-                }
-            }
-            if !item.source_turns.is_empty() {
-                out.push_str(" [");
-                for (i, turn) in item.source_turns.iter().enumerate() {
-                    if i > 0 {
-                        out.push(',');
-                    }
-                    out.push('#');
-                    out.push_str(&turn.to_string());
-                }
-                out.push(']');
-            }
-            out.push('\n');
-        }
-    }
-    out
 }
 
 fn push_once(warnings: &mut Vec<Warning>, warning: Warning) {

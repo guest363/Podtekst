@@ -7,6 +7,7 @@ fn args_contain_pinned_flags() {
         8123,
         Path::new("/data/key"),
         6,
+        10,
         8192,
         GpuArgs {
             layers: 0,
@@ -33,6 +34,8 @@ fn args_contain_pinned_flags() {
         "512",
         "--threads",
         "6",
+        "--threads-batch",
+        "10",
         "--flash-attn",
         "on",
         "--cache-type-k",
@@ -42,6 +45,7 @@ fn args_contain_pinned_flags() {
     ] {
         assert!(args.iter().any(|a| a == flag), "нет {flag}");
     }
+    assert!(!args.iter().any(|a| a == "--kv-unified"));
     assert!(!args.iter().any(|a| a == "--mlock"));
     for flag in ["--temp", "--top-k", "--top-p", "--repeat-penalty", "--seed"] {
         assert!(
@@ -65,7 +69,8 @@ fn gpu_args_add_fit_and_layers() {
         Path::new("/models/q.gguf"),
         8123,
         Path::new("/data/key"),
-        8,
+        6,
+        12,
         16384,
         GpuArgs {
             layers: 99,
@@ -80,6 +85,8 @@ fn gpu_args_add_fit_and_layers() {
     assert_eq!(args[ngl + 1], "99");
     assert!(args.windows(2).any(|w| w == ["--fit", "on"]));
     assert!(args.windows(2).any(|w| w == ["--device", "Vulkan1"]));
+    assert!(args.windows(2).any(|w| w == ["--parallel", "2"]));
+    assert!(args.iter().any(|a| a == "--kv-unified"));
     assert!(args.windows(2).any(|w| w == ["-b", "2048"]));
     assert!(args.windows(2).any(|w| w == ["-ub", "512"]));
 }
@@ -90,7 +97,8 @@ fn integrated_gpu_uses_smaller_batch_to_avoid_hangcheck() {
         Path::new("/models/q.gguf"),
         8123,
         Path::new("/data/key"),
-        8,
+        6,
+        12,
         16384,
         GpuArgs {
             layers: 99,
@@ -106,7 +114,8 @@ fn integrated_gpu_uses_smaller_batch_to_avoid_hangcheck() {
         Path::new("/models/q.gguf"),
         8123,
         Path::new("/data/key"),
-        8,
+        6,
+        12,
         16384,
         GpuArgs {
             layers: 0,
@@ -124,8 +133,6 @@ fn token_is_256_bit_and_never_repeated() {
     let b = new_token();
     assert_eq!(a.len(), 64);
     assert_ne!(a, b);
-    assert_eq!(token_hash(&a).len(), 64);
-    assert_ne!(token_hash(&a), token_hash(&b));
 }
 
 #[test]
@@ -141,4 +148,10 @@ fn sanitize_strips_thinking_and_service_tokens() {
 fn sanitize_keeps_english_word_thinking_in_body() {
     let text = "## Brief\n- We are thinking about the launch.\n";
     assert_eq!(sanitize_output(text), text.trim());
+}
+
+#[test]
+fn sanitize_drops_unclosed_think_block() {
+    let text = "<think>internal reasoning cut off by max_tokens";
+    assert_eq!(sanitize_output(text), "");
 }

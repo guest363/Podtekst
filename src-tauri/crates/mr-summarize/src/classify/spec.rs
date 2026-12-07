@@ -9,11 +9,12 @@ use crate::text;
 
 #[derive(Debug, Deserialize)]
 pub(super) struct Spec {
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) spec_version: String,
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) heuristic_version: u32,
     pub(super) presets: Vec<String>,
     pub(super) tie_break: Vec<String>,
-    pub(super) universal_preset: String,
     pub(super) lexical_window: Window,
     #[allow(dead_code)] // только метаданные; сверка SHA и количества — в тесте
     pub(super) token: TokenCfg,

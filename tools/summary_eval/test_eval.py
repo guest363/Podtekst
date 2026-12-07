@@ -396,6 +396,28 @@ class CorpusTest(unittest.TestCase):
         self.assertGreaterEqual(stand.auto_parallel(3), 1)
         self.assertLessEqual(stand.auto_parallel(3), 3)
 
+    def test_assess_computes_tail_recall(self):
+        c = stand.prepare(
+            {
+                "id": "tail",
+                "preset": "meeting",
+                "title": "tail",
+                "speakers": ["Анна"],
+                "dialogue": [["Анна", f"Реплика {i} про задачу"] for i in range(10)],
+                "expect": {
+                    "tasks": [
+                        {"id": "early", "anchors": [["задачу"]], "turns": [1]},
+                        {"id": "late", "anchors": [["поздно"]], "turns": [8]},
+                    ]
+                },
+            }
+        )
+        c["dialogue"][8] = ["Анна", "Поздно менять план."]
+        row = stand.assess(c, artifact(("tasks", "task", [item("Реплика про задачу")])), 1.0)
+        self.assertEqual(row["tail_expected"], 1)
+        self.assertEqual(row["tail_found"], 0)
+        self.assertEqual(row["tail_recall"], 0.0)
+
 
 if __name__ == "__main__":
     unittest.main()

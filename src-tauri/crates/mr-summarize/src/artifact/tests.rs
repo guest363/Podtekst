@@ -83,3 +83,56 @@ fn item_confidence_v1_2_roundtrips_and_markdown_renders_low_only() {
     let md = artifact.to_markdown();
     assert!(md.contains("*(неточно: формулировка спорная)*"), "{md}");
 }
+
+#[test]
+fn apply_speaker_rename_updates_task_assignee_text_and_rev() {
+    let mut artifact =
+        parse_artifact(include_str!("../../tests/golden/summary-artifact.json")).unwrap();
+    artifact.summary.sections.push(SummarySection {
+        id: "tasks".into(),
+        title: "Задачи".into(),
+        role: SectionRole::Task,
+        items: vec![SummaryItem {
+            text: "Собеседник 1 подготовит стенд; без пересечения с Собеседник 10.".into(),
+            role: SectionRole::Task,
+            task: Some(TaskMeta {
+                assignee: Some("Собеседник 1".into()),
+                deadline: None,
+                deadline_source: DeadlineSource::Model,
+            }),
+            source_turns: vec![0],
+            confidence: None,
+            confidence_note: None,
+        }],
+    });
+    let changed =
+        artifact.apply_speaker_rename(&["Собеседник 1".into()], "Алексей", Some("new-rev"));
+    assert!(changed);
+    let task_item = &artifact.summary.sections.last().unwrap().items[0];
+    assert_eq!(
+        task_item.task.as_ref().unwrap().assignee.as_deref(),
+        Some("Алексей")
+    );
+    assert_eq!(
+        task_item.text,
+        "Алексей подготовит стенд; без пересечения с Собеседник 10."
+    );
+    assert_eq!(artifact.source.rev, "new-rev");
+}
+
+#[test]
+fn apply_speaker_rename_sorts_aliases_longest_first_and_folds_case_yo() {
+    let mut artifact =
+        parse_artifact(include_str!("../../tests/golden/summary-artifact.json")).unwrap();
+    artifact.summary.sections[0].items[0].text = "фёдор петров и ФЕДОР проверили отчёт.".to_owned();
+    let changed = artifact.apply_speaker_rename(
+        &["Федор".into(), "Федор Петров".into()],
+        "Участник А",
+        Some("rev-2"),
+    );
+    assert!(changed);
+    assert_eq!(
+        artifact.summary.sections[0].items[0].text,
+        "Участник А и Участник А проверили отчёт."
+    );
+}

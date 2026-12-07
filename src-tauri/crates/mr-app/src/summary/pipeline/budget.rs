@@ -8,8 +8,14 @@ use super::{
 
 pub(super) const REPAIR_RESERVE: u32 = 256;
 
-fn single_pass_max_chars(n_ctx: u32) -> usize {
-    14_000.min((n_ctx as usize).saturating_mul(2))
+fn single_pass_max_chars(n_ctx: u32, detail: Detail) -> usize {
+    // 30K-симв. потолок проверен корпусом для Normal/Long: задачи проседали (-5 из 31),
+    // поэтому для них держим 14K (map-reduce). Short ограничен 5 тезисами и помещается в 24K.
+    let cap = match detail {
+        Detail::Short => 24_000,
+        Detail::Normal | Detail::Long => 14_000,
+    };
+    cap.min((n_ctx as usize).saturating_mul(2))
 }
 
 pub(super) fn map_max_events(detail: Detail, chars: usize, chunk_count: usize) -> usize {
@@ -23,7 +29,7 @@ pub(super) fn map_max_events(detail: Detail, chars: usize, chunk_count: usize) -
     let (min_per_chunk, max_per_chunk) = match detail {
         Detail::Short => (4, 8),
         Detail::Normal => (5, 9),
-        Detail::Long => (5, 12),
+        Detail::Long => (5, 18),
     };
     target_total
         .div_ceil(chunk_count.max(1))
@@ -33,15 +39,19 @@ pub(super) fn map_max_events(detail: Detail, chars: usize, chunk_count: usize) -
 pub(super) fn map_max_tokens(max_events: usize) -> u32 {
     // Потолок с запасом на компактный JSON: при раннем EOS лишний запас стоит 0 мс,
     // а обрыв по max_tokens вызывает повторный прогон чанка.
-    ((max_events as u32) * 110 + 192).clamp(768, 1536)
+    ((max_events as u32) * 110 + 192).clamp(768, 2304)
 }
 
-pub(super) fn synthesis_max_tokens(detail: Detail, chars: usize) -> u32 {
+pub(super) fn synthesis_max_tokens(detail: Detail, chars: usize, n_ctx: u32) -> u32 {
+    // Полный проход длинной записи несёт все секции в одном выводе: 3584 обрезал
+    // задачи на 29K-симв. записях; недоиспользованный запас стоит ноль (ранний EOS).
+    // Половина контекста - защита слабых машин: вывод не съедает место промпта.
+    let long = 8000.min(n_ctx / 2);
     match detail {
-        Detail::Short => 1280,
-        Detail::Normal if chars >= 45_000 => 2816,
-        Detail::Normal => 2304,
-        Detail::Long => 3584,
+        Detail::Short => 1280.min(n_ctx / 2),
+        Detail::Normal if chars >= 45_000 => 2816.min(n_ctx / 2),
+        Detail::Normal => 2304.min(n_ctx / 2),
+        Detail::Long => long,
     }
 }
 
@@ -51,12 +61,24 @@ pub(super) fn fits(
     cancel: &CancelToken,
     reserve: u32,
 ) -> Result<bool, SummaryJobError> {
+    let effective_ctx = backend.effective_n_ctx(req.n_ctx);
+    // В байтовом BPE 1 токен >= 1 байта UTF-8; с запасом 64 токена на шаблон чата
+    // короткие запросы (включая все батчи сверки) не требуют HTTP-раундтрипа `/input_tokens`.
+    let upper_tokens = (req.system.len() + req.prompt.len()) as u64
+        + 64
+        + u64::from(req.max_tokens)
+        + u64::from(reserve);
+    if effective_ctx >= 4_096 && upper_tokens <= u64::from(effective_ctx) {
+        cancel.check().map_err(map_backend)?;
+        return Ok(true);
+    }
     let input_tokens = backend
         .count_input_tokens(req, cancel)
         .map_err(map_backend)?;
+    let effective_ctx = backend.effective_n_ctx(req.n_ctx);
     Ok(
         u64::from(input_tokens) + u64::from(req.max_tokens) + u64::from(reserve)
-            <= u64::from(req.n_ctx),
+            <= u64::from(effective_ctx),
     )
 }
 
@@ -72,7 +94,7 @@ pub(super) fn plan(
     chars: usize,
     ctx: &GenCtx<'_>,
 ) -> Result<Plan, SummaryJobError> {
-    let single_char_ceiling = single_pass_max_chars(ctx.info.n_ctx);
+    let single_char_ceiling = single_pass_max_chars(ctx.info.n_ctx, ctx.detail);
     if chars <= single_char_ceiling {
         if let Some(prompt) = single_pass(backend, preset, transcript, ctx)? {
             return Ok(Plan::Single(prompt));
@@ -92,7 +114,7 @@ fn single_pass(
     else {
         return Ok(None);
     };
-    let grammar = structured::single_pass_grammar(preset, ctx.detail);
+    let grammar = structured::single_pass_grammar(preset, ctx.detail, transcript.total_chars());
     let max_tokens = match ctx.detail {
         Detail::Short => 1024,
         Detail::Normal => ctx.max_tokens.min(1792),
@@ -125,6 +147,7 @@ fn map_plan(
     }
     let max_events = map_max_events(ctx.detail, transcript.total_chars(), pending.len());
     let map_tokens = map_max_tokens(max_events);
+    let map_grammar = structured::json_map_grammar(preset, max_events);
     pending.reverse();
     let mut requests = Vec::new();
     let mut chunks = Vec::new();
@@ -136,20 +159,11 @@ fn map_plan(
             covered_end = chunk.end;
             continue;
         }
-        let grammar = structured::json_map_grammar(preset, 0, max_events);
         let mut candidate = request(
             ctx.info,
-            structured::build_json_map(
-                preset,
-                transcript,
-                chunk,
-                ctx.language,
-                0,
-                max_events,
-                &nonce,
-            ),
+            structured::build_json_map(preset, transcript, chunk, ctx.language, max_events, &nonce),
             map_tokens,
-            Some(grammar),
+            Some(map_grammar.clone()),
         );
         candidate.req.temperature = 0.15;
         if fits(backend, &candidate.req, ctx.cancel, REPAIR_RESERVE)? {
@@ -228,7 +242,7 @@ fn split_turn(
 ) -> Result<usize, SummaryJobError> {
     let text = turn.text.trim();
     let mid = split_point(text).ok_or(SummaryJobError::InvalidOutput)?;
-    let grammar = structured::json_map_grammar(preset, 0, max_events);
+    let grammar = structured::json_map_grammar(preset, max_events);
     let mut pending = vec![mid..text.len(), 0..mid];
     let mut consumed = 0;
     while let Some(range) = pending.pop() {
@@ -251,7 +265,6 @@ fn split_turn(
                 &[slice],
                 index,
                 ctx.language,
-                0,
                 max_events,
                 nonce,
             ),

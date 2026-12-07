@@ -508,7 +508,7 @@ pub static PRESETS: [Preset; 10] = [
         sections: Cow::Borrowed(MEETING_SECTIONS),
         speaker_primary: Cow::Borrowed(&[]),
         speaker_secondary: Cow::Borrowed(&[]),
-        prompt_version: Cow::Borrowed("meeting-v8"),
+        prompt_version: Cow::Borrowed("meeting-v10"),
     },
     Preset {
         id: Cow::Borrowed("scrum"),
@@ -528,7 +528,7 @@ pub static PRESETS: [Preset; 10] = [
         sections: Cow::Borrowed(SCRUM_SECTIONS),
         speaker_primary: Cow::Borrowed(&[]),
         speaker_secondary: Cow::Borrowed(&[]),
-        prompt_version: Cow::Borrowed("scrum-v8"),
+        prompt_version: Cow::Borrowed("scrum-v10"),
     },
     Preset {
         id: Cow::Borrowed("legal"),
@@ -553,7 +553,7 @@ pub static PRESETS: [Preset; 10] = [
             Cow::Borrowed("lawyer"),
         ]),
         speaker_secondary: Cow::Borrowed(&[]),
-        prompt_version: Cow::Borrowed("legal-v8"),
+        prompt_version: Cow::Borrowed("legal-v10"),
     },
     Preset {
         id: Cow::Borrowed("lecture"),
@@ -578,7 +578,7 @@ pub static PRESETS: [Preset; 10] = [
             Cow::Borrowed("teacher"),
         ]),
         speaker_secondary: Cow::Borrowed(&[Cow::Borrowed("студент"), Cow::Borrowed("student")]),
-        prompt_version: Cow::Borrowed("lecture-v8"),
+        prompt_version: Cow::Borrowed("lecture-v10"),
     },
     Preset {
         id: Cow::Borrowed("psychology"),
@@ -603,7 +603,7 @@ pub static PRESETS: [Preset; 10] = [
             Cow::Borrowed("therapist"),
             Cow::Borrowed("psychologist"),
         ]),
-        prompt_version: Cow::Borrowed("psychology-v8"),
+        prompt_version: Cow::Borrowed("psychology-v10"),
     },
     Preset {
         id: Cow::Borrowed("personal"),
@@ -623,7 +623,7 @@ pub static PRESETS: [Preset; 10] = [
         sections: Cow::Borrowed(PERSONAL_SECTIONS),
         speaker_primary: Cow::Borrowed(&[]),
         speaker_secondary: Cow::Borrowed(&[]),
-        prompt_version: Cow::Borrowed("personal-v8"),
+        prompt_version: Cow::Borrowed("personal-v10"),
     },
     Preset {
         id: Cow::Borrowed("universal"),
@@ -643,7 +643,7 @@ pub static PRESETS: [Preset; 10] = [
         sections: Cow::Borrowed(UNIVERSAL_SECTIONS),
         speaker_primary: Cow::Borrowed(&[]),
         speaker_secondary: Cow::Borrowed(&[]),
-        prompt_version: Cow::Borrowed("universal-v8"),
+        prompt_version: Cow::Borrowed("universal-v10"),
     },
     Preset {
         id: Cow::Borrowed("spin"),
@@ -663,7 +663,7 @@ pub static PRESETS: [Preset; 10] = [
         sections: Cow::Borrowed(SPIN_SECTIONS),
         speaker_primary: Cow::Borrowed(&[]),
         speaker_secondary: Cow::Borrowed(&[]),
-        prompt_version: Cow::Borrowed("spin-v2"),
+        prompt_version: Cow::Borrowed("spin-v4"),
     },
     Preset {
         id: Cow::Borrowed("star"),
@@ -683,7 +683,7 @@ pub static PRESETS: [Preset; 10] = [
         sections: Cow::Borrowed(STAR_SECTIONS),
         speaker_primary: Cow::Borrowed(&[]),
         speaker_secondary: Cow::Borrowed(&[]),
-        prompt_version: Cow::Borrowed("star-v2"),
+        prompt_version: Cow::Borrowed("star-v4"),
     },
     Preset {
         id: Cow::Borrowed("soap"),
@@ -703,7 +703,7 @@ pub static PRESETS: [Preset; 10] = [
         sections: Cow::Borrowed(SOAP_SECTIONS),
         speaker_primary: Cow::Borrowed(&[]),
         speaker_secondary: Cow::Borrowed(&[]),
-        prompt_version: Cow::Borrowed("soap-v2"),
+        prompt_version: Cow::Borrowed("soap-v3"),
     },
 ];
 
@@ -721,6 +721,10 @@ pub fn require(id: &str) -> Result<&'static Preset, SummaryError> {
 
 pub fn section<'a>(preset: &'a Preset, id: &str) -> Option<&'a SectionSpec> {
     preset.sections.iter().find(|s| s.id.as_ref() == id)
+}
+
+pub(crate) fn is_question_section(id: &str) -> bool {
+    matches!(id, "questions" | "open_topics")
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -784,18 +788,6 @@ impl Detail {
                     (14, 5, 4)
                 }
             }
-        }
-    }
-
-    pub fn max_items(self) -> usize {
-        self.item_budget(0).0
-    }
-
-    pub fn map_bullets(self) -> usize {
-        match self {
-            Self::Short => 3,
-            Self::Normal => 5,
-            Self::Long => 7,
         }
     }
 }

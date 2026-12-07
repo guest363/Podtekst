@@ -33,7 +33,11 @@ fn status_value(status: mr_models::ModelStatus) -> Value {
         "id": status.id,
         "title": status.title,
         "kind": status.kind,
+        "version": status.version,
+        "installed_version": status.installed_version,
         "is_installed": status.is_installed,
+        "has_update": status.has_update,
+        "needs_reinstall": status.needs_reinstall,
         "total_size_bytes": status.total_size_bytes,
         "on_disk_bytes": status.on_disk_bytes,
         "ram_mb": status.ram_mb,
@@ -276,7 +280,6 @@ pub fn presets_json() -> Value {
     json!({
         "catalog_version": mr_summarize::preset::CATALOG_VERSION,
         "presets": list,
-        "system_prompt_base": mr_summarize::prompt::SYSTEM_PROMPT,
     })
 }
 
@@ -293,7 +296,12 @@ pub fn delete_template(id: &str) -> Result<Value, ApiError> {
     let id = id.trim();
     let list = super::templates::delete(id)?;
     if super::config::load().default_preset.as_deref() == Some(id) {
-        let _ = update_settings(&json!({ "default_preset": Value::Null }));
+        if let Err(err) = update_settings(&json!({ "default_preset": Value::Null })) {
+            crate::note!(
+                "summary: не удалось сбросить default_preset после удаления шаблона: {}",
+                err.code
+            );
+        }
     }
     let presets: Vec<Value> = list.iter().map(preset_json).collect();
     Ok(json!({ "presets": presets }))
@@ -305,7 +313,6 @@ pub fn settings_view() -> Value {
     json!({
         "settings": settings.public_json(),
         "presets": pj["presets"],
-        "system_prompt_base": pj["system_prompt_base"],
         "model": model_status_json(),
         "reranker": reranker_status_json(),
         "capabilities": capabilities(),
@@ -348,7 +355,7 @@ pub fn update_settings(body: &Value) -> Result<Value, ApiError> {
         ApiError::new(
             500,
             "internal",
-            "Внутренняя ошибка итогов. Повторите и лог.",
+            "Внутренняя ошибка итогов. Повторите и проверьте лог.",
         )
     })?;
     Ok(json!({ "settings": config::load().public_json() }))

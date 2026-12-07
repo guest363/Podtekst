@@ -63,7 +63,7 @@ fn context_and_ram_scale_by_system_memory() {
     );
     assert_eq!(
         context_tokens_for_ram_mb_and_uma(Some(32_768), Some(true)),
-        16_384
+        24_576
     );
     assert_eq!(
         context_tokens_for_ram_mb_and_uma(Some(32_768), Some(false)),

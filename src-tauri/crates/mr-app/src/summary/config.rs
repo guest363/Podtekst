@@ -10,6 +10,7 @@ pub const RECOMMENDED_RAM_MB: u64 = 16384;
 // На 16 ГБ и на встроенной графике (UMA) держим безопасный 16K контекст:
 // 81K-131K переполняли Vulkan UMA (13.4 GiB) и RSS CPU (12.7 GiB).
 pub const CONTEXT_STANDARD_RAM_TOKENS: u32 = 16_384;
+pub const CONTEXT_UMA_TOKENS: u32 = 24_576;
 pub const CONTEXT_HIGH_RAM_TOKENS: u32 = 32_768;
 pub const CPU_FALLBACK_LOW_RAM_TOKENS: u32 = 8_192;
 pub const MAX_CHARS: usize = 180_000;
@@ -70,9 +71,10 @@ pub fn context_tokens_for_ram_mb_and_uma(
     integrated_uma: Option<bool>,
 ) -> u32 {
     if integrated_uma == Some(true) {
-        // На встроенной графике (UMA) память делится с ОС, поэтому ограничиваемся
-        // 16K токенами, чтобы не провоцировать просадку памяти и сбои драйвера.
-        return CONTEXT_STANDARD_RAM_TOKENS;
+        // На встроенной графике (UMA) память делится с ОС. 24K: KV q8_0 ≈ 0.8 ГБ,
+        // веса и буферы укладываются в лимит UMA 13.4 GiB (обрывы наблюдались на
+        // 81-131K токенов, 24K живьём не подводил).
+        return CONTEXT_UMA_TOKENS;
     }
     match total_mb {
         Some(mb) if mb > RECOMMENDED_RAM_MB => CONTEXT_HIGH_RAM_TOKENS,

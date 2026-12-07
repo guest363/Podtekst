@@ -95,9 +95,9 @@ pub(super) fn dedupe(items: &mut Vec<Scored>, role: SectionRole, lexical_shared:
         let cand_nums = super::rules::numeric_tokens(&candidate.item.text);
         let duplicate = kept.iter_mut().enumerate().find(|(index, existing)| {
             let shared_turn = shares_source_turn(&candidate.item, &existing.item);
+            let ex_nums = &kept_nums[*index];
             if !shared_turn {
                 // Пункты из разных реплик с разными явными числами (этап 1 vs 2) — не дубли.
-                let ex_nums = &kept_nums[*index];
                 if !cand_nums.is_empty() && !ex_nums.is_empty() && cand_nums != *ex_nums {
                     return false;
                 }
@@ -107,11 +107,11 @@ pub(super) fn dedupe(items: &mut Vec<Scored>, role: SectionRole, lexical_shared:
             if j >= 0.8 {
                 return true;
             }
+            let inter = tokens.intersection(other).count();
+            let containment = inter as f64 / tokens.len().min(other.len()).max(1) as f64;
             if !lexical_shared || !shared_turn || tokens.is_empty() || other.is_empty() {
                 return false;
             }
-            let inter = tokens.intersection(other).count();
-            let containment = inter as f64 / tokens.len().min(other.len()).max(1) as f64;
             if role == SectionRole::Status {
                 inter >= 3 && (containment >= 0.60 || j >= 0.45)
             } else {
@@ -119,7 +119,11 @@ pub(super) fn dedupe(items: &mut Vec<Scored>, role: SectionRole, lexical_shared:
             }
         });
         match duplicate {
-            Some((_, existing)) if better_scored(&candidate, existing) => *existing = candidate,
+            Some((index, existing)) if better_scored(&candidate, existing) => {
+                *existing = candidate;
+                kept_tokens[index] = tokens;
+                kept_nums[index] = cand_nums;
+            }
             Some(_) => {}
             None => {
                 kept.push(candidate);
@@ -176,27 +180,48 @@ fn same_numbers(a: &str, b: &str) -> bool {
 /// реранкер: отличает перефраз одной мысли от двух разных фактов из длинной реплики.
 pub(super) fn dedupe_neural(
     sections: &mut [Vec<Scored>],
-    _specs: &[ParsedSection],
+    specs: &[ParsedSection],
     scorer: &mut dyn PairScorer,
 ) {
     if !scorer.is_neural() {
         return;
     }
+    let all_stems: Vec<Vec<HashSet<String>>> = sections
+        .iter()
+        .map(|g| g.iter().map(|s| text::stem_set(&s.item.text)).collect())
+        .collect();
+    let all_nums: Vec<Vec<HashSet<String>>> = sections
+        .iter()
+        .map(|g| {
+            g.iter()
+                .map(|s| super::rules::numeric_tokens(&s.item.text))
+                .collect()
+        })
+        .collect();
     let mut pair_indices: Vec<(usize, usize, usize, usize)> = Vec::new();
     for (sec_idx, group) in sections.iter().enumerate() {
-        let stems: Vec<HashSet<String>> =
-            group.iter().map(|s| text::stem_set(&s.item.text)).collect();
-        let nums: Vec<HashSet<String>> = group
-            .iter()
-            .map(|s| super::rules::numeric_tokens(&s.item.text))
-            .collect();
         for i in 0..group.len() {
             for j in (i + 1)..group.len() {
                 if shares_source_turn(&group[i].item, &group[j].item)
-                    && nums[i] == nums[j]
-                    && jaccard(&stems[i], &stems[j]) >= 0.18
+                    && all_nums[sec_idx][i] == all_nums[sec_idx][j]
+                    && jaccard(&all_stems[sec_idx][i], &all_stems[sec_idx][j]) >= 0.18
                 {
                     pair_indices.push((sec_idx, i, sec_idx, j));
+                }
+            }
+        }
+    }
+    let priority = status_priority(specs);
+    for (pa, &sa) in priority.iter().enumerate() {
+        for &sb in &priority[pa + 1..] {
+            for i in 0..sections[sa].len() {
+                for j in 0..sections[sb].len() {
+                    if shares_source_turn(&sections[sa][i].item, &sections[sb][j].item)
+                        && all_nums[sa][i] == all_nums[sb][j]
+                        && jaccard(&all_stems[sa][i], &all_stems[sb][j]) >= 0.18
+                    {
+                        pair_indices.push((sa, i, sb, j));
+                    }
                 }
             }
         }
@@ -401,7 +426,10 @@ fn merge_same_anchor_decisions(sections: &mut [Vec<Scored>], specs: &[ParsedSect
                     let covered = !sec_stems.is_empty()
                         && sec_stems.intersection(&pri_stems).count() * 5 >= sec_stems.len() * 3;
                     if !covered {
-                        if super::rules::condition_supported(sec_raw, sec_raw, &[])
+                        if !sec_raw.contains('?')
+                            && sec_raw.chars().count() <= 100
+                            && sec_raw.split_whitespace().count() <= 15
+                            && super::rules::has_explicit_condition_cue(sec_raw)
                             && !pri_text.contains("(условие:")
                         {
                             group[pri].item.text =
@@ -507,6 +535,31 @@ pub(super) fn dedupe_cross_section(sections: &mut [Vec<Scored>], specs: &[Parsed
                         break;
                     } else {
                         drop_set.insert((t_sec, ti));
+                    }
+                }
+            }
+        }
+    }
+
+    let narrative_secs: Vec<usize> = specs
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| is_brief(s))
+        .map(|(i, _)| i)
+        .collect();
+    // Дословный повтор между обзорными разделами (одна фраза в «Сторонах» и «Фактах») читается
+    // как две мысли; остаётся копия в первом по шаблону разделе.
+    for (pos, &first) in narrative_secs.iter().enumerate() {
+        for &later in &narrative_secs[pos + 1..] {
+            for fi in 0..sections[first].len() {
+                if drop_set.contains(&(first, fi)) {
+                    continue;
+                }
+                for li in 0..sections[later].len() {
+                    if !drop_set.contains(&(later, li))
+                        && matches_dup(first, fi, later, li, 0.8, 0.8)
+                    {
+                        drop_set.insert((later, li));
                     }
                 }
             }

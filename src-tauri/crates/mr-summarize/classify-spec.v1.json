@@ -1,6 +1,6 @@
 {
-  "spec_version": "classify-spec.v1",
-  "heuristic_version": 1,
+  "spec_version": "classify-spec.v2",
+  "heuristic_version": 2,
   "presets": [
     "meeting",
     "scrum",
@@ -795,7 +795,7 @@
         "блокер",
         "мешает",
         "не могу",
-        "ждём",
+        "ждем",
         "зависит",
         "застрял",
         "blocker",

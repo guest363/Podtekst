@@ -135,7 +135,7 @@ const startGpuPoll = (): void => {
         return
       }
     }
-    if (!summaryState.gpu?.installing) {
+    if (!gpuPollActive || !summaryState.gpu?.installing) {
       stopGpuPoll()
       return
     }
@@ -205,7 +205,7 @@ const toggleGpu = (): void => {
 const save = async (patch: Partial<SummarySettings>): Promise<void> => {
   // Второй клик в том же кадре не теряем: запоминаем последний патч до завершения сохранения.
   if (saving) {
-    queuedPatch = patch
+    queuedPatch = queuedPatch ? { ...queuedPatch, ...patch } : patch
     return
   }
   saving = true
@@ -472,7 +472,7 @@ const downloadReranker = async (): Promise<void> => {
         <div class="help-text">
           <strong>{detailInfo.title}</strong> {detailInfo.desc}
         </div>
-        {#if gpu?.installed}
+        {#if gpu?.installed && !gpu.has_update}
           <div class="row-between summary-gpu-row">
             <label class="setting-check">
               <input

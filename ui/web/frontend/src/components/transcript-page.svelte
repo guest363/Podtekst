@@ -15,7 +15,7 @@ import { peopleState } from '../lib/people.svelte.ts'
 import { isQueued } from '../lib/queue.svelte.ts'
 import { extractMp3 } from '../lib/recordings.svelte.ts'
 import { settings } from '../lib/settings.svelte.ts'
-import { cancelSummary, summaryState } from '../lib/summary.svelte.ts'
+import { cancelSummary, sameRecording, summaryState } from '../lib/summary.svelte.ts'
 import { createSnippetQueue, type SelectedEvidence } from '../lib/summary-evidence.ts'
 import { copyText, toast, toastConfirm } from '../lib/toast.svelte.ts'
 import {
@@ -124,9 +124,19 @@ let summaryAvailable = $derived(
     settings.summaryFeature !== false &&
     transcript.hasText &&
     summaryState.capabilities?.summary_supported !== false &&
-    summaryState.blockReason !== 'no_text',
+    !(
+      sameRecording(summaryState.file, ui.currentTranscriptPath) &&
+      summaryState.blockReason === 'no_text'
+    ),
 )
 let metricsAvailable = $derived(transcript.hasText)
+
+$effect(() => {
+  summaryState.panelOpen = ui.transcriptOpen && summaryOpen && summaryAvailable
+  return () => {
+    summaryState.panelOpen = false
+  }
+})
 
 const toggleSpeakers = (): void => {
   speakersOpen = !speakersOpen
@@ -140,7 +150,6 @@ const toggleSpeakers = (): void => {
 const toggleSummaryPanel = (): void => {
   summaryOpen = !summaryOpen
   if (summaryOpen) {
-    summaryState.expanded = true
     metricsOpen = false
   }
 }
@@ -262,7 +271,6 @@ const clearEvidence = (): void => {
 
 const backToSummaryFromEvidence = (): void => {
   summaryOpen = true
-  summaryState.expanded = true
   metricsOpen = false
 }
 
@@ -311,11 +319,10 @@ $effect(() => {
 $effect(() => {
   if (
     ui.transcriptOpen &&
-    ((summaryState.generating && summaryState.file === ui.currentTranscriptPath) ||
-      (engine.summaryRunning && engine.summaryFile === ui.currentTranscriptPath))
+    ((summaryState.generating && sameRecording(summaryState.file, ui.currentTranscriptPath)) ||
+      (engine.summaryRunning && sameRecording(engine.summaryFile, ui.currentTranscriptPath)))
   ) {
     summaryOpen = true
-    summaryState.expanded = true
     metricsOpen = false
   }
 })

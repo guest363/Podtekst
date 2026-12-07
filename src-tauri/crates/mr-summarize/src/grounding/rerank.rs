@@ -466,6 +466,7 @@ fn build_item_eval(
 // принимаются за представление роли.
 pub(super) fn role_cue(txt: &str) -> bool {
     let norm = text::normalize(txt);
+    let tokens: Vec<&str> = norm.split_whitespace().collect();
     [
         "суд",
         "истец",
@@ -482,7 +483,7 @@ pub(super) fn role_cue(txt: &str) -> bool {
         "меня зовут",
     ]
     .iter()
-    .any(|cue| text::stem_hit(&norm, cue))
+    .any(|cue| text::stem_hit_tokens(&norm, &tokens, cue))
 }
 
 pub(super) fn dialogue_window(

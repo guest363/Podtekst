@@ -52,6 +52,15 @@ fn props_mismatch_is_rejected() {
     let wrong_model = ok.replace(config::model_id(), "other");
     let (port, _) = serve("200 OK", Box::leak(wrong_model.into_boxed_str()));
     assert!(!props_ok(port, "t", Path::new("/models/q.gguf"), 8192));
+    let dual = serde_json::json!({
+        "model_alias": config::model_id(),
+        "model_path": "/models/q.gguf",
+        "total_slots": 2,
+        "default_generation_settings": {"n_ctx": 16384}
+    })
+    .to_string();
+    let (port, _) = serve("200 OK", Box::leak(dual.into_boxed_str()));
+    assert!(props_ok(port, "t", Path::new("/models/q.gguf"), 16384));
 }
 
 #[test]
@@ -157,6 +166,7 @@ fn completion_body_enables_prompt_cache() {
         temperature: 0.2,
         top_p: 0.9,
         repeat_penalty: 1.08,
+        presence_penalty: None,
         seed: 42,
         stop: vec![],
         grammar: Some("root ::= \"ok\"".to_string()),
@@ -199,4 +209,19 @@ fn switch_to_cpu_caps_context_and_clears_gpu_state() {
     assert_eq!(backend.gpu_backend, None);
     assert_eq!(backend.gpu_integrated, None);
     assert!(backend.effective_n_ctx(32_768) <= config::CONTEXT_STANDARD_RAM_TOKENS);
+}
+
+#[test]
+fn read_stream_with_meta_captures_finish_reason_length() {
+    let data = "data: {\"choices\":[{\"delta\":{\"content\":\"part\"},\"finish_reason\":\"length\"}]}\ndata: [DONE]\n";
+    let (text, reason) = read_stream_with_meta(
+        std::io::Cursor::new(data),
+        16,
+        1024,
+        &CancelToken::new(),
+        &mut |_| {},
+    )
+    .unwrap();
+    assert_eq!(text, "part");
+    assert_eq!(reason.as_deref(), Some("length"));
 }

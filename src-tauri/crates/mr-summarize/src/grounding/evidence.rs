@@ -3,7 +3,7 @@ use std::collections::{HashMap, HashSet};
 use crate::artifact::{ItemConfidence, SummaryItem, TaskMeta, Warning};
 use crate::extract::{self, TaskKind};
 use crate::parse::{ParsedItem, ParsedSummary};
-use crate::preset::{Preset, SectionRole};
+use crate::preset::{Preset, ProtocolMode, SectionRole};
 use crate::text::{self, Language, Transcript, Utterance};
 use crate::{cues, deadline};
 
@@ -26,6 +26,7 @@ pub(super) struct CheckCtx<'a> {
     pub preset: &'a Preset,
     pub language: Language,
     pub known: &'a [String],
+    pub stems: &'a [HashSet<String>],
 }
 
 struct PendingReview<'a> {
@@ -48,14 +49,14 @@ pub(super) fn verify_all(
     let utterances = &ctx.transcript.utterances;
     let preset = ctx.preset;
     let known = ctx.known;
-    let stems: Vec<_> = utterances
-        .iter()
-        .map(|turn| text::stem_set(&turn.text))
-        .collect();
+    let stems = ctx.stems;
 
+    type SeenSig = (HashSet<String>, HashSet<String>);
     let mut results: HashMap<(usize, usize), Option<SummaryItem>> = HashMap::new();
     let mut pending: Vec<PendingReview<'_>> = Vec::new();
     let mut seen_pending: HashSet<(usize, String)> = HashSet::new();
+    let mut seen_stems: HashMap<usize, Vec<SeenSig>> = HashMap::new();
+    let has_action_sections = preset.sections.iter().any(|s| needs_support(s.role));
 
     for (sec_idx, section) in parsed.sections.iter().enumerate() {
         let is_question_sec = matches!(section.id.as_str(), "questions" | "open_topics");
@@ -99,9 +100,11 @@ pub(super) fn verify_all(
                 if !verifier.is_active() {
                     let verified = match section.role {
                         SectionRole::Decision => {
-                            verify_decision(item, eval, utterances, &stems, known)
+                            verify_decision(item, eval, utterances, stems, known)
                         }
-                        SectionRole::Task => verify_task(item, eval, utterances, &stems, known),
+                        SectionRole::Task => {
+                            verify_task(item, eval, utterances, stems, known, preset)
+                        }
                         _ => None,
                     };
                     emit_outcome_warnings(section.role, item, &verified, warnings);
@@ -118,7 +121,14 @@ pub(super) fn verify_all(
                 && (!eval.neural_applied
                     || eval.max_prob >= NEURAL_PLAIN_MIN_PROB
                     || eval.has_lexical_evidence)
-                && (is_question_sec || plain_needs_verification(item, eval, utterances, known))
+                && (is_question_sec
+                    || plain_needs_verification(
+                        item,
+                        eval,
+                        utterances,
+                        known,
+                        preset.protocol_mode == ProtocolMode::Strict || has_action_sections,
+                    ))
             {
                 if is_question_sec {
                     VerifyKind::Question
@@ -129,11 +139,6 @@ pub(super) fn verify_all(
                 continue;
             };
 
-            let norm_key = text::normalize(&item.text);
-            if !seen_pending.insert((sec_idx, norm_key)) {
-                results.insert(key, None);
-                continue;
-            }
             let window = dialogue_window(eval, item, utterances);
             if window.is_empty() {
                 if needs_support(section.role) {
@@ -144,14 +149,35 @@ pub(super) fn verify_all(
             }
             let window_text = joined_text(&window, utterances);
             let window_speakers = joined_speakers(&window, utterances);
-            // Явные галлюцинации чисел отсекаются до вызова LLM.
+            // Числа действий и вопросов сверяются жёстко; в обзорных пунктах расхождение понижает
+            // доверие в ground.
             if !numbers_supported_with_speakers(&item.text, &window_text, &window_speakers) {
-                if needs_support(section.role) {
+                if needs_support(section.role) || is_question_sec {
                     push_dropped_warning(section.role, warnings);
+                    results.insert(key, None);
                 }
+                continue;
+            }
+            let norm_key = text::normalize(&item.text);
+            if !seen_pending.insert((sec_idx, norm_key)) {
                 results.insert(key, None);
                 continue;
             }
+            let item_stems = text::stem_set(&item.text);
+            let item_nums = super::rules::numeric_tokens(&item.text);
+            let sec_seen = seen_stems.entry(sec_idx).or_default();
+            let near_dup = !item_stems.is_empty()
+                && sec_seen.iter().any(|(prev_stems, prev_nums)| {
+                    *prev_nums == item_nums && {
+                        let union = item_stems.union(prev_stems).count();
+                        union > 0 && item_stems.intersection(prev_stems).count() * 5 >= union * 4
+                    }
+                });
+            if near_dup {
+                results.insert(key, None);
+                continue;
+            }
+            sec_seen.push((item_stems, item_nums));
             pending.push(PendingReview {
                 key,
                 kind,
@@ -163,19 +189,15 @@ pub(super) fn verify_all(
     }
 
     if !pending.is_empty() && verifier.is_active() {
-        // Единый пакет для обзора и вопросов сокращает число prefill-вызовов на CPU.
-        let kind_family = |kind: VerifyKind| match kind {
-            VerifyKind::Decision => 0u8,
-            VerifyKind::Task => 1,
-            VerifyKind::Question | VerifyKind::AttributedClaim => 2,
-        };
-        pending.sort_by_key(|p| (kind_family(p.kind), p.window.first().copied().unwrap_or(0)));
-        for group in pending.chunk_by(|a, b| kind_family(a.kind) == kind_family(b.kind)) {
+        // Виды не смешиваются: правило MODE для вопросов модель переносила на факты того же пакета.
+        pending.sort_by_key(|p| (p.kind, p.window.first().copied().unwrap_or(0)));
+        let mut jobs: Vec<(&[PendingReview<'_>], Vec<VerifyCandidate>)> = Vec::new();
+        for group in pending.chunk_by(|a, b| a.kind == b.kind) {
             let batch_size = if matches!(
                 group[0].kind,
                 VerifyKind::Question | VerifyKind::AttributedClaim
             ) {
-                4
+                5
             } else {
                 MAX_VERIFY_BATCH
             };
@@ -195,43 +217,49 @@ pub(super) fn verify_all(
                         }
                     })
                     .collect();
-                let by_id = collect_batch_verdicts(verifier, &batch, ctx, preset);
+                jobs.push((chunk, batch));
+            }
+        }
+        let batch_refs: Vec<&[VerifyCandidate]> =
+            jobs.iter().map(|(_, batch)| batch.as_slice()).collect();
+        let initial =
+            verifier.verify_claims_batches(&batch_refs, ctx.transcript, preset, ctx.language);
 
-                for (id, p) in chunk.iter().enumerate() {
-                    let outcome = match by_id.get(&id) {
-                        Some(verdict) => audit_verdict(
-                            p.item, p.kind, p.eval, &p.window, verdict, utterances, known,
-                        ),
-                        // Сбой или пропуск в ответе верификатора откатывается к эвристике, но с Low.
-                        None => match p.kind {
-                            VerifyKind::Decision => {
-                                verify_decision(p.item, p.eval, utterances, &stems, known)
-                                    .map(|it| mark_missing_verifier(it, ctx.language))
-                            }
-                            VerifyKind::Task => {
-                                verify_task(p.item, p.eval, utterances, &stems, known)
-                                    .map(|it| mark_missing_verifier(it, ctx.language))
-                            }
-                            VerifyKind::Question | VerifyKind::AttributedClaim => {
-                                Some(mark_missing_verifier(
-                                    SummaryItem {
-                                        text: p.item.text.clone(),
-                                        role: p.item.role,
-                                        task: None,
-                                        source_turns: cap_source_turns(p.eval.source_turns.clone()),
-                                        confidence: None,
-                                        confidence_note: None,
-                                    },
-                                    ctx.language,
-                                ))
-                            }
-                        },
-                    };
-                    if needs_support(p.item.role) {
-                        emit_outcome_warnings(p.item.role, p.item, &outcome, warnings);
-                    }
-                    results.insert(p.key, outcome);
+        for ((chunk, batch), first_result) in jobs.into_iter().zip(initial) {
+            let by_id = resolve_batch_verdicts(verifier, &batch, first_result, ctx, preset);
+
+            for (id, p) in chunk.iter().enumerate() {
+                let outcome = match by_id.get(&id) {
+                    Some(verdict) => audit_verdict(p.item, p.kind, p.eval, &p.window, verdict, ctx),
+                    // Сбой или пропуск в ответе верификатора откатывается к эвристике, но с Low.
+                    None => match p.kind {
+                        VerifyKind::Decision => {
+                            verify_decision(p.item, p.eval, utterances, stems, known)
+                                .map(|it| mark_missing_verifier(it, ctx.language))
+                        }
+                        VerifyKind::Task => {
+                            verify_task(p.item, p.eval, utterances, stems, known, ctx.preset)
+                                .map(|it| mark_missing_verifier(it, ctx.language))
+                        }
+                        VerifyKind::Question | VerifyKind::AttributedClaim => {
+                            Some(mark_missing_verifier(
+                                SummaryItem {
+                                    text: p.item.text.clone(),
+                                    role: p.item.role,
+                                    task: None,
+                                    source_turns: cap_source_turns(p.eval.source_turns.clone()),
+                                    confidence: None,
+                                    confidence_note: None,
+                                },
+                                ctx.language,
+                            ))
+                        }
+                    },
+                };
+                if needs_support(p.item.role) {
+                    emit_outcome_warnings(p.item.role, p.item, &outcome, warnings);
                 }
+                results.insert(p.key, outcome);
             }
         }
     }
@@ -252,8 +280,6 @@ fn has_negation_or_exception(norm: &str) -> bool {
         "если",
         "только",
         "при условии",
-        "отказ",
-        "отмен",
         "not",
         "no",
         "without",
@@ -265,6 +291,9 @@ fn has_negation_or_exception(norm: &str) -> bool {
     MARKERS
         .iter()
         .any(|m| text::contains_phrase_normalized(norm, m))
+        || ["отказ", "отмен"]
+            .iter()
+            .any(|m| text::contains_prefix_phrase_normalized(norm, m))
 }
 
 fn plain_needs_verification(
@@ -272,6 +301,7 @@ fn plain_needs_verification(
     eval: &ItemEval,
     utterances: &[Utterance],
     known: &[String],
+    strict_or_action_preset: bool,
 ) -> bool {
     if (eval.neural_applied && eval.max_prob < 0.30)
         || item.text.chars().any(|c| c.is_ascii_digit())
@@ -287,14 +317,8 @@ fn plain_needs_verification(
             "поскольку",
             "поэтому",
             "чтобы",
-            "причин",
-            "вследств",
             "истец",
-            "истц",
-            "истиц",
             "ответчик",
-            "ответчиц",
-            "заявител",
             "суд",
             "считает",
             "заявляет",
@@ -314,6 +338,19 @@ fn plain_needs_verification(
         ]
         .iter()
         .any(|m| text::contains_phrase_normalized(&norm, m))
+        || [
+            "причин",
+            "вследств",
+            "истц",
+            "истиц",
+            "ответчиц",
+            "ответчик",
+            "заявител",
+            "судь",
+            "судебн",
+        ]
+        .iter()
+        .any(|m| text::contains_prefix_phrase_normalized(&norm, m))
     {
         return true;
     }
@@ -352,6 +389,11 @@ fn plain_needs_verification(
         });
     if neighbor_rebuttal {
         return true;
+    }
+    // В описательных пресетах без секций действий (лекции, заметки) уверенная опора реранкера
+    // закрывает тезисы без цифр, отрицаний и возражений без отдельного прогона LLM.
+    if !strict_or_action_preset && eval.neural_applied && eval.max_prob >= 0.45 {
+        return false;
     }
     let has_source_negation = eval
         .source_turns
@@ -408,7 +450,7 @@ fn plain_needs_verification(
             }
         }
     }
-    if eval.neural_applied && eval.max_prob >= 0.65 && grounded_stems >= 2 && !novel_noun {
+    if eval.neural_applied && eval.max_prob >= 0.45 && grounded_stems >= 2 && !novel_noun {
         return false;
     }
     novel_stem
@@ -433,14 +475,26 @@ fn mark_missing_verifier(mut item: SummaryItem, language: Language) -> SummaryIt
 
 /// Защищает сопоставление вердиктов от сдвига `id` и `assignee` при неполном,
 /// дублированном или сбойном ответе батча: при сбое батча > 1 перепроверяет по одному.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn collect_batch_verdicts(
     verifier: &mut dyn ClaimVerifier,
     batch: &[VerifyCandidate],
     ctx: &CheckCtx<'_>,
     preset: &Preset,
 ) -> HashMap<usize, super::verify::VerifyVerdict> {
+    let first = verifier.verify_claims(batch, ctx.transcript, preset, ctx.language);
+    resolve_batch_verdicts(verifier, batch, first, ctx, preset)
+}
+
+fn resolve_batch_verdicts(
+    verifier: &mut dyn ClaimVerifier,
+    batch: &[VerifyCandidate],
+    first: Result<Vec<super::verify::VerifyVerdict>, String>,
+    ctx: &CheckCtx<'_>,
+    preset: &Preset,
+) -> HashMap<usize, super::verify::VerifyVerdict> {
     let mut by_id = HashMap::new();
-    match verifier.verify_claims(batch, ctx.transcript, preset, ctx.language) {
+    match first {
         Ok(rows) => {
             let mut has_conflict = rows.len() != batch.len();
             for row in &rows {
@@ -465,7 +519,7 @@ pub(super) fn collect_batch_verdicts(
         let mut single = cand.clone();
         single.id = 0;
         if let Ok(rows) = verifier.verify_claims(&[single], ctx.transcript, preset, ctx.language) {
-            if let Some(row) = rows.into_iter().find(|r| r.id == 0).or(None) {
+            if let Some(row) = rows.into_iter().find(|r| r.id == 0) {
                 isolated.insert(idx, row);
             }
         }
@@ -503,7 +557,11 @@ fn emit_task_warnings(asked: &ParsedItem, verified: &SummaryItem, warnings: &mut
     if asked_who.is_some() && who.is_none() {
         push_once(warnings, Warning::AssigneeNotStated);
     }
-    if asked_due != due {
+    let asked_norm = asked_due
+        .filter(|d| !d.trim().is_empty() && !deadline::is_absent_deadline(d))
+        .map(text::normalize);
+    let due_norm = due.map(text::normalize);
+    if asked_norm != due_norm {
         push_once(
             warnings,
             if due.is_some() {
@@ -539,13 +597,19 @@ fn verify_decision(
         let cited_norm = text::normalize(&cited_text);
         let cited_speakers = joined_speakers(&cited, utterances);
         if !numbers_supported_with_speakers(&item.text, &cited_text, &cited_speakers)
-            || !hard_facts_supported_with_speakers(&item.text, known, &cited_norm, &cited_speakers)
+            || !hard_facts_supported_with_speakers(
+                &item.text,
+                known,
+                &cited_text,
+                &cited_norm,
+                &cited_speakers,
+            )
         {
             continue;
         }
         if verbatim_decision(&item.text, source)
             && !super::rules::reversal_signal(source)
-            && !cancelled_after(turn_idx, &eval.context, &topic, utterances)
+            && !cancelled_after(turn_idx, &eval.context, &topic, &item.text, utterances)
         {
             let source_turns = merge_source_turns(&[turn_idx], &eval.source_turns, utterances);
             return Some(SummaryItem {
@@ -585,7 +649,13 @@ fn verify_decision(
         let cited_norm = text::normalize(&cited_text);
         let cited_speakers = joined_speakers(&cited, utterances);
         if !numbers_supported_with_speakers(&item.text, &cited_text, &cited_speakers)
-            || !hard_facts_supported_with_speakers(&item.text, known, &cited_norm, &cited_speakers)
+            || !hard_facts_supported_with_speakers(
+                &item.text,
+                known,
+                &cited_text,
+                &cited_norm,
+                &cited_speakers,
+            )
             || topic.is_disjoint(&text::stem_set(&combined))
         {
             continue;
@@ -636,23 +706,42 @@ pub(super) fn cancelled_after(
     turn_idx: usize,
     context: &std::collections::BTreeSet<usize>,
     topic: &HashSet<String>,
+    decision_text: &str,
     utterances: &[Utterance],
 ) -> bool {
+    let norm_dec = text::normalize(decision_text);
+    let negative_rule = [
+        "не",
+        "запрет",
+        "исключить",
+        "отказаться",
+        "without",
+        "not",
+        "no",
+    ]
+    .iter()
+    .any(|m| text::contains_phrase_normalized(&norm_dec, m));
     let relates = |t: &str| !topic.is_disjoint(&text::stem_set(t));
     context.range(turn_idx + 1..).any(|&later| {
         let update = &utterances[later].text;
-        (super::rules::decision_rejected(update) || super::rules::status_quo_revert(update))
+        let rejected = if negative_rule {
+            crate::cues::decision_cancelled_hard(update)
+        } else {
+            super::rules::decision_rejected(update)
+        };
+        (rejected || super::rules::status_quo_revert(update))
             && (relates(update)
                 || (later == turn_idx + 1
                     && matches!(
                         text::normalize(update).as_str(),
-                        "отменяем"
-                            | "нет отменяем"
-                            | "не принимаем"
-                            | "не будем"
-                            | "cancelled"
-                            | "canceled"
-                    )))
+                        "отменяем" | "нет отменяем" | "cancelled" | "canceled"
+                    )
+                    || (!negative_rule
+                        && later == turn_idx + 1
+                        && matches!(
+                            text::normalize(update).as_str(),
+                            "не принимаем" | "не будем"
+                        ))))
     })
 }
 
@@ -662,10 +751,12 @@ fn verify_task(
     utterances: &[Utterance],
     stems: &[HashSet<String>],
     known: &[String],
+    preset: &Preset,
 ) -> Option<SummaryItem> {
     if utterances.is_empty() || eval.candidates.is_empty() || cues::task_rejected(&item.text) {
         return None;
     }
+    let collapsed = crate::prompt::is_diarization_collapsed(utterances, preset);
     let item_stems = text::stem_set(&item.text);
     let ordered = prioritized_turns(eval, &item_stems, stems);
 
@@ -673,7 +764,7 @@ fn verify_task(
         if item_stems.is_disjoint(&stems[turn_idx]) {
             continue;
         }
-        if let Some(verified) = direct_task(item, turn_idx, utterances, known) {
+        if let Some(verified) = direct_task(item, turn_idx, utterances, known, collapsed) {
             let source_turns = merge_source_turns(&[turn_idx], &eval.source_turns, utterances);
             return Some(SummaryItem {
                 source_turns,
@@ -708,6 +799,7 @@ fn direct_task(
     turn_idx: usize,
     utterances: &[Utterance],
     known: &[String],
+    collapsed: bool,
 ) -> Option<SummaryItem> {
     let turn = &utterances[turn_idx];
     let source = &turn.text;
@@ -720,7 +812,13 @@ fn direct_task(
     let cited_speakers = joined_speakers(&cited, utterances);
     if common == 0
         || !numbers_supported_with_speakers(&item.text, &cited_text, &cited_speakers)
-        || !hard_facts_supported_with_speakers(&item.text, known, &cited_norm, &cited_speakers)
+        || !hard_facts_supported_with_speakers(
+            &item.text,
+            known,
+            &cited_text,
+            &cited_norm,
+            &cited_speakers,
+        )
         || cues::task_rejected(&item.text)
     {
         return None;
@@ -739,7 +837,13 @@ fn direct_task(
         })
     })?;
 
-    let mut assignee = extract::assignee_for(source, None, Some(&turn.speaker), known, kind);
+    let mut assignee = extract::assignee_for(
+        source,
+        None,
+        if collapsed { None } else { Some(&turn.speaker) },
+        known,
+        kind,
+    );
     if assignee.is_none() {
         for &ev_idx in cited.iter().skip(1) {
             let ev = &utterances[ev_idx];
@@ -751,7 +855,7 @@ fn direct_task(
                 if let Some(who) = extract::assignee_for(
                     &ev.text,
                     Some(&ev.text),
-                    Some(&ev.speaker),
+                    if collapsed { None } else { Some(&ev.speaker) },
                     known,
                     ev_kind,
                 ) {
@@ -760,6 +864,13 @@ fn direct_task(
                 }
             }
         }
+    }
+    if collapsed
+        && assignee
+            .as_deref()
+            .is_some_and(|a| text::normalize(a) == "я")
+    {
+        assignee = None;
     }
     let local_due_turns: Vec<usize> = cited
         .iter()

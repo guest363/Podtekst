@@ -273,3 +273,16 @@ fn reconcile_in_window_keeps_model_deadline_confirmed_in_neighbor_turns() {
     assert_eq!(ungrounded.warning, Some(Warning::DeadlineNotStated));
     assert!(turn3.is_none());
 }
+
+#[test]
+fn deadline_handles_yo_less_quarter_short_day_and_preserved_context_stems() {
+    assert_eq!(
+        find_in_text("Запуск в четвертом квартале.").map(|d| d.phrase),
+        Some("в четвертом квартале".to_string())
+    );
+    assert_eq!(
+        find_in_text("Сдать отчёт до 5.10.").map(|d| d.phrase),
+        Some("до 5.10".to_string())
+    );
+    assert!(find_in_text("Код 39.12 не дата.").is_none());
+}

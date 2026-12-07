@@ -1,12 +1,12 @@
 use std::time::Instant;
 
 use mr_summarize::artifact::{
-    ArtifactClassification, Generator, PresetInfo, Provenance, SourceInfo, SummaryArtifact,
-    SummaryBody, Timings, Warning,
+    ArtifactClassification, Generator, PresetInfo, Provenance, SummaryArtifact, SummaryBody,
+    Timings, Warning,
 };
 use mr_summarize::{
-    classify, parse, preset, prompt, text, ClaimVerifier, Detail, NoReranker, PairScorer,
-    SummaryError, Transcript, VerifyCandidate, VerifyVerdict,
+    parse, preset, prompt, text, ClaimVerifier, Detail, NoReranker, PairScorer, Transcript,
+    VerifyCandidate, VerifyVerdict,
 };
 
 use super::backend::{
@@ -52,25 +52,32 @@ pub fn run(
     on_event: &mut dyn FnMut(BackendEvent),
 ) -> Result<PipelineOutput, super::SummaryJobError> {
     let started = Instant::now();
-    let source = std::fs::read_to_string(&spec.paths.transcript)
-        .map_err(|_| super::SummaryJobError::NoTranscript)?;
-    let transcript = Transcript::from_json(&source).map_err(|_| super::SummaryJobError::NoText)?;
-    let check = classify::validate_source(&transcript).map_err(|e| match e {
-        SummaryError::TooShort { .. } => super::SummaryJobError::TooShort,
+    let source = super::cache::read(&spec.paths).map_err(|e| match e {
+        super::store::StoreError::TooShort => super::SummaryJobError::TooShort,
+        super::store::StoreError::NoTranscript => super::SummaryJobError::NoTranscript,
         _ => super::SummaryJobError::NoText,
     })?;
+    let raw_transcript = &source.transcript;
     let preset_owned = super::catalog::resolve_preset(&spec.preset_id)
         .ok_or(super::SummaryJobError::InvalidPreset)?;
     let preset = &preset_owned;
-    let rev = mr_summarize::artifact::source_rev(&transcript.utterances);
+    let rev = source.rev.clone();
+    let hotwords = crate::config::effective_hotwords();
+    let transcript =
+        mr_summarize::text::respell_transcript_with_hotwords(raw_transcript, &hotwords);
+    let respelled_rev = if hotwords.is_empty() {
+        rev.clone()
+    } else {
+        mr_summarize::artifact::source_rev(&transcript.utterances)
+    };
     let language = mr_summarize::text::language_of(&transcript.full_text());
     let output_language = if language == text::Language::En {
         text::Language::En
     } else {
         text::Language::Ru
     };
-    let classification = classify::classify(&transcript);
-    let info = backend.probe().map_err(map_backend)?;
+    let (classification, _) = super::cache::classify_cached(&source);
+    let mut info = backend.probe().map_err(map_backend)?;
     cancel.check().map_err(map_backend)?;
 
     on_event(BackendEvent {
@@ -87,7 +94,7 @@ pub fn run(
     let chars = transcript.total_chars();
     let max_tokens = effective_max_tokens(spec.detail, chars);
     let mut warnings: Vec<Warning> = Vec::new();
-    if check.short {
+    if source.short {
         warnings.push(Warning::ShortSource);
     }
     if super::memory::logical_cores() < 4 {
@@ -105,6 +112,20 @@ pub fn run(
     let mut coverage = 1.0f64;
     let mut chunk_count = 1usize;
     let mut reduce_levels = 0usize;
+    let plan = {
+        let ctx = GenCtx {
+            info: &info,
+            detail: spec.detail,
+            max_tokens,
+            cancel,
+            on_event: &mut *on_event,
+            retry: &mut retry,
+            language,
+        };
+        budget::plan(backend, preset, &transcript, chars, &ctx)?
+    };
+    // Повторный probe подхватывает урезанный контекст после аварийного отката с GPU на CPU.
+    info = backend.probe().map_err(map_backend)?;
     let mut ctx = GenCtx {
         info: &info,
         detail: spec.detail,
@@ -114,10 +135,11 @@ pub fn run(
         retry: &mut retry,
         language,
     };
-    let plan = budget::plan(backend, preset, &transcript, chars, &ctx)?;
     let prepare_load_ms = backend.last_load_ms();
     let prepare_ms = (prepare_started.elapsed().as_millis() as u64).saturating_sub(prepare_load_ms);
     let generate_started = Instant::now();
+    // Прогреваем ONNX-реранкер в фоне параллельно с генерацией, чтобы скрыть его холодную загрузку.
+    let reranker_warmup = spawn_reranker_warmup(&info.runtime);
     let single = matches!(&plan, budget::Plan::Single(_));
     let (parsed, last_request) = match plan {
         budget::Plan::Single(prompt) => {
@@ -136,6 +158,18 @@ pub fn run(
             truncated = coverage < 1.0;
             chunk_count = plan.requests.len();
             reduce_levels = 1;
+            let cache_key = if !spec.force && chunk_count > 1 && info.runtime != "fake" {
+                Some(super::cache::reconciled_key(
+                    &respelled_rev,
+                    preset,
+                    spec.detail,
+                    output_language,
+                    &spec.model_sha,
+                    info.n_ctx,
+                ))
+            } else {
+                None
+            };
             let parsed = structured_map::run_structured_map(
                 backend,
                 preset,
@@ -144,6 +178,7 @@ pub fn run(
                 output_language,
                 &mut ctx,
                 &mut warnings,
+                cache_key.as_deref(),
             )?;
             (parsed, None)
         }
@@ -159,6 +194,9 @@ pub fn run(
     });
     let mut verify_ms = 0u64;
     let started_grounding = Instant::now();
+    if let Some(handle) = reranker_warmup {
+        let _ = handle.join();
+    }
     let mut scorer = build_pair_scorer(&info.runtime);
     let verify_nonce = prompt::new_nonce(&transcript.utterances);
     let mut grounded = {
@@ -223,7 +261,7 @@ pub fn run(
         && !parsed_had_decisions
         && (info.runtime == "fake" || parsed.parser_recovered > 0);
     if let Some(last_request) = last_request.filter(|_| thin || decision_missed) {
-        let repair = repair_request(&last_request.req, thin, decision_missed);
+        let repair = repair_request(&last_request.req, thin, decision_missed, output_language);
         let repaired = match budget::fits(backend, &repair, cancel, 0) {
             Ok(true) => {
                 ctx.retry.retries += 1;
@@ -306,6 +344,7 @@ pub fn run(
     if decision_cue && decisions_empty(&grounded) {
         warnings.push(Warning::DecisionMissed);
     }
+    let final_info = backend.probe().unwrap_or_else(|_| info.clone());
     let load_ms = backend.last_load_ms();
     let generation_elapsed = generate_started.elapsed().as_millis() as u64;
     let generate_ms = generation_elapsed
@@ -320,6 +359,7 @@ pub fn run(
     warnings.sort_by_key(|w| format!("{w:?}"));
     warnings.dedup();
 
+    let truncated_generations = backend.truncated_generations();
     let total_ms = started.elapsed().as_millis() as u64;
     let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
     let mut artifact = SummaryArtifact {
@@ -327,14 +367,7 @@ pub fn run(
         schema_minor: mr_summarize::artifact::SCHEMA_MINOR,
         id: super::id::new_job_id(),
         generated_at: now.clone(),
-        source: SourceInfo {
-            schema: 1,
-            rev,
-            utterances: transcript.non_empty_texts().count(),
-            chars,
-            language,
-            duration_sec: duration(&transcript),
-        },
+        source: mr_summarize::artifact::source_info(raw_transcript, rev),
         classification: ArtifactClassification::from_classification(
             &classification,
             now,
@@ -344,8 +377,8 @@ pub fn run(
         detail: spec.detail,
         output_language,
         generator: Generator {
-            runtime: info.runtime.clone(),
-            runtime_commit: if info.runtime == "fake" {
+            runtime: final_info.runtime.clone(),
+            runtime_commit: if final_info.runtime == "fake" {
                 "fake".to_string()
             } else {
                 RUNTIME_COMMIT.to_string()
@@ -359,8 +392,8 @@ pub fn run(
             },
             model_sha256: spec.model_sha.clone(),
             quant: config::model_quant().to_string(),
-            context: info.n_ctx,
-            threads: info.threads,
+            context: final_info.n_ctx,
+            threads: final_info.threads,
             temperature: 0.2,
             top_p: 0.9,
             repeat_penalty: 1.05,
@@ -392,6 +425,7 @@ pub fn run(
             parser_retries: retry.retries,
             parser_recovered: grounded.parser_recovered,
             retry_reason: retry.reason,
+            truncated_generations,
         },
     };
     artifact
@@ -490,7 +524,8 @@ fn parse_single_pass_output(
     language: text::Language,
     utterances: &[mr_summarize::Utterance],
 ) -> Result<parse::ParsedSummary, mr_summarize::SummaryError> {
-    if raw.trim_start().starts_with('{') {
+    let trimmed = raw.trim_start();
+    if trimmed.starts_with('{') || trimmed.starts_with("```") && trimmed.contains('{') {
         mr_summarize::structured::parse_single_pass_json(preset, language, utterances, raw)
     } else {
         parse::parse(raw, preset)
@@ -511,9 +546,13 @@ fn generate_with_retry(
             .map_err(map_backend)?,
         &prompt_request.nonce,
     );
-    // Плоский ответ и оборванный JSON со спасёнными секциями разбираются без повторного прогона.
-    match parse_single_pass_output(&out, preset, output_language, &transcript.utterances) {
-        Ok(mut parsed) => {
+    // Плоский ответ и оборванный JSON со спасёнными секциями разбираются без повторного прогона,
+    // но если поток оборвался по max_tokens и ответ пустой/частичный — запускаем retry.
+    let truncated_single = backend.last_truncated();
+    let first_parsed =
+        parse_single_pass_output(&out, preset, output_language, &transcript.utterances);
+    match first_parsed {
+        Ok(mut parsed) if !truncated_single => {
             if injected {
                 mark_injection(&mut parsed);
             }
@@ -522,50 +561,63 @@ fn generate_with_retry(
                 prompt: prompt_request,
             })
         }
-        Err(_) => {
-            let structured_single = prompt_request
-                .req
-                .grammar
-                .as_deref()
-                .is_some_and(|g| g.contains("\"turns\""));
-            let repair = if structured_single {
-                PromptRequest {
-                    req: request_seed(&prompt_request.req, 43),
-                    nonce: prompt_request.nonce.clone(),
-                }
-            } else {
-                let repair_prompt = prompt::build_repair(preset, ctx.language, &out);
-                let grammar =
-                    prompt::markdown_grammar(preset, ctx.language, prompt::CitationMode::Optional);
-                let mut req = request(ctx.info, repair_prompt, ctx.max_tokens, Some(grammar));
-                req.req.seed = 43;
-                req
+        salvaged => {
+            let repair = PromptRequest {
+                req: structured_map::diagnostic_repair_req(
+                    &prompt_request.req,
+                    truncated_single,
+                    output_language,
+                ),
+                nonce: prompt_request.nonce.clone(),
             };
             if !budget::fits(backend, &repair.req, ctx.cancel, budget::REPAIR_RESERVE)? {
+                if let Ok(mut parsed) = salvaged {
+                    if injected {
+                        mark_injection(&mut parsed);
+                    }
+                    return Ok(Generated {
+                        parsed,
+                        prompt: prompt_request,
+                    });
+                }
                 return Err(super::SummaryJobError::InvalidOutput);
             }
             ctx.retry.retries += 1;
             ctx.retry.reason = Some("invalid_output".to_string());
-            let (repaired, injected) = screen_output(
+            let (repaired, injected2) = screen_output(
                 backend
                     .generate(&repair.req, ctx.cancel, ctx.on_event)
                     .map_err(map_backend)?,
                 &repair.nonce,
             );
-            let mut parsed = parse_single_pass_output(
+            match parse_single_pass_output(
                 &repaired,
                 preset,
                 output_language,
                 &transcript.utterances,
-            )
-            .map_err(|_| super::SummaryJobError::InvalidOutput)?;
-            if injected {
-                mark_injection(&mut parsed);
+            ) {
+                Ok(mut parsed) => {
+                    if injected2 {
+                        mark_injection(&mut parsed);
+                    }
+                    Ok(Generated {
+                        parsed,
+                        prompt: repair,
+                    })
+                }
+                Err(_) => {
+                    if let Ok(mut parsed) = salvaged {
+                        if injected {
+                            mark_injection(&mut parsed);
+                        }
+                        return Ok(Generated {
+                            parsed,
+                            prompt: prompt_request,
+                        });
+                    }
+                    Err(super::SummaryJobError::InvalidOutput)
+                }
             }
-            Ok(Generated {
-                parsed,
-                prompt: repair,
-            })
         }
     }
 }
@@ -576,6 +628,37 @@ struct BackendClaimVerifier<'a> {
     cancel: &'a CancelToken,
     on_event: &'a mut dyn FnMut(BackendEvent),
     verify_nonce: &'a str,
+}
+
+impl BackendClaimVerifier<'_> {
+    fn build_request(
+        &self,
+        candidates: &[VerifyCandidate],
+        transcript: &Transcript,
+        preset: &preset::Preset,
+        language: text::Language,
+    ) -> PromptRequest {
+        let verify_prompt = prompt::build_verify_with_nonce(
+            preset,
+            &transcript.utterances,
+            candidates,
+            language,
+            self.verify_nonce,
+        );
+        let grammar = if candidates.len() == 1 {
+            prompt::verify_grammar(candidates[0].kind)
+        } else {
+            prompt::verify_batch_grammar(candidates)
+        };
+        // Короткая цитата 3–8 слов + статус + поля укладываются в 160 токенов на пункт.
+        let verify_max_tokens = (candidates.len() as u32).saturating_mul(160).max(224);
+        let mut req = request(self.info, verify_prompt, verify_max_tokens, Some(grammar));
+        req.req.temperature = 0.0;
+        req.req.top_p = 1.0;
+        req.req.repeat_penalty = 1.0;
+        req.req.presence_penalty = None;
+        req
+    }
 }
 
 impl ClaimVerifier for BackendClaimVerifier<'_> {
@@ -595,23 +678,7 @@ impl ClaimVerifier for BackendClaimVerifier<'_> {
             return Ok(Vec::new());
         }
         self.cancel.check().map_err(|_| "cancelled".to_string())?;
-        let verify_prompt = prompt::build_verify_with_nonce(
-            preset,
-            &transcript.utterances,
-            candidates,
-            language,
-            self.verify_nonce,
-        );
-        let grammar = if candidates.len() == 1 {
-            prompt::verify_grammar(candidates[0].kind)
-        } else {
-            prompt::verify_batch_grammar(candidates)
-        };
-        let verify_max_tokens = (candidates.len() as u32).saturating_mul(160).max(256);
-        let mut req = request(self.info, verify_prompt, verify_max_tokens, Some(grammar));
-        req.req.temperature = 0.0;
-        req.req.top_p = 1.0;
-        req.req.repeat_penalty = 1.0;
+        let req = self.build_request(candidates, transcript, preset, language);
         if !budget::fits(self.backend, &req.req, self.cancel, 0).unwrap_or(false) {
             return Err("verify prompt exceeds context".to_string());
         }
@@ -625,6 +692,62 @@ impl ClaimVerifier for BackendClaimVerifier<'_> {
             .map_err(|e| format!("{e:?}"))?;
         let (clean, _) = screen_output(raw, &req.nonce);
         mr_summarize::grounding::parse_verdicts_json(&clean)
+    }
+
+    fn verify_claims_batches(
+        &mut self,
+        batches: &[&[VerifyCandidate]],
+        transcript: &Transcript,
+        preset: &preset::Preset,
+        language: text::Language,
+    ) -> Vec<Result<Vec<VerifyVerdict>, String>> {
+        if batches.len() <= 1 || self.backend.parallel_slots() <= 1 {
+            return batches
+                .iter()
+                .map(|batch| self.verify_claims(batch, transcript, preset, language))
+                .collect();
+        }
+        let mut out: Vec<Option<Result<Vec<VerifyVerdict>, String>>> =
+            (0..batches.len()).map(|_| None).collect();
+        let mut runnable: Vec<(usize, PromptRequest)> = Vec::new();
+        for (idx, batch) in batches.iter().enumerate() {
+            if batch.is_empty() {
+                out[idx] = Some(Ok(Vec::new()));
+                continue;
+            }
+            if self.cancel.check().is_err() {
+                out[idx] = Some(Err("cancelled".to_string()));
+                continue;
+            }
+            let req = self.build_request(batch, transcript, preset, language);
+            if !budget::fits(self.backend, &req.req, self.cancel, 0).unwrap_or(false) {
+                out[idx] = Some(Err("verify prompt exceeds context".to_string()));
+                continue;
+            }
+            runnable.push((idx, req));
+        }
+        if !runnable.is_empty() {
+            let reqs: Vec<GenerateRequest> = runnable.iter().map(|(_, p)| p.req.clone()).collect();
+            let mut forward = |mut ev: BackendEvent| {
+                ev.phase = Phase::Verify;
+                (self.on_event)(ev);
+            };
+            let raw_results = self
+                .backend
+                .generate_batch(&reqs, self.cancel, &mut forward);
+            for ((idx, prompt_req), raw_res) in runnable.into_iter().zip(raw_results) {
+                out[idx] = Some(match raw_res {
+                    Ok(raw) => {
+                        let (clean, _) = screen_output(raw, &prompt_req.nonce);
+                        mr_summarize::grounding::parse_verdicts_json(&clean)
+                    }
+                    Err(e) => Err(format!("{e:?}")),
+                });
+            }
+        }
+        out.into_iter()
+            .map(|r| r.unwrap_or_else(|| Err("verify batch skipped".to_string())))
+            .collect()
     }
 }
 
@@ -674,6 +797,48 @@ pub(super) fn clear_reranker_cache() {
     }
 }
 
+fn spawn_reranker_warmup(runtime: &str) -> Option<std::thread::JoinHandle<()>> {
+    if runtime == "fake" {
+        return None;
+    }
+    #[cfg(feature = "onnx")]
+    {
+        let (dir, from_env) = super::catalog::reranker_dir()?;
+        let cache = RERANKER_CACHE.get_or_init(|| std::sync::Mutex::new(None));
+        if cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .is_some_and(|c| c.dir == dir)
+        {
+            return None;
+        }
+        let min_free = config::reranker_required_free_mb();
+        let enough_ram = from_env
+            || crate::sysmem::available_bytes()
+                .is_none_or(|bytes| bytes / (1024 * 1024) >= min_free);
+        if !enough_ram {
+            return None;
+        }
+        std::thread::Builder::new()
+            .name("summary-reranker-load".to_string())
+            .spawn(move || {
+                if let Ok(reranker) = mr_ml::onnx::BgeReranker::load(&dir) {
+                    let cache = RERANKER_CACHE.get_or_init(|| std::sync::Mutex::new(None));
+                    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+                    if guard.is_none() {
+                        *guard = Some(CachedReranker { dir, reranker });
+                    }
+                }
+            })
+            .ok()
+    }
+    #[cfg(not(feature = "onnx"))]
+    {
+        None
+    }
+}
+
 fn build_pair_scorer(runtime: &str) -> Box<dyn PairScorer> {
     if runtime == "fake" {
         return Box::new(NoReranker);
@@ -712,17 +877,27 @@ fn build_pair_scorer(runtime: &str) -> Box<dyn PairScorer> {
     Box::new(NoReranker)
 }
 
-fn repair_request(req: &GenerateRequest, thin: bool, decision_missed: bool) -> GenerateRequest {
+fn repair_request(
+    req: &GenerateRequest,
+    thin: bool,
+    decision_missed: bool,
+    language: text::Language,
+) -> GenerateRequest {
     let mut retry = request_seed(req, 43);
+    let en = language == text::Language::En;
     if thin {
-        retry.prompt.push_str(
-            "\n\nПредыдущий ответ был слишком коротким. Верни минимум два содержательных пункта, если в источнике есть факты; не добавляй факты.",
-        );
+        retry.prompt.push_str(if en {
+            "\n\nPrevious output was too short. Return at least two substantive items if the source contains facts; do not invent facts."
+        } else {
+            "\n\nПредыдущий ответ был слишком коротким. Верни минимум два содержательных пункта, если в источнике есть факты; не добавляй факты."
+        });
     }
     if decision_missed {
-        retry.prompt.push_str(
-            "\n\nВ источнике есть явное решение. Заполни секцию решений, если есть явно принятое решение. Приведи его дословно и укажи номера опорных реплик.",
-        );
+        retry.prompt.push_str(if en {
+            "\n\nThe source contains an explicit decision. Fill the decisions section with the adopted decision and supporting turn IDs."
+        } else {
+            "\n\nВ источнике есть явное решение. Заполни секцию решений, если есть явно принятое решение. Приведи его дословно и укажи номера опорных реплик."
+        });
     }
     retry
 }
@@ -752,6 +927,9 @@ fn request(
             temperature: 0.2,
             top_p: 0.9,
             repeat_penalty: 1.05,
+            // На длинных многочанковых встречах presence_penalty > 0 вытесняет конкретные
+            // имена и термины в пользу общих фраз и провоцирует смысловые подмены.
+            presence_penalty: None,
             seed: 42,
             n_ctx: info.n_ctx,
             threads: info.threads,
@@ -766,19 +944,6 @@ fn request_seed(req: &GenerateRequest, seed: u64) -> GenerateRequest {
     let mut retry = req.clone();
     retry.seed = seed;
     retry
-}
-
-fn duration(transcript: &Transcript) -> f64 {
-    let end = transcript.utterances.iter().map(|u| u.end).reduce(f64::max);
-    let start = transcript
-        .utterances
-        .iter()
-        .map(|u| u.start)
-        .reduce(f64::min);
-    match (end, start) {
-        (Some(end), Some(start)) => (end - start).max(0.0),
-        _ => 0.0,
-    }
 }
 
 #[cfg(test)]

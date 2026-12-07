@@ -220,9 +220,14 @@ pub fn task_negated(text: &str) -> bool {
         "не будет",
         "не сможет",
         "не готов",
+        "не беру",
+        "не возьму",
+        "не отвечаю",
+        "will not",
+        "won t",
     ]
     .iter()
-    .any(|marker| normalized.contains(marker))
+    .any(|marker| text::contains_phrase_normalized(&normalized, marker))
 }
 
 const QUESTION_STARTS: &[&str] = &[
@@ -252,16 +257,24 @@ fn has_any(text: &str, needles: &[&str]) -> bool {
 
 pub fn decision_rejected(text: &str) -> bool {
     let normalized = normalize(text);
+    decision_cancelled_hard_norm(&normalized)
+        || ["не будем", "не делаем", "не принимаем"]
+            .iter()
+            .any(|phrase| text::contains_phrase_normalized(&normalized, phrase))
+}
+
+pub fn decision_cancelled_hard(text: &str) -> bool {
+    decision_cancelled_hard_norm(&normalize(text))
+}
+
+fn decision_cancelled_hard_norm(normalized: &str) -> bool {
     [
         "отменили",
         "отменяем",
         "отменено",
         "отменяется",
-        "не будем",
-        "не делаем",
         "не приняли",
         "не принято",
-        "не принимаем",
         "не решили",
         "не согласовали",
         "not agreed",
@@ -272,7 +285,7 @@ pub fn decision_rejected(text: &str) -> bool {
         "canceled",
     ]
     .iter()
-    .any(|phrase| text::contains_phrase_normalized(&normalized, phrase))
+    .any(|phrase| text::contains_phrase_normalized(normalized, phrase))
 }
 
 pub fn decision_cue(text: &str) -> bool {
@@ -280,19 +293,25 @@ pub fn decision_cue(text: &str) -> bool {
     if decision_recap(text) {
         return false;
     }
-    if has_any(
-        &normalized,
-        &[
-            "не решили",
-            "не согласовали",
-            "не утвердили",
-            "не приняли",
-            "пока не решили",
-        ],
-    ) {
+    if [
+        "не решили",
+        "не согласовали",
+        "не утвердили",
+        "не приняли",
+        "не договорились",
+        "пока не решили",
+        "not agreed",
+        "not decided",
+        "not approved",
+    ]
+    .iter()
+    .any(|phrase| text::contains_phrase_normalized(&normalized, phrase))
+    {
         return false;
     }
-    has_any(&normalized, DECISION_CUES)
+    DECISION_CUES
+        .iter()
+        .any(|phrase| text::contains_phrase_normalized(&normalized, phrase))
 }
 
 /// «Итоги: …» и «Тогда договорились. …» — пересказ, а не новое решение.
@@ -358,7 +377,7 @@ pub fn question_line(text: &str) -> bool {
         return true;
     }
     let normalized = normalize(trimmed);
-    if normalized.starts_with("вопрос:") || normalized.starts_with("вопросы:") {
+    if normalized == "вопросы" || normalized.starts_with("вопросы ") {
         return true;
     }
     if has_any(

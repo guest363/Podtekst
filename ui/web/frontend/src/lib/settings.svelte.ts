@@ -1,7 +1,8 @@
-import type { ModelInfo, Voicepack } from './api'
+import type { ModelInfo, SummarySettingsResponse, Voicepack } from './api'
 import { isMobile, readJsonSafe } from './api'
 import { errText, isRecord } from './guards.ts'
 import { loadPeople } from './people.svelte.ts'
+import { summaryState } from './summary-state.svelte.ts'
 import { toast, toastConfirm } from './toast.svelte.ts'
 
 export type AutoDetectMode = 'off' | 'notify' | 'auto'
@@ -18,12 +19,9 @@ type StatusResponse = {
   auto_detect?: unknown
 }
 
-// Проба доступности итогов до открытия вкладки: имя не должно совпадать
-// с `SummarySettingsResponse` из `api.ts` (там полные настройки).
-type SummaryFeatureProbe = {
+type SummaryFeatureProbe = Partial<SummarySettingsResponse> & {
   ok?: boolean
   code?: string
-  capabilities?: { summary_supported?: boolean }
 }
 
 type TranscribeAutoResponse = { enabled?: boolean }
@@ -216,6 +214,12 @@ export const loadSummaryFeature = async (): Promise<void> => {
       settings.summaryFeature = !(d.code === 'summary_disabled' || d.code === 'summary_unsupported')
       return
     }
+    if (d?.settings) summaryState.settings = d.settings
+    if (Array.isArray(d?.presets)) summaryState.presets = d.presets
+    if (d?.model !== undefined) summaryState.model = d.model
+    if (d?.reranker !== undefined) summaryState.reranker = d.reranker ?? null
+    if (d?.capabilities) summaryState.capabilities = d.capabilities
+    if (d?.gpu) summaryState.gpu = d.gpu
     settings.summaryFeature = d?.capabilities?.summary_supported !== false
   } catch {
     // Старый/недоступный бэкенд: не прячем итоги из-за сбоя проверки.

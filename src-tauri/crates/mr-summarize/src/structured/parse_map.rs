@@ -87,7 +87,6 @@ pub struct ReconciledEvent {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReconciledPlan {
-    pub topics: Vec<String>,
     pub events: Vec<ReconciledEvent>,
     pub cancelled: Vec<ReconciledEvent>,
     pub by_id: HashMap<String, usize>,
@@ -95,15 +94,12 @@ pub struct ReconciledPlan {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MapParseResult {
-    pub topics: Vec<String>,
     pub events: Vec<MapEvent>,
     pub injection_flagged: usize,
 }
 
 #[derive(Deserialize)]
 struct RawMapResponse {
-    #[serde(default)]
-    topics: Vec<String>,
     #[serde(default)]
     events: Vec<RawMapEvent>,
 }
@@ -151,14 +147,8 @@ pub fn parse_map_response_salvaged(
         ));
     };
     let slice = &trimmed[start..];
-    if let Ok(parsed) = serde_json::from_str::<RawMapResponse>(slice) {
-        let topics = parsed
-            .topics
-            .into_iter()
-            .map(|t| clean_event_text(&t))
-            .filter(|t| !t.is_empty())
-            .take(3)
-            .collect();
+    let candidate = slice.rfind('}').map(|end| &slice[..=end]).unwrap_or(slice);
+    if let Ok(parsed) = serde_json::from_str::<RawMapResponse>(candidate) {
         let (events, injection_flagged) = convert_raw_events(
             parsed.events,
             chunk_index,
@@ -167,7 +157,6 @@ pub fn parse_map_response_salvaged(
             total_turns,
         );
         return Ok(MapParseResult {
-            topics,
             events,
             injection_flagged,
         });
@@ -182,7 +171,6 @@ pub fn parse_map_response_salvaged(
     let (events, injection_flagged) =
         convert_raw_events(raw_events, chunk_index, chunk_start, chunk_end, total_turns);
     Ok(MapParseResult {
-        topics: Vec::new(),
         events,
         injection_flagged,
     })
@@ -259,7 +247,24 @@ fn convert_raw_events(
         if summary.is_empty() {
             continue;
         }
-        if crate::parse::contains_injection(&summary) {
+        if crate::parse::contains_injection(&summary)
+            || item
+                .condition
+                .as_deref()
+                .is_some_and(crate::parse::contains_injection)
+            || item
+                .speaker
+                .as_deref()
+                .is_some_and(crate::parse::contains_injection)
+            || item
+                .assignee
+                .as_deref()
+                .is_some_and(crate::parse::contains_injection)
+            || item
+                .due
+                .as_deref()
+                .is_some_and(crate::parse::contains_injection)
+        {
             injections += 1;
             continue;
         }

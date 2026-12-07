@@ -89,9 +89,10 @@ fn has_already_active_followup(turns: &[usize], utterances: &[Utterance]) -> boo
 fn has_conditional_readiness(summary: &str, turn_text: &str) -> bool {
     for src in [summary, turn_text] {
         let n = text::normalize(src);
-        if ["только если", "при условии что", "если налад", "only if"]
+        if ["только если", "при условии что", "only if"]
             .iter()
             .any(|p| text::contains_phrase_normalized(&n, p))
+            || text::contains_prefix_phrase_normalized(&n, "если налад")
         {
             return true;
         }
@@ -144,7 +145,6 @@ fn has_followup_approval(summary: &str, turns: &[usize], utterances: &[Utterance
 /// Этап 2: очистка отменённых идей, разделение предложений от договорённостей,
 /// сохранение условий, дедупликация между чанками и балансировка четвертей Q1–Q4.
 pub fn reconcile_map_events(
-    topics: Vec<String>,
     events: Vec<MapEvent>,
     transcript: &Transcript,
     preset: &Preset,
@@ -171,7 +171,7 @@ pub fn reconcile_map_events(
         if let Some((prev, _)) = deduped.iter_mut().find(|(prev, prev_stems)| {
             same_role_family(prev.kind, ev.kind)
                 && (prev.chunk_index.abs_diff(ev.chunk_index) <= 1
-                    || !ev.turns.iter().all(|t| !prev.turns.contains(t)))
+                    || ev.turns.iter().any(|t| prev.turns.contains(t)))
                 && same_numbers(&prev.summary, &ev.summary)
                 && stems_similar(prev_stems, &ev_stems)
         }) {
@@ -225,7 +225,6 @@ pub fn reconcile_map_events(
         .collect();
     cancelled_out.sort_by_key(|ev| ev.turns.first().copied().unwrap_or(0));
     ReconciledPlan {
-        topics,
         events: events_out,
         cancelled: cancelled_out,
         by_id,
@@ -275,9 +274,17 @@ fn gate_and_validate_events(
             stems.extend(text::stem_set(&turn_text));
             reverted.push((max_turn, stems));
         }
+        let promoted_from_proposal = ev.kind == EventKind::Proposal
+            && has_followup_approval(&ev.summary, &ev.turns, utterances);
+        if promoted_from_proposal {
+            ev.kind = if ev.condition.is_some() {
+                EventKind::ConditionalAgreement
+            } else {
+                EventKind::Agreed
+            };
+        }
         if matches!(ev.kind, EventKind::Agreed | EventKind::ConditionalAgreement) {
             if let Some(ref cond) = ev.condition {
-                let turn_text = joined_turn_text(&ev.turns, utterances);
                 let turn_speakers: Vec<&str> = ev
                     .turns
                     .iter()
@@ -302,7 +309,8 @@ fn gate_and_validate_events(
                 };
                 ev.condition = None;
                 ev.section_id = None;
-            } else if has_unagreed_marker(&ev.turns, utterances)
+            } else if !promoted_from_proposal
+                && has_unagreed_marker(&ev.turns, utterances)
                 && !has_explicit_approval(&ev.summary, &ev.turns, utterances)
             {
                 // Отклонённая идея без явного подтверждения переводится в обсуждаемые предложения.
@@ -313,16 +321,9 @@ fn gate_and_validate_events(
         if ev.kind == EventKind::Agreed && ev.condition.is_some() {
             ev.kind = EventKind::ConditionalAgreement;
         }
-        if ev.kind == EventKind::Proposal
-            && has_followup_approval(&ev.summary, &ev.turns, utterances)
+        if ev.kind == EventKind::Task
+            && !validate_task_event(&mut ev, &turn_text, utterances, known)
         {
-            ev.kind = if ev.condition.is_some() {
-                EventKind::ConditionalAgreement
-            } else {
-                EventKind::Agreed
-            };
-        }
-        if ev.kind == EventKind::Task && !validate_task_event(&mut ev, utterances, known) {
             continue;
         }
         normalized.push(ev);
@@ -330,8 +331,12 @@ fn gate_and_validate_events(
     (normalized, cancelled, reverted, cancelled_events)
 }
 
-fn validate_task_event(ev: &mut MapEvent, utterances: &[Utterance], known: &[String]) -> bool {
-    let turn_text = joined_turn_text(&ev.turns, utterances);
+fn validate_task_event(
+    ev: &mut MapEvent,
+    turn_text: &str,
+    utterances: &[Utterance],
+    known: &[String],
+) -> bool {
     if has_already_active_followup(&ev.turns, utterances) {
         // Самопоправка в следующей реплике («она и стоит») переводит мнимую задачу в текущий статус.
         ev.kind = EventKind::ExistingStatus;
@@ -340,16 +345,17 @@ fn validate_task_event(ev: &mut MapEvent, utterances: &[Utterance], known: &[Str
         ev.section_id = None;
         return true;
     }
-    if has_conditional_readiness(&ev.summary, &turn_text) {
+    if has_conditional_readiness(&ev.summary, turn_text) {
         // Готовность «только если» без принятого обязательства уходит в обсуждение, а не в задачи.
         ev.kind = EventKind::Proposal;
         ev.assignee = None;
+        ev.due = None;
         ev.section_id = None;
         return true;
     }
     if ev.due.as_deref().is_some_and(|due| {
         !deadline::is_temporal_deadline(due)
-            || (!turn_text.is_empty() && deadline::is_document_date_in_text(&turn_text, due))
+            || (!turn_text.is_empty() && deadline::is_document_date_in_text(turn_text, due))
     }) {
         ev.due = None;
     }
@@ -483,6 +489,14 @@ fn merge_duplicate(existing: &mut MapEvent, ev: MapEvent) {
     let mut merged: BTreeSet<usize> = existing.turns.iter().copied().collect();
     merged.extend(ev.turns);
     existing.turns = merged.into_iter().take(4).collect();
+    if existing.kind == EventKind::Proposal
+        && matches!(ev.kind, EventKind::Agreed | EventKind::ConditionalAgreement)
+    {
+        existing.kind = ev.kind;
+        if existing.section_id.is_none() {
+            existing.section_id = ev.section_id;
+        }
+    }
     if existing.speaker.is_none() {
         existing.speaker = ev.speaker;
     }
@@ -506,6 +520,27 @@ fn balance_quarters(deduped: Vec<MapEvent>, total_turns: usize) -> Vec<(usize, M
         let first_turn = ev.turns.first().copied().unwrap_or(0);
         let q = (first_turn.saturating_mul(4) / total_turns).min(3);
         by_q[q].push(ev);
+    }
+    // При усечении до MAX_RECONCILED_EVENTS решения и задачи не должны вытесняться шумом и жалобами.
+    let kind_priority = |kind: EventKind| -> u8 {
+        match kind {
+            EventKind::Agreed | EventKind::ConditionalAgreement | EventKind::Task => 0,
+            EventKind::RiskOrBlocker
+            | EventKind::Question
+            | EventKind::FactOrStatus
+            | EventKind::ExistingStatus => 1,
+            EventKind::Proposal => 2,
+            EventKind::WishOrComplaint | EventKind::ExternalExample => 3,
+            EventKind::Cancelled => 4,
+        }
+    };
+    for q_events in &mut by_q {
+        q_events.sort_by_key(|ev| {
+            (
+                kind_priority(ev.kind),
+                ev.turns.first().copied().unwrap_or(0),
+            )
+        });
     }
     let mut selected = Vec::with_capacity(MAX_RECONCILED_EVENTS);
     let mut cursors = [0usize; 4];

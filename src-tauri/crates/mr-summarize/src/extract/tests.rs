@@ -579,3 +579,15 @@ fn diminutive_and_degenerate_task_guards_work() {
         Some("Саш")
     );
 }
+
+#[test]
+fn clean_handles_expanding_unicode_casefold_and_first_person_respects_negation() {
+    let cleaned = super::clean::clean_task_text("İstanbul, проверьте стенд, как-то так.", None);
+    assert!(cleaned.contains("İstanbul"));
+    assert!(!has_first_person_commitment(
+        "Не на меня, я не готов это брать."
+    ));
+    assert!(!has_first_person_commitment(
+        "Я не беру на себя подготовку отчёта."
+    ));
+}

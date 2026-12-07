@@ -210,3 +210,60 @@ fn find_date_time_turn_picks_latest_turn_matching_both_date_and_time() {
         None
     );
 }
+
+#[test]
+fn numbers_and_hard_facts_guard_decimals_sentences_clock_and_symbols() {
+    assert!(numbers_supported(
+        "Бюджет 1,5 млн.",
+        "Утвердили бюджет 1,5 млн."
+    ));
+    assert!(!numbers_supported(
+        "Бюджет 5 млн.",
+        "Утвердили бюджет 1,5 млн."
+    ));
+    assert!(numbers_supported(
+        "Оплата 1000 рублей.",
+        "Пункт 3. Тысяча рублей."
+    ));
+    assert!(!numbers_supported(
+        "Оплата 3000 рублей.",
+        "Пункт 3. Тысяча рублей."
+    ));
+    assert!(!numbers_supported(
+        "Встреча в 2:05.",
+        "Начали в 12 часов 25 минут."
+    ));
+    assert!(!numbers_supported("Встреча в 2:00.", "Начали в 12 часов."));
+    assert!(hard_facts_supported(
+        "Скидка 25%.",
+        &[],
+        "Скидка 25%.",
+        &crate::text::normalize("Скидка 25%.")
+    ));
+    assert!(!hard_facts_supported(
+        "Сумма $100.",
+        &[],
+        "Сумма 100 рублей.",
+        &crate::text::normalize("Сумма 100 рублей.")
+    ));
+    assert!(numbers_supported(
+        "Срок 14.11.2026.",
+        "Встреча назначена на 14 ноября 2026 года."
+    ));
+    assert!(numbers_supported(
+        "Перезвоним во второй половине дня.",
+        "Перезвоним после обеда."
+    ));
+    assert!(hard_facts_supported(
+        "Prepare the quarterly review by Friday.",
+        &[],
+        "Draft the quarterly summary before Friday.",
+        &crate::text::normalize("Draft the quarterly summary before Friday.")
+    ));
+    assert!(!hard_facts_supported(
+        "Перенести базу на Postgres.",
+        &[],
+        "Настроить почту в Postfix.",
+        &crate::text::normalize("Настроить почту в Postfix.")
+    ));
+}

@@ -16,7 +16,8 @@ pub(super) fn signals(
     let cue = |preset: &str, which: bool| {
         spec.cues.get(preset).is_some_and(|c| {
             let list = if which { &c.a } else { &c.b };
-            list.iter().any(|x| normalized.contains(x))
+            list.iter()
+                .any(|x| text::contains_prefix_phrase_normalized(normalized, x))
         })
     };
     let mut semantic = false;

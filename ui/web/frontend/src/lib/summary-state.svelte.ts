@@ -1,6 +1,5 @@
 import type {
   SummaryBlockReason,
-  SummaryBusy,
   SummaryCapabilities,
   SummaryClassification,
   SummaryGpuStatus,
@@ -17,21 +16,18 @@ import type {
 type SummaryState = {
   file: string
   phase: SummaryPhase
-  expanded: boolean
+  panelOpen: boolean
   presets: SummaryPreset[]
-  systemPromptBase: string
   classification: SummaryClassification | null
   chosenPresetId: string
   pendingPresetId: string
   pendingDowngrade: boolean
   pendingForce: boolean
-  manualChoice: boolean
   record: SummaryRecord | null
   sourceRev: string
   stale: boolean
   generating: boolean
   jobId: string
-  jobFile: string
   stage: string
   pct: number
   elapsedSec: number
@@ -42,7 +38,6 @@ type SummaryState = {
   reranker: SummaryRerankerInfo | null
   gpu: SummaryGpuStatus | null
   settings: SummarySettings | null
-  busy: SummaryBusy | null
   blockReason: SummaryBlockReason | null
   stateName: SummaryStateName
   capabilities: SummaryCapabilities | null
@@ -52,21 +47,18 @@ type SummaryState = {
 export const summaryState: SummaryState = $state({
   file: '',
   phase: 'idle',
-  expanded: false,
+  panelOpen: false,
   presets: [],
-  systemPromptBase: '',
   classification: null,
   chosenPresetId: '',
   pendingPresetId: '',
   pendingDowngrade: false,
   pendingForce: false,
-  manualChoice: false,
   record: null,
   sourceRev: '',
   stale: false,
   generating: false,
   jobId: '',
-  jobFile: '',
   stage: '',
   pct: 0,
   elapsedSec: 0,
@@ -77,7 +69,6 @@ export const summaryState: SummaryState = $state({
   reranker: null,
   gpu: null,
   settings: null,
-  busy: null,
   blockReason: null,
   stateName: 'missing',
   capabilities: null,

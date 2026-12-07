@@ -12,7 +12,6 @@ pub const MAX_CHARS: usize = 11_500;
 // 48 чанков по ~7.5K покрывают ~360K символов (свыше 3 часов речи) без обрезки.
 pub const MAX_CHUNKS: usize = 48;
 pub const MAX_OVERLAP_CHARS: usize = 600;
-const MAX_OVERLAP_TURNS: usize = 6;
 
 #[derive(Debug, Clone, Copy)]
 struct Limits {
@@ -64,12 +63,8 @@ impl ChunkPlan {
     }
 }
 
-pub fn plan(transcript: &Transcript, max_chunks: usize) -> ChunkPlan {
-    plan_with_limits(transcript, max_chunks, Limits::BASELINE, true)
-}
-
 pub fn plan_compact(transcript: &Transcript, max_chunks: usize) -> ChunkPlan {
-    plan_with_limits(transcript, max_chunks, Limits::BASELINE, false)
+    plan_with_limits(transcript, max_chunks, Limits::BASELINE)
 }
 
 pub fn plan_for_context(
@@ -78,20 +73,10 @@ pub fn plan_for_context(
     context_tokens: usize,
 ) -> ChunkPlan {
     // Stage 1 уже добавляет read-only контекст до чанка, поэтому перекрытие диапазонов давало бы дубли.
-    plan_with_limits(
-        transcript,
-        max_chunks,
-        Limits::for_context(context_tokens),
-        false,
-    )
+    plan_with_limits(transcript, max_chunks, Limits::for_context(context_tokens))
 }
 
-fn plan_with_limits(
-    transcript: &Transcript,
-    max_chunks: usize,
-    limits: Limits,
-    overlap: bool,
-) -> ChunkPlan {
+fn plan_with_limits(transcript: &Transcript, max_chunks: usize, limits: Limits) -> ChunkPlan {
     let texts: Vec<&str> = transcript
         .utterances
         .iter()
@@ -116,11 +101,6 @@ fn plan_with_limits(
     if truncated {
         chunks.truncate(max_chunks);
     }
-    let chunks = if overlap {
-        with_overlap_max(&chunks, &chars, limits.max_chars)
-    } else {
-        chunks
-    };
     let coverage = coverage(&chunks, &chars, total);
     ChunkPlan {
         chunks,
@@ -206,60 +186,25 @@ fn merge_to_limit(chunks: &mut Vec<Chunk>, chars: &[usize], limit: usize, max_ch
 }
 
 fn coverage(chunks: &[Chunk], chars: &[usize], total: usize) -> f64 {
-    let unique: BTreeSet<usize> = chunks
-        .iter()
-        .flat_map(|c| c.start..c.end)
-        .filter(|i| *i < chars.len())
-        .collect();
-    let covered: usize = unique.iter().map(|i| chars[*i]).sum();
     if total == 0 {
-        0.0
+        return 0.0;
+    }
+    let monotonic = chunks.windows(2).all(|w| w[0].end <= w[1].start);
+    let covered: usize = if monotonic {
+        chunks
+            .iter()
+            .flat_map(|c| c.start..c.end.min(chars.len()))
+            .map(|i| chars[i])
+            .sum()
     } else {
-        covered as f64 / total as f64
-    }
-}
-
-pub fn with_overlap(chunks: &[Chunk], chars: &[usize]) -> Vec<Chunk> {
-    with_overlap_max(chunks, chars, MAX_CHARS)
-}
-
-fn with_overlap_max(chunks: &[Chunk], chars: &[usize], max_chars: usize) -> Vec<Chunk> {
-    let mut out = Vec::with_capacity(chunks.len());
-    for (i, chunk) in chunks.iter().enumerate() {
-        if i == 0 {
-            out.push(*chunk);
-            continue;
-        }
-        let prev = chunks[i - 1];
-        let base_chars = chunk_chars(*chunk, chars);
-        let mut overlap_start = chunk.start;
-        let mut overlap_chars = 0usize;
-        let mut turns = 0usize;
-        let mut cursor = prev.end;
-        while cursor > prev.start && turns < MAX_OVERLAP_TURNS {
-            cursor -= 1;
-            let Some(&len) = chars.get(cursor) else {
-                break;
-            };
-            if overlap_chars + len > MAX_OVERLAP_CHARS
-                || base_chars + overlap_chars + len > max_chars
-            {
-                break;
-            }
-            overlap_chars += len;
-            overlap_start = cursor;
-            turns += 1;
-        }
-        out.push(Chunk {
-            start: overlap_start,
-            end: chunk.end,
-        });
-    }
-    out
-}
-
-pub fn map_bullets(detail: crate::preset::Detail) -> usize {
-    detail.map_bullets()
+        let unique: BTreeSet<usize> = chunks
+            .iter()
+            .flat_map(|c| c.start..c.end)
+            .filter(|i| *i < chars.len())
+            .collect();
+        unique.iter().map(|i| chars[*i]).sum()
+    };
+    covered as f64 / total as f64
 }
 
 #[cfg(test)]

@@ -39,6 +39,7 @@ assert.equal(
   summaryErrorText('low_memory'),
   'Для модели нужно не меньше 16 ГБ ОЗУ и около 8,0 ГБ свободно. Закройте приложения и повторите.',
 )
+assert.equal(summaryErrorText('model_corrupt'), 'Модель итогов повреждена. Скачайте её заново.')
 
 assert.equal(summaryItemConfidenceNote({ text: 'Пункт без поля.', role: 'plain' }), undefined)
 assert.equal(
@@ -235,8 +236,15 @@ if (typeof nodeModule.registerHooks === 'function') {
   const { confirmSensitive, generateSummary, pickPreset } = await import(
     '../src/lib/summary-actions.ts'
   )
-  const { finishGenerating } = await import('../src/lib/summary-load.ts')
+  const { finishGenerating, loadSummary, sameRecording } = await import(
+    '../src/lib/summary-load.ts'
+  )
   const { summaryState } = await import('../src/lib/summary-state.svelte.ts')
+  const { transcript } = await import('../src/lib/transcript.svelte.ts')
+
+  assert.equal(sameRecording('/rec/2026/a.wav', '2026/a.wav'), true)
+  assert.equal(sameRecording('C:\\rec\\2026\\a.wav', '2026/a.wav'), true)
+  assert.equal(sameRecording('/rec/a.wav', '/rec/b.wav'), false)
 
   const posted = []
   const origFetch = globalThis.fetch
@@ -333,6 +341,86 @@ if (typeof nodeModule.registerHooks === 'function') {
     finishGenerating()
     assert.equal(posted.at(-1)?.force, false)
     assert.equal(posted.at(-1)?.confirm_sensitive, true)
+
+    // 4. d.source_rev главнее устаревшего transcript.rev, а last_error восстанавливает потерянную ошибку SSE.
+    transcript.rev = 'stale-rev'
+    summaryState.file = 'records/synthetic-01.wav'
+    summaryState.generating = true
+    summaryState.jobId = 'job-lost'
+    summaryState.phase = 'generating'
+    globalThis.fetch = async (url) => {
+      if (String(url).startsWith('/api/summary?')) {
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            state: 'fresh',
+            source_rev: 'fresh-disk-rev',
+            summary: fakeRecord,
+            classification: null,
+            settings: summaryState.settings,
+            model: summaryState.model,
+            busy: null,
+            active: null,
+            last_error: { job_id: 'job-lost', code: 'timeout', phase: 'map', retryable: true },
+            capabilities: { summary_supported: true, runtime: 'sidecar', classifier: 'heuristic' },
+            limits: {
+              max_chars: 100000,
+              max_seconds: 3600,
+              min_free_ram_mb: 6656,
+              min_system_ram_mb: 12288,
+              warn_chars: 80000,
+            },
+            block_reason: null,
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        )
+      }
+      if (String(url) === '/api/summary/presets') {
+        return new Response(
+          JSON.stringify({ ok: true, catalog_version: 2, presets: [sensitivePreset] }),
+          {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          },
+        )
+      }
+      throw new Error(`unexpected fetch: ${url}`)
+    }
+    await loadSummary('records/synthetic-01.wav', { silent: true })
+    assert.equal(summaryState.sourceRev, 'fresh-disk-rev')
+    assert.equal(summaryState.phase, 'error')
+    assert.equal(summaryState.error?.code, 'timeout')
+
+    // 5. Переключение файла во время POST /api/summary/generate не портит состояние нового файла.
+    let resolveGenerate
+    globalThis.fetch = async (url) => {
+      if (String(url) === '/api/summary/generate') {
+        return await new Promise((resolve) => {
+          resolveGenerate = () =>
+            resolve(
+              new Response(JSON.stringify({ ok: false, code: 'oom', error: 'oom' }), {
+                status: 500,
+                headers: { 'Content-Type': 'application/json' },
+              }),
+            )
+        })
+      }
+      throw new Error(`unexpected fetch: ${url}`)
+    }
+    summaryState.file = 'records/file-a.wav'
+    summaryState.sourceRev = 'rev-a'
+    summaryState.phase = 'suggest'
+    summaryState.error = null
+    const pending = generateSummary('legal', { confirmSensitive: true })
+    await flush()
+    summaryState.file = 'records/file-b.wav'
+    summaryState.phase = 'suggest'
+    summaryState.generating = false
+    resolveGenerate()
+    await pending
+    assert.equal(summaryState.file, 'records/file-b.wav')
+    assert.equal(summaryState.phase, 'suggest')
+    assert.equal(summaryState.error, null)
   } finally {
     finishGenerating()
     globalThis.fetch = origFetch

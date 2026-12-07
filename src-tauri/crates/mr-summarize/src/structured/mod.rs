@@ -11,17 +11,13 @@ pub mod reconcile;
 pub mod synthesis;
 pub mod synthesis_parse;
 
-pub use grammar::{
-    json_map_grammar, single_pass_grammar, synthesis_grammar, synthesis_grammar_for,
-};
+pub use grammar::{json_map_grammar, single_pass_grammar, synthesis_grammar_for};
 pub use parse_map::{
     clean_event_text, parse_map_response_salvaged, EventKind, MapEvent, MapParseResult,
     ReconciledEvent, ReconciledPlan,
 };
 pub use reconcile::reconcile_map_events;
-pub use synthesis::{
-    active_narrative_sections, build_single_pass, build_single_pass_with_nonce, build_synthesis,
-};
+pub use synthesis::{active_narrative_sections, build_single_pass, build_synthesis};
 pub use synthesis_parse::{
     fallback_parsed_from_events, has_salvageable_synthesis, merge_synthesis, parse_single_pass_json,
 };
@@ -35,7 +31,6 @@ pub fn build_json_map(
     transcript: &Transcript,
     chunk: Chunk,
     language: Language,
-    min_events: usize,
     max_events: usize,
     nonce: &str,
 ) -> Prompt {
@@ -47,7 +42,6 @@ pub fn build_json_map(
         &transcript.utterances[start..end],
         start,
         language,
-        min_events,
         max_events,
         nonce,
     )
@@ -62,17 +56,14 @@ pub fn build_json_map_slice(
     target_slice: &[Utterance],
     turn_offset: usize,
     language: Language,
-    min_events: usize,
     max_events: usize,
     nonce: &str,
 ) -> Prompt {
     let en = language == Language::En;
-    // Нижний порог 0 - это «до N событий», а не «0–N»: пустой список допустим для болтовни.
-    let range = match (en, min_events) {
-        (true, 0) => format!("up to {max_events}"),
-        (false, 0) => format!("до {max_events}"),
-        (true, _) => format!("{min_events}-{max_events}"),
-        (false, _) => format!("{min_events}–{max_events}"),
+    let range = if en {
+        format!("up to {max_events}")
+    } else {
+        format!("до {max_events}")
     };
     let system = map_system_prompt(preset, en);
 
@@ -98,6 +89,7 @@ pub fn build_json_map_slice(
         ));
     }
     append_speakers(&mut user, all_utterances, language);
+    crate::prompt::append_collapse_guard(&mut user, preset, all_utterances, language);
     if preset.protocol_mode == ProtocolMode::Strict {
         if en {
             user.push_str(&format!(
@@ -107,6 +99,18 @@ pub fn build_json_map_slice(
                  (3) each party's key factual arguments, exact statutory/case citations, and exact figures/dates verbatim (if a spoken amount spans adjacent turns, combine both turns accurately instead of mangling digits). \
                  Keep each summary concise (50-120 chars, 1 atomic fact from 1-3 adjacent turns) and assign accurate section_id. Preceding context block is read-only.\n"
             ));
+            if has_dispute_sections(preset) {
+                user.push_str(concat!(
+                    "File events under the template sections:\n",
+                    "- substance — the subject of the dispute and the stated claims (who demands what from whom, for which period and in what amount — verbatim) ",
+                    "plus the stage of the proceedings; a claim is a party's demand, never a court decision;\n",
+                    "- parties — one event with the participants and their procedural roles (who is plaintiff, defendant, judge);\n",
+                    "- norms — references to statutes, rulings and court acts;\n",
+                    "- facts — each party's arguments with exact amounts and dates.\n",
+                    "Name participants by their speaker labels in every event. Role words belong only to the participants event and only ",
+                    "when a turn directly names a participant in that role; otherwise list the participants without roles. A scheduled next hearing date is a task event with assignee: null and due: date and time verbatim.\n"
+                ));
+            }
         } else {
             user.push_str(&format!(
                 "\nИзвлеки {range} главных событий из целевых реплик чанка в компактный JSON (если содержательных фактов нет и идёт светская беседа, верни \"events\": []), охватывая ВЕСЬ чанк от начала до конца (включая концовку), не останавливаясь на первой половине. \
@@ -115,6 +119,18 @@ pub fn build_json_map_slice(
                  (3) ключевые доводы каждой стороны, точные ссылки на статьи/постановления/судебные акты и точные суммы/даты дословно (если сумма разорвана между соседними репликами, сверяй обе реплики и не искажай разряды). \
                  Пиши summary телеграфно (50–120 символов, 1 событие = 1 атомарный факт из 1–3 смежных реплик) и указывай точный section_id. Контекст до чанка служит только для связности — из него события не дублируй.\n"
             ));
+            if has_dispute_sections(preset) {
+                user.push_str(concat!(
+                    "Распределяй события по разделам шаблона:\n",
+                    "- substance — предмет разбирательства и заявленные требования (кто, к кому, что, за какой период и в какой сумме — дословно) и стадия разбирательства; ",
+                    "это требования стороны, а не решение суда;\n",
+                    "- parties — одним событием состав участников и их процессуальные роли (кто истец, кто ответчик, кто судья);\n",
+                    "- norms — ссылки на статьи, постановления и судебные акты;\n",
+                    "- facts — доводы каждой стороны с точными суммами и датами.\n",
+                    "Во всех событиях называй участников метками спикеров. Слова ролей — только в событии состава участников и только ",
+                    "когда реплика прямо называет участника в этой роли; иначе перечисли участников без ролей. Назначенная дата следующего заседания — событие task с assignee: null и due — дата и время дословно.\n"
+                ));
+            }
         }
     } else if en {
         user.push_str(&format!(
@@ -123,7 +139,8 @@ pub fn build_json_map_slice(
              (2) every unconditional one-off personal commitment or direct assignment (including direct chair or lead assignments -> \"task\"; assignee: committing speaker with explicit \"I will/take/check\" self-commitment ONLY and never when \"Я\" delegates \"you...\" or gives an example, direct addressee, or named subject; never a 1-word echo, work estimate, completed in-meeting action, hypothetical example, or \"ready only if...\" readiness; due strictly temporal, never conditions); \
              (3) 2-3 major facts, risks, blockers, or voiced open questions. \
              Keep each summary telegraphic (<=120 chars, 1 atomic topic from 1-3 adjacent turns; never stitch unrelated topics). \
-             Keep numbers, counts, roles, and causes literal from speech — never expand clipped/garbled spoken terms into unstated outside brand/product names. Preceding context block is read-only.\n"
+             Keep numbers, counts, roles, and causes literal from speech — never expand clipped/garbled spoken terms into unstated outside brand/product names. Preceding context block is read-only. \
+             NEVER record meta-comments about segment boundaries, cutoffs, or missing continuation (e.g. \"the chunk ends before...\") as questions or facts.\n"
         ));
     } else {
         user.push_str(&format!(
@@ -132,7 +149,8 @@ pub fn build_json_map_slice(
              (2) все безусловные личные обязательства и прямые поручения на будущее (включая прямые поручения ведущего -> «task»; assignee: взявший спикер с явным «я сделаю/беру/проверю» — НИКОГДА не ставь «Я» при делегировании «ты/у тебя» или примере — прямой адресат или названный субъект задачи; без однословных эхо-вставок, оценок трудоёмкости, уже сделанного на встрече, гипотетических примеров и «готов только если...»; due — только временной срок, не условие); \
              (3) 2–3 ключевых факта, риска, блокера или реально озвученных открытых вопроса. \
              Пиши summary телеграфно (до 120 символов, 1 событие = 1 атомарная мысль из 1–3 смежных реплик; не склеивай разные темы). \
-             Сохраняй числа, количество, роли и причины близко к словам спикера — не додумывай сокращённые или нечёткие слова в сторонние бренды и внешние термины. Контекст до чанка служит только для связности — из него события не дублируй.\n"
+             Сохраняй числа, количество, роли и причины близко к словам спикера — не додумывай сокращённые или нечёткие слова в сторонние бренды и внешние термины. Контекст до чанка служит только для связности — из него события не дублируй. \
+             НИКОГДА не записывай в события или вопросы мета-комментарии о границах фрагмента, обрыве текста или конце чанка.\n"
         ));
     }
 
@@ -153,6 +171,13 @@ pub fn build_json_map_slice(
         nonce: nonce.to_owned(),
         prompt_version: preset.prompt_version.clone().into_owned(),
     }
+}
+
+/// Пресет спора: разделы «Стороны и роли» и «Нормы и ссылки» требуют событий предмета, ролей и ссылок.
+fn has_dispute_sections(preset: &Preset) -> bool {
+    ["parties", "norms"]
+        .iter()
+        .all(|id| preset.sections.iter().any(|section| section.id == *id))
 }
 
 /// Единый nonce для всех чанков одной карты, чтобы префикс промпта совпадал побайтно.
@@ -233,7 +258,7 @@ fn append_fenced_context_before(
         chars += line_len;
         let spk = sanitize_data(&compact_ws(&utterances[idx].speaker));
         let txt = sanitize_data(&compact_ws(text));
-        prev_lines.push(format!("[#{idx} | {spk}]: {txt}"));
+        prev_lines.push(crate::prompt::format_turn_line(idx, &spk, &txt));
     }
     if prev_lines.is_empty() {
         return;

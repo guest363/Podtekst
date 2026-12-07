@@ -30,12 +30,12 @@ export const summaryPreset = (id: string, presets: SummaryPreset[]): SummaryPres
   return presets.find((p) => p.id === id) ?? null
 }
 
-export const summaryPresetPhrase = (id: string): string => {
+const summaryPresetPhrase = (id: string): string => {
   return PRESET_PHRASE[id] ?? 'разговор'
 }
 
-export const summaryPresetAccusative = (id: string): string => {
-  return PRESET_ACCUSATIVE[id] ?? id
+const summaryPresetAccusative = (id: string, presets: SummaryPreset[]): string => {
+  return PRESET_ACCUSATIVE[id] ?? summaryPreset(id, presets)?.label ?? id
 }
 
 export const summaryRecommendation = (
@@ -50,10 +50,10 @@ export const summaryRecommendation = (
   const phrase = summaryPresetPhrase(classification.preset_id)
   if (classification.ambiguous) {
     const alt = classification.alternatives[0]
-      ? summaryPresetAccusative(classification.alternatives[0])
+      ? summaryPresetAccusative(classification.alternatives[0], presets)
       : ''
     if (alt) {
-      return `Похоже на «${summaryPresetAccusative(classification.preset_id)}» или «${alt}». Выберите шаблон.`
+      return `Похоже на «${summaryPresetAccusative(classification.preset_id, presets)}» или «${alt}». Выберите шаблон.`
     }
   }
   if (classification.confidence === 'high') {
@@ -164,9 +164,17 @@ const ERROR_TEXT: Record<string, string> = {
   disk_low: 'Не хватает места на диске. Освободите место и повторите.',
   confirmation_required: 'Для этого шаблона нужно подтверждение.',
   invalid_preset: 'Неизвестный шаблон.',
+  invalid_template: 'Некорректные поля шаблона.',
+  templates_read_failed: 'Не удалось прочитать файл шаблонов.',
+  templates_corrupt: 'Файл пользовательских шаблонов повреждён.',
+  templates_write_failed: 'Не удалось сохранить шаблон на диск.',
   builtin_immutable: 'Эталонный шаблон нельзя изменить — создайте копию.',
   limit_reached: 'Достигнут лимит пользовательских шаблонов (64).',
   invalid_detail: 'Неизвестная подробность.',
+  invalid_gpu_mode: 'Неизвестный режим GPU.',
+  invalid_request: 'Некорректный запрос итогов.',
+  not_found: 'Запись или шаблон не найдены.',
+  method_not_allowed: 'Метод не поддерживается.',
   source_rev_required: 'Не передана версия расшифровки. Обновите страницу.',
   summary_busy: 'Итоги уже собираются для другой записи. Повторите позже.',
   transcription_running: 'Идёт расшифровка. Итоги можно собрать после её окончания.',
@@ -178,6 +186,7 @@ const ERROR_TEXT: Record<string, string> = {
   no_text: 'В расшифровке нет текста.',
   schema_unsupported: 'Эта версия не поддерживает формат итогов. Обновите приложение.',
   model_missing: 'Модель итогов не скачана.',
+  model_corrupt: 'Модель итогов повреждена. Скачайте её заново.',
   runtime_missing:
     'Локальный движок итогов не установлен. Переустановите приложение из релизной сборки.',
   summary_disabled: 'Итоги отключены в этой сборке.',
@@ -212,8 +221,12 @@ export const summaryErrorText = (code: string, fallback?: string): string => {
   return ERROR_TEXT[code] ?? fallback ?? 'Не удалось собрать итоги.'
 }
 
-export const summaryExpectedError = (code: string): string => {
-  return ERROR_TEXT[code] ?? 'Не удалось загрузить итоги. Проверьте, что приложение запущено.'
+export const summaryExpectedError = (code: string, fallback?: string): string => {
+  return (
+    ERROR_TEXT[code] ??
+    fallback ??
+    'Не удалось загрузить итоги. Проверьте, что приложение запущено.'
+  )
 }
 
 const pad = (n: number): string => {

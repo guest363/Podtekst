@@ -28,7 +28,7 @@ fn chunk_coverage_is_exact_and_bounded() {
                 })
                 .collect(),
         };
-        let plan = chunk::plan(&transcript, chunk::MAX_CHUNKS);
+        let plan = chunk::plan_compact(&transcript, chunk::MAX_CHUNKS);
         assert!(plan.chunks.len() <= chunk::MAX_CHUNKS);
         assert!((0.0..=1.0).contains(&plan.coverage));
         if !plan.truncated {

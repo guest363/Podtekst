@@ -31,6 +31,7 @@ pub struct GenerateRequest {
     pub temperature: f64,
     pub top_p: f64,
     pub repeat_penalty: f64,
+    pub presence_penalty: Option<f64>,
     pub seed: u64,
     pub n_ctx: u32,
     pub threads: u32,
@@ -67,9 +68,31 @@ pub trait SummaryBackend: Send {
         cancel: &CancelToken,
         on_event: &mut dyn FnMut(BackendEvent),
     ) -> Result<String, BackendError>;
+    fn parallel_slots(&self) -> usize {
+        1
+    }
+    fn generate_batch(
+        &mut self,
+        reqs: &[GenerateRequest],
+        cancel: &CancelToken,
+        on_event: &mut dyn FnMut(BackendEvent),
+    ) -> Vec<Result<String, BackendError>> {
+        reqs.iter()
+            .map(|req| self.generate(req, cancel, on_event))
+            .collect()
+    }
     fn shutdown(&mut self);
     fn last_load_ms(&self) -> u64 {
         0
+    }
+    fn last_truncated(&self) -> bool {
+        false
+    }
+    fn truncated_generations(&self) -> usize {
+        0
+    }
+    fn effective_n_ctx(&self, requested: u32) -> u32 {
+        requested
     }
 }
 

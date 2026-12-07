@@ -18,6 +18,10 @@ const stopTicker = (): void => {
   ticker = null
 }
 
+export const stopSummaryPolling = (): void => {
+  stopTicker()
+}
+
 export const startTicker = (): void => {
   stopTicker()
   ticker = setInterval(() => {
@@ -26,7 +30,7 @@ export const startTicker = (): void => {
     // Терминальное SSE-событие могло потеряться при переподключении:
     // раз в 3 секунды сверяемся с сохранённым состоянием.
     if (summaryState.elapsedSec % 3 === 0 && summaryState.file) {
-      void loadSummary(summaryState.file, { silent: true, openResult: true })
+      void loadSummary(summaryState.file, { silent: true })
     }
   }, 1000)
 }
@@ -44,58 +48,38 @@ export const finishGenerating = (): void => {
 const resetForFile = (): void => {
   stopTicker()
   summaryState.phase = 'loading'
-  summaryState.expanded = true
   summaryState.record = null
   summaryState.classification = null
   summaryState.chosenPresetId = ''
   summaryState.pendingPresetId = ''
   summaryState.pendingDowngrade = false
   summaryState.pendingForce = false
-  summaryState.manualChoice = false
   summaryState.stale = false
   summaryState.generating = false
   summaryState.jobId = ''
-  summaryState.jobFile = ''
   summaryState.stage = ''
   summaryState.pct = 0
   summaryState.elapsedSec = 0
   summaryState.note = ''
   summaryState.notice = ''
   summaryState.error = null
-  summaryState.busy = null
   summaryState.blockReason = null
   summaryState.stateName = 'missing'
   summaryState.sourceRev = transcript.rev
 }
 
-const summaryReady = (d: SummaryResponse): boolean => {
-  const hard =
-    d.block_reason === 'too_short' ||
-    d.block_reason === 'unsupported' ||
-    d.block_reason === 'runtime_missing' ||
-    d.block_reason === 'low_memory'
-  const modelMissing =
-    d.block_reason === 'model_missing' ||
-    d.block_reason === 'model_download' ||
-    d.model?.is_installed === false
-  return d.capabilities.summary_supported !== false && !hard && !modelMissing
-}
-
-const applyResponse = (
-  d: SummaryResponse,
-  opts: { openResult?: boolean; silent?: boolean },
-  freshFile: boolean,
-): void => {
+const applyResponse = (d: SummaryResponse): void => {
   const wasGenerating = summaryState.generating
+  const prevJobId = summaryState.jobId
   summaryState.settings = d.settings
   summaryState.model = d.model
   summaryState.reranker = d.reranker ?? summaryState.reranker
   summaryState.capabilities = d.capabilities
   summaryState.limits = d.limits
-  summaryState.busy = d.busy
   summaryState.blockReason = d.state === 'unsupported' ? 'unsupported' : d.block_reason
   summaryState.stateName = d.state
-  summaryState.sourceRev = transcript.rev || d.source_rev || summaryState.sourceRev
+  // d.source_rev приходит с диска и точнее transcript.rev, который мог устареть при переключении.
+  summaryState.sourceRev = d.source_rev || transcript.rev || summaryState.sourceRev
   summaryState.record = d.summary
   summaryState.classification = d.classification
   summaryState.note = ''
@@ -107,19 +91,17 @@ const applyResponse = (
       sameRecording(d.active.file, summaryState.file))
   ) {
     summaryState.phase = 'generating'
-    if (freshFile || !opts.silent) summaryState.expanded = true
     summaryState.generating = true
     summaryState.jobId = d.active.job_id
-    summaryState.jobFile = d.active.file || summaryState.file
     summaryState.stage = summaryStageText(d.active.phase, d.active.chunk, d.active.chunks)
-    summaryState.pct = Math.max(0, Math.min(100, Number(d.active.pct) || 0))
+    summaryState.pct = Math.max(summaryState.pct, Math.min(100, Number(d.active.pct) || 0))
     summaryState.elapsedSec = Math.max(0, Number(d.active.elapsed_sec) || 0)
     engine.summaryRunning = true
     engine.summaryPct = summaryState.pct
     engine.summaryMsg = summaryState.stage
-    engine.summaryFile = summaryState.jobFile
+    engine.summaryFile = d.active.file || summaryState.file
     if (!isMockMode()) ensureStream()
-    startTicker()
+    if (!ticker) startTicker()
     return
   }
 
@@ -127,7 +109,6 @@ const applyResponse = (
     // Идёт сборка для другой записи: поток и глобальный флаг не трогаем.
     summaryState.generating = false
     summaryState.jobId = ''
-    summaryState.jobFile = d.active.file || ''
     stopTicker()
     engine.summaryRunning = true
     engine.summaryPct = Math.max(0, Math.min(100, Number(d.active.pct) || 0))
@@ -136,21 +117,27 @@ const applyResponse = (
     if (!isMockMode()) ensureStream()
   } else {
     finishGenerating()
+    if (wasGenerating && d.last_error && (!prevJobId || d.last_error.job_id === prevJobId)) {
+      summaryState.phase = 'error'
+      summaryState.jobId = ''
+      summaryState.note = ''
+      summaryState.error = {
+        code: d.last_error.code,
+        message: summaryErrorText(d.last_error.code),
+        scope: 'generate',
+      }
+      return
+    }
   }
   if (d.summary) {
     summaryState.phase = 'result'
     summaryState.notice = ''
     summaryState.stale = d.summary.source_rev !== (d.source_rev || summaryState.sourceRev)
-    summaryState.expanded = opts.openResult ?? (freshFile || summaryState.expanded)
     summaryState.chosenPresetId = d.summary.preset_id
-    summaryState.manualChoice = d.classification?.user_override === true
     return
   }
 
   summaryState.phase = 'suggest'
-  if (freshFile) {
-    summaryState.expanded = summaryReady(d) && d.settings.auto_suggest !== false
-  }
   summaryState.stale = false
   if (wasGenerating) summaryState.notice = 'Сборка остановлена.'
   const suggested =
@@ -158,7 +145,6 @@ const applyResponse = (
       ? d.classification?.preset_id || ''
       : ''
   summaryState.chosenPresetId = suggested || d.settings.default_preset || ''
-  summaryState.manualChoice = false
 }
 
 export const loadSummary = async (
@@ -180,13 +166,13 @@ export const loadSummary = async (
   if (!opts.silent && !summaryState.record && summaryState.phase !== 'generating') {
     summaryState.phase = 'loading'
   }
-  void loadSummaryPresets()
+  if (!opts.silent || summaryState.presets.length === 0) void loadSummaryPresets()
   try {
     const d = await apiJson<SummaryResponse>(`/api/summary?file=${encPath(file)}`, {
       signal: abort.signal,
     })
     if (id !== loadSeq) return
-    applyResponse(d, opts, freshFile)
+    applyResponse(d)
   } catch (e) {
     if (id !== loadSeq || isAbortError(e)) return
     const code = e instanceof SummaryApiError ? e.code : 'internal'
@@ -202,18 +188,17 @@ export const loadSummary = async (
     summaryState.phase = 'error'
     summaryState.error = {
       code,
-      message: summaryExpectedError(code),
+      message: summaryExpectedError(code, e instanceof SummaryApiError ? e.message : undefined),
       scope: 'load',
     }
   }
 }
 
 export const loadSummaryPresets = async (force = false): Promise<void> => {
-  if (!force && summaryState.presets.length > 0 && summaryState.systemPromptBase) return
+  if (!force && summaryState.presets.length > 0) return
   try {
     const d = await apiJson<SummaryPresetsResponse>('/api/summary/presets')
     if (Array.isArray(d.presets)) summaryState.presets = d.presets
-    if (d.system_prompt_base) summaryState.systemPromptBase = d.system_prompt_base
   } catch {
     /* шаблоны догрузятся в настройках или при повторном открытии */
   }
@@ -223,7 +208,6 @@ export const loadSummarySettings = async (): Promise<void> => {
   const d = await apiJson<SummarySettingsResponse>('/api/summary/settings')
   summaryState.settings = d.settings
   summaryState.presets = Array.isArray(d.presets) ? d.presets : summaryState.presets
-  if (d.system_prompt_base) summaryState.systemPromptBase = d.system_prompt_base
   summaryState.model = d.model
   summaryState.reranker = d.reranker ?? null
   summaryState.capabilities = d.capabilities
@@ -236,7 +220,7 @@ const pathKey = (file: string): string => {
 
 // Бэкенд отдаёт путь относительно save_dir, а UI открывает запись абсолютным
 // путём из /api/recordings. Сравниваем хвост пути, пока job_id ещё неизвестен.
-const sameRecording = (a?: string | null, b?: string | null): boolean => {
+export const sameRecording = (a?: string | null, b?: string | null): boolean => {
   if (!a || !b) return false
   if (a === b) return true
   const x = pathKey(a)
@@ -268,7 +252,6 @@ const handleSummaryEvent = (evt: unknown): void => {
     if (summaryState.phase !== 'generating') {
       summaryState.phase = 'generating'
       summaryState.generating = true
-      summaryState.expanded = true
       startTicker()
     }
     summaryState.stage = summaryStageText(e.phase || '', e.chunk, e.chunks)
@@ -281,7 +264,7 @@ const handleSummaryEvent = (evt: unknown): void => {
       toast('Итоги готовы')
       return
     }
-    const wasOpen = summaryState.expanded
+    const wasOpen = summaryState.panelOpen
     finishGenerating()
     summaryState.jobId = ''
     void loadSummary(summaryState.file, { openResult: true }).then(() => {
@@ -298,14 +281,12 @@ const handleSummaryEvent = (evt: unknown): void => {
     summaryState.jobId = ''
     if (e.code === 'cancelled') {
       summaryState.phase = summaryState.record ? 'result' : 'suggest'
-      summaryState.expanded = true
       summaryState.notice = 'Сборка остановлена.'
       summaryState.error = null
       summaryState.note = ''
       return
     }
     summaryState.phase = 'error'
-    summaryState.expanded = true
     summaryState.note = ''
     summaryState.error = {
       code: e.code || 'internal',

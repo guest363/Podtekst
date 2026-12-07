@@ -42,7 +42,7 @@ fn synthesis_interleaves_quarters_to_prevent_q1_head_starvation() {
             turns: vec![i],
         });
     }
-    let plan = reconcile_map_events(Vec::new(), events, &transcript, preset);
+    let plan = reconcile_map_events(events, &transcript, preset);
     let synth = build_synthesis(preset, &plan, &utterances, Language::Ru, Detail::Normal).unwrap();
     assert!(!synth.user.contains("Q1)") && !synth.user.contains("Q4)"));
     assert!(synth.user.contains("### decisions"));
@@ -133,7 +133,7 @@ fn reconcile_downgrades_rejected_agreements_and_strips_filler_deadlines() {
             turns: vec![1],
         },
     ];
-    let plan = reconcile_map_events(Vec::new(), events, &transcript, preset);
+    let plan = reconcile_map_events(events, &transcript, preset);
     let idea = plan
         .events
         .iter()
@@ -187,7 +187,6 @@ fn action_and_narrative_only_presets_pass_structured_pipeline_and_grounding() {
             &transcript,
             chunk,
             Language::Ru,
-            1,
             8,
             "0123456789abcdef0123456789abcdef",
         );
@@ -231,10 +230,10 @@ fn action_and_narrative_only_presets_pass_structured_pipeline_and_grounding() {
         })
         .to_string();
         let parsed_map = parse_map_response_salvaged(&raw_map, 0, 0, 3, 3).unwrap();
-        let plan = reconcile_map_events(parsed_map.topics, parsed_map.events, &transcript, p);
+        let plan = reconcile_map_events(parsed_map.events, &transcript, p);
 
         let active_narr = active_narrative_sections(p, &plan);
-        let synth_g = synthesis_grammar(p, &active_narr, 6).unwrap();
+        let synth_g = synthesis_grammar_for(p, Detail::Normal, 30_000, &active_narr).unwrap();
         assert_eq!(synth_g.contains("\\\"decisions\\\":"), expect_action);
         let _synth_p = build_synthesis(
             p,
@@ -275,7 +274,8 @@ fn action_and_narrative_only_presets_pass_structured_pipeline_and_grounding() {
             serde_json::json!([{"section_id": status_sec, "items": [{"text": fact.summary, "event_refs": [fact.event_id]}]}]),
         );
         let raw_synth = serde_json::Value::Object(root).to_string();
-        let merged = merge_synthesis(p, Language::Ru, &plan, &raw_synth).unwrap();
+        let merged =
+            merge_synthesis(p, Language::Ru, &plan, &transcript.utterances, &raw_synth).unwrap();
         let grounded = crate::grounding::ground(
             &merged,
             &transcript,
@@ -302,7 +302,6 @@ fn proposal_with_internal_decision_cue_does_not_self_promote() {
         ],
     };
     let plan = reconcile_map_events(
-        Vec::new(),
         vec![MapEvent {
             chunk_index: 0,
             kind: EventKind::Proposal,
@@ -339,7 +338,6 @@ fn task_with_already_active_status_followup_demotes_to_fact() {
         ],
     };
     let plan = reconcile_map_events(
-        Vec::new(),
         vec![MapEvent {
             chunk_index: 0,
             kind: EventKind::Task,
@@ -364,7 +362,7 @@ fn task_with_already_active_status_followup_demotes_to_fact() {
 fn eleven_modalities_grammar_routing_and_synthesis_filtering() {
     let meeting = preset::get("meeting").unwrap();
     let lecture = preset::get("lecture").unwrap();
-    let grammar = json_map_grammar(meeting, 0, 6);
+    let grammar = json_map_grammar(meeting, 6);
     for expected in [
         "\\\"existing_status\\\"",
         "\\\"external_example\\\"",
@@ -391,7 +389,7 @@ fn eleven_modalities_grammar_routing_and_synthesis_filtering() {
     let transcript = Transcript {
         utterances: utterances.clone(),
     };
-    let plan = reconcile_map_events(parsed.topics, parsed.events, &transcript, meeting);
+    let plan = reconcile_map_events(parsed.events, &transcript, meeting);
     for ev in &plan.events {
         assert_ne!(ev.section_id, "decisions");
         assert_ne!(ev.section_id, "tasks");
@@ -409,7 +407,6 @@ fn eleven_modalities_grammar_routing_and_synthesis_filtering() {
     assert!(synth_meeting.user.contains("Хорошо бы ускорить"));
 
     let plan_lecture = reconcile_map_events(
-        Vec::new(),
         vec![MapEvent {
             chunk_index: 0,
             kind: EventKind::ExternalExample,
@@ -455,7 +452,6 @@ fn self_correction_inside_cited_turns_and_positive_prohibition_rules_work() {
         ],
     };
     let plan = reconcile_map_events(
-        Vec::new(),
         vec![
             MapEvent {
                 chunk_index: 0,
@@ -574,7 +570,7 @@ fn reconcile_preserves_question_and_task_gates_strictly_by_turn_scope() {
             turns: vec![5],
         },
     ];
-    let plan = reconcile_map_events(Vec::new(), events, &transcript, preset);
+    let plan = reconcile_map_events(events, &transcript, preset);
     let prop = plan.events.iter().find(|e| e.turns == vec![0]).unwrap();
     assert_eq!(prop.kind, EventKind::Proposal);
     let q = plan.events.iter().find(|e| e.turns == vec![3]).unwrap();
@@ -639,7 +635,7 @@ fn cross_chunk_status_quo_revert_cancels_earlier_change_and_keeps_revert_event()
             turns: vec![3],
         },
     ];
-    let plan = reconcile_map_events(Vec::new(), events, &transcript, preset);
+    let plan = reconcile_map_events(events, &transcript, preset);
     assert!(
         plan.events.iter().all(|e| e.turns != vec![0]),
         "{:?}",
@@ -652,4 +648,74 @@ fn cross_chunk_status_quo_revert_cancels_earlier_change_and_keeps_revert_event()
     );
     assert!(plan.events.iter().any(|e| e.turns == vec![3]));
     assert!(plan.cancelled.iter().any(|e| e.turns == vec![0]));
+}
+
+#[test]
+fn reconcile_upgrades_proposal_to_agreed_on_dedup_and_clears_due_on_conditional_readiness() {
+    let preset = preset::get("meeting").unwrap();
+    let transcript = Transcript {
+        utterances: vec![
+            utt(0.0, "Анна", "Предлагаю перейти на новый формат отчётов."),
+            utt(
+                1.0,
+                "Борис",
+                "Договорились, переходим на новый формат отчётов.",
+            ),
+            utt(
+                2.0,
+                "Вера",
+                "Сделаю интеграцию до пятницы, если наладим стенд.",
+            ),
+        ],
+    };
+    let events = vec![
+        MapEvent {
+            chunk_index: 0,
+            kind: EventKind::Proposal,
+            section_id: Some("questions".into()),
+            summary: "Перейти на новый формат отчётов".into(),
+            speaker: Some("Анна".into()),
+            assignee: None,
+            due: None,
+            condition: None,
+            turns: vec![0],
+        },
+        MapEvent {
+            chunk_index: 1,
+            kind: EventKind::Agreed,
+            section_id: Some("decisions".into()),
+            summary: "Перейти на новый формат отчётов".into(),
+            speaker: Some("Борис".into()),
+            assignee: None,
+            due: None,
+            condition: None,
+            turns: vec![1],
+        },
+        MapEvent {
+            chunk_index: 1,
+            kind: EventKind::Task,
+            section_id: Some("tasks".into()),
+            summary: "Сделать интеграцию если наладим стенд".into(),
+            speaker: Some("Вера".into()),
+            assignee: Some("Вера".into()),
+            due: Some("до пятницы".into()),
+            condition: None,
+            turns: vec![2],
+        },
+    ];
+    let plan = reconcile_map_events(events, &transcript, preset);
+    let fmt_ev = plan
+        .events
+        .iter()
+        .find(|e| e.summary.contains("формат"))
+        .unwrap();
+    assert_eq!(fmt_ev.kind, EventKind::Agreed);
+    let cond_ev = plan
+        .events
+        .iter()
+        .find(|e| e.summary.contains("интеграцию"))
+        .unwrap();
+    assert_eq!(cond_ev.kind, EventKind::Proposal);
+    assert_eq!(cond_ev.due, None);
+    assert_eq!(cond_ev.assignee, None);
 }

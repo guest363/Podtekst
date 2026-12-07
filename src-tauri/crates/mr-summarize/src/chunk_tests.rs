@@ -18,7 +18,7 @@ fn transcript(lengths: &[usize]) -> Transcript {
 
 #[test]
 fn short_source_is_one_chunk_with_full_coverage() {
-    let plan = plan(&transcript(&[100, 200, 300]), MAX_CHUNKS);
+    let plan = plan_compact(&transcript(&[100, 200, 300]), MAX_CHUNKS);
     assert_eq!(plan.chunks.len(), 1);
     assert!(!plan.truncated);
     assert_eq!(plan.coverage, 1.0);
@@ -27,7 +27,7 @@ fn short_source_is_one_chunk_with_full_coverage() {
 #[test]
 fn greedy_respects_target_and_max() {
     let lengths = [9_400, 3_500, 1_000, 6_000, 3_500];
-    let plan = plan(&transcript(&lengths), MAX_CHUNKS);
+    let plan = plan_compact(&transcript(&lengths), MAX_CHUNKS);
     assert!(plan.chunks.len() > 1);
     for chunk in &plan.chunks {
         assert!(chunk_chars(*chunk, &lengths) <= MAX_CHARS);
@@ -37,36 +37,21 @@ fn greedy_respects_target_and_max() {
 
 #[test]
 fn more_than_limit_is_truncated_with_exact_coverage() {
-    let plan = plan(&transcript(&[TARGET_CHARS; MAX_CHUNKS + 6]), MAX_CHUNKS);
+    let plan = plan_compact(&transcript(&[TARGET_CHARS; MAX_CHUNKS + 6]), MAX_CHUNKS);
     assert_eq!(plan.chunks.len(), MAX_CHUNKS);
     assert!(plan.truncated);
     assert!(plan.coverage > 0.0 && plan.coverage < 1.0);
 }
 
 #[test]
-fn overlap_uses_only_short_previous_utterance() {
-    let chunks = [Chunk { start: 0, end: 3 }, Chunk { start: 3, end: 5 }];
-    let chars = [700, 700, 200, 700, 700];
-    let overlapped = with_overlap(&chunks, &chars);
-    assert_eq!(overlapped[1].start, 2);
-    let chars_long = [700, 700, 700, 700, 700];
-    assert_eq!(with_overlap(&chunks, &chars_long)[1].start, 3);
-}
-
-#[test]
 fn empty_transcript_has_no_chunks() {
-    let plan = plan(&Transcript::default(), MAX_CHUNKS);
+    let plan = plan_compact(&Transcript::default(), MAX_CHUNKS);
     assert!(plan.is_empty());
     assert_eq!(plan.coverage, 0.0);
 }
 
 #[test]
-fn overlap_carries_multiple_short_dialogue_turns_and_splits_on_pause() {
-    let chunks = [Chunk { start: 0, end: 4 }, Chunk { start: 4, end: 6 }];
-    let chars = [400, 150, 180, 120, 700, 700];
-    let overlapped = with_overlap(&chunks, &chars);
-    assert_eq!(overlapped[1].start, 1);
-
+fn splits_on_pause_when_above_soft_target() {
     let paused = Transcript {
         utterances: vec![
             Utterance {
@@ -83,7 +68,7 @@ fn overlap_carries_multiple_short_dialogue_turns_and_splits_on_pause() {
             },
         ],
     };
-    let planned = plan(&paused, MAX_CHUNKS);
+    let planned = plan_compact(&paused, MAX_CHUNKS);
     assert_eq!(planned.chunks.len(), 2);
     assert_eq!(planned.chunks[0], Chunk { start: 0, end: 1 });
 }

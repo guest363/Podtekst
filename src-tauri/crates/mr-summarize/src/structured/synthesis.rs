@@ -28,7 +28,7 @@ pub fn active_narrative_sections<'a>(preset: &'a Preset, plan: &ReconciledPlan) 
         .any(|s| matches!(s.role, SectionRole::Decision | SectionRole::Task));
     let mut active: Vec<&'a str> = Vec::new();
     for sec in &narrative_secs {
-        let is_q = matches!(sec.id.as_ref(), "questions" | "open_topics");
+        let is_q = crate::preset::is_question_section(sec.id.as_ref());
         if !select_narrative_events(plan, sec.id.as_ref(), is_q, has_action).is_empty() {
             active.push(sec.id.as_ref());
         }
@@ -36,7 +36,7 @@ pub fn active_narrative_sections<'a>(preset: &'a Preset, plan: &ReconciledPlan) 
     if active.is_empty() && !plan.events.is_empty() {
         let fallback_sec = narrative_secs
             .iter()
-            .find(|s| !matches!(s.id.as_ref(), "questions" | "open_topics"))
+            .find(|s| !crate::preset::is_question_section(s.id.as_ref()))
             .or_else(|| narrative_secs.first())
             .expect("non-empty narrative_secs");
         active.push(fallback_sec.id.as_ref());
@@ -85,7 +85,7 @@ fn synthesis_system_rules(
              Сохраняй числа, количество, роли и причины дословно по источнику и не додумывай сокращённые или нечёткие слова в сторонние бренды и внешние термины; {ref_hint_ru}"
         )
     };
-    append_preset_guidance(&mut system, preset, en, has_action);
+    append_preset_guidance(&mut system, preset, en, has_action, single_pass);
     system
 }
 
@@ -97,6 +97,21 @@ pub fn build_single_pass(
 ) -> Option<Prompt> {
     let nonce = new_nonce(utterances);
     build_single_pass_with_nonce(preset, utterances, language, detail, &nonce)
+}
+
+fn effective_cap_hint(detail: Detail, utterances: &[Utterance]) -> usize {
+    let total_chars: usize = utterances
+        .iter()
+        .map(|u| u.text.trim().chars().count())
+        .sum();
+    match detail {
+        Detail::Short => 3,
+        Detail::Normal if total_chars < 6_000 => 4,
+        Detail::Normal => 6,
+        Detail::Long if total_chars < 8_000 => 6,
+        Detail::Long if total_chars < 18_000 => 8,
+        Detail::Long => 9,
+    }
 }
 
 pub fn build_single_pass_with_nonce(
@@ -115,11 +130,7 @@ pub fn build_single_pass_with_nonce(
         .any(|s| matches!(s.role, SectionRole::Decision | SectionRole::Task));
     let en = language == Language::En;
     let system = synthesis_system_rules(preset, en, has_action, true);
-    let cap_hint = match detail {
-        Detail::Short => 3,
-        Detail::Normal => 6,
-        Detail::Long => 9,
-    };
+    let cap_hint = effective_cap_hint(detail, utterances);
 
     let mut user = String::new();
     append_section_list(&mut user, preset.sections.iter(), en);
@@ -129,6 +140,7 @@ pub fn build_single_pass_with_nonce(
         format!("Собирай до {cap_hint} ёмких пунктов на раздел.\n")
     });
     append_speakers(&mut user, utterances, language);
+    crate::prompt::append_collapse_guard(&mut user, preset, utterances, language);
     let total = utterances
         .iter()
         .filter(|u| !u.text.trim().is_empty())
@@ -160,18 +172,38 @@ pub fn build_synthesis(
         .iter()
         .any(|s| s.role == SectionRole::Decision);
     let has_task = preset.sections.iter().any(|s| s.role == SectionRole::Task);
-    let active_narr = active_narrative_sections(preset, plan);
-    if !has_dec && !has_task && active_narr.is_empty() {
+    let has_action = has_dec || has_task;
+    let narrative_secs: Vec<&SectionSpec> = preset
+        .sections
+        .iter()
+        .filter(|s| matches!(s.role, SectionRole::Plain | SectionRole::Status))
+        .collect();
+    let mut narrative_pools: Vec<(&str, bool, Vec<&ReconciledEvent>)> = narrative_secs
+        .iter()
+        .filter_map(|sec| {
+            let is_q = crate::preset::is_question_section(sec.id.as_ref());
+            let pool = select_narrative_events(plan, sec.id.as_ref(), is_q, has_action);
+            (!pool.is_empty()).then_some((sec.id.as_ref(), is_q, pool))
+        })
+        .collect();
+    if narrative_pools.is_empty() && !plan.events.is_empty() {
+        if let Some(fallback_sec) = narrative_secs
+            .iter()
+            .find(|s| !crate::preset::is_question_section(s.id.as_ref()))
+            .or_else(|| narrative_secs.first())
+        {
+            let is_q = crate::preset::is_question_section(fallback_sec.id.as_ref());
+            narrative_pools.push((fallback_sec.id.as_ref(), is_q, Vec::new()));
+        }
+    }
+    if !has_action && narrative_pools.is_empty() {
         return None;
     }
+    let active_narr: Vec<&str> = narrative_pools.iter().map(|(id, _, _)| *id).collect();
 
     let en = language == Language::En;
     let nonce = new_nonce(utterances);
-    let cap_hint = match detail {
-        Detail::Short => 3,
-        Detail::Normal => 6,
-        Detail::Long => 9,
-    };
+    let cap_hint = effective_cap_hint(detail, utterances);
     let system = synthesis_system_rules(preset, en, has_dec || has_task, false);
 
     let mut user = String::new();
@@ -195,6 +227,7 @@ pub fn build_synthesis(
         }
     }
     append_speakers(&mut user, utterances, language);
+    crate::prompt::append_collapse_guard(&mut user, preset, utterances, language);
 
     let decisions_raw: Vec<&ReconciledEvent> = if has_dec {
         plan.events
@@ -258,19 +291,17 @@ pub fn build_synthesis(
     }
 
     let mut remaining_budget = MAX_STAGE3_EVENTS.saturating_sub(dec_pool.len() + task_pool.len());
-    let narr_count = active_narr.len().max(1);
-    for (idx, &sec_id) in active_narr.iter().enumerate() {
+    let narr_count = narrative_pools.len().max(1);
+    for (idx, (sec_id, is_q, mut pool)) in narrative_pools.into_iter().enumerate() {
         if remaining_budget == 0 {
             break;
         }
-        let is_q = matches!(sec_id, "questions" | "open_topics");
         let per_sec_cap = if is_q {
             16.min(remaining_budget)
         } else {
             let secs_left = (narr_count - idx).max(1);
             (remaining_budget / secs_left).max(10).min(remaining_budget)
         };
-        let mut pool = select_narrative_events(plan, sec_id, is_q, has_dec || has_task);
         if pool.is_empty() && !is_q {
             pool = plan
                 .events
@@ -459,7 +490,13 @@ fn balanced_chronological<'a>(
     picked
 }
 
-fn append_preset_guidance(out: &mut String, preset: &Preset, en: bool, has_action: bool) {
+fn append_preset_guidance(
+    out: &mut String,
+    preset: &Preset,
+    en: bool,
+    has_action: bool,
+    single_pass: bool,
+) {
     let role = sanitize_field(&preset.role);
     if !role.is_empty() {
         out.push(' ');
@@ -470,24 +507,42 @@ fn append_preset_guidance(out: &mut String, preset: &Preset, en: bool, has_actio
         out.push(' ');
         out.push_str(&domain);
     }
-    if preset.protocol_mode == ProtocolMode::Strict {
-        if en {
-            out.push_str(
-                " Strict protocol: state the procedural stage, procedural rulings on motions, and true outcome explicitly in the overview (if a next date was set, no ruling on the merits was made — never present recited claims as a court decision); list exact procedural roles (plaintiff vs defendant vs judge) without attributing court statements to a party; keep a party's citations of prior rulings separate from findings of the current court; preserve verbatim amounts, dates, and statutory references.",
-            );
-            if has_action {
-                out.push_str(
-                    " Include all judge/chair requests for documents or evidence and scheduled next hearing dates in tasks; exclude actions already completed during this session and ongoing appeals in other courts.",
-                );
-            }
+    match preset.protocol_mode {
+        ProtocolMode::Balanced => {}
+        ProtocolMode::Qa => out.push_str(if en {
+            " Separate interviewer questions from actual answers."
         } else {
-            out.push_str(
-                " Строгий протокол: в сути явно укажи стадию процесса, процессуальные определения по ходатайствам и реальный итог (если назначена новая дата, решение по существу НЕ вынесено — не выдавай оглашение требований истца за решение суда); в ролях точно зафиксируй, кто истец, кто ответчик и кто судья, не приписывая реплики суда сторонам; отделяй ссылки сторон на прежние судебные акты от выводов текущего суда; дословно сохраняй суммы, даты, статьи и перечень документов, запрошенных судом.",
-            );
-            if has_action {
-                out.push_str(
-                    " Включи в задачи все требования суда представить документы/справки/копии и назначенную дату следующего заседания; не включай действия, уже выполненные на заседании, и уже идущее обжалование в другой инстанции.",
-                );
+            " Отделяй вопросы интервьюера от содержательных ответов."
+        }),
+        ProtocolMode::Strict => {
+            if en {
+                let role_source = if single_pass {
+                    "the transcript"
+                } else {
+                    "the participants event"
+                };
+                out.push_str(&format!(
+                    " Strict protocol: state the procedural stage, procedural rulings on motions, and true outcome explicitly in the overview (if a next date was set, no ruling on the merits was made — never present recited claims as a court decision); name participants by their speaker labels without attributing court statements to a party; state a participant's role in the roles section only when {role_source} names it; keep a party's citations of prior rulings separate from findings of the current court; preserve verbatim amounts, dates, and statutory references."
+                ));
+                if has_action {
+                    out.push_str(
+                        " Include all judge/chair requests for documents or evidence and scheduled next hearing dates in tasks (who: null, due: date and time verbatim, action: \"hearing scheduled for …\"); exclude actions already completed during this session and ongoing appeals in other courts.",
+                    );
+                }
+            } else {
+                let role_source = if single_pass {
+                    "в репликах"
+                } else {
+                    "в событии состава участников"
+                };
+                out.push_str(&format!(
+                    " Строгий протокол: в сути явно укажи стадию процесса, процессуальные определения по ходатайствам и реальный итог (если назначена новая дата, решение по существу НЕ вынесено — не выдавай оглашение требований истца за решение суда); называй участников метками спикеров и не приписывай реплики суда сторонам; роль участника указывай в разделе ролей, только если она названа {role_source}; отделяй ссылки сторон на прежние судебные акты от выводов текущего суда; дословно сохраняй суммы, даты, статьи и перечень документов, запрошенных судом."
+                ));
+                if has_action {
+                    out.push_str(
+                        " Включи в задачи все требования суда представить документы/справки/копии и назначенную дату следующего заседания (who: null, due — дата и время дословно, action — «назначено заседание на …»); не включай действия, уже выполненные на заседании, и уже идущее обжалование в другой инстанции.",
+                    );
+                }
             }
         }
     }
@@ -615,7 +670,11 @@ fn event_excerpt(ev: &ReconciledEvent, utterances: &[Utterance], budget: usize) 
                     .split_whitespace()
                     .collect::<Vec<_>>()
                     .join(" ");
-                let combined = format!("{excerpt} / {nspk}: {ntxt}");
+                let combined = if nspk.is_empty() {
+                    format!("{excerpt} / {ntxt}")
+                } else {
+                    format!("{excerpt} / {nspk}: {ntxt}")
+                };
                 if combined.chars().count() <= 220.min(budget) {
                     excerpt = combined;
                 }

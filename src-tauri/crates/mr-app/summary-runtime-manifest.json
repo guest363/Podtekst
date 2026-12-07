@@ -21,10 +21,12 @@
     "--verbose",
     "--fit",
     "--parallel",
+    "--kv-unified",
     "--ctx-size",
     "-b",
     "-ub",
-    "--threads"
+    "--threads",
+    "--threads-batch"
   ],
   "targets": {
     "linux-x86_64": {

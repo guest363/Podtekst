@@ -267,6 +267,9 @@ export const ensureStream = (): void => {
         engine.running = false
         toast('Соединение с движком потеряно. Повторите расшифровку.', 'error')
       }
+      if (engine.summaryRunning) {
+        engine.summaryRunning = false
+      }
     }
   }
 }

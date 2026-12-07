@@ -2,8 +2,8 @@ use crate::cues;
 use crate::text;
 
 use super::{
-    is_placeholder_name, known_name, person_matches, person_token_matches, person_tokens, TaskKind,
-    FIRST_PERSON,
+    infinitive, is_placeholder_name, known_name, person_matches, person_token_matches,
+    person_tokens, TaskKind, FIRST_PERSON,
 };
 
 pub(crate) fn assignee_for(
@@ -20,8 +20,7 @@ pub(crate) fn assignee_for(
     if kind == TaskKind::Need {
         // «Надо/нужно» само исполнителя не назначает: только явная метка
         // «Кто:» или имя рядом с действием в тексте задачи.
-        return label_assignee(task_text, known)
-            .or_else(|| extract_assignee_name(task_text, known));
+        return label_assignee(task_text).or_else(|| extract_assignee_name(task_text, known));
     }
 
     let first_person = FIRST_PERSON.iter().any(|marker| {
@@ -36,7 +35,7 @@ pub(crate) fn assignee_for(
     if let Some(name) = speaker_name_in_text(speaker, &support_norm, &task_norm) {
         return Some(name);
     }
-    if let Some(name) = label_assignee(task_text, known) {
+    if let Some(name) = label_assignee(task_text) {
         return Some(name);
     }
     extract_assignee_name(task_text, known)
@@ -54,7 +53,7 @@ fn speaker_name_in_text(speaker: Option<&str>, support: &str, task_text: &str) -
     appears.then(|| speaker.to_owned())
 }
 
-fn label_assignee(text: &str, _known: &[String]) -> Option<String> {
+fn label_assignee(text: &str) -> Option<String> {
     for part in text.split(';') {
         let Some((label, value)) = part.split_once(':') else {
             continue;
@@ -65,7 +64,21 @@ fn label_assignee(text: &str, _known: &[String]) -> Option<String> {
             "кто" | "ответственный" | "who" | "assignee" | "owner"
         ) {
             let value = value.trim().trim_matches('*').trim();
-            if !value.is_empty() && !is_placeholder_name(value) {
+            let val_norm = text::normalize(value);
+            if !value.is_empty()
+                && !is_placeholder_name(value)
+                && !is_collective_or_generic(&val_norm)
+                && !matches!(
+                    val_norm.as_str(),
+                    "не назначен"
+                        | "не назван"
+                        | "нет"
+                        | "not assigned"
+                        | "unassigned"
+                        | "no assignee"
+                        | "none"
+                )
+            {
                 return Some(value.to_owned());
             }
         }
@@ -137,7 +150,7 @@ pub(crate) fn has_self_takeover(raw: &str) -> bool {
 
 pub(crate) fn has_first_person_commitment(raw: &str) -> bool {
     let norm = text::normalize(raw);
-    if norm.is_empty() {
+    if norm.is_empty() || cues::task_negated(raw) {
         return false;
     }
     let words: Vec<&str> = norm.split_whitespace().collect();
@@ -150,9 +163,10 @@ pub(crate) fn has_first_person_commitment(raw: &str) -> bool {
         return false;
     }
     if has_self_takeover(raw)
-        || FIRST_PERSON
-            .iter()
-            .any(|marker| text::contains_phrase_normalized(&norm, marker))
+        || (!text::contains_phrase_normalized(&norm, "не на меня")
+            && FIRST_PERSON
+                .iter()
+                .any(|marker| text::contains_phrase_normalized(&norm, marker)))
     {
         return true;
     }
@@ -347,11 +361,11 @@ pub(crate) fn vocative_assignee_in_turns(
             }
             let norm = text::normalize(clean);
             if norm.is_empty()
-                || norm == "я"
+                || matches!(norm.as_str(), "я" | "me" | "i")
                 || text::is_stopword(&norm)
                 || is_collective_or_generic(&norm)
                 || cues::action_verb(clean)
-                || is_infinitive_word(&norm)
+                || infinitive(&norm)
                 || matches!(
                     norm.as_str(),
                     "привет"
@@ -484,10 +498,13 @@ pub(crate) fn validate_assignee_in_window(
     if norm.is_empty() || is_collective_or_generic(&norm) {
         return None;
     }
-    if norm == "я" {
-        return (window_speakers.iter().any(|s| text::normalize(s) == "я")
+    if matches!(norm.as_str(), "я" | "me" | "i") {
+        let self_label = if norm == "я" { "Я" } else { "Me" };
+        return (window_speakers
+            .iter()
+            .any(|s| matches!(text::normalize(s).as_str(), "я" | "me" | "i"))
             && has_first_person_commitment(window_text))
-        .then(|| "Я".to_owned());
+        .then(|| self_label.to_owned());
     }
     let cand_tokens = person_tokens(clean);
     if cand_tokens.is_empty()
@@ -552,10 +569,6 @@ pub(crate) fn validate_assignee_in_window(
     Some(clean.to_owned())
 }
 
-fn is_infinitive_word(w: &str) -> bool {
-    w.ends_with("ть") || w.ends_with("ться") || w.ends_with("ти") || w.ends_with("чь")
-}
-
 pub(crate) fn assignee_from_task_text(
     task_text: &str,
     turns_text: &str,
@@ -567,6 +580,10 @@ pub(crate) fn assignee_from_task_text(
         if let Some(valid) = validate_assignee_in_window("Я", turns_text, turns_speakers, known) {
             return Some(valid);
         }
+    } else if norm.starts_with("i ") || norm.starts_with("me ") {
+        if let Some(valid) = validate_assignee_in_window("Me", turns_text, turns_speakers, known) {
+            return Some(valid);
+        }
     }
     let words: Vec<&str> = task_text.split_whitespace().collect();
     if let Some(first_raw) = words.first() {
@@ -576,7 +593,7 @@ pub(crate) fn assignee_from_task_text(
             && !first_norm.is_empty()
             && !text::is_stopword(&first_norm)
             && !cues::action_verb(first)
-            && !is_infinitive_word(&first_norm)
+            && !infinitive(&first_norm)
             && !matches!(
                 first_norm.as_str(),
                 "надо"
@@ -622,7 +639,7 @@ pub(crate) fn assignee_from_task_text(
                 || next_verb.ends_with("ит")
                 || next_verb.ends_with("ут")
                 || next_verb.ends_with("ют")
-                || (is_infinitive_word(&next_verb)
+                || (infinitive(&next_verb)
                     && (first_norm.ends_with('у') || first_norm.ends_with('ю')));
             let matches_person_signal = turns_speakers
                 .iter()
@@ -661,7 +678,7 @@ pub(crate) fn is_degenerate_task_text(
     let has_verb = action.split_whitespace().any(|w| {
         let wn = text::normalize(w.trim_matches(|c: char| !c.is_alphanumeric()));
         cues::action_verb(w)
-            || is_infinitive_word(&wn)
+            || infinitive(&wn)
             || wn.ends_with("ет")
             || wn.ends_with("ит")
             || wn.ends_with("ут")
@@ -673,7 +690,9 @@ pub(crate) fn is_degenerate_task_text(
     let assignee_toks: Vec<String> = assignee.map(person_tokens).unwrap_or_default();
     let speaker_toks: Vec<String> = speakers
         .iter()
-        .filter(|&&s| !is_placeholder_name(s) && text::normalize(s) != "я")
+        .filter(|&&s| {
+            !is_placeholder_name(s) && !matches!(text::normalize(s).as_str(), "я" | "me" | "i")
+        })
         .flat_map(|s| person_tokens(s))
         .collect();
     let non_name_meaningful = meaningful

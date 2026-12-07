@@ -248,6 +248,7 @@ fn is_discrete_name(name: &str) -> bool {
 
 /// Установленный и проверенный Vulkan-backend. Возвращает CPU-runtime,
 /// к которому подключается плагин: второй llama-server не нужен.
+#[derive(Clone)]
 pub struct GpuRuntime {
     pub runtime: RuntimeInfo,
     pub backend: Option<PathBuf>,
@@ -256,7 +257,26 @@ pub struct GpuRuntime {
     pub integrated: Option<bool>,
 }
 
+static RUNTIME_CACHE: Mutex<Option<Option<GpuRuntime>>> = Mutex::new(None);
+
+pub(super) fn invalidate_runtime_cache() {
+    *RUNTIME_CACHE.lock().unwrap_or_else(|e| e.into_inner()) = None;
+}
+
 pub fn installed_runtime() -> Option<GpuRuntime> {
+    if let Some(cached) = RUNTIME_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+    {
+        return cached.clone();
+    }
+    let resolved = probe_installed_runtime();
+    *RUNTIME_CACHE.lock().unwrap_or_else(|e| e.into_inner()) = Some(resolved.clone());
+    resolved
+}
+
+fn probe_installed_runtime() -> Option<GpuRuntime> {
     if !supported() {
         return None;
     }
@@ -451,6 +471,15 @@ pub fn install() -> Result<(), ApiError> {
         cancel: cancel.clone(),
     });
     drop(guard);
+    // Повторная проверка после публикации флага исключает гонку с одновременным job::generate.
+    if super::is_active() {
+        *INSTALL.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        return Err(ApiError::new(
+            409,
+            "gpu_summary_busy",
+            "Идёт сборка итогов. Дождитесь окончания или остановите её.",
+        ));
+    }
     let worker_cancel = cancel.clone();
     std::thread::Builder::new()
         .name("summary-gpu".to_string())
@@ -551,6 +580,7 @@ pub fn remove() -> Result<Value, ApiError> {
     }
     *INSTALL.lock().unwrap_or_else(|e| e.into_inner()) = None;
     LAST_INTEGRATED.store(-1, Ordering::Relaxed);
+    invalidate_runtime_cache();
     Ok(status_json())
 }
 
@@ -636,31 +666,50 @@ fn install_worker(pack: &Pack, cancel: &AtomicBool) -> Result<(), InstallError> 
     // Windows не даст заменить загруженную DLL: гасим sidecar до распаковки.
     super::sidecar::kill_current();
     stage(86, "Распаковываю…");
-    let library = archive::extract_library(&archive, &pack.format, &pack.library, &dir)
+    let staging_dir = dir.join(".staging");
+    let _ = std::fs::remove_dir_all(&staging_dir);
+    let staged = archive::extract_library(&archive, &pack.format, &pack.library, &staging_dir)
         .map_err(InstallError::Extract)?;
-    let len = std::fs::metadata(&library)
-        .map(|m| m.len())
-        .map_err(|e| InstallError::Io(e.to_string()))?;
+    let cleanup_staging = || {
+        let _ = std::fs::remove_dir_all(&staging_dir);
+    };
+    let len = std::fs::metadata(&staged).map(|m| m.len()).map_err(|e| {
+        cleanup_staging();
+        InstallError::Io(e.to_string())
+    })?;
     if pack.installed_bytes > 0 && len != pack.installed_bytes {
+        cleanup_staging();
         return Err(InstallError::Extract(format!(
             "размер {}: {len} вместо {}",
             pack.library, pack.installed_bytes
         )));
     }
     if cancel.load(Ordering::Relaxed) {
+        cleanup_staging();
         return Err(InstallError::Cancelled);
     }
     stage(93, "Проверяю Vulkan…");
-    let info = runtime_locator::locate()
-        .map_err(|e| InstallError::Probe(format!("CPU runtime: {e:?}")))?;
-    let devices = runtime_locator::list_devices_with_backend(&info.exe, &info.dir, Some(&library))
-        .map_err(|e| InstallError::Probe(format!("--list-devices: {e:?}")))?;
+    let info = runtime_locator::locate().map_err(|e| {
+        cleanup_staging();
+        InstallError::Probe(format!("CPU runtime: {e:?}"))
+    })?;
+    let devices = runtime_locator::list_devices_with_backend(&info.exe, &info.dir, Some(&staged))
+        .map_err(|e| {
+        cleanup_staging();
+        InstallError::Probe(format!("--list-devices: {e:?}"))
+    })?;
     let parsed_devices = parse_devices(&devices);
     let chosen = choose_device(&parsed_devices);
     let device = chosen.map(|d| d.name.clone());
     let integrated = chosen.and_then(|d| d.integrated);
     set_last_integrated(integrated);
     stage(97, "Устанавливаю…");
+    let final_library = dir.join(&pack.library);
+    std::fs::rename(&staged, &final_library).map_err(|e| {
+        cleanup_staging();
+        InstallError::Io(e.to_string())
+    })?;
+    cleanup_staging();
     let state = PackState {
         build: manifest().build.clone(),
         commit: manifest().commit.clone(),
@@ -674,6 +723,7 @@ fn install_worker(pack: &Pack, cancel: &AtomicBool) -> Result<(), InstallError> 
     crate::fsutil::write_atomic(&state_path(), &bytes)
         .map_err(|e| InstallError::Io(e.to_string()))?;
     let _ = std::fs::remove_file(&archive);
+    invalidate_runtime_cache();
     stage(100, "Готово");
     Ok(())
 }

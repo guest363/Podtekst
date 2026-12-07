@@ -2,7 +2,6 @@ export {
   cancelSensitive,
   cancelSummary,
   cancelSummaryGpu,
-  classifySummary,
   confirmSensitive,
   copySummary,
   deleteCustomTemplate,
@@ -22,12 +21,13 @@ export {
   showPreviousResult,
   summaryModelPct,
   summaryRerankerPct,
-  toggleSummary,
   updateStaleSummary,
 } from './summary-actions.ts'
 export {
   loadSummary,
   loadSummaryPresets,
   loadSummarySettings,
+  sameRecording,
+  stopSummaryPolling,
 } from './summary-load.ts'
 export { summaryState } from './summary-state.svelte.ts'

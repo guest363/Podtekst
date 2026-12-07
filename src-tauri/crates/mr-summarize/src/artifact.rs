@@ -220,6 +220,10 @@ pub struct Generator {
     pub timings_ms: Timings,
 }
 
+fn is_zero_usize(value: &usize) -> bool {
+    *value == 0
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Provenance {
     pub mode: String,
@@ -230,6 +234,8 @@ pub struct Provenance {
     pub parser_retries: usize,
     pub parser_recovered: usize,
     pub retry_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub truncated_generations: usize,
 }
 
 impl Default for Provenance {
@@ -243,6 +249,7 @@ impl Default for Provenance {
             parser_retries: 0,
             parser_recovered: 0,
             retry_reason: None,
+            truncated_generations: 0,
         }
     }
 }
@@ -277,17 +284,18 @@ impl SummaryArtifact {
     }
 
     pub fn enforce_caps(&mut self) -> Result<(), SummaryError> {
-        let mut size = serde_json::to_vec(self)?.len();
+        let over_cap = |a: &Self| -> Result<bool, SummaryError> {
+            Ok(a.to_json()?.len() > MAX_JSON_BYTES || a.to_markdown().len() > MAX_MD_BYTES)
+        };
         for id in DROP_ORDER {
-            if size <= MAX_JSON_BYTES {
-                break;
+            if !over_cap(self)? {
+                return Ok(());
             }
             self.summary.sections.retain(|s| s.id != *id);
             self.summary.items_total = self.summary.sections.iter().map(|s| s.items.len()).sum();
-            size = serde_json::to_vec(self)?.len();
         }
         // Кастомные и методические id отсутствуют в DROP_ORDER: дорезаем хвост при переполнении.
-        while size > MAX_JSON_BYTES && self.summary.sections.len() > 1 {
+        while over_cap(self)? && self.summary.sections.len() > 1 {
             let Some(pos) = self
                 .summary
                 .sections
@@ -298,13 +306,109 @@ impl SummaryArtifact {
             };
             self.summary.sections.remove(pos);
             self.summary.items_total = self.summary.sections.iter().map(|s| s.items.len()).sum();
-            size = serde_json::to_vec(self)?.len();
         }
-        if size > MAX_JSON_BYTES || self.to_markdown().len() > MAX_MD_BYTES {
+        if over_cap(self)? {
             return Err(SummaryError::OutputCapped);
         }
         Ok(())
     }
+
+    pub fn apply_speaker_rename(
+        &mut self,
+        old_aliases: &[String],
+        new_name: &str,
+        new_source_rev: Option<&str>,
+    ) -> bool {
+        let target = new_name.trim();
+        if target.is_empty() || old_aliases.is_empty() {
+            return false;
+        }
+        let alias_norms: Vec<String> = old_aliases
+            .iter()
+            .map(|a| crate::text::normalize(a))
+            .filter(|n| !n.is_empty())
+            .collect();
+        if alias_norms.is_empty() {
+            return false;
+        }
+        let mut sorted_aliases: Vec<&str> = old_aliases
+            .iter()
+            .map(|a| a.trim())
+            .filter(|a| !a.is_empty() && *a != target)
+            .collect();
+        sorted_aliases.sort_by_key(|a| std::cmp::Reverse(a.chars().count()));
+        let mut changed = false;
+        for sec in &mut self.summary.sections {
+            for item in &mut sec.items {
+                if let Some(task) = item.task.as_mut() {
+                    if let Some(assignee) = task.assignee.as_ref() {
+                        let norm = crate::text::normalize(assignee);
+                        if alias_norms.contains(&norm) && assignee != target {
+                            task.assignee = Some(target.to_owned());
+                            changed = true;
+                        }
+                    }
+                }
+                for alias in &sorted_aliases {
+                    let updated = replace_whole_phrase(&item.text, alias, target);
+                    if updated != item.text {
+                        item.text = updated;
+                        changed = true;
+                    }
+                }
+            }
+        }
+        if let Some(rev) = new_source_rev {
+            if changed && self.source.rev != rev {
+                self.source.rev = rev.to_owned();
+            }
+        }
+        changed
+    }
+}
+
+fn fold_char(ch: char) -> impl Iterator<Item = char> {
+    ch.to_lowercase().map(|c| if c == 'ё' { 'е' } else { c })
+}
+
+fn replace_whole_phrase(haystack: &str, needle: &str, replacement: &str) -> String {
+    let needle_folded: Vec<char> = needle.chars().flat_map(fold_char).collect();
+    if needle_folded.is_empty() {
+        return haystack.to_owned();
+    }
+    let mut folded = Vec::with_capacity(haystack.len());
+    let mut spans = Vec::with_capacity(haystack.len());
+    for (byte_start, ch) in haystack.char_indices() {
+        let byte_end = byte_start + ch.len_utf8();
+        for fc in fold_char(ch) {
+            folded.push(fc);
+            spans.push((byte_start, byte_end));
+        }
+    }
+    let nlen = needle_folded.len();
+    let mut out = String::with_capacity(haystack.len());
+    let mut byte_pos = 0usize;
+    let mut i = 0usize;
+    while i + nlen <= folded.len() {
+        if folded[i..i + nlen] == needle_folded[..] {
+            let before_ok = i == 0 || !folded[i - 1].is_alphanumeric();
+            let after_ok = i + nlen == folded.len() || !folded[i + nlen].is_alphanumeric();
+            if before_ok && after_ok {
+                let start = spans[i].0;
+                let end = spans[i + nlen - 1].1;
+                if start >= byte_pos {
+                    out.push_str(&haystack[byte_pos..start]);
+                    out.push_str(replacement);
+                    byte_pos = end;
+                }
+                i += nlen;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    out.push_str(&haystack[byte_pos..]);
+    out
 }
 
 pub fn source_rev(utterances: &[Utterance]) -> String {

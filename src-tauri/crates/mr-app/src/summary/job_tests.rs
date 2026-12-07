@@ -96,3 +96,26 @@ fn double_reserve_yields_one_slot() {
         "счётчик после резерва не вернулся в ноль"
     );
 }
+
+#[test]
+fn last_error_tracks_file_and_clears_on_reset() {
+    let _guard = crate::TEST_ENV_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    clear_last_error("err-a.wav");
+    record_last_error(
+        "err-a.wav".to_string(),
+        "job-1".to_string(),
+        "timeout",
+        "map",
+        true,
+    );
+    let shown = last_error_json("err-a.wav").expect("ошибка должна отдаваться для файла");
+    assert_eq!(shown["job_id"], "job-1");
+    assert_eq!(shown["code"], "timeout");
+    assert_eq!(shown["phase"], "map");
+    assert_eq!(shown["retryable"], true);
+    assert!(last_error_json("err-b.wav").is_none());
+    clear_last_error("err-a.wav");
+    assert!(last_error_json("err-a.wav").is_none());
+}

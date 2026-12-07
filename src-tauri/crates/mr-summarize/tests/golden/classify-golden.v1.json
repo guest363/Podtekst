@@ -131,17 +131,17 @@
       "style": "multi-party"
     },
     {
-      "ambiguous": false,
+      "ambiguous": true,
       "confidence": "medium",
       "id": "personal-ru",
       "language": "ru",
-      "margin": 2,
+      "margin": 1,
       "preset_id": "personal",
       "scores": {
         "lecture": 2,
         "legal": 2,
         "meeting": 4,
-        "personal": 6,
+        "personal": 5,
         "psychology": 2,
         "scrum": 3
       },
@@ -190,7 +190,7 @@
       "preset_id": "scrum",
       "scores": {
         "lecture": 0,
-        "legal": 2,
+        "legal": 1,
         "meeting": 8,
         "personal": 2,
         "psychology": 2,
@@ -212,6 +212,6 @@
     }
   ],
   "golden_version": 1,
-  "heuristic_version": 1,
-  "spec_version": "classify-spec.v1"
+  "heuristic_version": 2,
+  "spec_version": "classify-spec.v2"
 }

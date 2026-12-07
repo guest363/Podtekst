@@ -94,6 +94,7 @@ pub fn get_view(file: &str, recording: bool) -> Result<Value, ApiError> {
         "reranker": catalog::reranker_status_json(),
         "busy": busy_json(recording),
         "active": active_json(),
+        "last_error": super::job::last_error_json(&paths.relative),
         "capabilities": capabilities(),
         "limits": limits(),
         "block_reason": reason,

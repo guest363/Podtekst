@@ -134,34 +134,6 @@ pub fn load(paths: &Paths, current_rev: &str) -> Loaded {
             artifact: None,
         };
     };
-    let value = match serde_json::from_str::<serde_json::Value>(&text) {
-        Ok(value) => value,
-        Err(error) => {
-            log::warn!(
-                target: "json",
-                path = crate::logging::file_token(&paths.json),
-                error = error.to_string();
-                "ev=json.load"
-            );
-            return Loaded {
-                state: State::Corrupt,
-                artifact: None,
-            };
-        }
-    };
-    let schema = value
-        .get("schema")
-        .and_then(|v| v.as_str())
-        .unwrap_or_default();
-    let major = schema
-        .strip_prefix("podtekst.summary/v")
-        .and_then(|tail| tail.parse::<u32>().ok());
-    if major != Some(mr_summarize::artifact::SCHEMA_MAJOR) {
-        return Loaded {
-            state: State::Unsupported,
-            artifact: None,
-        };
-    }
     match parse_artifact(&text) {
         Ok(artifact) => {
             let state = if artifact.source.rev == current_rev {
@@ -174,10 +146,22 @@ pub fn load(paths: &Paths, current_rev: &str) -> Loaded {
                 artifact: Some(artifact),
             }
         }
-        Err(_) => Loaded {
-            state: State::Corrupt,
+        Err(mr_summarize::SummaryError::SchemaUnsupported(_)) => Loaded {
+            state: State::Unsupported,
             artifact: None,
         },
+        Err(error) => {
+            log::warn!(
+                target: "json",
+                path = crate::logging::file_token(&paths.json),
+                error = error.to_string();
+                "ev=json.load"
+            );
+            Loaded {
+                state: State::Corrupt,
+                artifact: None,
+            }
+        }
     }
 }
 
@@ -187,8 +171,9 @@ pub fn inspect(paths: &Paths) -> State {
     let Ok(text) = std::fs::read_to_string(&paths.json) else {
         return State::Missing;
     };
-    let value = match serde_json::from_str::<serde_json::Value>(&text) {
-        Ok(value) => value,
+    match parse_artifact(&text) {
+        Ok(_) => State::Fresh,
+        Err(mr_summarize::SummaryError::SchemaUnsupported(_)) => State::Unsupported,
         Err(error) => {
             log::warn!(
                 target: "json",
@@ -196,20 +181,8 @@ pub fn inspect(paths: &Paths) -> State {
                 error = error.to_string();
                 "ev=json.load"
             );
-            return State::Corrupt;
+            State::Corrupt
         }
-    };
-    let schema = value
-        .get("schema")
-        .and_then(|v| v.as_str())
-        .unwrap_or_default();
-    if schema != mr_summarize::artifact::SCHEMA {
-        return State::Unsupported;
-    }
-    if parse_artifact(&text).is_ok() {
-        State::Fresh
-    } else {
-        State::Corrupt
     }
 }
 

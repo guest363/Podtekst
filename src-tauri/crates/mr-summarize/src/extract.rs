@@ -68,7 +68,7 @@ pub(crate) fn candidates(transcript: &Transcript, preset: &Preset) -> Vec<Candid
         &["tasks", "next_steps", "todo"],
         Some(SectionRole::Task),
     );
-    let questions = section_id(preset, &["questions"], None);
+    let questions = section_id(preset, &["questions", "open_topics"], None);
     let known = speaker_names(&transcript.utterances);
     let mut decision_items = Vec::new();
     let mut task_items: Vec<(Candidate, u8)> = Vec::new();
@@ -172,7 +172,7 @@ pub(crate) fn person_matches(a: &str, b: &str) -> bool {
 pub(super) fn person_tokens(raw: &str) -> Vec<String> {
     raw.split(|c: char| !c.is_alphanumeric() && c != '-')
         .map(text::normalize)
-        .filter(|norm| norm.chars().count() > 1 || norm == "я")
+        .filter(|norm| norm.chars().count() > 1 || matches!(norm.as_str(), "я" | "i"))
         .collect()
 }
 
@@ -185,7 +185,7 @@ fn diminutive_prefix_match(short: &str, long: &str) -> bool {
     if rest.is_empty() || rest.chars().count() > 4 {
         return false;
     }
-    // Отчество или фамилия от мужского имени («Иванов») не считаются уменьшительной формой.
+    // Отчество или фамилия от мужского имени («Иванов», «Иванович») не считаются уменьшительной формой.
     !matches!(
         rest,
         "ов" | "ова"
@@ -194,6 +194,8 @@ fn diminutive_prefix_match(short: &str, long: &str) -> bool {
             | "овым"
             | "овой"
             | "ове"
+            | "ович"
+            | "овна"
             | "ев"
             | "ева"
             | "евы"
@@ -201,6 +203,8 @@ fn diminutive_prefix_match(short: &str, long: &str) -> bool {
             | "евым"
             | "евой"
             | "еве"
+            | "евич"
+            | "евна"
             | "ин"
             | "ина"
             | "ины"
@@ -211,10 +215,11 @@ fn diminutive_prefix_match(short: &str, long: &str) -> bool {
             | "ич"
             | "ича"
             | "ичу"
+            | "ична"
     )
 }
 
-pub(super) fn person_token_matches(a: &str, b: &str) -> bool {
+pub(crate) fn person_token_matches(a: &str, b: &str) -> bool {
     if a == b || fleeting_vowel_match(a, b) || fleeting_vowel_match(b, a) {
         return true;
     }
@@ -330,30 +335,7 @@ fn has_infinitive(normalized: &str) -> bool {
 }
 
 fn named_commitment(source: &str, known: &[String]) -> bool {
-    if known.is_empty() {
-        return false;
-    }
-    let words: Vec<&str> = source.split_whitespace().collect();
-    for (index, word) in words.iter().enumerate() {
-        let Some(name) = known_name(word, known) else {
-            continue;
-        };
-        let _ = name;
-        let next_verb = words
-            .iter()
-            .skip(index + 1)
-            .take(2)
-            .any(|w| cues::action_verb(w));
-        let prev_verb = index
-            .checked_sub(1)
-            .and_then(|i| words.get(i))
-            .map(|w| cues::action_verb(w))
-            .unwrap_or(false);
-        if next_verb || prev_verb {
-            return true;
-        }
-    }
-    false
+    assignee::extract_assignee_name(source, known).is_some()
 }
 
 fn known_name(token: &str, known: &[String]) -> Option<String> {
@@ -378,7 +360,7 @@ pub(crate) fn explicit_action(text: &str) -> bool {
     })
 }
 
-fn infinitive(word: &str) -> bool {
+pub(super) fn infinitive(word: &str) -> bool {
     let word = word.trim_matches(|c: char| !c.is_alphanumeric());
     // Существительные на -сть/-чь иначе выглядят как действие.
     if matches!(

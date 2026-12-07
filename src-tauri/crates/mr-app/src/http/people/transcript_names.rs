@@ -232,6 +232,7 @@ pub(super) fn rename_speaker_in_files(
     let rev = serde_json::from_value::<Vec<mr_summarize::Utterance>>(data["utterances"].clone())
         .ok()
         .map(|items| mr_summarize::artifact::source_rev(&items));
+    crate::summary::rename_speaker_in_summary(&parent, &stem, &aliases, new_name, rev.as_deref());
     Some(json!({
         "utterances": data["utterances"],
         "speakers_info": data["meta"]["speakers_info"],

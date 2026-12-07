@@ -44,7 +44,7 @@ pub(super) fn resolve_heading<'a>(preset: &'a Preset, raw: &str) -> Option<&'a s
             "кратко" | "итог" => &["brief"],
             "главное" => &["main", "brief"],
             "решения" | "договоренности" | "решения и договоренности" => {
-                &["decisions"]
+                &["decisions", "agreements"]
             }
             "задачи"
             | "что сделать"
@@ -86,7 +86,7 @@ pub(super) fn resolve_heading<'a>(preset: &'a Preset, raw: &str) -> Option<&'a s
             "выгода" | "ожидаемая выгода" | "need-payoff" | "need payoff" => {
                 &["need_payoff"]
             }
-            "task" | "задача" => &["star_t"],
+            "task" | "задача" => &["star_t", "tasks"],
             "action" | "действия" => &["star_a"],
             "result" | "результат" => &["star_r"],
             "subjective" | "жалобы" => &["soap_s"],
