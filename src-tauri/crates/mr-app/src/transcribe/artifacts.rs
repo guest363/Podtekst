@@ -18,10 +18,18 @@ pub(super) fn write_run_manifest(
         return;
     }
     let mut models = Vec::new();
+    let gigaam_id = super::asr_engine::resolve_gigaam_dir();
+    let ctc_id = super::asr_engine::resolve_ctc_dir();
     for id in [
         "vad-silero-v6",
-        "asr-gigaam-v3-rnnt-int8",
-        "asr-gigaam-v3-e2e-ctc-int8",
+        gigaam_id
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(super::asr_engine::GIGAAM_DIR),
+        ctc_id
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(super::asr_engine::CTC_DIR),
         "asr-whisper-large-v3-turbo-q",
         "diar-eres2netv2-emb",
         "diar-pyannote-segmentation-3",

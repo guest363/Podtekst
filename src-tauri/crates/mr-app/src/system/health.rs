@@ -256,7 +256,7 @@ mod tests {
     fn models_and_updates_use_snapshot() {
         let value = json!({"models": {"core_ready": false, "missing_core": ["vad-silero-v6"]}});
         assert_eq!(check_models(&value).status, "error");
-        let value = json!({"models": {"core_ready": true, "updates": ["asr-gigaam-v3-rnnt-int8"]}});
+        let value = json!({"models": {"core_ready": true, "updates": ["asr-gigaam-v4-rnnt-int8"]}});
         assert_eq!(check_models(&value).status, "warn");
         let value = json!({
             "update": {"current": "0.4.1", "mode": "manual", "latest": "0.5.0"},

@@ -335,12 +335,16 @@ fn gigaam_transcribes_real_russian_speech() {
 }
 
 fn ctc_model_dir(dir: &std::path::Path) -> Option<PathBuf> {
-    ["", "asr-gigaam-v3-e2e-ctc-int8"]
-        .iter()
-        .map(|sub| dir.join(sub))
-        .find(|d| {
-            model_file(d, "gigaam_ctc_q.onnx").is_some() && d.join("gigaam_ctc_vocab.txt").is_file()
-        })
+    [
+        "",
+        "asr-gigaam-v4-e2e-ctc-int8",
+        "asr-gigaam-v3-e2e-ctc-int8",
+    ]
+    .iter()
+    .map(|sub| dir.join(sub))
+    .find(|d| {
+        model_file(d, "gigaam_ctc_q.onnx").is_some() && d.join("gigaam_ctc_vocab.txt").is_file()
+    })
 }
 
 #[test]

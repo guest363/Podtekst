@@ -36,6 +36,7 @@ pub struct ModelStatus {
 pub fn get_models_status(app_data: &Path, manifest: &ModelsManifest) -> Vec<ModelStatus> {
     let root = models_dir(app_data);
     ensure_recovered(&root);
+    crate::install::migrate_renamed(&root, manifest);
     let state = load_state_in(&root);
     manifest
         .models
@@ -106,7 +107,7 @@ fn status_for(root: &Path, state: &ModelsState, m: &ModelEntry) -> ModelStatus {
 /// Запись противоречит манифесту. Записи старого формата sha не хранят:
 /// сверять нечего, а размеры файлов уже сошлись — принудительная перекачка
 /// нескольких гигабайт после обновления не нужна.
-fn record_conflicts(entry: &ModelEntry, info: &InstalledInfo) -> bool {
+pub(crate) fn record_conflicts(entry: &ModelEntry, info: &InstalledInfo) -> bool {
     if info.files.is_empty() {
         return false;
     }
@@ -314,5 +315,50 @@ mod tests {
         assert_eq!(statuses.len(), crate::bundled().models.len());
         assert!(statuses.iter().all(|s| !s.id.is_empty()));
         assert!(statuses.iter().all(|s| !s.is_installed && !s.has_update));
+    }
+
+    #[test]
+    fn renames_matching_legacy_gigaam_dir_and_keeps_legacy_v3() {
+        let tmp = testdir::new("migrate-v4");
+        let root = models_dir(&tmp);
+        let mut spec = entry(2);
+        spec.id = "asr-gigaam-v4-rnnt-int8".to_string();
+        let mut ctc_spec = entry(3);
+        ctc_spec.id = "asr-gigaam-v4-e2e-ctc-int8".to_string();
+        let m = ModelsManifest {
+            manifest_version: 2,
+            updated_at: String::new(),
+            models: vec![spec.clone(), ctc_spec],
+        };
+
+        let old_v4 = root.join("asr-gigaam-v3-rnnt-int8");
+        std::fs::create_dir_all(&old_v4).unwrap();
+        std::fs::write(old_v4.join("w.onnx"), b"abcd").unwrap();
+        let old_v3_ctc = root.join("asr-gigaam-v3-e2e-ctc-int8");
+        std::fs::create_dir_all(&old_v3_ctc).unwrap();
+        std::fs::write(old_v3_ctc.join("w.onnx"), b"abcd").unwrap();
+
+        let mut st = ModelsState::default();
+        st.installed.insert(
+            "asr-gigaam-v3-rnnt-int8".to_string(),
+            record(Some(2), "v2", true),
+        );
+        let mut legacy_ctc = record(Some(3), "v1", true);
+        legacy_ctc.files[0].sha256 = "b".repeat(64);
+        st.installed
+            .insert("asr-gigaam-v3-e2e-ctc-int8".to_string(), legacy_ctc);
+        save_state_in(&root, &st).unwrap();
+
+        let statuses = get_models_status(&tmp, &m);
+        assert!(statuses[0].is_installed);
+        assert!(!statuses[0].needs_reinstall);
+        assert!(!old_v4.exists());
+        assert!(root.join("asr-gigaam-v4-rnnt-int8").is_dir());
+
+        assert!(!statuses[1].is_installed);
+        assert!(
+            old_v3_ctc.is_dir(),
+            "несовпадающий sha должен остаться на месте"
+        );
     }
 }

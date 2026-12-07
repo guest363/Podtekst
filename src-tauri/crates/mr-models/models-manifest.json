@@ -1,6 +1,6 @@
 {
   "manifest_version": 2,
-  "updated_at": "2026-11-30T00:00:00",
+  "updated_at": "2026-12-07T00:00:00",
   "models": [
     {
       "id": "vad-silero-v6",
@@ -30,34 +30,34 @@
       "description": "Стриминговый детектор речи Silero v6.3: находит речь в реальном времени. Повышенная чувствительность к тихому и приглушённому голосу."
     },
     {
-      "id": "asr-gigaam-v3-rnnt-int8",
+      "id": "asr-gigaam-v4-rnnt-int8",
       "title": "GigaAM-v4 e2e RNNT int8 (русский язык, SOTA)",
       "version": "4.0.0",
       "order": 2,
       "upstream": {
         "kind": "hf",
         "repo": "guest363/gigaam-v4-e2e-rnnt-int8-onnx",
-        "revision": "37fc1df801b6fb5630af8368ebe80b3ff8e9fab1",
+        "revision": "b325c09e4b92368930db3f7ae9948fde45fa5572",
         "version": "4.0.0"
       },
       "files": [
         {
           "filename": "rnnt_encoder.onnx",
-          "url_hf": "https://huggingface.co/guest363/gigaam-v4-e2e-rnnt-int8-onnx/resolve/37fc1df801b6fb5630af8368ebe80b3ff8e9fab1/rnnt_encoder.onnx",
+          "url_hf": "https://huggingface.co/guest363/gigaam-v4-e2e-rnnt-int8-onnx/resolve/b325c09e4b92368930db3f7ae9948fde45fa5572/rnnt_encoder.onnx",
           "size_bytes": 240507216,
           "sha256": "6c975ed5909e6ccb97263f163ee7f67386e2b6ff26f27682e131391a904ac5fe",
           "optional": false
         },
         {
           "filename": "rnnt_advance.onnx",
-          "url_hf": "https://huggingface.co/guest363/gigaam-v4-e2e-rnnt-int8-onnx/resolve/37fc1df801b6fb5630af8368ebe80b3ff8e9fab1/rnnt_advance.onnx",
+          "url_hf": "https://huggingface.co/guest363/gigaam-v4-e2e-rnnt-int8-onnx/resolve/b325c09e4b92368930db3f7ae9948fde45fa5572/rnnt_advance.onnx",
           "size_bytes": 6371247,
           "sha256": "f2662f86c17474ee5d382ee5e039fa88a119aff1ffdd49612494d64eae8950ec",
           "optional": false
         },
         {
           "filename": "gigaam_vocab.txt",
-          "url_hf": "https://huggingface.co/guest363/gigaam-v4-e2e-rnnt-int8-onnx/resolve/37fc1df801b6fb5630af8368ebe80b3ff8e9fab1/gigaam_vocab.txt",
+          "url_hf": "https://huggingface.co/guest363/gigaam-v4-e2e-rnnt-int8-onnx/resolve/b325c09e4b92368930db3f7ae9948fde45fa5572/gigaam_vocab.txt",
           "size_bytes": 10995,
           "sha256": "755106f2cb7fda211a5414717b31b7984e2965d3d14e610eef3c104cafc892ac",
           "optional": false
@@ -68,7 +68,7 @@
       "description": "Основная модель (Zapformer): быстрое и точное распознавание русской речи на процессоре."
     },
     {
-      "id": "asr-gigaam-v3-e2e-ctc-int8",
+      "id": "asr-gigaam-v4-e2e-ctc-int8",
       "title": "GigaAM-v4 e2e CTC int8 (словарь терминов + уверенность слов)",
       "version": "4.0.0",
       "order": 3,

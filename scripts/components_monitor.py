@@ -61,14 +61,59 @@ def probe_model(kind, repo, cache):
         return cache[(kind, repo)]
     try:
         if kind == "hf":
-            latest = fetch_json(f"https://huggingface.co/api/models/{repo}").get("sha") or ""
+            data = fetch_json(f"https://huggingface.co/api/models/{repo}?blobs=true")
+            latest = data.get("sha") or ""
+            blobs = {
+                s["rfilename"]: s.get("blobId") or ""
+                for s in data.get("siblings") or []
+                if isinstance(s, dict) and s.get("rfilename")
+            }
+            result = ("ok", (latest, blobs)) if latest else ("empty", None)
         else:
             latest = fetch_json(f"https://api.github.com/repos/{repo}/releases/latest").get("tag_name") or ""
-        result = ("ok", latest) if latest else ("empty", "")
+            result = ("ok", (latest, {})) if latest else ("empty", None)
     except (OSError, ValueError):
-        result = ("error", "")
+        result = ("error", None)
     cache[(kind, repo)] = result
     return result
+
+
+def hf_paths(model, revision):
+    prefix = f"/resolve/{revision}/"
+    paths = []
+    for entry in model.get("files") or []:
+        url = entry.get("url_hf") or ""
+        if prefix not in url:
+            return []
+        paths.append(url.split(prefix, 1)[1])
+    return paths
+
+
+def hf_files_unchanged(model, repo, revision, latest_blobs, cache):
+    paths = hf_paths(model, revision)
+    if not paths:
+        return False
+    key = ("hf-rev", repo, revision)
+    if key not in cache:
+        try:
+            data = fetch_json(
+                f"https://huggingface.co/api/models/{repo}/revision/{revision}?blobs=true"
+            )
+            pinned = {
+                s["rfilename"]: s.get("blobId") or ""
+                for s in data.get("siblings") or []
+                if isinstance(s, dict) and s.get("rfilename")
+            }
+            cache[key] = ("ok", pinned)
+        except (OSError, ValueError):
+            cache[key] = ("error", {})
+    state, pinned_blobs = cache[key]
+    if state != "ok":
+        return None
+    return all(
+        pinned_blobs.get(path) and pinned_blobs.get(path) == latest_blobs.get(path)
+        for path in paths
+    )
 
 
 def probe_pin(source, cache):
@@ -124,14 +169,25 @@ def model_rows(manifest, offline, rows, cache):
         if offline:
             status, upstream_value = "офлайн", "—"
         else:
-            state, latest = probe_model(kind, repo, cache)
+            state, payload = probe_model(kind, repo, cache)
             if state == "error":
                 status, upstream_value = "ошибка сети", "—"
             elif state == "empty":
                 status, upstream_value = "нет данных", "—"
             else:
-                upstream_value = short_revision(latest)
-                status = "актуально" if latest == revision else "есть новее"
+                latest, latest_blobs = payload
+                if latest == revision:
+                    upstream_value, status = short_revision(latest), "актуально"
+                elif kind == "hf":
+                    unchanged = hf_files_unchanged(model, repo, revision, latest_blobs, cache)
+                    if unchanged is None:
+                        status, upstream_value = "ошибка сети", "—"
+                    elif unchanged:
+                        upstream_value, status = short_revision(revision), "актуально"
+                    else:
+                        upstream_value, status = short_revision(latest), "есть новее"
+                else:
+                    upstream_value, status = short_revision(latest), "есть новее"
         rows.append(
             {
                 "component": model_id,

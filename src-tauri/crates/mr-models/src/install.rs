@@ -5,7 +5,10 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::download::{download_with_resume, file_matches, tmp_dir, DownloadLock, ProgressEvent};
 use crate::manifest::{ModelEntry, ModelFile, ModelsManifest};
-use crate::state::{update_state, InstalledFile, InstalledInfo};
+use crate::state::{
+    load_state_in, save_state_in, update_state, InstalledFile, InstalledInfo, StateLock,
+};
+use crate::status::record_conflicts;
 use crate::{is_placeholder_sha, models_dir, sha256_of_file, ModelsError, Result};
 
 const STAGING_SUFFIX: &str = ".new";
@@ -158,6 +161,67 @@ pub(crate) fn ensure_recovered(root: &Path) {
     }
     let _ = recover_interrupted(root);
     let _ = DONE.set(());
+}
+
+const RENAMED_IDS: [(&str, &str); 2] = [
+    ("asr-gigaam-v3-rnnt-int8", "asr-gigaam-v4-rnnt-int8"),
+    ("asr-gigaam-v3-e2e-ctc-int8", "asr-gigaam-v4-e2e-ctc-int8"),
+];
+
+pub(crate) fn migrate_renamed(root: &Path, manifest: &ModelsManifest) {
+    let pending = RENAMED_IDS
+        .iter()
+        .any(|(old_id, new_id)| root.join(old_id).is_dir() && !root.join(new_id).exists());
+    if !pending {
+        return;
+    }
+    let Some(_install) = lock_install(root) else {
+        return;
+    };
+    let Ok(_slot) = INSTALL_SLOT.try_lock() else {
+        return;
+    };
+    let Ok(_state_lock) = StateLock::acquire(root) else {
+        return;
+    };
+    let mut state = load_state_in(root);
+    let mut dirty = false;
+    for (old_id, new_id) in RENAMED_IDS {
+        let old_dir = root.join(old_id);
+        let new_dir = root.join(new_id);
+        if !old_dir.is_dir() || new_dir.exists() {
+            continue;
+        }
+        let Some(spec) = manifest.models.iter().find(|m| m.id == new_id) else {
+            continue;
+        };
+        let Some(old_info) = state.installed.get(old_id) else {
+            continue;
+        };
+        if old_info.files.is_empty() || record_conflicts(spec, old_info) {
+            continue;
+        }
+        let files_ok = !spec.files.is_empty()
+            && spec.files.iter().all(|f| {
+                old_dir
+                    .join(&f.filename)
+                    .metadata()
+                    .is_ok_and(|md| md.is_file() && (f.size_bytes == 0 || md.len() == f.size_bytes))
+            });
+        if !files_ok || fs::rename(&old_dir, &new_dir).is_err() {
+            continue;
+        }
+        if let Some(mut info) = state.installed.remove(old_id) {
+            info.version = spec.version.clone();
+            info.order = Some(spec.order);
+            info.source_revision = Some(spec.upstream.revision.clone()).filter(|r| !r.is_empty());
+            state.installed.insert(new_id.to_string(), info);
+            dirty = true;
+        }
+    }
+    if dirty {
+        let _ = save_state_in(root, &state);
+    }
 }
 
 pub fn download_or_update_model(

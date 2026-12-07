@@ -11,7 +11,10 @@ use mr_ml::onnx::segmentation::SegmentationModel;
 use mr_ml::onnx::vad::SileroVad;
 use mr_ml::onnx::whisper::Whisper;
 
-use super::asr_engine::{models_root, AsrEngine, LoadPlan, CTC_DIR, GIGAAM_DIR, WHISPER_DIR};
+use super::asr_engine::{
+    models_root, resolve_ctc_dir, resolve_gigaam_dir, AsrEngine, LoadPlan, CTC_DIR, GIGAAM_DIR,
+    WHISPER_DIR,
+};
 
 /// Резолв по `files[]` вшитого манифеста в порядке массива: посторонний файл в
 /// каталоге модели (остаток докачки, ручная копия) не подменяет проверенные веса.
@@ -336,8 +339,8 @@ pub(super) fn ensure_diar_fields(
 
 impl ModelSet {
     fn load(plan: LoadPlan) -> Result<Self, String> {
-        let gigaam_dir = models_root().join(GIGAAM_DIR);
-        let ctc_dir = models_root().join(CTC_DIR);
+        let gigaam_dir = resolve_gigaam_dir();
+        let ctc_dir = resolve_ctc_dir();
         let load_gigaam = matches!(plan.asr, Some(AsrEngine::Gigaam));
         // Два независимых файла по ~225 МБ: чтение и разбор идут параллельно.
         let (gigaam, ctc) = std::thread::scope(|scope| {
@@ -359,9 +362,13 @@ impl ModelSet {
         let gigaam = match gigaam {
             Some(Ok(model)) => Some(model),
             Some(Err(error)) => {
+                let id = gigaam_dir
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or(GIGAAM_DIR);
                 log::error!(
                     target: "model",
-                    id = GIGAAM_DIR,
+                    id = id,
                     dir = gigaam_dir.display().to_string(),
                     error = error;
                     "ev=model.load_failed"
@@ -373,9 +380,13 @@ impl ModelSet {
         let ctc = match ctc {
             Some(Ok(model)) => Some(model),
             Some(Err(error)) => {
+                let id = ctc_dir
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or(CTC_DIR);
                 log::warn!(
                     target: "model",
-                    id = CTC_DIR,
+                    id = id,
                     dir = ctc_dir.display().to_string(),
                     error = error;
                     "ev=model.load_failed"
@@ -475,7 +486,7 @@ mod resolve_tests {
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let (dir, old) = with_data_dir("order");
-        let model = dir.join("models").join("asr-gigaam-v3-rnnt-int8");
+        let model = dir.join("models").join("asr-gigaam-v4-rnnt-int8");
         std::fs::create_dir_all(&model).unwrap();
         for name in [
             "rnnt_advance.onnx",
@@ -485,13 +496,13 @@ mod resolve_tests {
         ] {
             std::fs::write(model.join(name), b"x").unwrap();
         }
-        let found = find_model_file("asr-gigaam-v3-rnnt-int8", ".onnx").expect("файл модели");
+        let found = find_model_file("asr-gigaam-v4-rnnt-int8", ".onnx").expect("файл модели");
         assert_eq!(
             found.file_name().unwrap().to_string_lossy(),
             "rnnt_encoder.onnx",
             "первый файл манифеста, а не мусор в каталоге"
         );
-        let decoder = find_model_file("asr-gigaam-v3-rnnt-int8", "adv").expect("декодер");
+        let decoder = find_model_file("asr-gigaam-v4-rnnt-int8", "adv").expect("декодер");
         assert_eq!(
             decoder.file_name().unwrap().to_string_lossy(),
             "rnnt_advance.onnx"
