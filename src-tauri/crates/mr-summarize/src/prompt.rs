@@ -8,7 +8,7 @@ pub use grammar::{build_verify_with_nonce, verify_batch_grammar, verify_grammar}
 
 /// Версия промпта входит в артефакт: по ней видно, каким промптом получены
 /// итоги.
-pub const PROMPT_VARIANT: &str = "hybrid-v9";
+pub const PROMPT_VARIANT: &str = "hybrid-v10";
 
 fn replace_ascii_ci(text: &str, needle: &str, with: &str) -> String {
     let lower = text.to_ascii_lowercase();

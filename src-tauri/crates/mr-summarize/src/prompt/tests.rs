@@ -196,10 +196,16 @@ fn verify_prompt_unifies_system_and_deduplicates_excerpts_first() {
     assert!(mode_pos < data_pos);
     let data_body = p_mix.user.split(data_marker).nth(1).unwrap();
     assert!(!data_body.contains("MODE:"));
-    let item0_pos = data_body.find("ITEM 0 (decision):").unwrap();
+    let ex_pos = data_body.find("EXCERPTS:").unwrap();
     let ex0_pos = data_body.find("[#0 | Анна]:").unwrap();
-    let item1_pos = data_body.find("ITEM 1 (task):").unwrap();
-    assert!(item0_pos < ex0_pos && ex0_pos < item1_pos);
+    let items_pos = data_body.find("ITEMS:").unwrap();
+    let item0_pos = data_body.find("ITEM 0 (decision, turns: #0, #1):").unwrap();
+    let item1_pos = data_body.find("ITEM 1 (task, turns: #0, #1):").unwrap();
+    assert!(
+        ex_pos < ex0_pos && ex0_pos < items_pos && items_pos < item0_pos && item0_pos < item1_pos
+    );
+    assert_eq!(data_body.matches("[#0 | Анна]:").count(), 1);
+    assert_eq!(data_body.matches("[#1 | Борис]:").count(), 1);
 
     let q_cand = VerifyCandidate {
         id: 0,
@@ -291,6 +297,7 @@ fn strict_verifier_rule_is_added_for_actions_only() {
         "abcd",
     );
     assert!(!claim.system.contains(strict));
+    assert!(!claim.user.contains(strict));
     let question = build_verify_with_nonce(
         preset,
         &turns,
@@ -299,6 +306,7 @@ fn strict_verifier_rule_is_added_for_actions_only() {
         "abcd",
     );
     assert!(!question.system.contains(strict));
+    assert!(!question.user.contains(strict));
     let task = build_verify_with_nonce(
         preset,
         &turns,
@@ -306,7 +314,8 @@ fn strict_verifier_rule_is_added_for_actions_only() {
         Language::Ru,
         "abcd",
     );
-    assert!(task.system.contains(strict));
+    assert_eq!(claim.system, task.system);
+    assert!(task.user.contains(strict));
     // Сверка начинается с поиска опоры, а не с вердикта.
     assert!(task.system.contains("Скопируй в quote"));
 }

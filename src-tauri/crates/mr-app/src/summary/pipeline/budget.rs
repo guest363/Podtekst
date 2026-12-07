@@ -8,11 +8,14 @@ use super::{
 
 pub(super) const REPAIR_RESERVE: u32 = 256;
 
-fn single_pass_max_chars(n_ctx: u32) -> usize {
-    // 30K-симв. потолок проверен корпусом: время -7%, но задачи -5 из 31 - 9B в
-    // одиночном проходе покрывает меньше хронологии. Держим 14K (map-reduce);
-    // 30K имеет смысл возвращать вместе с моделью, тянущей полный охват.
-    14_000.min((n_ctx as usize).saturating_mul(2))
+fn single_pass_max_chars(n_ctx: u32, detail: Detail) -> usize {
+    // 30K-симв. потолок проверен корпусом для Normal/Long: задачи проседали (-5 из 31),
+    // поэтому для них держим 14K (map-reduce). Short ограничен 5 тезисами и помещается в 24K.
+    let cap = match detail {
+        Detail::Short => 24_000,
+        Detail::Normal | Detail::Long => 14_000,
+    };
+    cap.min((n_ctx as usize).saturating_mul(2))
 }
 
 pub(super) fn map_max_events(detail: Detail, chars: usize, chunk_count: usize) -> usize {
@@ -58,6 +61,17 @@ pub(super) fn fits(
     cancel: &CancelToken,
     reserve: u32,
 ) -> Result<bool, SummaryJobError> {
+    let effective_ctx = backend.effective_n_ctx(req.n_ctx);
+    // В байтовом BPE 1 токен >= 1 байта UTF-8; с запасом 64 токена на шаблон чата
+    // короткие запросы (включая все батчи сверки) не требуют HTTP-раундтрипа `/input_tokens`.
+    let upper_tokens = (req.system.len() + req.prompt.len()) as u64
+        + 64
+        + u64::from(req.max_tokens)
+        + u64::from(reserve);
+    if effective_ctx >= 4_096 && upper_tokens <= u64::from(effective_ctx) {
+        cancel.check().map_err(map_backend)?;
+        return Ok(true);
+    }
     let input_tokens = backend
         .count_input_tokens(req, cancel)
         .map_err(map_backend)?;
@@ -80,7 +94,7 @@ pub(super) fn plan(
     chars: usize,
     ctx: &GenCtx<'_>,
 ) -> Result<Plan, SummaryJobError> {
-    let single_char_ceiling = single_pass_max_chars(ctx.info.n_ctx);
+    let single_char_ceiling = single_pass_max_chars(ctx.info.n_ctx, ctx.detail);
     if chars <= single_char_ceiling {
         if let Some(prompt) = single_pass(backend, preset, transcript, ctx)? {
             return Ok(Plan::Single(prompt));
@@ -100,7 +114,7 @@ fn single_pass(
     else {
         return Ok(None);
     };
-    let grammar = structured::single_pass_grammar(preset, ctx.detail);
+    let grammar = structured::single_pass_grammar(preset, ctx.detail, transcript.total_chars());
     let max_tokens = match ctx.detail {
         Detail::Short => 1024,
         Detail::Normal => ctx.max_tokens.min(1792),

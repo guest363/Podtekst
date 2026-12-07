@@ -49,8 +49,14 @@ impl MemoryError {
     }
 }
 
+/// Потоки декодинга LLM: оценка физических P-ядер без SMT/E-ядер (аналогично ORT).
 pub fn threads(logical: usize) -> u32 {
-    logical.clamp(2, 8) as u32
+    (logical / 2).clamp(2, 6) as u32
+}
+
+/// Потоки префилла (`--threads-batch`): батчевые матричные операции масштабируются шире декодинга.
+pub fn batch_threads(logical: usize) -> u32 {
+    logical.clamp(2, 12) as u32
 }
 
 pub fn logical_cores() -> usize {

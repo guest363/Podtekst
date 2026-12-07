@@ -233,7 +233,7 @@ fn action_and_narrative_only_presets_pass_structured_pipeline_and_grounding() {
         let plan = reconcile_map_events(parsed_map.events, &transcript, p);
 
         let active_narr = active_narrative_sections(p, &plan);
-        let synth_g = synthesis_grammar_for(p, Detail::Normal, &active_narr).unwrap();
+        let synth_g = synthesis_grammar_for(p, Detail::Normal, 30_000, &active_narr).unwrap();
         assert_eq!(synth_g.contains("\\\"decisions\\\":"), expect_action);
         let _synth_p = build_synthesis(
             p,

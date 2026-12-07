@@ -356,7 +356,10 @@ pub fn generate(input: &GenerateInput, recording: bool) -> Result<StartOutcome, 
                 "Модель итогов не читается. Скачайте её заново.",
             ));
         };
-        if sha != config::model_sha256() {
+        let allow_custom = std::env::var_os("MR_SUMMARY_ALLOW_CUSTOM").is_some_and(|v| v == "1")
+            && (std::env::var_os("MR_SUMMARY_MODEL").is_some()
+                || std::env::var_os("PODTEKST_SUMMARY_MODEL").is_some());
+        if !allow_custom && sha != config::model_sha256() {
             return Err(ApiError::new(
                 422,
                 "model_corrupt",

@@ -1620,22 +1620,19 @@ fn collect_batch_verdicts_retries_on_err_and_marks_decision_task_low_on_miss() {
 #[test]
 fn verify_grammar_bounds_int_list_and_fields() {
     let task_g = crate::prompt::verify_grammar(VerifyKind::Task);
-    let rejected_rule =
-        "rejected ::= \"{\\\"quote\\\":\" quote \",\\\"status\\\":\\\"rejected\\\"}\"";
-    assert!(task_g.contains(rejected_rule));
+    assert!(task_g.contains("root ::= \"{\\\"quote\\\":\" quote \",\\\"status\\\":\" tail \"}\""));
     // Точные правила фиксируют эскейпы: потеря двойного слэша перед status делает GBNF
     // невалидным, и llama-server отклоняет каждый вызов сверки.
-    let confirmed_rule =
-        "confirmed ::= \"{\\\"quote\\\":\" quote \",\\\"status\\\":\\\"confirmed\\\",\\\"assignee\\\":\" opt-str \",\\\"deadline\\\":\" opt-str \",\\\"turns\\\":\" int-list \"}\"\n";
-    assert!(task_g.contains(confirmed_rule));
-    assert!(task_g.contains("root ::= rejected | confirmed | uncertain"));
+    let task_tail = "tail ::= \"\\\"rejected\\\"\" | \"\\\"confirmed\\\",\\\"assignee\\\":\" opt-str \",\\\"deadline\\\":\" opt-str \",\\\"turns\\\":\" int-list | \"\\\"uncertain\\\",\\\"assignee\\\":\" opt-str \",\\\"deadline\\\":\" opt-str \",\\\"turns\\\":\" int-list \",\\\"note\\\":\" string\n";
+    assert!(task_g.contains(task_tail), "{task_g}");
     assert!(task_g.contains("quote ::= \"\\\"\" char+ \"\\\"\""));
     assert!(task_g.contains("\\\"assignee\\\""));
     assert!(task_g.contains("\\\"deadline\\\""));
     assert!(!task_g.contains("ws ::="));
 
     let dec_g = crate::prompt::verify_grammar(VerifyKind::Decision);
-    assert!(dec_g.contains(rejected_rule));
+    assert!(dec_g
+        .contains("tail ::= \"\\\"rejected\\\"\" | \"\\\"confirmed\\\",\\\"turns\\\":\" int-list"));
     assert!(!dec_g.contains("\\\"assignee\\\""));
     assert!(!dec_g.contains("\\\"deadline\\\""));
 }
@@ -3391,4 +3388,76 @@ fn verifier_batches_never_mix_kinds() {
     let asked: usize = batches.iter().map(Vec::len).sum();
     assert_eq!(asked, 2, "{batches:?}");
     drop(summary);
+}
+
+#[test]
+fn pre_dedupe_and_confident_lecture_skip_redundant_verifier_calls() {
+    let meeting = crate::preset::get("meeting").unwrap();
+    let transcript = Transcript {
+        utterances: vec![u(
+            0.0,
+            "Анна",
+            "Договорились перенести публикацию релизного пакета на четверг.",
+        )],
+    };
+    let parsed = parse::parse(
+        "## Решения\n\
+         - Перенести публикацию релизного пакета на четверг [#0]\n\
+         - Перенести публикацию релизного пакета на четверг. [#0]\n",
+        meeting,
+    )
+    .unwrap();
+    let mut asked = 0usize;
+    let mut verifier = FnVerifier(|candidates: &[VerifyCandidate]| {
+        asked += candidates.len();
+        Ok(candidates
+            .iter()
+            .map(|c| verdict_ok(c.id, None, None, vec![0]))
+            .collect())
+    });
+    let summary = ground_with_verifier(
+        &parsed,
+        &transcript,
+        meeting,
+        Detail::Normal,
+        Language::Ru,
+        &mut NoReranker,
+        &mut verifier,
+    );
+    assert_eq!(asked, 1);
+    assert_eq!(summary.sections[0].items.len(), 1);
+
+    let lecture = crate::preset::get("lecture").unwrap();
+    let lec_transcript = Transcript {
+        utterances: vec![u(
+            0.0,
+            "Лектор",
+            "Архитектура трансформера использует механизм внимания для контекста.",
+        )],
+    };
+    let lec_parsed = parse::parse(
+        "## Ключевые понятия\n- Трансформер опирается на механизм внимания в обработке текста [#0]\n",
+        lecture,
+    )
+    .unwrap();
+    let mut lec_asked = 0usize;
+    let mut lec_scorer = FnScorer(|_: &str, _: &str| 3.0);
+    let mut lec_verifier = FnVerifier(|candidates: &[VerifyCandidate]| {
+        lec_asked += candidates.len();
+        Ok(candidates
+            .iter()
+            .map(|c| verdict_ok(c.id, None, None, vec![0]))
+            .collect())
+    });
+    let lec_summary = ground_with_verifier(
+        &lec_parsed,
+        &lec_transcript,
+        lecture,
+        Detail::Normal,
+        Language::Ru,
+        &mut lec_scorer,
+        &mut lec_verifier,
+    );
+    assert_eq!(lec_asked, 0);
+    assert_eq!(lec_summary.sections[0].items.len(), 1);
 }

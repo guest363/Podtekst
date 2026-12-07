@@ -248,6 +248,7 @@ fn is_discrete_name(name: &str) -> bool {
 
 /// Установленный и проверенный Vulkan-backend. Возвращает CPU-runtime,
 /// к которому подключается плагин: второй llama-server не нужен.
+#[derive(Clone)]
 pub struct GpuRuntime {
     pub runtime: RuntimeInfo,
     pub backend: Option<PathBuf>,
@@ -256,7 +257,26 @@ pub struct GpuRuntime {
     pub integrated: Option<bool>,
 }
 
+static RUNTIME_CACHE: Mutex<Option<Option<GpuRuntime>>> = Mutex::new(None);
+
+pub(super) fn invalidate_runtime_cache() {
+    *RUNTIME_CACHE.lock().unwrap_or_else(|e| e.into_inner()) = None;
+}
+
 pub fn installed_runtime() -> Option<GpuRuntime> {
+    if let Some(cached) = RUNTIME_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+    {
+        return cached.clone();
+    }
+    let resolved = probe_installed_runtime();
+    *RUNTIME_CACHE.lock().unwrap_or_else(|e| e.into_inner()) = Some(resolved.clone());
+    resolved
+}
+
+fn probe_installed_runtime() -> Option<GpuRuntime> {
     if !supported() {
         return None;
     }
@@ -560,6 +580,7 @@ pub fn remove() -> Result<Value, ApiError> {
     }
     *INSTALL.lock().unwrap_or_else(|e| e.into_inner()) = None;
     LAST_INTEGRATED.store(-1, Ordering::Relaxed);
+    invalidate_runtime_cache();
     Ok(status_json())
 }
 
@@ -702,6 +723,7 @@ fn install_worker(pack: &Pack, cancel: &AtomicBool) -> Result<(), InstallError> 
     crate::fsutil::write_atomic(&state_path(), &bytes)
         .map_err(|e| InstallError::Io(e.to_string()))?;
     let _ = std::fs::remove_file(&archive);
+    invalidate_runtime_cache();
     stage(100, "Готово");
     Ok(())
 }

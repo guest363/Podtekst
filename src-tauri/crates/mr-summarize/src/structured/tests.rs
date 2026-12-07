@@ -70,7 +70,7 @@ fn gbnf_grammars_have_flat_strings_and_support_all_10_presets() {
             .filter(|s| matches!(s.role, SectionRole::Plain | SectionRole::Status))
             .map(|s| s.id.as_ref())
             .collect();
-        let synth = synthesis_grammar_for(p, Detail::Normal, &narr_ids)
+        let synth = synthesis_grammar_for(p, Detail::Normal, 30_000, &narr_ids)
             .expect("unified synthesis обязателен");
         assert!(synth.contains("string ::= \"\\\"\" char* \"\\\"\""));
         assert!(!synth.contains("char?"));
@@ -121,7 +121,7 @@ fn custom_preset_and_prefix_stability_for_prompt_cache_work() {
         speaker_secondary: Cow::Borrowed(&[]),
         prompt_version: Cow::Borrowed("custom-v1"),
     };
-    assert!(synthesis_grammar_for(&custom, Detail::Normal, &["findings"]).is_some());
+    assert!(synthesis_grammar_for(&custom, Detail::Normal, 10_000, &["findings"]).is_some());
 
     let transcript = Transcript {
         utterances: vec![
@@ -620,15 +620,22 @@ fn single_pass_grammar_and_synthesis_excerpts_behave_correctly() {
     use crate::preset::Detail;
 
     let meeting = preset::get("meeting").unwrap();
-    let sp_short = single_pass_grammar(meeting, Detail::Short).unwrap();
+    let sp_short = single_pass_grammar(meeting, Detail::Short, 6_000).unwrap();
     assert!(sp_short.contains("\\\"turns\\\":"));
     assert!(!sp_short.contains("event_refs"));
     let root_line = sp_short
         .lines()
         .find(|l| l.starts_with("root ::="))
         .unwrap();
-    assert_eq!(root_line.matches("dec-item").count(), 3);
-    assert_eq!(root_line.matches("task-item").count(), 4);
+    assert_eq!(root_line.matches("dec-item").count(), 2);
+    assert_eq!(root_line.matches("task-item").count(), 3);
+    let sp_norm_short = single_pass_grammar(meeting, Detail::Normal, 8_000).unwrap();
+    let norm_root = sp_norm_short
+        .lines()
+        .find(|l| l.starts_with("root ::="))
+        .unwrap();
+    assert_eq!(norm_root.matches("dec-item").count(), 6);
+    assert_eq!(norm_root.matches("task-item").count(), 7);
 
     let utterances = vec![
         Utterance {

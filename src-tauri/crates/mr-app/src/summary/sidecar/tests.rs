@@ -52,6 +52,15 @@ fn props_mismatch_is_rejected() {
     let wrong_model = ok.replace(config::model_id(), "other");
     let (port, _) = serve("200 OK", Box::leak(wrong_model.into_boxed_str()));
     assert!(!props_ok(port, "t", Path::new("/models/q.gguf"), 8192));
+    let dual = serde_json::json!({
+        "model_alias": config::model_id(),
+        "model_path": "/models/q.gguf",
+        "total_slots": 2,
+        "default_generation_settings": {"n_ctx": 16384}
+    })
+    .to_string();
+    let (port, _) = serve("200 OK", Box::leak(dual.into_boxed_str()));
+    assert!(props_ok(port, "t", Path::new("/models/q.gguf"), 16384));
 }
 
 #[test]

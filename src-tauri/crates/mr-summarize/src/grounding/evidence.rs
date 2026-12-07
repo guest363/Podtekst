@@ -3,7 +3,7 @@ use std::collections::{HashMap, HashSet};
 use crate::artifact::{ItemConfidence, SummaryItem, TaskMeta, Warning};
 use crate::extract::{self, TaskKind};
 use crate::parse::{ParsedItem, ParsedSummary};
-use crate::preset::{Preset, SectionRole};
+use crate::preset::{Preset, ProtocolMode, SectionRole};
 use crate::text::{self, Language, Transcript, Utterance};
 use crate::{cues, deadline};
 
@@ -51,9 +51,12 @@ pub(super) fn verify_all(
     let known = ctx.known;
     let stems = ctx.stems;
 
+    type SeenSig = (HashSet<String>, HashSet<String>);
     let mut results: HashMap<(usize, usize), Option<SummaryItem>> = HashMap::new();
     let mut pending: Vec<PendingReview<'_>> = Vec::new();
     let mut seen_pending: HashSet<(usize, String)> = HashSet::new();
+    let mut seen_stems: HashMap<usize, Vec<SeenSig>> = HashMap::new();
+    let has_action_sections = preset.sections.iter().any(|s| needs_support(s.role));
 
     for (sec_idx, section) in parsed.sections.iter().enumerate() {
         let is_question_sec = matches!(section.id.as_str(), "questions" | "open_topics");
@@ -118,7 +121,14 @@ pub(super) fn verify_all(
                 && (!eval.neural_applied
                     || eval.max_prob >= NEURAL_PLAIN_MIN_PROB
                     || eval.has_lexical_evidence)
-                && (is_question_sec || plain_needs_verification(item, eval, utterances, known))
+                && (is_question_sec
+                    || plain_needs_verification(
+                        item,
+                        eval,
+                        utterances,
+                        known,
+                        preset.protocol_mode == ProtocolMode::Strict || has_action_sections,
+                    ))
             {
                 if is_question_sec {
                     VerifyKind::Question
@@ -153,6 +163,21 @@ pub(super) fn verify_all(
                 results.insert(key, None);
                 continue;
             }
+            let item_stems = text::stem_set(&item.text);
+            let item_nums = super::rules::numeric_tokens(&item.text);
+            let sec_seen = seen_stems.entry(sec_idx).or_default();
+            let near_dup = !item_stems.is_empty()
+                && sec_seen.iter().any(|(prev_stems, prev_nums)| {
+                    *prev_nums == item_nums && {
+                        let union = item_stems.union(prev_stems).count();
+                        union > 0 && item_stems.intersection(prev_stems).count() * 5 >= union * 4
+                    }
+                });
+            if near_dup {
+                results.insert(key, None);
+                continue;
+            }
+            sec_seen.push((item_stems, item_nums));
             pending.push(PendingReview {
                 key,
                 kind,
@@ -166,12 +191,13 @@ pub(super) fn verify_all(
     if !pending.is_empty() && verifier.is_active() {
         // Виды не смешиваются: правило MODE для вопросов модель переносила на факты того же пакета.
         pending.sort_by_key(|p| (p.kind, p.window.first().copied().unwrap_or(0)));
+        let mut jobs: Vec<(&[PendingReview<'_>], Vec<VerifyCandidate>)> = Vec::new();
         for group in pending.chunk_by(|a, b| a.kind == b.kind) {
             let batch_size = if matches!(
                 group[0].kind,
                 VerifyKind::Question | VerifyKind::AttributedClaim
             ) {
-                4
+                5
             } else {
                 MAX_VERIFY_BATCH
             };
@@ -191,43 +217,49 @@ pub(super) fn verify_all(
                         }
                     })
                     .collect();
-                let by_id = collect_batch_verdicts(verifier, &batch, ctx, preset);
+                jobs.push((chunk, batch));
+            }
+        }
+        let batch_refs: Vec<&[VerifyCandidate]> =
+            jobs.iter().map(|(_, batch)| batch.as_slice()).collect();
+        let initial =
+            verifier.verify_claims_batches(&batch_refs, ctx.transcript, preset, ctx.language);
 
-                for (id, p) in chunk.iter().enumerate() {
-                    let outcome = match by_id.get(&id) {
-                        Some(verdict) => {
-                            audit_verdict(p.item, p.kind, p.eval, &p.window, verdict, ctx)
+        for ((chunk, batch), first_result) in jobs.into_iter().zip(initial) {
+            let by_id = resolve_batch_verdicts(verifier, &batch, first_result, ctx, preset);
+
+            for (id, p) in chunk.iter().enumerate() {
+                let outcome = match by_id.get(&id) {
+                    Some(verdict) => audit_verdict(p.item, p.kind, p.eval, &p.window, verdict, ctx),
+                    // Сбой или пропуск в ответе верификатора откатывается к эвристике, но с Low.
+                    None => match p.kind {
+                        VerifyKind::Decision => {
+                            verify_decision(p.item, p.eval, utterances, stems, known)
+                                .map(|it| mark_missing_verifier(it, ctx.language))
                         }
-                        // Сбой или пропуск в ответе верификатора откатывается к эвристике, но с Low.
-                        None => match p.kind {
-                            VerifyKind::Decision => {
-                                verify_decision(p.item, p.eval, utterances, stems, known)
-                                    .map(|it| mark_missing_verifier(it, ctx.language))
-                            }
-                            VerifyKind::Task => {
-                                verify_task(p.item, p.eval, utterances, stems, known, ctx.preset)
-                                    .map(|it| mark_missing_verifier(it, ctx.language))
-                            }
-                            VerifyKind::Question | VerifyKind::AttributedClaim => {
-                                Some(mark_missing_verifier(
-                                    SummaryItem {
-                                        text: p.item.text.clone(),
-                                        role: p.item.role,
-                                        task: None,
-                                        source_turns: cap_source_turns(p.eval.source_turns.clone()),
-                                        confidence: None,
-                                        confidence_note: None,
-                                    },
-                                    ctx.language,
-                                ))
-                            }
-                        },
-                    };
-                    if needs_support(p.item.role) {
-                        emit_outcome_warnings(p.item.role, p.item, &outcome, warnings);
-                    }
-                    results.insert(p.key, outcome);
+                        VerifyKind::Task => {
+                            verify_task(p.item, p.eval, utterances, stems, known, ctx.preset)
+                                .map(|it| mark_missing_verifier(it, ctx.language))
+                        }
+                        VerifyKind::Question | VerifyKind::AttributedClaim => {
+                            Some(mark_missing_verifier(
+                                SummaryItem {
+                                    text: p.item.text.clone(),
+                                    role: p.item.role,
+                                    task: None,
+                                    source_turns: cap_source_turns(p.eval.source_turns.clone()),
+                                    confidence: None,
+                                    confidence_note: None,
+                                },
+                                ctx.language,
+                            ))
+                        }
+                    },
+                };
+                if needs_support(p.item.role) {
+                    emit_outcome_warnings(p.item.role, p.item, &outcome, warnings);
                 }
+                results.insert(p.key, outcome);
             }
         }
     }
@@ -269,6 +301,7 @@ fn plain_needs_verification(
     eval: &ItemEval,
     utterances: &[Utterance],
     known: &[String],
+    strict_or_action_preset: bool,
 ) -> bool {
     if (eval.neural_applied && eval.max_prob < 0.30)
         || item.text.chars().any(|c| c.is_ascii_digit())
@@ -357,6 +390,11 @@ fn plain_needs_verification(
     if neighbor_rebuttal {
         return true;
     }
+    // В описательных пресетах без секций действий (лекции, заметки) уверенная опора реранкера
+    // закрывает тезисы без цифр, отрицаний и возражений без отдельного прогона LLM.
+    if !strict_or_action_preset && eval.neural_applied && eval.max_prob >= 0.45 {
+        return false;
+    }
     let has_source_negation = eval
         .source_turns
         .iter()
@@ -412,7 +450,7 @@ fn plain_needs_verification(
             }
         }
     }
-    if eval.neural_applied && eval.max_prob >= 0.65 && grounded_stems >= 2 && !novel_noun {
+    if eval.neural_applied && eval.max_prob >= 0.45 && grounded_stems >= 2 && !novel_noun {
         return false;
     }
     novel_stem
@@ -437,14 +475,26 @@ fn mark_missing_verifier(mut item: SummaryItem, language: Language) -> SummaryIt
 
 /// Защищает сопоставление вердиктов от сдвига `id` и `assignee` при неполном,
 /// дублированном или сбойном ответе батча: при сбое батча > 1 перепроверяет по одному.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn collect_batch_verdicts(
     verifier: &mut dyn ClaimVerifier,
     batch: &[VerifyCandidate],
     ctx: &CheckCtx<'_>,
     preset: &Preset,
 ) -> HashMap<usize, super::verify::VerifyVerdict> {
+    let first = verifier.verify_claims(batch, ctx.transcript, preset, ctx.language);
+    resolve_batch_verdicts(verifier, batch, first, ctx, preset)
+}
+
+fn resolve_batch_verdicts(
+    verifier: &mut dyn ClaimVerifier,
+    batch: &[VerifyCandidate],
+    first: Result<Vec<super::verify::VerifyVerdict>, String>,
+    ctx: &CheckCtx<'_>,
+    preset: &Preset,
+) -> HashMap<usize, super::verify::VerifyVerdict> {
     let mut by_id = HashMap::new();
-    match verifier.verify_claims(batch, ctx.transcript, preset, ctx.language) {
+    match first {
         Ok(rows) => {
             let mut has_conflict = rows.len() != batch.len();
             for row in &rows {

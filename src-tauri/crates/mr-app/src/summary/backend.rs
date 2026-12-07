@@ -68,6 +68,19 @@ pub trait SummaryBackend: Send {
         cancel: &CancelToken,
         on_event: &mut dyn FnMut(BackendEvent),
     ) -> Result<String, BackendError>;
+    fn parallel_slots(&self) -> usize {
+        1
+    }
+    fn generate_batch(
+        &mut self,
+        reqs: &[GenerateRequest],
+        cancel: &CancelToken,
+        on_event: &mut dyn FnMut(BackendEvent),
+    ) -> Vec<Result<String, BackendError>> {
+        reqs.iter()
+            .map(|req| self.generate(req, cancel, on_event))
+            .collect()
+    }
     fn shutdown(&mut self);
     fn last_load_ms(&self) -> u64 {
         0

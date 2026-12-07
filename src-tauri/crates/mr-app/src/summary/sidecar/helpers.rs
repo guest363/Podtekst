@@ -67,17 +67,28 @@ pub(super) struct GpuArgs {
     pub integrated: Option<bool>,
 }
 
-/// Без GPU/mlock/-march. Один слот: параллельные запросы раздувают KV и RSS,
-/// а суммаризация и так последовательная. Sampling задаётся в теле запроса,
-/// а не флагами сервера.
+/// Два слота с общим KV-буфером ускоряют пакетный декодинг map/verify (~1.7× на Qwen3.5-9B)
+/// без удвоения памяти KV; на урезанном 8K CPU-контексте держим 1 слот.
+pub(super) fn parallel_slots(n_ctx: u32) -> u32 {
+    if n_ctx >= config::CONTEXT_STANDARD_RAM_TOKENS {
+        2
+    } else {
+        1
+    }
+}
+
+/// Без mlock/-march. Sampling задаётся в теле запроса, а не флагами сервера.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn build_args(
     model_path: &Path,
     port: u16,
     token_path: &Path,
     threads: u32,
+    threads_batch: u32,
     n_ctx: u32,
     gpu: GpuArgs,
 ) -> Vec<String> {
+    let slots = parallel_slots(n_ctx);
     // На встроенной графике (UMA) большие батчи 2048/512 превышают предел
     // времени очереди i915 rcs0 (hangcheck -> ErrorDeviceLost); 1024/256
     // укладываются в один квант планировщика.
@@ -94,7 +105,7 @@ pub(super) fn build_args(
         "--port".to_string(),
         port.to_string(),
         "--parallel".to_string(),
-        "1".to_string(),
+        slots.to_string(),
         "--ctx-size".to_string(),
         n_ctx.to_string(),
         // Замер на 4B Q4/8 потоках: pp4096 54.6 против 50.1 t/s при 512/128,
@@ -105,6 +116,8 @@ pub(super) fn build_args(
         ubatch_size.to_string(),
         "--threads".to_string(),
         threads.to_string(),
+        "--threads-batch".to_string(),
+        threads_batch.max(threads).to_string(),
         // 16k контекста с q8 KV: память как у 8k f16, prefill заметно короче.
         "--flash-attn".to_string(),
         "on".to_string(),
@@ -124,6 +137,9 @@ pub(super) fn build_args(
         "--alias".to_string(),
         config::model_id().to_string(),
     ];
+    if slots > 1 {
+        args.push("--kv-unified".to_string());
+    }
     if gpu.layers > 0 {
         if let Some(index) = gpu.device {
             args.extend(["--device".to_string(), format!("Vulkan{index}")]);

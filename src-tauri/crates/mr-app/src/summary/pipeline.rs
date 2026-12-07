@@ -138,6 +138,8 @@ pub fn run(
     let prepare_load_ms = backend.last_load_ms();
     let prepare_ms = (prepare_started.elapsed().as_millis() as u64).saturating_sub(prepare_load_ms);
     let generate_started = Instant::now();
+    // Прогреваем ONNX-реранкер в фоне параллельно с генерацией, чтобы скрыть его холодную загрузку.
+    let reranker_warmup = spawn_reranker_warmup(&info.runtime);
     let single = matches!(&plan, budget::Plan::Single(_));
     let (parsed, last_request) = match plan {
         budget::Plan::Single(prompt) => {
@@ -192,6 +194,9 @@ pub fn run(
     });
     let mut verify_ms = 0u64;
     let started_grounding = Instant::now();
+    if let Some(handle) = reranker_warmup {
+        let _ = handle.join();
+    }
     let mut scorer = build_pair_scorer(&info.runtime);
     let verify_nonce = prompt::new_nonce(&transcript.utterances);
     let mut grounded = {
@@ -625,6 +630,37 @@ struct BackendClaimVerifier<'a> {
     verify_nonce: &'a str,
 }
 
+impl BackendClaimVerifier<'_> {
+    fn build_request(
+        &self,
+        candidates: &[VerifyCandidate],
+        transcript: &Transcript,
+        preset: &preset::Preset,
+        language: text::Language,
+    ) -> PromptRequest {
+        let verify_prompt = prompt::build_verify_with_nonce(
+            preset,
+            &transcript.utterances,
+            candidates,
+            language,
+            self.verify_nonce,
+        );
+        let grammar = if candidates.len() == 1 {
+            prompt::verify_grammar(candidates[0].kind)
+        } else {
+            prompt::verify_batch_grammar(candidates)
+        };
+        // Короткая цитата 3–8 слов + статус + поля укладываются в 160 токенов на пункт.
+        let verify_max_tokens = (candidates.len() as u32).saturating_mul(160).max(224);
+        let mut req = request(self.info, verify_prompt, verify_max_tokens, Some(grammar));
+        req.req.temperature = 0.0;
+        req.req.top_p = 1.0;
+        req.req.repeat_penalty = 1.0;
+        req.req.presence_penalty = None;
+        req
+    }
+}
+
 impl ClaimVerifier for BackendClaimVerifier<'_> {
     fn is_active(&self) -> bool {
         // FakeBackend в контрактных тестах имитирует только генерацию Markdown.
@@ -642,25 +678,7 @@ impl ClaimVerifier for BackendClaimVerifier<'_> {
             return Ok(Vec::new());
         }
         self.cancel.check().map_err(|_| "cancelled".to_string())?;
-        let verify_prompt = prompt::build_verify_with_nonce(
-            preset,
-            &transcript.utterances,
-            candidates,
-            language,
-            self.verify_nonce,
-        );
-        let grammar = if candidates.len() == 1 {
-            prompt::verify_grammar(candidates[0].kind)
-        } else {
-            prompt::verify_batch_grammar(candidates)
-        };
-        // Цитата перед статусом удлиняет каждый вердикт, поэтому буфер на пункт больше прежних 160.
-        let verify_max_tokens = (candidates.len() as u32).saturating_mul(224).max(256);
-        let mut req = request(self.info, verify_prompt, verify_max_tokens, Some(grammar));
-        req.req.temperature = 0.0;
-        req.req.top_p = 1.0;
-        req.req.repeat_penalty = 1.0;
-        req.req.presence_penalty = None;
+        let req = self.build_request(candidates, transcript, preset, language);
         if !budget::fits(self.backend, &req.req, self.cancel, 0).unwrap_or(false) {
             return Err("verify prompt exceeds context".to_string());
         }
@@ -674,6 +692,62 @@ impl ClaimVerifier for BackendClaimVerifier<'_> {
             .map_err(|e| format!("{e:?}"))?;
         let (clean, _) = screen_output(raw, &req.nonce);
         mr_summarize::grounding::parse_verdicts_json(&clean)
+    }
+
+    fn verify_claims_batches(
+        &mut self,
+        batches: &[&[VerifyCandidate]],
+        transcript: &Transcript,
+        preset: &preset::Preset,
+        language: text::Language,
+    ) -> Vec<Result<Vec<VerifyVerdict>, String>> {
+        if batches.len() <= 1 || self.backend.parallel_slots() <= 1 {
+            return batches
+                .iter()
+                .map(|batch| self.verify_claims(batch, transcript, preset, language))
+                .collect();
+        }
+        let mut out: Vec<Option<Result<Vec<VerifyVerdict>, String>>> =
+            (0..batches.len()).map(|_| None).collect();
+        let mut runnable: Vec<(usize, PromptRequest)> = Vec::new();
+        for (idx, batch) in batches.iter().enumerate() {
+            if batch.is_empty() {
+                out[idx] = Some(Ok(Vec::new()));
+                continue;
+            }
+            if self.cancel.check().is_err() {
+                out[idx] = Some(Err("cancelled".to_string()));
+                continue;
+            }
+            let req = self.build_request(batch, transcript, preset, language);
+            if !budget::fits(self.backend, &req.req, self.cancel, 0).unwrap_or(false) {
+                out[idx] = Some(Err("verify prompt exceeds context".to_string()));
+                continue;
+            }
+            runnable.push((idx, req));
+        }
+        if !runnable.is_empty() {
+            let reqs: Vec<GenerateRequest> = runnable.iter().map(|(_, p)| p.req.clone()).collect();
+            let mut forward = |mut ev: BackendEvent| {
+                ev.phase = Phase::Verify;
+                (self.on_event)(ev);
+            };
+            let raw_results = self
+                .backend
+                .generate_batch(&reqs, self.cancel, &mut forward);
+            for ((idx, prompt_req), raw_res) in runnable.into_iter().zip(raw_results) {
+                out[idx] = Some(match raw_res {
+                    Ok(raw) => {
+                        let (clean, _) = screen_output(raw, &prompt_req.nonce);
+                        mr_summarize::grounding::parse_verdicts_json(&clean)
+                    }
+                    Err(e) => Err(format!("{e:?}")),
+                });
+            }
+        }
+        out.into_iter()
+            .map(|r| r.unwrap_or_else(|| Err("verify batch skipped".to_string())))
+            .collect()
     }
 }
 
@@ -720,6 +794,48 @@ pub(super) fn clear_reranker_cache() {
     #[cfg(feature = "onnx")]
     if let Some(cache) = RERANKER_CACHE.get() {
         *cache.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+}
+
+fn spawn_reranker_warmup(runtime: &str) -> Option<std::thread::JoinHandle<()>> {
+    if runtime == "fake" {
+        return None;
+    }
+    #[cfg(feature = "onnx")]
+    {
+        let (dir, from_env) = super::catalog::reranker_dir()?;
+        let cache = RERANKER_CACHE.get_or_init(|| std::sync::Mutex::new(None));
+        if cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .is_some_and(|c| c.dir == dir)
+        {
+            return None;
+        }
+        let min_free = config::reranker_required_free_mb();
+        let enough_ram = from_env
+            || crate::sysmem::available_bytes()
+                .is_none_or(|bytes| bytes / (1024 * 1024) >= min_free);
+        if !enough_ram {
+            return None;
+        }
+        std::thread::Builder::new()
+            .name("summary-reranker-load".to_string())
+            .spawn(move || {
+                if let Ok(reranker) = mr_ml::onnx::BgeReranker::load(&dir) {
+                    let cache = RERANKER_CACHE.get_or_init(|| std::sync::Mutex::new(None));
+                    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+                    if guard.is_none() {
+                        *guard = Some(CachedReranker { dir, reranker });
+                    }
+                }
+            })
+            .ok()
+    }
+    #[cfg(not(feature = "onnx"))]
+    {
+        None
     }
 }
 

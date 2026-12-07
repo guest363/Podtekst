@@ -3,9 +3,12 @@ use super::*;
 #[test]
 fn threads_cap_and_floor() {
     assert_eq!(threads(1), 2);
-    assert_eq!(threads(4), 4);
-    assert_eq!(threads(8), 8);
-    assert_eq!(threads(20), 8);
+    assert_eq!(threads(4), 2);
+    assert_eq!(threads(8), 4);
+    assert_eq!(threads(20), 6);
+    assert_eq!(batch_threads(1), 2);
+    assert_eq!(batch_threads(8), 8);
+    assert_eq!(batch_threads(20), 12);
 }
 
 #[cfg(not(target_os = "android"))]

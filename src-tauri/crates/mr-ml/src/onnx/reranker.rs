@@ -5,9 +5,9 @@ use super::accel::SessionProfile;
 use super::session::{OrtSession, ShapeDataI64};
 use super::unigram::UnigramTokenizer;
 
-// Потолок 512 токенов и батч 4 удерживают RSS реранкера в безопасных пределах:
-// при 8192×16 матрица внимания BGE давала пики до ~28 GiB и OOM-kill.
-pub const MAX_RERANK_TOKENS: usize = 512;
+// Потолок 256 токенов и батч 4 удерживают RSS реранкера и ускоряют квадратичное внимание:
+// 1 тезис + 3 реплики укладываются в 256 токенов, а при 8192×16 матрица давала пики до ~28 GiB.
+pub const MAX_RERANK_TOKENS: usize = 256;
 const RERANK_BATCH_SIZE: usize = 4;
 
 /// Локальный кросс-энкодер `bge-reranker-v2-m3` INT8 поверх ONNX Runtime.

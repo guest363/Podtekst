@@ -84,7 +84,7 @@ fn meeting_just_over_single_pass_is_not_one_chunk() {
         retry: &mut Default::default(),
         language: Language::Ru,
     };
-    let lines = single_pass_max_chars(info.n_ctx) / 70 + 5;
+    let lines = single_pass_max_chars(info.n_ctx, Detail::Long) / 70 + 5;
     let transcript = Transcript {
         utterances: (0..lines)
             .map(|i| Utterance {
@@ -94,7 +94,7 @@ fn meeting_just_over_single_pass_is_not_one_chunk() {
             })
             .collect(),
     };
-    assert!(transcript.total_chars() > single_pass_max_chars(info.n_ctx));
+    assert!(transcript.total_chars() > single_pass_max_chars(info.n_ctx, Detail::Long));
     let plan = map_plan(
         &mut backend,
         preset::require("meeting").unwrap(),
@@ -129,9 +129,10 @@ fn map_event_and_token_budgets_scale_with_recording_length() {
 
 #[test]
 fn single_pass_ceiling_scales_with_context() {
-    assert_eq!(single_pass_max_chars(4_096), 8_192);
-    assert_eq!(single_pass_max_chars(16_384), 14_000);
-    assert_eq!(single_pass_max_chars(32_768), 14_000);
+    assert_eq!(single_pass_max_chars(4_096, Detail::Normal), 8_192);
+    assert_eq!(single_pass_max_chars(16_384, Detail::Normal), 14_000);
+    assert_eq!(single_pass_max_chars(32_768, Detail::Long), 14_000);
+    assert_eq!(single_pass_max_chars(16_384, Detail::Short), 24_000);
 }
 
 struct NarrowCtxBackend(FakeBackend);
@@ -188,4 +189,36 @@ fn fits_respects_effective_backend_context_cap() {
         grammar: None,
     };
     assert!(!fits(&mut backend, &req, &CancelToken::new(), 0).unwrap());
+
+    struct PanicTokenCount(FakeBackend);
+    impl SummaryBackend for PanicTokenCount {
+        fn probe(
+            &mut self,
+        ) -> Result<crate::summary::backend::BackendInfo, crate::summary::backend::BackendError>
+        {
+            self.0.probe()
+        }
+        fn count_input_tokens(
+            &mut self,
+            _: &GenerateRequest,
+            _: &CancelToken,
+        ) -> Result<u32, crate::summary::backend::BackendError> {
+            panic!("fast-path обязан пропустить HTTP-подсчёт для короткого промпта");
+        }
+        fn generate(
+            &mut self,
+            req: &GenerateRequest,
+            cancel: &CancelToken,
+            on_event: &mut dyn FnMut(crate::summary::backend::BackendEvent),
+        ) -> Result<String, crate::summary::backend::BackendError> {
+            self.0.generate(req, cancel, on_event)
+        }
+        fn shutdown(&mut self) {}
+    }
+    let mut fast = PanicTokenCount(FakeBackend::new("ok"));
+    let small = GenerateRequest {
+        prompt: "короткий запрос".into(),
+        ..req
+    };
+    assert!(fits(&mut fast, &small, &CancelToken::new(), 0).unwrap());
 }

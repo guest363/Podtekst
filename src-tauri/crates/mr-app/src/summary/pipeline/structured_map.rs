@@ -22,73 +22,113 @@ pub(super) fn run_structured_map(
 ) -> Result<ParsedSummary, SummaryJobError> {
     let mut parser_recovered = 0usize;
     let mut map_injection = 0usize;
-    let reconciled = if let Some(cached) =
-        reconcile_cache_key.and_then(super::super::cache::get_reconciled)
-    {
-        parser_recovered = cached.parser_recovered;
-        map_injection = cached.injection_flagged;
-        for w in cached.warnings {
-            if !warnings.contains(&w) {
-                warnings.push(w);
+    let reconciled =
+        if let Some(cached) = reconcile_cache_key.and_then(super::super::cache::get_reconciled) {
+            parser_recovered = cached.parser_recovered;
+            map_injection = cached.injection_flagged;
+            for w in cached.warnings {
+                if !warnings.contains(&w) {
+                    warnings.push(w);
+                }
             }
-        }
-        cached.plan
-    } else {
-        let chunk_count = plan.requests.len();
-        let total_turns = transcript.utterances.len();
-        let mut all_events = Vec::new();
-        let mut empty_chunks = 0usize;
-        let mut stage1_warnings = Vec::new();
+            cached.plan
+        } else {
+            let chunk_count = plan.requests.len();
+            let total_turns = transcript.utterances.len();
+            let mut all_events = Vec::new();
+            let mut empty_chunks = 0usize;
+            let mut stage1_warnings = Vec::new();
+            let slots = backend.parallel_slots().max(1);
+            let items: Vec<(PromptRequest, mr_summarize::chunk::Chunk)> = plan
+                .requests
+                .into_iter()
+                .zip(plan.chunks)
+                .map(|(mut prompt_req, chunk)| {
+                    // В map-reduce штраф за повтор бьёт по структурным токенам каждого следующего события:
+                    // плотная часть встречи закрывалась списком из 8 событий вместо 12.
+                    if chunk_count > 1 {
+                        prompt_req.req.repeat_penalty = 1.0;
+                    }
+                    (prompt_req, chunk)
+                })
+                .collect();
 
-        for (index, (prompt_req, chunk)) in plan.requests.into_iter().zip(plan.chunks).enumerate() {
-            // В map-reduce штраф за повтор бьёт по структурным токенам каждого следующего события:
-            // плотная часть встречи закрывалась списком из 8 событий вместо 12.
-            let mut prompt_req = prompt_req;
-            if chunk_count > 1 {
-                prompt_req.req.repeat_penalty = 1.0;
+            let mut cursor = 0usize;
+            while cursor < items.len() {
+                ctx.cancel.check().map_err(map_backend)?;
+                (ctx.on_event)(BackendEvent {
+                    phase: Phase::Map,
+                    tokens_done: cursor as u32,
+                    tokens_total: chunk_count as u32,
+                });
+                let take = map_wave_size(&items[cursor..], slots, ctx.info.n_ctx);
+                if take == 1 {
+                    let (prompt_req, chunk) = &items[cursor];
+                    let chunk_out =
+                        run_map_chunk(backend, prompt_req, *chunk, cursor, total_turns, ctx)?;
+                    map_injection += chunk_out.injected;
+                    parser_recovered += chunk_out.recovered;
+                    if chunk_out.events.is_empty() {
+                        empty_chunks += 1;
+                    }
+                    all_events.extend(chunk_out.events);
+                } else {
+                    let reqs: Vec<_> = items[cursor..cursor + take]
+                        .iter()
+                        .map(|(p, _)| p.req.clone())
+                        .collect();
+                    let raw_results = backend.generate_batch(&reqs, ctx.cancel, ctx.on_event);
+                    for (offset, raw_res) in raw_results.into_iter().enumerate() {
+                        let index = cursor + offset;
+                        let (prompt_req, chunk) = &items[index];
+                        let raw = raw_res.map_err(map_backend)?;
+                        let chunk_out = finish_map_chunk(
+                            backend,
+                            prompt_req,
+                            *chunk,
+                            index,
+                            total_turns,
+                            raw,
+                            ctx,
+                        )?;
+                        map_injection += chunk_out.injected;
+                        parser_recovered += chunk_out.recovered;
+                        if chunk_out.events.is_empty() {
+                            empty_chunks += 1;
+                        }
+                        all_events.extend(chunk_out.events);
+                    }
+                }
+                cursor += take;
             }
-            ctx.cancel.check().map_err(map_backend)?;
-            (ctx.on_event)(BackendEvent {
-                phase: Phase::Map,
-                tokens_done: index as u32,
-                tokens_total: chunk_count as u32,
-            });
-            let chunk_out = run_map_chunk(backend, &prompt_req, chunk, index, total_turns, ctx)?;
-            map_injection += chunk_out.injected;
-            parser_recovered += chunk_out.recovered;
-            if chunk_out.events.is_empty() {
-                empty_chunks += 1;
-            }
-            all_events.extend(chunk_out.events);
-        }
 
-        if empty_chunks * 10 > chunk_count * 3 {
-            stage1_warnings.push(Warning::CoverageLow);
-            if !warnings.contains(&Warning::CoverageLow) {
-                warnings.push(Warning::CoverageLow);
+            if empty_chunks * 10 > chunk_count * 3 {
+                stage1_warnings.push(Warning::CoverageLow);
+                if !warnings.contains(&Warning::CoverageLow) {
+                    warnings.push(Warning::CoverageLow);
+                }
             }
-        }
-        if all_events.is_empty() {
-            return Err(SummaryJobError::InvalidOutput);
-        }
+            if all_events.is_empty() {
+                return Err(SummaryJobError::InvalidOutput);
+            }
 
-        let built = structured::reconcile_map_events(all_events, transcript, preset);
-        if built.events.is_empty() {
-            return Err(SummaryJobError::InvalidOutput);
-        }
-        if let Some(key) = reconcile_cache_key {
-            super::super::cache::put_reconciled(
-                key.to_owned(),
-                super::super::cache::CachedReconciled {
-                    plan: built.clone(),
-                    warnings: stage1_warnings,
-                    parser_recovered,
-                    injection_flagged: map_injection,
-                },
-            );
-        }
-        built
-    };
+            let built = structured::reconcile_map_events(all_events, transcript, preset);
+            if built.events.is_empty() {
+                return Err(SummaryJobError::InvalidOutput);
+            }
+            if let Some(key) = reconcile_cache_key {
+                super::super::cache::put_reconciled(
+                    key.to_owned(),
+                    super::super::cache::CachedReconciled {
+                        plan: built.clone(),
+                        warnings: stage1_warnings,
+                        parser_recovered,
+                        injection_flagged: map_injection,
+                    },
+                );
+            }
+            built
+        };
 
     (ctx.on_event)(BackendEvent {
         phase: Phase::Reduce,
@@ -106,7 +146,7 @@ pub(super) fn run_structured_map(
             output_language,
             ctx.detail,
         ),
-        structured::synthesis_grammar_for(preset, ctx.detail, &active_narr),
+        structured::synthesis_grammar_for(preset, ctx.detail, chars, &active_narr),
     ) {
         let mut req = request(
             ctx.info,
@@ -173,6 +213,34 @@ struct ChunkOutcome {
     recovered: usize,
 }
 
+/// В режиме `--kv-unified` параллельная волна чанков должна суммарно помещаться в `n_ctx`.
+fn map_wave_size(
+    remaining: &[(PromptRequest, mr_summarize::chunk::Chunk)],
+    slots: usize,
+    n_ctx: u32,
+) -> usize {
+    if slots <= 1 || remaining.len() <= 1 {
+        return 1;
+    }
+    let est = |p: &PromptRequest| -> usize {
+        (p.req.system.chars().count() + p.req.prompt.chars().count()).div_ceil(2)
+            + p.req.max_tokens as usize
+            + 256
+    };
+    let cap = n_ctx as usize;
+    let mut sum = est(&remaining[0].0);
+    let mut take = 1;
+    while take < slots && take < remaining.len() {
+        let next = est(&remaining[take].0);
+        if sum + next > cap {
+            break;
+        }
+        sum += next;
+        take += 1;
+    }
+    take
+}
+
 fn run_map_chunk(
     backend: &mut dyn SummaryBackend,
     prompt_req: &PromptRequest,
@@ -184,6 +252,18 @@ fn run_map_chunk(
     let raw = backend
         .generate(&prompt_req.req, ctx.cancel, ctx.on_event)
         .map_err(map_backend)?;
+    finish_map_chunk(backend, prompt_req, chunk, index, total_turns, raw, ctx)
+}
+
+fn finish_map_chunk(
+    backend: &mut dyn SummaryBackend,
+    prompt_req: &PromptRequest,
+    chunk: mr_summarize::chunk::Chunk,
+    index: usize,
+    total_turns: usize,
+    raw: String,
+    ctx: &mut GenCtx<'_>,
+) -> Result<ChunkOutcome, SummaryJobError> {
     let (clean, leaked) = screen_output(raw, &prompt_req.nonce);
     let mut total_inj = usize::from(leaked);
     if let Ok(res) =

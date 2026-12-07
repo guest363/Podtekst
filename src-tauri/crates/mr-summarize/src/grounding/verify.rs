@@ -11,8 +11,8 @@ use super::evidence::{cancelled_after, CheckCtx};
 use super::rerank::{ItemEval, MAX_SOURCE_TURNS};
 use super::rules::{decision_topic, numbers_supported_with_speakers, strip_ungrounded_condition};
 
-// Двухсемейная сверка (действия и обзор/вопросы) ограничивает окно 3 смежными пунктами.
-pub const MAX_VERIFY_BATCH: usize = 3;
+// При дедуплицированном блоке EXCERPTS 4 действия укладываются в одно компактное окно.
+pub const MAX_VERIFY_BATCH: usize = 4;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum VerifyKind {
@@ -58,6 +58,19 @@ pub trait ClaimVerifier {
         preset: &Preset,
         language: Language,
     ) -> Result<Vec<VerifyVerdict>, String>;
+
+    fn verify_claims_batches(
+        &mut self,
+        batches: &[&[VerifyCandidate]],
+        transcript: &Transcript,
+        preset: &Preset,
+        language: Language,
+    ) -> Vec<Result<Vec<VerifyVerdict>, String>> {
+        batches
+            .iter()
+            .map(|batch| self.verify_claims(batch, transcript, preset, language))
+            .collect()
+    }
 }
 
 /// Заглушка без LLM-проверки: оставляет только детерминированный fast-path.
