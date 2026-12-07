@@ -8,8 +8,8 @@ copyright-уведомления пакетов - в upstream-репозитор
 
 ## Сводка
 
-* Всего пакетов: 573
-* `MIT OR Apache-2.0` - 271
+* Всего пакетов: 574
+* `MIT OR Apache-2.0` - 272
 * `MIT` - 117
 * `Apache-2.0 OR MIT` - 56
 * `Zlib OR Apache-2.0 OR MIT` - 20
@@ -52,7 +52,7 @@ copyright-уведомления пакетов - в upstream-репозитор
 | `anstyle-query` | 1.1.5 | MIT OR Apache-2.0 | https://github.com/rust-cli/anstyle.git |
 | `anstyle-wincon` | 3.0.11 | MIT OR Apache-2.0 | https://github.com/rust-cli/anstyle.git |
 | `anyhow` | 1.0.104 | MIT OR Apache-2.0 | https://github.com/dtolnay/anyhow |
-| `apple-cf` | 0.11.7 | MIT OR Apache-2.0 | https://github.com/doom-fish/apple-cf-rs |
+| `apple-cf` | 0.12.0 | MIT OR Apache-2.0 | https://github.com/doom-fish/apple-cf-rs |
 | `apple-metal` | 0.10.4 | MIT OR Apache-2.0 | https://github.com/doom-fish/apple-metal-rs |
 | `arrayvec` | 0.7.8 | MIT OR Apache-2.0 | https://github.com/bluss/arrayvec |
 | `ascii` | 1.1.0 | Apache-2.0 OR MIT | https://github.com/tomprogrammer/rust-ascii |
@@ -147,6 +147,7 @@ copyright-уведомления пакетов - в upstream-репозитор
 | `dlopen2_derive` | 0.4.3 | MIT | https://github.com/OpenByteDev/dlopen2 |
 | `dom_query` | 0.28.0 | MIT | https://github.com/niklak/dom_query |
 | `doom-fish-utils` | 0.4.3 | MIT OR Apache-2.0 | https://github.com/doom-fish/doom-fish-utils |
+| `doom-fish-utils` | 0.5.0 | MIT OR Apache-2.0 | https://github.com/doom-fish/doom-fish-utils |
 | `dpi` | 0.1.2 | Apache-2.0 AND MIT | https://github.com/rust-windowing/winit |
 | `dtoa` | 1.0.11 | MIT OR Apache-2.0 | https://github.com/dtolnay/dtoa |
 | `dtoa-short` | 0.3.5 | MPL-2.0 | https://github.com/upsuper/dtoa-short |
@@ -387,7 +388,7 @@ copyright-уведомления пакетов - в upstream-репозитор
 | `schemars` | 1.2.3 | MIT | https://github.com/GREsau/schemars |
 | `schemars_derive` | 0.8.22 | MIT | https://github.com/GREsau/schemars |
 | `scopeguard` | 1.2.0 | MIT OR Apache-2.0 | https://github.com/bluss/scopeguard |
-| `screencapturekit` | 11.1.2 | MIT OR Apache-2.0 | https://github.com/doom-fish/screencapturekit-rs |
+| `screencapturekit` | 12.0.0 | MIT OR Apache-2.0 | https://github.com/doom-fish/screencapturekit-rs |
 | `security-framework` | 3.7.0 | MIT OR Apache-2.0 | https://github.com/kornelski/rust-security-framework |
 | `security-framework-sys` | 2.17.0 | MIT OR Apache-2.0 | https://github.com/kornelski/rust-security-framework |
 | `selectors` | 0.38.0 | MPL-2.0 | https://github.com/servo/stylo |
