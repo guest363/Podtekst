@@ -66,6 +66,11 @@ fn parse_threads_override(spec: &str, file: &str, intra_threads: usize) -> Optio
     fallback
 }
 
+enum ModelSource<'a> {
+    File(&'a Path),
+    Memory(&'a [u8]),
+}
+
 impl OrtSession {
     pub fn load(path: &Path, intra_threads: usize) -> Result<Self, String> {
         Self::load_with_profile(path, intra_threads, SessionProfile::CpuOnly)
@@ -79,8 +84,36 @@ impl OrtSession {
         Self::load_with_probe(path, intra_threads, profile, |_| Ok(()))
     }
 
+    pub fn load_from_memory(
+        bytes: &[u8],
+        label: &Path,
+        intra_threads: usize,
+        profile: SessionProfile,
+    ) -> Result<Self, String> {
+        Self::load_source(
+            ModelSource::Memory(bytes),
+            label,
+            intra_threads,
+            profile,
+            |_| Ok(()),
+        )
+    }
+
     pub fn load_with_probe<F>(
         path: &Path,
+        intra_threads: usize,
+        profile: SessionProfile,
+        probe: F,
+    ) -> Result<Self, String>
+    where
+        F: Fn(&mut Self) -> Result<(), String>,
+    {
+        Self::load_source(ModelSource::File(path), path, intra_threads, profile, probe)
+    }
+
+    fn load_source<F>(
+        source: ModelSource<'_>,
+        label: &Path,
         intra_threads: usize,
         profile: SessionProfile,
         probe: F,
@@ -92,7 +125,7 @@ impl OrtSession {
         let env = global_env()?;
         let accel = detected_accel();
         let candidates = accel.candidates(profile);
-        let file_label = path
+        let file_label = label
             .file_name()
             .map(|n| n.to_string_lossy().to_string())
             .unwrap_or_default();
@@ -100,7 +133,7 @@ impl OrtSession {
 
         let mut loaded: Option<Self> = None;
         for provider in candidates {
-            match Self::try_provider(&env, path, intra_threads, provider, accel) {
+            match Self::try_provider(&env, &source, label, intra_threads, provider, accel) {
                 Ok(mut session) => {
                     if provider != ExecutionProviderKind::Cpu {
                         if let Err(err) = probe(&mut session) {
@@ -135,12 +168,16 @@ impl OrtSession {
         }
 
         let loaded = loaded.ok_or_else(|| format!("не удалось загрузить {file_label}"))?;
+        let bytes = match source {
+            ModelSource::File(path) => std::fs::metadata(path).map(|m| m.len()).unwrap_or(0),
+            ModelSource::Memory(buf) => buf.len() as u64,
+        };
         log::info!(
             target: "model",
             file = loaded.label.clone(),
             provider = loaded.provider.as_str(),
             device = loaded.device_name.as_deref().unwrap_or_else(|| loaded.provider.as_str()),
-            bytes = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0),
+            bytes = bytes,
             elapsed_ms = started.elapsed().as_millis() as u64,
             inputs = format!("{:?}", loaded.input_names),
             outputs = format!("{:?}", loaded.output_names),
@@ -158,9 +195,14 @@ impl OrtSession {
         self.device_name.as_deref()
     }
 
+    pub(crate) fn session_mut(&mut self) -> &mut ort::session::Session {
+        &mut self.session
+    }
+
     fn try_provider(
         env: &Arc<Environment>,
-        path: &Path,
+        source: &ModelSource<'_>,
+        label: &Path,
         intra_threads: usize,
         provider: ExecutionProviderKind,
         accel: &AccelInfo,
@@ -171,10 +213,12 @@ impl OrtSession {
             Self::base_builder(env, intra_threads, memory_pattern).map_err(|e| ("builder", e))?;
         let (mut builder, device_name) =
             Self::attach_provider(builder, provider, accel).map_err(|e| ("register", e))?;
-        let session = builder
-            .commit_from_file(path)
-            .map_err(|e| ("commit", e.to_string()))?;
-        Ok(Self::from_session(session, path, provider, device_name))
+        let session = match source {
+            ModelSource::File(path) => builder.commit_from_file(path),
+            ModelSource::Memory(bytes) => builder.commit_from_memory(bytes),
+        }
+        .map_err(|e| ("commit", e.to_string()))?;
+        Ok(Self::from_session(session, label, provider, device_name))
     }
 
     fn attach_provider(
@@ -482,8 +526,21 @@ mod tests {
             parse_threads_override(spec, "rnnt_encoder.onnx", 0),
             Some(4)
         );
-        // Явный выбор кода (VAD = 1 поток) звёздочкой не перекрывается.
+        // Явный выбор кода (VAD = 1, PyAnnote = 4) звёздочкой не перекрывается,
+        // но точное имя модели из MR_ORT_THREADS перекрывает и явное число потоков.
         assert_eq!(parse_threads_override(spec, "silero_vad.onnx", 1), None);
+        assert_eq!(
+            parse_threads_override(spec, "pyannote-segmentation-3.0.onnx", 4),
+            None
+        );
+        assert_eq!(
+            parse_threads_override(
+                "pyannote-segmentation-3.0=2,*=6",
+                "pyannote-segmentation-3.0.onnx",
+                4
+            ),
+            Some(2)
+        );
         assert_eq!(parse_threads_override("x=0", "x.onnx", 0), None);
     }
 }

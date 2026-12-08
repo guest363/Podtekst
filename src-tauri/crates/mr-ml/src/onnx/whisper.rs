@@ -9,25 +9,36 @@
 use std::collections::HashMap;
 use std::path::Path;
 
-use super::accel::{ExecutionProviderKind, SessionProfile};
+use super::accel::{detected_accel, ExecutionProviderKind, SessionProfile};
 use super::features::whisper_mel;
+use super::onnx_patch::patch_matmul_u8_to_s8;
 use super::session::{outputs_are_finite, NamedTensors, OrtSession};
 
-pub struct Whisper {
-    enc: OrtSession,
+struct WhisperDecoder {
     dec: OrtSession,
-    enc_input: String,
-    enc_output: String,
     ids_input: String,
     state_input: String,
     cache_input: String,
-    past_names: Vec<String>,
-    present_names: Vec<String>,
+    past_present: Vec<(String, String, bool)>,
     bpe: Gpt2Bpe,
+    lang_tokens: Vec<i64>,
     sot: i64,
     eot: i64,
     no_timestamps: i64,
+}
+
+pub struct Whisper {
+    enc: OrtSession,
+    enc_input: String,
+    enc_output: String,
+    dec: WhisperDecoder,
     last_stats: WhisperStats,
+}
+
+pub struct WhisperEncoded {
+    pub states: Vec<f32>,
+    pub t_enc: i64,
+    pub enc_ms: f64,
 }
 
 /// Время последнего `transcribe_segment*`: энкодер (с мел) и цикл декодера.
@@ -43,44 +54,77 @@ fn encoder_threads(logical_cpus: usize) -> usize {
     ((logical_cpus * 3) / 5).clamp(2, 12)
 }
 
+// На многопоточных CPU `enc + dec <= logical_cpus`, что не душит декодер
+// и не переподписывает ядра во время конвейерного перекрытия.
+fn decoder_threads(logical_cpus: usize) -> usize {
+    match logical_cpus {
+        0..=7 => 1,
+        8..=11 => 2,
+        _ => 4,
+    }
+}
+
+fn load_cpu_patched(
+    path: &Path,
+    intra_threads: usize,
+    patch: fn(&[u8]) -> Option<Vec<u8>>,
+) -> Result<OrtSession, String> {
+    let raw = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    if let Some(patched) = patch(&raw) {
+        // Оригинальные сотни мегабайт освобождаются до разбора графа в ORT.
+        drop(raw);
+        OrtSession::load_from_memory(&patched, path, intra_threads, SessionProfile::CpuOnly)
+    } else {
+        OrtSession::load_from_memory(&raw, path, intra_threads, SessionProfile::CpuOnly)
+    }
+}
+
 impl Whisper {
     pub fn load(dir: &Path) -> Result<Self, String> {
-        let enc_threads = encoder_threads(
-            std::thread::available_parallelism()
-                .map(|n| n.get())
-                .unwrap_or(4),
-        );
+        let cpus = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4);
+        let enc_threads = encoder_threads(cpus);
+        let dec_threads = decoder_threads(cpus);
+        let enc_path = dir.join("whisper_enc_q.onnx");
+        let dec_path = dir.join("whisper_dec_merged_q.onnx");
+        let cuda_candidate = detected_accel()
+            .candidates(SessionProfile::CudaPreferred)
+            .first()
+            .copied()
+            == Some(ExecutionProviderKind::Cuda);
+
         let (enc, dec) = std::thread::scope(|scope| {
             let enc = scope.spawn(|| {
-                // shortcut: DirectML для quantized Whisper не замерялся, перевести на GpuPreferred после замера
-                OrtSession::load_with_probe(
-                    &dir.join("whisper_enc_q.onnx"),
-                    enc_threads,
-                    SessionProfile::CudaPreferred,
-                    |session| {
-                        let input_name = pick(
-                            &session.input_names,
-                            &["input_features", "audio_features", "mel"],
-                        )?;
-                        let mut enc_in = HashMap::new();
-                        enc_in.insert(
-                            input_name,
-                            (vec![1i64, 128, 3000], vec![0.0f32; 128 * 3000]),
-                        );
-                        let out = session.run_f32(enc_in)?;
-                        if !outputs_are_finite(&out) {
-                            return Err("whisper_enc probe: нечисловой выход".to_string());
-                        }
-                        Ok(())
-                    },
-                )
+                if cuda_candidate {
+                    // shortcut: DirectML для quantized Whisper не замерялся, перевести на GpuPreferred после замера
+                    OrtSession::load_with_probe(
+                        &enc_path,
+                        enc_threads,
+                        SessionProfile::CudaPreferred,
+                        |session| {
+                            let input_name = pick(
+                                &session.input_names,
+                                &["input_features", "audio_features", "mel"],
+                            )?;
+                            let mut enc_in = HashMap::new();
+                            enc_in.insert(
+                                input_name,
+                                (vec![1i64, 128, 3000], vec![0.0f32; 128 * 3000]),
+                            );
+                            let out = session.run_f32(enc_in)?;
+                            if !outputs_are_finite(&out) {
+                                return Err("whisper_enc probe: нечисловой выход".to_string());
+                            }
+                            Ok(())
+                        },
+                    )
+                } else {
+                    load_cpu_patched(&enc_path, enc_threads, patch_matmul_u8_to_s8)
+                }
             });
             let dec = scope.spawn(|| {
-                OrtSession::load_with_profile(
-                    &dir.join("whisper_dec_merged_q.onnx"),
-                    0,
-                    SessionProfile::CpuOnly,
-                )
+                OrtSession::load_with_profile(&dec_path, dec_threads, SessionProfile::CpuOnly)
             });
             (
                 enc.join()
@@ -132,27 +176,38 @@ impl Whisper {
         if past_names.is_empty() || present_names.is_empty() {
             return Err("whisper-decoder без KV-кэша не поддерживается".to_string());
         }
+        let past_present: Vec<(String, String, bool)> = past_names
+            .into_iter()
+            .map(|past| {
+                let is_dec = past.contains(".decoder.");
+                let present = past.replacen("past_key_values", "present", 1);
+                (past, present, is_dec)
+            })
+            .collect();
 
         let tok_text = std::fs::read_to_string(dir.join("whisper_tokenizer.json"))
             .map_err(|e| format!("tokenizer.json: {e}"))?;
         let bpe = Gpt2Bpe::parse(&tok_text)?;
+        let lang_tokens = bpe.language_tokens();
         let sot = bpe.special("<|startoftranscript|>")?;
         let eot = bpe.special("<|endoftext|>")?;
         let no_timestamps = bpe.special("<|notimestamps|>")?;
         Ok(Self {
             enc,
-            dec,
             enc_input,
             enc_output,
-            ids_input,
-            state_input,
-            cache_input,
-            past_names,
-            present_names,
-            bpe,
-            sot,
-            eot,
-            no_timestamps,
+            dec: WhisperDecoder {
+                dec,
+                ids_input,
+                state_input,
+                cache_input,
+                past_present,
+                bpe,
+                lang_tokens,
+                sot,
+                eot,
+                no_timestamps,
+            },
             last_stats: WhisperStats::default(),
         })
     }
@@ -173,6 +228,92 @@ impl Whisper {
         self.transcribe_segment_with_prompt(samples, language, None)
     }
 
+    pub fn encode_segment(&mut self, samples_16k: &[f32]) -> Result<WhisperEncoded, String> {
+        let encoded = encode_with(
+            &mut self.enc,
+            &self.enc_input,
+            &self.enc_output,
+            samples_16k,
+        )?;
+        self.last_stats = WhisperStats {
+            enc_ms: encoded.enc_ms,
+            dec_ms: 0.0,
+            steps: 0,
+        };
+        Ok(encoded)
+    }
+
+    pub fn decode_encoded(
+        &mut self,
+        encoded: &WhisperEncoded,
+        language: &str,
+        prompt: Option<&str>,
+    ) -> Result<String, String> {
+        match self.dec.decode(encoded, language, prompt) {
+            Ok((text, dec_ms, steps)) => {
+                self.last_stats = WhisperStats {
+                    enc_ms: encoded.enc_ms,
+                    dec_ms,
+                    steps,
+                };
+                Ok(text)
+            }
+            Err(err) => {
+                self.last_stats = WhisperStats {
+                    enc_ms: encoded.enc_ms,
+                    dec_ms: 0.0,
+                    steps: 0,
+                };
+                Err(err)
+            }
+        }
+    }
+
+    pub fn encode_and_decode(
+        &mut self,
+        next_samples: &[f32],
+        prev_encoded: &WhisperEncoded,
+        prev_lang: &str,
+        prev_prompt: Option<&str>,
+    ) -> (Result<WhisperEncoded, String>, Result<String, String>) {
+        let Self {
+            enc,
+            enc_input,
+            enc_output,
+            dec,
+            last_stats,
+        } = self;
+        let enc_in = enc_input.as_str();
+        let enc_out = enc_output.as_str();
+        let (enc_res, dec_res) = std::thread::scope(|scope| {
+            let enc_handle = scope.spawn(|| encode_with(enc, enc_in, enc_out, next_samples));
+            let dec_res = dec.decode(prev_encoded, prev_lang, prev_prompt);
+            let enc_res = enc_handle
+                .join()
+                .unwrap_or_else(|_| Err("Whisper: поток энкодера упал".to_string()));
+            (enc_res, dec_res)
+        });
+        let dec_text = match dec_res {
+            Ok((text, dec_ms, steps)) => {
+                *last_stats = WhisperStats {
+                    enc_ms: prev_encoded.enc_ms,
+                    dec_ms,
+                    steps,
+                };
+                Ok(text)
+            }
+            Err(err) => {
+                *last_stats = WhisperStats {
+                    enc_ms: prev_encoded.enc_ms,
+                    dec_ms: 0.0,
+                    steps: 0,
+                };
+                Err(err)
+            }
+        };
+        (enc_res, dec_text)
+    }
+
     pub fn transcribe_segment_with_prompt(
         &mut self,
         samples: &[f32],
@@ -180,50 +321,91 @@ impl Whisper {
         prompt: Option<&str>,
     ) -> Result<String, String> {
         self.last_stats = WhisperStats::default();
-        let enc_started = std::time::Instant::now();
-        if samples.len() < 1600 {
-            return Ok(String::new());
-        }
-        // 30-секундное окно (длинные сегменты нарезает вызывающий код)
-        let win: Vec<f32> = samples.iter().take(16000 * 30).copied().collect();
-        let mel = whisper_mel(&win);
-        if mel.is_empty() {
-            return Ok(String::new());
-        }
-        const N_FRAMES: usize = 3000;
-        const N_MELS: usize = 128;
-        // Ноль в нормализованной мел-шкале Whisper — это шум 10^-4, а не
-        // тишина: 26 секунд такого «шума» провоцируют догадки в хвосте.
-        let mut flat = vec![whisper_silence_floor(&mel); N_MELS * N_FRAMES];
-        for (t, row) in mel.iter().take(N_FRAMES).enumerate() {
-            for c in 0..N_MELS.min(row.len()) {
-                flat[c * N_FRAMES + t] = row[c];
-            }
-        }
-        let mut enc_in = HashMap::new();
-        enc_in.insert(
-            self.enc_input.clone(),
-            (vec![1i64, N_MELS as i64, N_FRAMES as i64], flat),
-        );
-        let enc_out = self.enc.run_f32(enc_in)?;
-        let (enc_shape, enc_states) = enc_out
-            .get(&self.enc_output)
-            .ok_or_else(|| "нет выхода whisper-encoder".to_string())?;
-        let t_enc = if enc_shape.len() >= 2 {
-            enc_shape[enc_shape.len() - 2]
-        } else {
-            0
-        };
-        if t_enc <= 0 || enc_states.is_empty() {
-            return Err("пустые состояния whisper-encoder".to_string());
-        }
-        self.last_stats.enc_ms = enc_started.elapsed().as_secs_f64() * 1000.0;
-        let dec_started = std::time::Instant::now();
+        let encoded = self.encode_segment(samples)?;
+        self.decode_encoded(&encoded, language, prompt)
+    }
+}
 
-        // «auto»/пустой язык — без токена языка: модель сама эмитит его
-        // первым сгенерированным токеном (спецтокены decode() пропускает).
+fn encode_with(
+    enc: &mut OrtSession,
+    enc_input: &str,
+    enc_output: &str,
+    samples_16k: &[f32],
+) -> Result<WhisperEncoded, String> {
+    let enc_started = std::time::Instant::now();
+    if samples_16k.len() < 1600 {
+        return Ok(WhisperEncoded {
+            states: Vec::new(),
+            t_enc: 0,
+            enc_ms: 0.0,
+        });
+    }
+    // 30-секундное окно (длинные сегменты нарезает вызывающий код)
+    let win = &samples_16k[..samples_16k.len().min(16000 * 30)];
+    let mel = whisper_mel(win);
+    if mel.is_empty() {
+        return Ok(WhisperEncoded {
+            states: Vec::new(),
+            t_enc: 0,
+            enc_ms: 0.0,
+        });
+    }
+    const N_FRAMES: usize = 3000;
+    const N_MELS: usize = 128;
+    // Ноль в нормализованной мел-шкале Whisper — это шум 10^-4, а не
+    // тишина: 26 секунд такого «шума» провоцируют догадки в хвосте.
+    let mut flat = vec![whisper_silence_floor(&mel); N_MELS * N_FRAMES];
+    for (t, row) in mel.iter().take(N_FRAMES).enumerate() {
+        for c in 0..N_MELS.min(row.len()) {
+            flat[c * N_FRAMES + t] = row[c];
+        }
+    }
+    let mut enc_in = HashMap::new();
+    enc_in.insert(
+        enc_input.to_string(),
+        (vec![1i64, N_MELS as i64, N_FRAMES as i64], flat),
+    );
+    let mut enc_out = enc.run_f32(enc_in)?;
+    let (enc_shape, enc_states) = enc_out
+        .remove(enc_output)
+        .ok_or_else(|| "нет выхода whisper-encoder".to_string())?;
+    let t_enc = if enc_shape.len() >= 2 {
+        enc_shape[enc_shape.len() - 2]
+    } else {
+        0
+    };
+    if t_enc <= 0 || enc_states.is_empty() {
+        return Err("пустые состояния whisper-encoder".to_string());
+    }
+    Ok(WhisperEncoded {
+        states: enc_states,
+        t_enc,
+        enc_ms: enc_started.elapsed().as_secs_f64() * 1000.0,
+    })
+}
+
+impl WhisperDecoder {
+    fn decode(
+        &mut self,
+        encoded: &WhisperEncoded,
+        language: &str,
+        prompt: Option<&str>,
+    ) -> Result<(String, f64, usize), String> {
+        if encoded.t_enc <= 0 || encoded.states.is_empty() {
+            return Ok((String::new(), 0.0, 0));
+        }
+        let dec_started = std::time::Instant::now();
+        let t_enc = encoded.t_enc;
+        let enc_states = encoded.states.as_slice();
+
         const MAX_PROMPT_TOKENS: usize = 224;
         let transcribe = self.bpe.special("<|transcribe|>")?;
+        let lang_norm = language.trim().to_ascii_lowercase();
+        let lang_id = if lang_norm.is_empty() || lang_norm == "auto" {
+            self.detect_language(enc_states, t_enc)?
+        } else {
+            Some(self.bpe.special(&format!("<|{lang_norm}|>"))?)
+        };
         let mut tokens = Vec::new();
         if let Some(text) = prompt.map(str::trim).filter(|s| !s.is_empty()) {
             if let Ok(sot_prev) = self.bpe.special("<|startofprev|>") {
@@ -237,62 +419,76 @@ impl Whisper {
             }
         }
         tokens.push(self.sot);
-        if !language.is_empty() && language != "auto" {
-            tokens.push(self.bpe.special(&format!("<|{language}|>"))?);
+        if let Some(id) = lang_id {
+            tokens.push(id);
         }
         tokens.push(transcribe);
         tokens.push(self.no_timestamps);
         let prompt_len = tokens.len();
-        let mut kv_cache: NamedTensors = HashMap::new();
+        let mut kv_cache: NamedTensors = HashMap::with_capacity(self.past_present.len());
         // Контракт модели: 448 позиций на prompt + генерацию (max_target_positions
         // Whisper). На 448-й прошлой позиции merged-декодер отдаёт пустой тензор
         // и падает на Reshape позиционных эмбеддингов.
         const MAX_TOKENS: usize = 448;
         let max_steps = MAX_TOKENS.saturating_sub(prompt_len);
+        let mut steps = 0usize;
 
         for step in 0..max_steps {
-            self.last_stats.steps = step + 1;
+            steps = step + 1;
             let first = step == 0;
-            let ids: Vec<i64> = if first {
-                tokens.clone()
+            let ids: &[i64] = if first {
+                &tokens
             } else {
-                vec![*tokens.last().unwrap()]
+                &tokens[tokens.len() - 1..]
             };
-            let t_ids = ids.len() as i64;
-            let (logits, present) =
-                self.dec_step(enc_states, ids.as_slice(), &kv_cache, first, t_enc)?;
-            let vocab = logits.len() / t_ids as usize;
-            let last = &logits[(t_ids as usize - 1) * vocab..t_ids as usize * vocab];
+            let t_ids = ids.len();
+            let logits = self.dec_step(enc_states, ids, &mut kv_cache, first, t_enc)?;
+            let vocab = logits.len() / t_ids;
+            let last = &logits[(t_ids - 1) * vocab..t_ids * vocab];
             let next = argmax(last) as i64;
-            // В cache-ветке merged-декодер отдаёт present encoder пустым:
-            // состояния энкодера не меняются, и их нельзя затирать.
-            for (name, value) in present {
-                if !value.1.is_empty() {
-                    kv_cache.insert(name, value);
-                }
-            }
             if next == self.eot {
                 break;
             }
             tokens.push(next);
+            if has_token_loop(&tokens[prompt_len..]) {
+                break;
+            }
         }
-        self.last_stats.dec_ms = dec_started.elapsed().as_secs_f64() * 1000.0;
+        let dec_ms = dec_started.elapsed().as_secs_f64() * 1000.0;
         let body = if tokens.len() > prompt_len {
             &tokens[prompt_len..]
         } else {
             &[]
         };
-        Ok(self.bpe.decode(body))
+        Ok((self.bpe.decode(body), dec_ms, steps))
+    }
+
+    /// Контракт Whisper: при автоопределении язык берётся с первого шага по `[sot]`,
+    /// иначе `<|transcribe|>` на позиции языка уводит декодер вне распределения обучения.
+    fn detect_language(&mut self, enc_states: &[f32], t_enc: i64) -> Result<Option<i64>, String> {
+        if self.lang_tokens.is_empty() {
+            return Ok(None);
+        }
+        let mut scratch = HashMap::new();
+        let logits = self.dec_step(enc_states, &[self.sot], &mut scratch, true, t_enc)?;
+        let best = self
+            .lang_tokens
+            .iter()
+            .copied()
+            .filter_map(|id| logits.get(id as usize).map(|&score| (id, score)))
+            .max_by(|a, b| a.1.total_cmp(&b.1))
+            .map(|(id, _)| id);
+        Ok(best)
     }
 
     fn dec_step(
         &mut self,
         enc_states: &[f32],
         ids: &[i64],
-        kv_cache: &NamedTensors,
+        kv_cache: &mut NamedTensors,
         first: bool,
         t_enc: i64,
-    ) -> Result<(Vec<f32>, NamedTensors), String> {
+    ) -> Result<Vec<f32>, String> {
         // past: decoder — пустые [1,20,0,64] на первом шаге, иначе из кэша;
         // encoder — нули [1,20,Tenc,64] на первом шаге, иначе из кэша.
         // Все значения передаются срезами: копирование KV-кэша на каждом
@@ -300,13 +496,13 @@ impl Whisper {
         let zeros_len = (20 * t_enc * 64) as usize;
         let zeros = first.then(|| vec![0.0f32; zeros_len]);
         let mut f32_all: Vec<(&str, Vec<i64>, &[f32])> =
-            Vec::with_capacity(1 + self.past_names.len());
+            Vec::with_capacity(1 + self.past_present.len());
         f32_all.push((self.state_input.as_str(), vec![1, t_enc, 1280], enc_states));
-        for past in &self.past_names {
-            if past.contains(".decoder.") {
+        for (past, present, is_dec) in &self.past_present {
+            if *is_dec {
                 if first {
                     f32_all.push((past.as_str(), vec![1, 20, 0, 64], &[]));
-                } else if let Some(v) = kv_cache.get(&present_of(past)) {
+                } else if let Some(v) = kv_cache.get(present) {
                     f32_all.push((past.as_str(), v.0.clone(), v.1.as_slice()));
                 } else {
                     return Err(format!("нет кэша для {past}"));
@@ -317,7 +513,7 @@ impl Whisper {
                     vec![1, 20, t_enc, 64],
                     zeros.as_deref().unwrap_or(&[]),
                 ));
-            } else if let Some(v) = kv_cache.get(&present_of(past)) {
+            } else if let Some(v) = kv_cache.get(present) {
                 f32_all.push((past.as_str(), v.0.clone(), v.1.as_slice()));
             } else {
                 return Err(format!("нет кэша для {past}"));
@@ -330,18 +526,40 @@ impl Whisper {
             vec![(self.ids_input.as_str(), vec![1, t_ids], ids)],
             vec![(self.cache_input.as_str(), vec![1], cache_branch.as_slice())],
         )?;
-        let mut logits: Option<Vec<f32>> = None;
-        let mut present = HashMap::new();
-        for name in &self.present_names {
-            if let Some(val) = out.remove(name) {
-                present.insert(name.clone(), val);
+        // В cache-ветке merged-декодер отдаёт present encoder пустым:
+        // состояния энкодера не меняются, и их нельзя затирать.
+        for (_, present, _) in &self.past_present {
+            if let Some(val) = out.remove(present) {
+                if !val.1.is_empty() {
+                    kv_cache.insert(present.clone(), val);
+                }
             }
         }
-        if let Some((_, data)) = out.remove("logits") {
-            logits = Some(data);
-        }
-        Ok((logits.ok_or_else(|| "нет логитов".to_string())?, present))
+        let (_, logits) = out
+            .remove("logits")
+            .ok_or_else(|| "нет логитов".to_string())?;
+        Ok(logits)
     }
+}
+
+fn has_token_loop(generated: &[i64]) -> bool {
+    // Порог выше `metrics_look_like_loop`, чтобы живые повторы не обрывались,
+    // а повтор без промпта и отбрасывание петли срабатывали до 444 шагов.
+    let n = generated.len();
+    if n >= 16 && generated[n - 16..].iter().all(|&t| t == generated[n - 1]) {
+        return true;
+    }
+    const CYCLE_REPEATS: usize = 10;
+    for period in 2..=8 {
+        if n >= period * CYCLE_REPEATS {
+            let tail = &generated[n - period..];
+            if (1..CYCLE_REPEATS).all(|k| &generated[n - (k + 1) * period..n - k * period] == tail)
+            {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// Контракт `whisper_mel`: тишина — `global_max - 8 дБ`, затем `(x + 4) / 4`.
@@ -352,10 +570,6 @@ fn whisper_silence_floor(mel: &[Vec<f32>]) -> f32 {
         .copied()
         .fold(f32::NEG_INFINITY, f32::max);
     ((-10.0f32).max(max * 4.0 - 12.0) + 4.0) / 4.0
-}
-
-fn present_of(past_name: &str) -> String {
-    past_name.replacen("past_key_values", "present", 1)
 }
 
 fn pick(names: &[String], cands: &[&str]) -> Result<String, String> {
@@ -551,6 +765,21 @@ impl Gpt2Bpe {
             .ok_or_else(|| format!("нет спецтокена {tok}"))
     }
 
+    pub fn language_tokens(&self) -> Vec<i64> {
+        let mut ids: Vec<i64> = self
+            .special
+            .iter()
+            .filter_map(|(tok, &id)| {
+                let code = tok.strip_prefix("<|")?.strip_suffix("|>")?;
+                let ok =
+                    (2..=3).contains(&code.len()) && code.bytes().all(|b| b.is_ascii_lowercase());
+                ok.then_some(id)
+            })
+            .collect();
+        ids.sort_unstable();
+        ids
+    }
+
     pub fn encode(&self, text: &str) -> Vec<i64> {
         let mut out = Vec::new();
         for chunk in gpt2_pretokenize(text) {
@@ -710,5 +939,32 @@ mod tests {
         for (cpus, expected) in cases {
             assert_eq!(encoder_threads(cpus), expected, "cpus={cpus}");
         }
+    }
+
+    #[test]
+    fn decoder_threads_caps_by_core_count() {
+        for cpus in [1, 4, 7] {
+            assert_eq!(decoder_threads(cpus), 1, "cpus={cpus}");
+        }
+        for cpus in [8, 11] {
+            assert_eq!(decoder_threads(cpus), 2, "cpus={cpus}");
+        }
+        for cpus in [12, 16, 20, 32] {
+            assert_eq!(decoder_threads(cpus), 4, "cpus={cpus}");
+        }
+    }
+
+    #[test]
+    fn language_tokens_and_loop_guard_work() {
+        let bpe = Gpt2Bpe::parse(&mini_tokenizer()).unwrap();
+        assert_eq!(bpe.language_tokens(), vec![50263]);
+        // Обычные разговорные повторы не должны обрываться.
+        assert!(!has_token_loop(&[7; 8]));
+        assert!(!has_token_loop(&[1, 2].repeat(4)));
+        // Затяжное зацикливание (16 подряд или 10 циклов) останавливает декодер.
+        assert!(has_token_loop(&[7; 16]));
+        let mut cycled = vec![10];
+        cycled.extend([1, 2, 3].repeat(10));
+        assert!(has_token_loop(&cycled));
     }
 }

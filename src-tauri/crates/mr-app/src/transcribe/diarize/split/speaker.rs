@@ -300,17 +300,20 @@ fn sentence_cut_near_overlap(
 /// Скользящее 1.6 с окно проглатывает смену голоса при перепаде громкости:
 /// громкий сосед заглушает тихую половину. Граница предложения (`.`/`!`/`?`/`…`)
 /// позволяет сравнить левый и правый куски порознь без смешивания энергий.
-fn sentence_boundary_cuts(
+#[allow(clippy::too_many_arguments)]
+fn sentence_boundary_cuts_from(
     samples: &[f32],
     u: &Utterance,
+    candidates: &[f64],
+    start_idx: usize,
+    mut seg_start: f64,
     ext: &mut EmbeddingExtractor,
     segmentation: Option<&Segmentation>,
     echo: Option<&EchoEvidence>,
 ) -> Vec<f64> {
-    let candidates = sentence_cut_candidates(samples, u);
     let mut cuts = Vec::new();
-    let mut seg_start = u.start;
-    for (idx, &cut) in candidates.iter().enumerate() {
+    for (offset, &cut) in candidates[start_idx..].iter().enumerate() {
+        let idx = start_idx + offset;
         let seg_end = candidates.get(idx + 1).copied().unwrap_or(u.end);
         if sentence_cut_near_overlap(segmentation, seg_start, cut, seg_end) {
             continue;
@@ -334,7 +337,97 @@ fn sentence_boundary_cuts(
     cuts
 }
 
-const SPLIT_EMBED_PENDING: usize = 64;
+/// Все пары (лево/право) по неразрезанным репликам уходят в один `embed_batch`:
+/// в 95% случаев разрезов нет, и поштучные вызовы batch=1 заменяются одним батчем.
+fn sentence_boundary_cuts_batch(
+    samples: &[f32],
+    utts: &[&Utterance],
+    ext: &mut EmbeddingExtractor,
+    segmentation: Option<&Segmentation>,
+    echo: Option<&EchoEvidence>,
+) -> Vec<Vec<f64>> {
+    struct CandSlot {
+        utt_idx: usize,
+        cand_idx: usize,
+        cut: f64,
+        left_slot: usize,
+        right_slot: usize,
+    }
+    let all_candidates: Vec<Vec<f64>> = utts
+        .iter()
+        .map(|u| sentence_cut_candidates(samples, u))
+        .collect();
+    let mut chunks: Vec<Vec<f32>> = Vec::new();
+    let mut slots: Vec<CandSlot> = Vec::new();
+    for (utt_idx, (u, candidates)) in utts.iter().zip(&all_candidates).enumerate() {
+        for (cand_idx, &cut) in candidates.iter().enumerate() {
+            let seg_end = candidates.get(cand_idx + 1).copied().unwrap_or(u.end);
+            if sentence_cut_near_overlap(segmentation, u.start, cut, seg_end) {
+                continue;
+            }
+            let (Some(left), Some(right)) = (
+                extract_clean_slice(samples, u.start, cut, segmentation, echo),
+                extract_clean_slice(samples, cut, seg_end, segmentation, echo),
+            ) else {
+                continue;
+            };
+            let left_slot = chunks.len();
+            chunks.push(left);
+            let right_slot = chunks.len();
+            chunks.push(right);
+            slots.push(CandSlot {
+                utt_idx,
+                cand_idx,
+                cut,
+                left_slot,
+                right_slot,
+            });
+        }
+    }
+    let mut results = vec![Vec::new(); utts.len()];
+    if chunks.is_empty() {
+        return results;
+    }
+    let refs: Vec<&[f32]> = chunks.iter().map(Vec::as_slice).collect();
+    let embeddings = match ext.embed_batch(&refs) {
+        Ok(embs) => embs,
+        Err(_) => refs
+            .iter()
+            .map(|chunk| ext.embed(chunk).ok().flatten())
+            .collect(),
+    };
+    let mut by_utt: Vec<Vec<&CandSlot>> = vec![Vec::new(); utts.len()];
+    for slot in &slots {
+        by_utt[slot.utt_idx].push(slot);
+    }
+    for (utt_idx, utt_slots) in by_utt.into_iter().enumerate() {
+        for slot in utt_slots {
+            if let (Some(l), Some(r)) = (&embeddings[slot.left_slot], &embeddings[slot.right_slot])
+            {
+                if mr_ml::cosine_similarity(l, r) < SENTENCE_CUT_SAME_SPEAKER_MIN_SIM {
+                    results[utt_idx].push(slot.cut);
+                    // После первого разреза `seg_start` сдвигается: хвост проверяем с новой базой.
+                    if slot.cand_idx + 1 < all_candidates[utt_idx].len() {
+                        results[utt_idx].extend(sentence_boundary_cuts_from(
+                            samples,
+                            utts[utt_idx],
+                            &all_candidates[utt_idx],
+                            slot.cand_idx + 1,
+                            slot.cut,
+                            ext,
+                            segmentation,
+                            echo,
+                        ));
+                    }
+                    break;
+                }
+            }
+        }
+    }
+    results
+}
+
+const SPLIT_EMBED_PENDING: usize = 256;
 
 struct PendingSplit {
     index: usize,
@@ -351,6 +444,17 @@ trait SplitEmbedder {
         segmentation: Option<&Segmentation>,
         echo: Option<&EchoEvidence>,
     ) -> Vec<f64>;
+    fn sentence_cuts_batch(
+        &mut self,
+        samples: &[f32],
+        utts: &[&Utterance],
+        segmentation: Option<&Segmentation>,
+        echo: Option<&EchoEvidence>,
+    ) -> Vec<Vec<f64>> {
+        utts.iter()
+            .map(|u| self.sentence_cuts(samples, u, segmentation, echo))
+            .collect()
+    }
 }
 
 impl SplitEmbedder for EmbeddingExtractor {
@@ -380,7 +484,27 @@ impl SplitEmbedder for EmbeddingExtractor {
         segmentation: Option<&Segmentation>,
         echo: Option<&EchoEvidence>,
     ) -> Vec<f64> {
-        sentence_boundary_cuts(samples, u, self, segmentation, echo)
+        let candidates = sentence_cut_candidates(samples, u);
+        sentence_boundary_cuts_from(
+            samples,
+            u,
+            &candidates,
+            0,
+            u.start,
+            self,
+            segmentation,
+            echo,
+        )
+    }
+
+    fn sentence_cuts_batch(
+        &mut self,
+        samples: &[f32],
+        utts: &[&Utterance],
+        segmentation: Option<&Segmentation>,
+        echo: Option<&EchoEvidence>,
+    ) -> Vec<Vec<f64>> {
+        sentence_boundary_cuts_batch(samples, utts, self, segmentation, echo)
     }
 }
 
@@ -429,19 +553,24 @@ fn flush_split_batch(
     pending_chunks.clear();
 
     let mut emb_iter = embeddings.into_iter();
-    for item in pending_utts.drain(..) {
+    let drained: Vec<PendingSplit> = std::mem::take(pending_utts);
+    let mut stage_cuts: Vec<(usize, Vec<f64>)> = Vec::with_capacity(drained.len());
+    let mut need_sentence: Vec<usize> = Vec::new();
+    for (slot, item) in drained.iter().enumerate() {
         let dur = item.utterance.end - item.utterance.start;
         if dur < 2.0 * MIN_SENTENCE_SPLIT_SIDE_SEC {
-            out.push(item.utterance);
+            stage_cuts.push((0, Vec::new()));
             continue;
         }
         let wins: Vec<(f64, Vec<f64>)> = item
             .window_starts
-            .into_iter()
+            .iter()
+            .copied()
             .zip(&mut emb_iter)
             .filter_map(|(start, embedding)| embedding.map(|emb| (start, emb)))
             .collect();
-        let mut cuts = if wins.len() >= 3 {
+        let win_count = wins.len();
+        let cuts = if win_count >= 3 {
             speaker_change_cuts(
                 samples,
                 item.utterance.start,
@@ -453,12 +582,30 @@ fn flush_split_batch(
             Vec::new()
         };
         if cuts.is_empty() {
-            cuts = embedder.sentence_cuts(samples, &item.utterance, segmentation, echo);
+            need_sentence.push(slot);
+        }
+        stage_cuts.push((win_count, cuts));
+    }
+    if !need_sentence.is_empty() {
+        let refs: Vec<&Utterance> = need_sentence
+            .iter()
+            .map(|&slot| &drained[slot].utterance)
+            .collect();
+        let sent_cuts = embedder.sentence_cuts_batch(samples, &refs, segmentation, echo);
+        for (slot, cuts) in need_sentence.into_iter().zip(sent_cuts) {
+            stage_cuts[slot].1 = cuts;
+        }
+    }
+    for (item, (win_count, cuts)) in drained.into_iter().zip(stage_cuts) {
+        let dur = item.utterance.end - item.utterance.start;
+        if dur < 2.0 * MIN_SENTENCE_SPLIT_SIDE_SEC {
+            out.push(item.utterance);
+            continue;
         }
         if dur >= SPLIT_MIN_DUR || !cuts.is_empty() {
             let reason = if !cuts.is_empty() {
                 "split"
-            } else if wins.len() < 3 {
+            } else if win_count < 3 {
                 "too_few_windows"
             } else {
                 "no_change"
@@ -467,7 +614,7 @@ fn flush_split_batch(
                 target: "diar",
                 i = item.index,
                 dur_sec = dur,
-                windows = wins.len(),
+                windows = win_count,
                 cuts = cuts.len(),
                 reason = reason;
                 "ev=diar.split"
@@ -880,7 +1027,7 @@ mod tests {
             &|pct, msg| events.borrow_mut().push((pct, msg.to_string())),
         );
 
-        assert_eq!(embedder.batch_sizes, vec![71, 8]);
+        assert_eq!(embedder.batch_sizes, vec![79]);
         assert!(embedder.batch_sizes.iter().all(|&n| n >= 3));
 
         let starts: Vec<f64> = out.iter().map(|u| u.start).collect();

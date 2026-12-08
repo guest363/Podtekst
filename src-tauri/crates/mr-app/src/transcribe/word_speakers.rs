@@ -150,6 +150,30 @@ impl DiarIntervalTree {
             })
     }
 
+    fn extend_start_bound(&self, target: f64, current: f64, speaker: &str) -> f64 {
+        let mut bound = target.min(current);
+        if let Some(root) = &self.root {
+            root.query(&self.segments, bound, current, &mut |s| {
+                if s.speaker != speaker && s.end > bound && s.start < current {
+                    bound = bound.max(s.end.min(current));
+                }
+            });
+        }
+        bound
+    }
+
+    fn extend_end_bound(&self, current: f64, target: f64, speaker: &str) -> f64 {
+        let mut bound = target.max(current);
+        if let Some(root) = &self.root {
+            root.query(&self.segments, current, bound, &mut |s| {
+                if s.speaker != speaker && s.start < bound && s.end > current {
+                    bound = bound.min(s.start.max(current));
+                }
+            });
+        }
+        bound
+    }
+
     fn snap_to_pause(&self, time: f64, window: f64) -> Option<f64> {
         let at = self.edges.partition_point(|&edge| edge < time);
         let mut best: Option<(f64, f64)> = None;
@@ -367,6 +391,23 @@ pub(crate) fn split_utterance_by_word_speakers(
             ctc_used: utterance.ctc_used,
         });
     }
+    // 0.25 с VAD-запас + ~0.25 с задержка char-CTC: сохраняем первый слог и хвост речи,
+    // но не заходим на интервалы других спикеров и длинную тишину.
+    const OUTER_BOUND_EXTEND_MAX_SEC: f64 = 0.50;
+    if let Some(first) = out.first_mut() {
+        if utterance.start < first.start {
+            let target = utterance
+                .start
+                .max(first.start - OUTER_BOUND_EXTEND_MAX_SEC);
+            first.start = tree.extend_start_bound(target, first.start, &first.speaker);
+        }
+    }
+    if let Some(last) = out.last_mut() {
+        if utterance.end > last.end {
+            let target = utterance.end.min(last.end + OUTER_BOUND_EXTEND_MAX_SEC);
+            last.end = tree.extend_end_bound(last.end, target, &last.speaker);
+        }
+    }
     out
 }
 
@@ -430,15 +471,23 @@ pub(crate) fn detach_overlap_words(
             }
             let words = u.words[start..i].to_vec();
             let timed = |w: &WordConf| w.end_sec > w.start_sec;
-            let start_sec = words
-                .iter()
-                .find(|w| timed(w))
-                .map_or(u.start, |w| w.start_sec);
-            let end_sec = words
-                .iter()
-                .rev()
-                .find(|w| timed(w))
-                .map_or(u.end, |w| w.end_sec);
+            let start_sec = if start == 0 && speaker == u.speaker {
+                u.start
+            } else {
+                words
+                    .iter()
+                    .find(|w| timed(w))
+                    .map_or(u.start, |w| w.start_sec)
+            };
+            let end_sec = if i == u.words.len() && speaker == u.speaker {
+                u.end
+            } else {
+                words
+                    .iter()
+                    .rev()
+                    .find(|w| timed(w))
+                    .map_or(u.end, |w| w.end_sec)
+            };
             let text = words
                 .iter()
                 .map(|w| w.w.as_str())
@@ -927,5 +976,34 @@ mod tests {
         assert_eq!(out[1].speaker, "B");
         assert!((out[1].start - 4.9).abs() < 1e-9);
         assert!((out[1].end - 5.7).abs() < 1e-9);
+    }
+
+    #[test]
+    fn outer_bounds_extend_within_cap_and_stop_at_foreign_speaker() {
+        let tree = DiarIntervalTree::new(&[utt(0.9, 5.0, "A", "a")]);
+        let mut single = utt(0.0, 6.2, "unknown", "раз два");
+        single.words = vec![timed_word("раз", 1.1, 1.8), timed_word("два", 2.0, 5.0)];
+        let out = split_utterance_by_word_speakers(&single, &tree);
+        assert_eq!(out.len(), 1);
+        assert!((out[0].start - 0.6).abs() < 1e-6, "start={}", out[0].start);
+        assert!((out[0].end - 5.5).abs() < 1e-6, "end={}", out[0].end);
+
+        let guard_tree = DiarIntervalTree::new(&[
+            utt(0.0, 0.85, "B", "b0"),
+            utt(0.9, 5.0, "A", "a"),
+            utt(5.15, 6.0, "B", "b1"),
+        ]);
+        let guarded = split_utterance_by_word_speakers(&single, &guard_tree);
+        assert_eq!(guarded.len(), 1);
+        assert!(
+            (guarded[0].start - 0.85).abs() < 1e-6,
+            "start={}",
+            guarded[0].start
+        );
+        assert!(
+            (guarded[0].end - 5.15).abs() < 1e-6,
+            "end={}",
+            guarded[0].end
+        );
     }
 }

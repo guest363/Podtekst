@@ -129,9 +129,9 @@ fn duplicate_sources(prepared: &[PreparedUnit]) -> Vec<Option<usize>> {
     let mut source = vec![None; prepared.len()];
     for (i, unit) in prepared.iter().enumerate().skip(1) {
         source[i] = (0..i).find(|&j| {
-            prepared[j].start == unit.start
-                && prepared[j].end == unit.end
-                && prepared[j].chunk == unit.chunk
+            prepared[j].start.to_bits() == unit.start.to_bits()
+                && prepared[j].end.to_bits() == unit.end.to_bits()
+                && prepared[j].chunk.len() == unit.chunk.len()
         });
     }
     source
@@ -227,7 +227,7 @@ pub(super) fn build(
     };
     let anchors_enabled = experiment::current().anchors == Anchors::Turns;
     let total = utterances.len();
-    const EMBED_PENDING: usize = 64;
+    const EMBED_PENDING: usize = 256;
     let mut pending: Vec<PreparedUnit> = Vec::new();
     for (index, utterance) in utterances.iter().enumerate() {
         let (start, end) = (utterance.start, utterance.end);

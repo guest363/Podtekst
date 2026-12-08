@@ -275,12 +275,12 @@ fn flush_word(
     *end = None;
 }
 
-/// `id_frames[k]` — номер кадра CTC для `ids[k]`; пустой срез допустим
+/// `id_frames[k]` — `(первый, последний)` кадр CTC для `ids[k]`; пустой срез допустим
 /// (бонусный beam не хранит кадры, времена тогда неизвестны).
 fn render_words_timed(
     ids: &[i64],
     probs: &[f64],
-    id_frames: &[usize],
+    id_frames: &[(usize, usize)],
     vocab: &[String],
     blank: usize,
 ) -> (Vec<CtcWord>, Vec<FrameSpan>) {
@@ -320,13 +320,13 @@ fn render_words_timed(
             flush_word(
                 &mut cur, &mut acc, &mut n, &mut start, &mut end, &mut words, &mut spans,
             );
-            start = frame;
+            start = frame.map(|(a, _)| a);
             cur.push_str(piece.strip_prefix('▁').unwrap_or(piece));
         } else {
             cur.push_str(piece);
-            start = start.or(frame);
+            start = start.or_else(|| frame.map(|(a, _)| a));
         }
-        end = frame.or(end);
+        end = frame.map(|(_, b)| b).or(end);
         // probs параллелен ids без blank/<unk> — их пропускает жадный декодер.
         acc += probs.get(k - skipped).copied().unwrap_or(0.0);
         n += 1;
@@ -359,7 +359,7 @@ fn decode_ctc_greedy_rows(
 ) -> (CtcHypothesis, Vec<FrameSpan>) {
     let mut ids = Vec::new();
     let mut probs = Vec::new();
-    let mut id_frames = Vec::new();
+    let mut id_frames: Vec<(usize, usize)> = Vec::new();
     let mut prev: i64 = -1;
     let unk_id = unk_token_id(vocab);
     for (frame, lp) in rows.iter().enumerate() {
@@ -377,16 +377,20 @@ fn decode_ctc_greedy_rows(
         }
         if Some(best) == unk_id {
             ids.push(id);
-            id_frames.push(frame);
+            id_frames.push((frame, frame));
             prev = id;
             continue;
         }
         if id == prev {
+            // Повтор финальной буквы расширяет конец слова до последнего её кадра.
+            if let Some(span) = id_frames.last_mut() {
+                span.1 = frame;
+            }
             continue;
         }
         prev = id;
         ids.push(id);
-        id_frames.push(frame);
+        id_frames.push((frame, frame));
         probs.push(bl.exp() as f64);
     }
     let (words, spans) = render_words_timed(&ids, &probs, &id_frames, vocab, blank);
@@ -410,27 +414,34 @@ fn is_punct_boundary(piece: &str) -> bool {
     )
 }
 
-fn is_word_boundary(id: i64, vocab: &[String]) -> bool {
-    let idx = id as usize;
-    if Some(idx) == unk_token_id(vocab) {
-        return true;
-    }
+fn build_word_boundaries(vocab: &[String]) -> Vec<bool> {
+    let unk = unk_token_id(vocab);
     vocab
-        .get(idx)
-        .is_some_and(|piece| piece == " " || piece.starts_with('▁') || is_punct_boundary(piece))
+        .iter()
+        .enumerate()
+        .map(|(idx, piece)| {
+            Some(idx) == unk || piece == " " || piece.starts_with('▁') || is_punct_boundary(piece)
+        })
+        .collect()
 }
 
-fn contains_seq(hay: &[i64], needle: &[i64], vocab: &[String]) -> bool {
+fn is_word_boundary_fast(id: i64, boundaries: &[bool]) -> bool {
+    usize::try_from(id)
+        .ok()
+        .and_then(|idx| boundaries.get(idx).copied())
+        .unwrap_or(false)
+}
+
+fn contains_seq(hay: &[i64], needle: &[i64], boundaries: &[bool], char_mode: bool) -> bool {
     if needle.is_empty() || needle.len() > hay.len() {
         return false;
     }
-    let check_left = is_char_vocab(vocab);
     hay.windows(needle.len()).enumerate().any(|(i, w)| {
         w == needle
-            && (!check_left || i == 0 || is_word_boundary(hay[i - 1], vocab))
+            && (!char_mode || i == 0 || is_word_boundary_fast(hay[i - 1], boundaries))
             && hay
                 .get(i + needle.len())
-                .map(|&id| is_word_boundary(id, vocab))
+                .map(|&id| is_word_boundary_fast(id, boundaries))
                 .unwrap_or(true)
     })
 }
@@ -486,16 +497,16 @@ impl HotwordTrie {
     fn score(
         &self,
         prefix: &[i64],
-        vocab: &[String],
+        boundaries: &[bool],
+        char_mode: bool,
         bonus: f32,
         seen_epoch: &mut [u32],
         epoch: u32,
     ) -> f32 {
         let mut completed = 0usize;
         let mut best_lookahead = 0.0f32;
-        let char_mode = is_char_vocab(vocab);
         for start in 0..prefix.len() {
-            if char_mode && start > 0 && !is_word_boundary(prefix[start - 1], vocab) {
+            if char_mode && start > 0 && !is_word_boundary_fast(prefix[start - 1], boundaries) {
                 continue;
             }
             let mut cur = 0usize;
@@ -512,7 +523,9 @@ impl HotwordTrie {
                 let end_pos = start + step;
                 if let Some(tid) = self.nodes[cur].terminal_id {
                     if end_pos < prefix.len() {
-                        if is_word_boundary(prefix[end_pos], vocab) && seen_epoch[tid] != epoch {
+                        if is_word_boundary_fast(prefix[end_pos], boundaries)
+                            && seen_epoch[tid] != epoch
+                        {
                             seen_epoch[tid] = epoch;
                             completed += 1;
                         }
@@ -548,8 +561,35 @@ pub fn decode_ctc_beam_timed(
     hotword_ids: &[Vec<i64>],
     bonus: f32,
 ) -> (CtcHypothesis, Vec<FrameSpan>) {
-    let bw = beam_width.max(1);
+    let boundaries = build_word_boundaries(vocab);
+    let char_mode = is_char_vocab(vocab);
     let trie = (!hotword_ids.is_empty() && bonus > 0.0).then(|| HotwordTrie::build(hotword_ids));
+    decode_ctc_beam_with_trie(
+        logprobs,
+        vocab,
+        blank,
+        beam_width,
+        hotword_ids,
+        bonus,
+        &boundaries,
+        char_mode,
+        trie.as_ref(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn decode_ctc_beam_with_trie(
+    logprobs: &[Vec<f32>],
+    vocab: &[String],
+    blank: usize,
+    beam_width: usize,
+    hotword_ids: &[Vec<i64>],
+    bonus: f32,
+    boundaries: &[bool],
+    char_mode: bool,
+    trie: Option<&HotwordTrie>,
+) -> (CtcHypothesis, Vec<FrameSpan>) {
+    let bw = beam_width.max(1);
     let mut seen_epoch = if trie.is_some() {
         vec![0u32; hotword_ids.len()]
     } else {
@@ -603,7 +643,7 @@ pub fn decode_ctc_beam_timed(
         }
         // ЗАЧЕМ: при узком beam многотокеновые термины выбиваются до конца слова,
         // поэтому учитываем префиксный trie в ранжировании pruning без искажения pb/pnb.
-        let mut scored: Vec<_> = if let Some(trie) = trie.as_ref() {
+        let mut scored: Vec<_> = if let Some(trie) = trie {
             next.into_iter()
                 .map(|(p, (a, b))| {
                     epoch = epoch.wrapping_add(1);
@@ -611,8 +651,8 @@ pub fn decode_ctc_beam_timed(
                         seen_epoch.fill(0);
                         epoch = 1;
                     }
-                    let score =
-                        log_add(a, b) + trie.score(&p, vocab, bonus, &mut seen_epoch, epoch);
+                    let score = log_add(a, b)
+                        + trie.score(&p, boundaries, char_mode, bonus, &mut seen_epoch, epoch);
                     (score, (p, (a, b)))
                 })
                 .collect()
@@ -634,7 +674,7 @@ pub fn decode_ctc_beam_timed(
     for (prefix, pb, pnb) in &beams {
         let mut s = log_add(*pb, *pnb);
         for hw in hotword_ids {
-            if contains_seq(prefix, hw, vocab) {
+            if contains_seq(prefix, hw, boundaries, char_mode) {
                 s += bonus;
             }
         }
@@ -737,7 +777,66 @@ fn edit_dist(a: &str, b: &str) -> usize {
     prev[b.len()]
 }
 
-// shortcut: лишние CTC-слова не вставляем; вставлять, когда появятся word timestamps.
+fn split_edge_punct(word: &str) -> (&str, &str, &str) {
+    let Some((begin, _)) = word.char_indices().find(|(_, ch)| ch.is_alphanumeric()) else {
+        return ("", word, "");
+    };
+    let Some((last, ch)) = word
+        .char_indices()
+        .rev()
+        .find(|(_, ch)| ch.is_alphanumeric())
+    else {
+        return ("", word, "");
+    };
+    let end = last + ch.len_utf8();
+    (&word[..begin], &word[begin..end], &word[end..])
+}
+
+fn dedup_edge_punct<'a>(
+    lead: &'a str,
+    rep_first: &str,
+    rep_last: &str,
+    trail: &'a str,
+) -> (&'a str, &'a str) {
+    let rep_lead = split_edge_punct(rep_first).0;
+    let rep_trail = split_edge_punct(rep_last).2;
+    let lead = if !rep_lead.is_empty() && lead.ends_with(rep_lead) {
+        &lead[..lead.len() - rep_lead.len()]
+    } else {
+        lead
+    };
+    let trail = if !rep_trail.is_empty() && trail.starts_with(rep_trail) {
+        &trail[rep_trail.len()..]
+    } else {
+        trail
+    };
+    (lead, trail)
+}
+
+fn preserve_punct(orig: &str, replacement: &str) -> String {
+    let (lead, _, trail) = split_edge_punct(orig);
+    let (lead, trail) = dedup_edge_punct(lead, replacement, replacement, trail);
+    if lead.is_empty() && trail.is_empty() {
+        return replacement.to_string();
+    }
+    let mut out = String::with_capacity(lead.len() + replacement.len() + trail.len());
+    out.push_str(lead);
+    out.push_str(replacement);
+    out.push_str(trail);
+    out
+}
+
+fn has_inner_punct(slice: &[AlignedWord]) -> bool {
+    if slice.len() < 2 {
+        return false;
+    }
+    slice[..slice.len() - 1]
+        .iter()
+        .any(|w| !split_edge_punct(&w.text).2.is_empty())
+        || slice[1..]
+            .iter()
+            .any(|w| !split_edge_punct(&w.text).0.is_empty())
+}
 pub fn align_to_reference(
     rnnt_text: &str,
     ctc: &CtcHypothesis,
@@ -805,10 +904,8 @@ pub fn align_to_reference_timed(
                             && edit_dist(&nw, &nc) <= (longest / 3).max(1)
                     };
                     if nc != nw && confidence >= threshold && close && in_dict(&cw.text) {
-                        text = full
-                            .get(&nc)
-                            .map(|s| s.to_string())
-                            .unwrap_or_else(|| cw.text.clone());
+                        let replacement = full.get(&nc).copied().unwrap_or(cw.text.as_str());
+                        text = preserve_punct(&w, replacement);
                     }
                 }
             }
@@ -825,12 +922,13 @@ pub fn align_to_reference_timed(
     let mut pairs: Vec<(Vec<String>, Vec<String>)> = Vec::new();
     for e in &entries {
         if let Some(from) = &e.from {
+            let from_chars: usize = from.iter().map(|w| w.chars().count()).sum();
             let to: Vec<String> = e
                 .to_display
                 .split_whitespace()
                 .map(str::to_string)
                 .collect();
-            if !to.is_empty() {
+            if from_chars >= 2 && !to.is_empty() {
                 pairs.push((from.clone(), to));
             }
         }
@@ -867,6 +965,7 @@ pub fn align_to_reference_timed(
         for (from, to) in &pairs {
             if out.len() - i >= from.len()
                 && !protected[i..i + from.len()].iter().any(|flag| *flag)
+                && !has_inner_punct(&out[i..i + from.len()])
                 && out[i..i + from.len()]
                     .iter()
                     .zip(from)
@@ -892,12 +991,29 @@ pub fn align_to_reference_timed(
             } else {
                 (0.0, 0.0)
             };
-            res.extend(to.iter().map(|t| AlignedWord {
-                text: t.clone(),
-                confidence: conf,
-                needs_review: false,
-                start_sec,
-                end_sec,
+            let last_to = to.len() - 1;
+            let (lead, trail) = dedup_edge_punct(
+                split_edge_punct(&out[i].text).0,
+                &to[0],
+                &to[last_to],
+                split_edge_punct(&out[i + n - 1].text).2,
+            );
+            res.extend(to.iter().enumerate().map(|(k, t)| {
+                let mut text = String::new();
+                if k == 0 {
+                    text.push_str(lead);
+                }
+                text.push_str(t);
+                if k == last_to {
+                    text.push_str(trail);
+                }
+                AlignedWord {
+                    text,
+                    confidence: conf,
+                    needs_review: false,
+                    start_sec,
+                    end_sec,
+                }
             }));
             i += n;
         } else {
@@ -914,9 +1030,12 @@ pub struct GigaCTC {
     in_len: Option<String>,
     out_lp: String,
     vocab: Vec<String>,
+    word_boundaries: Vec<bool>,
+    char_mode: bool,
     blank: usize,
     hw_cache_key: Vec<String>,
     hw_cache_ids: Vec<Vec<i64>>,
+    hw_trie: Option<HotwordTrie>,
 }
 
 impl GigaCTC {
@@ -1018,15 +1137,20 @@ impl GigaCTC {
             .iter()
             .rposition(|p| p.contains("blk"))
             .unwrap_or_else(|| vocab.len().saturating_sub(1));
+        let word_boundaries = build_word_boundaries(&vocab);
+        let char_mode = is_char_vocab(&vocab);
         Ok(Self {
             sess,
             in_feat,
             in_len,
             out_lp,
             vocab,
+            word_boundaries,
+            char_mode,
             blank,
             hw_cache_key: Vec::new(),
             hw_cache_ids: Vec::new(),
+            hw_trie: None,
         })
     }
 
@@ -1035,7 +1159,7 @@ impl GigaCTC {
     }
 
     pub fn is_v4(&self) -> bool {
-        is_char_vocab(&self.vocab)
+        self.char_mode
     }
 
     /// Мел-спектрограмма под загруженную версию CTC (`v4` без preemphasis, `v3` с 0.97).
@@ -1157,16 +1281,26 @@ impl GigaCTC {
                 );
             }
             self.hw_cache_key = hotwords.to_vec();
+            self.hw_trie = (!hw_ids.is_empty()).then(|| HotwordTrie::build(&hw_ids));
             self.hw_cache_ids = hw_ids;
         }
-        let (hypothesis, spans) = decode_ctc_beam_timed(
-            &frames,
-            &self.vocab,
-            self.blank,
-            BEAM_WIDTH,
-            &self.hw_cache_ids,
-            hotword_bonus(),
-        );
+        // Без хотвордов CTC поставляет только уверенность и таймкоды слов:
+        // жадный декодер даёт их напрямую без beam-перебора и выравнивания.
+        let (hypothesis, spans) = if self.hw_cache_ids.is_empty() {
+            decode_ctc_greedy_timed(&frames, &self.vocab, self.blank)
+        } else {
+            decode_ctc_beam_with_trie(
+                &frames,
+                &self.vocab,
+                self.blank,
+                BEAM_WIDTH,
+                &self.hw_cache_ids,
+                hotword_bonus(),
+                &self.word_boundaries,
+                self.char_mode,
+                self.hw_trie.as_ref(),
+            )
+        };
         let duration_sec = mel.len() as f64 * 160.0 / 16000.0;
         let frame_sec = duration_sec / frames.len() as f64;
         let times = spans
@@ -1274,10 +1408,12 @@ mod tests {
             "г".to_string(),
             "<blk>".to_string(),
         ];
-        assert!(contains_seq(&[2], &[2], &v));
-        assert!(contains_seq(&[2, 0, 3], &[2], &v));
-        assert!(!contains_seq(&[2, 3, 4], &[2], &v));
-        assert!(!contains_seq(&[1, 2, 3, 4], &[1, 2, 3], &v));
+        let wb = build_word_boundaries(&v);
+        let cm = is_char_vocab(&v);
+        assert!(contains_seq(&[2], &[2], &wb, cm));
+        assert!(contains_seq(&[2, 0, 3], &[2], &wb, cm));
+        assert!(!contains_seq(&[2, 3, 4], &[2], &wb, cm));
+        assert!(!contains_seq(&[1, 2, 3, 4], &[1, 2, 3], &wb, cm));
     }
 
     #[test]
@@ -1612,6 +1748,8 @@ mod tests {
         assert_eq!(hyp.words.len(), 2);
         assert_eq!(spans, vec![Some((0, 0)), Some((3, 5))]);
         assert!(hyp.words.iter().all(|w| w.confidence > 0.9));
+        let (_, repeated_spans) = decode_ctc_greedy_timed(&[row(5), row(5)], &v, blank);
+        assert_eq!(repeated_spans, vec![Some((0, 1))]);
     }
 
     #[test]
@@ -1620,11 +1758,67 @@ mod tests {
         let hw = tokenize_term("ит", &v);
         assert!(hw.contains(&vec![8, 13]));
         assert!(hw.contains(&vec![3, 13]));
-        assert!(contains_seq(&[8, 13, 0, 5], &[8, 13], &v));
-        assert!(contains_seq(&[5, 0, 8, 13], &[8, 13], &v));
-        assert!(contains_seq(&[5, 0, 8, 13, 1], &[8, 13], &v));
-        assert!(!contains_seq(&[8, 13, 12, 7], &[8, 13], &v));
-        assert!(!contains_seq(&[10, 5, 7, 11, 8, 13], &[8, 13], &v));
+        let wb = build_word_boundaries(&v);
+        let cm = is_char_vocab(&v);
+        assert!(contains_seq(&[8, 13, 0, 5], &[8, 13], &wb, cm));
+        assert!(contains_seq(&[5, 0, 8, 13], &[8, 13], &wb, cm));
+        assert!(contains_seq(&[5, 0, 8, 13, 1], &[8, 13], &wb, cm));
+        assert!(!contains_seq(&[8, 13, 12, 7], &[8, 13], &wb, cm));
+        assert!(!contains_seq(&[10, 5, 7, 11, 8, 13], &[8, 13], &wb, cm));
+    }
+
+    #[test]
+    fn align_preserves_punctuation_skips_short_pairs_and_inner_punct() {
+        let ctc = CtcHypothesis {
+            text: "сбер".to_string(),
+            words: vec![CtcWord {
+                text: "сбер".to_string(),
+                confidence: 0.9,
+            }],
+        };
+        let aligned = align_to_reference(
+            "«сбир,»",
+            &ctc,
+            &["Сбер".to_string()],
+            DEFAULT_CONFIDENCE_THRESHOLD,
+        );
+        assert_eq!(aligned[0].text, "«Сбер,»");
+
+        let empty = CtcHypothesis {
+            text: String::new(),
+            words: Vec::new(),
+        };
+        let words: Vec<String> = align_to_reference(
+            "я мерши, юзер, флоу и юзер флоу!",
+            &empty,
+            &[
+                "я => I".to_string(),
+                "мерши => merge".to_string(),
+                "юзер флоу => User Flow".to_string(),
+            ],
+            DEFAULT_CONFIDENCE_THRESHOLD,
+        )
+        .into_iter()
+        .map(|w| w.text)
+        .collect();
+        assert_eq!(
+            words,
+            vec!["я", "merge,", "юзер,", "флоу", "и", "User", "Flow!"]
+        );
+
+        assert_eq!(preserve_punct("С++.", "C++"), "C++.");
+        assert_eq!(preserve_punct(".net,", ".NET"), ".NET,");
+        assert_eq!(preserve_punct("«Сбир»", "«Сбер»"), "«Сбер»");
+        let abbr: Vec<String> = align_to_reference(
+            "в том числе.",
+            &empty,
+            &["в том числе => т.ч.".to_string()],
+            DEFAULT_CONFIDENCE_THRESHOLD,
+        )
+        .into_iter()
+        .map(|w| w.text)
+        .collect();
+        assert_eq!(abbr, vec!["т.ч."]);
     }
 
     #[test]

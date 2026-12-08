@@ -1,5 +1,6 @@
 use std::borrow::Cow;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
 use mr_ml::onnx::vad::{SileroVad, VadRunStats, VAD_WINDOW};
@@ -205,6 +206,7 @@ pub(super) fn run(
     let vad_stage = Instant::now();
     let _perf = perf::stage("vad");
     stage_begin("vad");
+    let mut second_vad: Option<SileroVad> = None;
     for (ch_i, (ch, label)) in chan_list.iter().enumerate() {
         let samples = &channel_samples[ch];
         let base = 6.0 + 8.0 * ch_i as f64 / channel_count;
@@ -234,36 +236,74 @@ pub(super) fn run(
                 &format!("Поиск речи ({label}): {done} из {total_windows} окон"),
             );
         };
-        let (original_probs, original_stats) = vad
-            .process_all_with_stats(original, |done, _| progress(done))
-            .map_err(|e| format!("VAD (исходный звук): {e}"))?;
-        write_pass(*ch, "raw", &original_probs, None);
-        let (probs, stats, raw_rescued, new_norm_speech) = if normalized {
-            let (normalized_probs, stats) = vad
-                .process_all_with_stats(samples, |done, _| progress(original_windows + done))
-                .map_err(|e| format!("VAD (нормализованный звук): {e}"))?;
-            write_pass(*ch, "frontend", &normalized_probs, None);
-            let probs = combine_probabilities(&original_probs, &normalized_probs);
-            let mut raw_rescued = 0;
-            let mut new_norm_speech = 0;
-            for index in 0..probs.len() {
-                let raw = original_probs
-                    .get(index)
-                    .is_some_and(|&prob| prob >= VAD_THRESHOLD);
-                let normalized = normalized_probs
-                    .get(index)
-                    .is_some_and(|&prob| prob >= VAD_THRESHOLD);
-                raw_rescued += usize::from(raw && !normalized);
-                new_norm_speech += usize::from(normalized && !raw);
-            }
-            // Классификация эха сравнивает исходную огибающую микрофона с её
-            // шумовым полом: вероятности с AGC превращают тихий хвост реверберации в LocalOnly.
-            raw_channel_vad.insert(*ch, original_probs);
-            (probs, stats, raw_rescued, new_norm_speech)
+        if normalized && samples.len() >= 160_000 && second_vad.is_none() {
+            second_vad = super::super::models::load_vad().ok();
+        }
+        let (original_probs, original_stats, norm_run) = if let (true, Some(vad2)) =
+            (normalized && samples.len() >= 160_000, second_vad.as_mut())
+        {
+            let norm_done = AtomicUsize::new(0);
+            let (orig_res, norm_res) = std::thread::scope(|scope| {
+                let norm_done_ref = &norm_done;
+                let norm_handle = scope.spawn(move || {
+                    vad2.process_all_with_stats(samples, |done, _| {
+                        norm_done_ref.store(done, Ordering::Relaxed);
+                    })
+                });
+                let orig_res = vad.process_all_with_stats(original, |done, _| {
+                    progress(done + norm_done.load(Ordering::Relaxed));
+                });
+                let norm_res = norm_handle
+                    .join()
+                    .unwrap_or_else(|_| Err("VAD: поток распознавания упал".to_string()));
+                (orig_res, norm_res)
+            });
+            progress(total_windows);
+            let (original_probs, original_stats) =
+                orig_res.map_err(|e| format!("VAD (исходный звук): {e}"))?;
+            let norm_pair = norm_res.map_err(|e| format!("VAD (нормализованный звук): {e}"))?;
+            (original_probs, original_stats, Some(norm_pair))
         } else {
-            write_pass(*ch, "frontend", &original_probs, Some("raw"));
-            (original_probs, original_stats, 0, 0)
+            let (original_probs, original_stats) = vad
+                .process_all_with_stats(original, |done, _| progress(done))
+                .map_err(|e| format!("VAD (исходный звук): {e}"))?;
+            let norm_pair = if normalized {
+                Some(
+                    vad.process_all_with_stats(samples, |done, _| {
+                        progress(original_windows + done)
+                    })
+                    .map_err(|e| format!("VAD (нормализованный звук): {e}"))?,
+                )
+            } else {
+                None
+            };
+            (original_probs, original_stats, norm_pair)
         };
+        write_pass(*ch, "raw", &original_probs, None);
+        let (probs, stats, raw_rescued, new_norm_speech) =
+            if let Some((normalized_probs, stats)) = norm_run {
+                write_pass(*ch, "frontend", &normalized_probs, None);
+                let probs = combine_probabilities(&original_probs, &normalized_probs);
+                let mut raw_rescued = 0;
+                let mut new_norm_speech = 0;
+                for index in 0..probs.len() {
+                    let raw = original_probs
+                        .get(index)
+                        .is_some_and(|&prob| prob >= VAD_THRESHOLD);
+                    let normalized = normalized_probs
+                        .get(index)
+                        .is_some_and(|&prob| prob >= VAD_THRESHOLD);
+                    raw_rescued += usize::from(raw && !normalized);
+                    new_norm_speech += usize::from(normalized && !raw);
+                }
+                // Классификация эха сравнивает исходную огибающую микрофона с её
+                // шумовым полом: вероятности с AGC превращают тихий хвост реверберации в LocalOnly.
+                raw_channel_vad.insert(*ch, original_probs);
+                (probs, stats, raw_rescued, new_norm_speech)
+            } else {
+                write_pass(*ch, "frontend", &original_probs, Some("raw"));
+                (original_probs, original_stats, 0, 0)
+            };
         log::debug!(
             target: "vad",
             ch = *ch as i64,

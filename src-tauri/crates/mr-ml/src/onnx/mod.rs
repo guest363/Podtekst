@@ -2,6 +2,7 @@ pub mod accel;
 pub mod ctc;
 pub mod embed;
 pub mod features;
+mod onnx_patch;
 pub mod reranker;
 pub mod rnnt;
 pub mod segmentation;

@@ -98,6 +98,7 @@ fn pick_segmentation_input(session: &OrtSession) -> Result<String, String> {
 impl SegmentationModel {
     pub fn load(path: &std::path::Path) -> Result<Self, String> {
         // Bi-LSTM в PyAnnote на DirectML медленнее CPU в ~44 раза; ускоряется только на CUDA.
+        // Ограничение до 6 потоков в session.rs быстрее на этом CPU; 4 давало регресс.
         let session =
             OrtSession::load_with_probe(path, 0, SessionProfile::CudaPreferred, |session| {
                 let input_name = pick_segmentation_input(session)?;

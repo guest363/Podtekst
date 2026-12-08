@@ -50,6 +50,9 @@ pub(crate) fn move_boundary_words(utterances: &mut Vec<Utterance>) {
             .take_while(|(word, next)| normalize_word(&word.w) == **next)
             .count();
         moved.drain(0..duplicate);
+        if let Some(start) = moved_start {
+            utterances[i].end = utterances[i].end.min(start);
+        }
         let next = &mut utterances[i + 1];
         if let Some(start) = moved_start {
             next.start = next.start.min(start);

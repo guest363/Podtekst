@@ -21,6 +21,7 @@
 - `src/onnx/rnnt.rs` - акустическая модель GigaAM-v4 e2e RNNT (Zapformer + `rnnt_advance`, с обратной совместимостью с GigaAM-v3).
 - `src/onnx/ctc.rs` - второй проход GigaAM-v4 e2e CTC (Zapformer, посимвольный словарь `" "` / `nemo_mel_v4`, с обратной совместимостью с BPE GigaAM-v3) для словаря терминов, уверенности и таймкодов слов.
 - `src/onnx/whisper.rs` - мультиязычный ASR Whisper large-v3-turbo.
+- `src/onnx/onnx_patch.rs` - однопроходный патч MatMulInteger (U8U8 → U8S8) для ускорения энкодера Whisper на CPU.
 - `src/onnx/embed.rs` - модель ERes2NetV2 (3D-Speaker) для извлечения 192-мерных отпечатков; батчевый инференс до 8 окон одинаковой длины без паддинга и warmup сессии при загрузке.
 - `src/onnx/segmentation.rs` - PyAnnote 3.0 Powerset: окна 10 с с шагом 2 с, VAD-гейт тишины, батчинг при динамической оси, маски перекрытий и локальные метки спикеров.
 - `src/onnx/features.rs` - вычисление 80-полосных лог-мел спектрограмм; in-place смешанное БПФ с переиспользуемыми буферами.

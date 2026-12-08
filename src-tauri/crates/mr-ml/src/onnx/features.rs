@@ -8,6 +8,7 @@
 //! * ERes2NetV2 (3D-Speaker): то же, но окно Hann и покадровая кухня kaldi
 //!   (минус среднее кадра → преэмфазис внутри кадра), как `torchaudio.compliance.kaldi.fbank`.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -17,15 +18,6 @@ fn hann(n: usize) -> Vec<f64> {
     }
     (0..n)
         .map(|i| 0.5 * (1.0 - (2.0 * std::f64::consts::PI * i as f64 / (n - 1) as f64).cos()))
-        .collect()
-}
-
-fn hamming(n: usize) -> Vec<f64> {
-    if n <= 1 {
-        return vec![1.0; n];
-    }
-    (0..n)
-        .map(|i| 0.54 - 0.46 * (2.0 * std::f64::consts::PI * i as f64 / (n - 1) as f64).cos())
         .collect()
 }
 
@@ -239,6 +231,38 @@ fn twiddles(n: usize) -> Option<&'static [(f64, f64)]> {
     table.get(&n).map(Vec::as_slice)
 }
 
+fn fft_radix2_inplace(
+    src: &[(f64, f64)],
+    stride: usize,
+    n: usize,
+    dst: &mut [(f64, f64)],
+    tw: &[(f64, f64)],
+    top_n: usize,
+) {
+    let bits = n.trailing_zeros();
+    for i in 0..n {
+        let j = i.reverse_bits() >> (usize::BITS - bits);
+        dst[j] = src[i * stride];
+    }
+    let mut len = 2;
+    while len <= n {
+        let half = len / 2;
+        let step = top_n / len;
+        for start in (0..n).step_by(len) {
+            for k in 0..half {
+                let (ar, ai) = dst[start + k];
+                let (br, bi) = dst[start + k + half];
+                let (c, s) = tw[(k * step) % top_n];
+                let tr = br * c - bi * s;
+                let ti = br * s + bi * c;
+                dst[start + k] = (ar + tr, ai + ti);
+                dst[start + k + half] = (ar - tr, ai - ti);
+            }
+        }
+        len *= 2;
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn fft_rec(
     src: &[(f64, f64)],
@@ -251,6 +275,10 @@ fn fft_rec(
 ) {
     if n <= 1 {
         dst[0] = src[0];
+        return;
+    }
+    if n.is_power_of_two() {
+        fft_radix2_inplace(src, stride, n, dst, tw, top_n);
         return;
     }
     let r = if n.is_multiple_of(2) {
@@ -340,8 +368,6 @@ pub struct FrontendParams {
     pub fmax: f64,
     pub preemphasis: f32,
     pub natural_log: bool,
-    /// Окно Hamming (WeSpeaker/pyannote) вместо Hann.
-    pub hamming_window: bool,
     pub kaldi_exact: bool,
 }
 
@@ -356,7 +382,6 @@ pub const WHISPER_FRONTEND: FrontendParams = FrontendParams {
     fmax: 8000.0,
     preemphasis: 0.0,
     natural_log: false,
-    hamming_window: false,
     kaldi_exact: false,
 };
 
@@ -370,7 +395,6 @@ pub const GIGAAM_FRONTEND: FrontendParams = FrontendParams {
     fmax: 8000.0,
     preemphasis: 0.97,
     natural_log: true,
-    hamming_window: false,
     kaldi_exact: false,
 };
 
@@ -378,20 +402,6 @@ pub const GIGAAM_FRONTEND: FrontendParams = FrontendParams {
 pub const GIGAAM_V4_FRONTEND: FrontendParams = FrontendParams {
     preemphasis: 0.0,
     ..GIGAAM_FRONTEND
-};
-
-pub const WESPEAKER_FRONTEND: FrontendParams = FrontendParams {
-    win_length: 400,
-    fft_size: 512,
-    hop: 160,
-    n_mels: 80,
-    sample_rate: 16000,
-    fmin: 20.0,
-    fmax: 8000.0,
-    preemphasis: 0.97,
-    natural_log: true,
-    hamming_window: true,
-    kaldi_exact: false,
 };
 
 /// 3D-Speaker `FBank` (ERes2NetV2/CAM++): kaldi-fbank с `window_type='hann'`,
@@ -409,7 +419,6 @@ pub const ERES2NETV2_FRONTEND: FrontendParams = FrontendParams {
     fmax: 8000.0,
     preemphasis: 0.97,
     natural_log: true,
-    hamming_window: false,
     kaldi_exact: true,
 };
 
@@ -417,7 +426,6 @@ pub const ERES2NETV2_FRONTEND: FrontendParams = FrontendParams {
 enum WindowKind {
     Hann,
     PeriodicHann,
-    Hamming,
 }
 
 type WindowCache = Mutex<HashMap<(WindowKind, usize), Arc<Vec<f64>>>>;
@@ -434,7 +442,6 @@ fn cached_window(kind: WindowKind, n: usize) -> Arc<Vec<f64>> {
     let window = match kind {
         WindowKind::Hann => hann(n),
         WindowKind::PeriodicHann => hann_periodic(n),
-        WindowKind::Hamming => hamming(n),
     };
     let window = Arc::new(window);
     cache.insert((kind, n), Arc::clone(&window));
@@ -458,9 +465,22 @@ struct FilterKey {
     fmax_bits: u64,
 }
 
-type FilterCache = Mutex<HashMap<FilterKey, Arc<Vec<Vec<f64>>>>>;
+type SparseBand = (usize, Vec<f64>);
+type FilterCache = Mutex<HashMap<FilterKey, Arc<Vec<SparseBand>>>>;
 
-fn cached_filters(p: FrontendParams, kind: FilterKind) -> Arc<Vec<Vec<f64>>> {
+/// Треугольники занимают несколько бинов из сотен; храним только ненулевые
+/// участки в кэше, чтобы не перебирать нули и не пересчитывать границы на каждом вызове.
+fn compress_filters(fb: Vec<Vec<f64>>) -> Vec<SparseBand> {
+    fb.into_iter()
+        .map(|row| {
+            let start = row.iter().position(|w| *w != 0.0).unwrap_or(0);
+            let end = row.iter().rposition(|w| *w != 0.0).map_or(start, |i| i + 1);
+            (start, row[start..end].to_vec())
+        })
+        .collect()
+}
+
+fn cached_filters(p: FrontendParams, kind: FilterKind) -> Arc<Vec<SparseBand>> {
     static CACHE: OnceLock<FilterCache> = OnceLock::new();
     let key = FilterKey {
         kind,
@@ -484,43 +504,51 @@ fn cached_filters(p: FrontendParams, kind: FilterKind) -> Arc<Vec<Vec<f64>>> {
             mel_filters_slaney(p.sample_rate, p.fft_size, p.n_mels, p.fmin, p.fmax)
         }
     };
-    let filters = Arc::new(filters);
+    let filters = Arc::new(compress_filters(filters));
     cache.insert(key, Arc::clone(&filters));
     filters
 }
 
-/// Треугольники занимают несколько бинов из сотен; нули не меняют сумму,
-/// но их перебор был основной стоимостью кадра.
-fn band_ranges(fb: &[Vec<f64>]) -> Vec<(usize, &[f64])> {
-    fb.iter()
-        .map(|row| {
-            let start = row.iter().position(|w| *w != 0.0).unwrap_or(0);
-            let end = row.iter().rposition(|w| *w != 0.0).map_or(start, |i| i + 1);
-            (start, &row[start..end])
-        })
-        .collect()
+fn normalize_peak_if_quiet(samples: &[f32]) -> Cow<'_, [f32]> {
+    const NOISE_FLOOR: f32 = 0.002;
+    const QUIET_RMS_FLOOR: f32 = 1e-4;
+    const TARGET_PEAK: f32 = 0.9;
+    let mut peak = 0.0f32;
+    let mut sum_sq = 0.0f32;
+    for &x in samples {
+        peak = peak.max(x.abs());
+        sum_sq += x * x;
+    }
+    let rms = (sum_sq / samples.len().max(1) as f32).sqrt();
+    // Порог RMS не даёт усилить шум со щелчком, а коридор 0.85..=0.95 пропускает уже
+    // нормализованный до 0.90 сигнал без копии, но возвращает пик > 0.95 к 0.90.
+    if rms > QUIET_RMS_FLOOR && peak > NOISE_FLOOR && !(0.85..=0.95).contains(&peak) {
+        let scale = TARGET_PEAK / peak;
+        Cow::Owned(
+            samples
+                .iter()
+                .map(|&x| (x * scale).clamp(-1.0, 1.0))
+                .collect(),
+        )
+    } else {
+        Cow::Borrowed(samples)
+    }
 }
 
 pub fn log_mel_frames(samples: &[f32], p: FrontendParams) -> Vec<Vec<f32>> {
-    let mut sig: Vec<f32> = Vec::with_capacity(samples.len());
-    if p.preemphasis > 0.0 && !p.kaldi_exact {
+    let sig: Cow<'_, [f32]> = if p.preemphasis > 0.0 && !p.kaldi_exact {
+        let mut out = Vec::with_capacity(samples.len());
         let mut prev = 0.0f32;
         for &x in samples {
-            sig.push(x - p.preemphasis * prev);
+            out.push(x - p.preemphasis * prev);
             prev = x;
         }
+        Cow::Owned(out)
     } else {
-        sig.extend_from_slice(samples);
-    }
-    let win = cached_window(
-        if p.hamming_window {
-            WindowKind::Hamming
-        } else {
-            WindowKind::Hann
-        },
-        p.win_length,
-    );
-    let fb = cached_filters(
+        Cow::Borrowed(samples)
+    };
+    let win = cached_window(WindowKind::Hann, p.win_length);
+    let bands = cached_filters(
         p,
         if p.kaldi_exact {
             FilterKind::Kaldi
@@ -528,9 +556,13 @@ pub fn log_mel_frames(samples: &[f32], p: FrontendParams) -> Vec<Vec<f32>> {
             FilterKind::Htk
         },
     );
-    let bands = band_ranges(&fb);
     let n = sig.len();
-    let mut frames = Vec::new();
+    let n_frames = if n >= p.win_length {
+        1 + (n - p.win_length) / p.hop
+    } else {
+        0
+    };
+    let mut frames = Vec::with_capacity(n_frames);
     let mut frame = vec![0.0f64; p.fft_size];
     let mut fft_src = vec![(0.0f64, 0.0f64); p.fft_size];
     let mut fft_dst = vec![(0.0f64, 0.0f64); p.fft_size];
@@ -595,29 +627,15 @@ pub fn log_mel_frames(samples: &[f32], p: FrontendParams) -> Vec<Vec<f32>> {
 /// reflect)` и отбрасывание последнего кадра (`stft[..., :-1]`). Отсечка
 /// динамики — по глобальному максимуму всего окна, а не по кадру.
 pub fn whisper_mel(samples: &[f32]) -> Vec<Vec<f32>> {
-    const NOISE_FLOOR: f32 = 0.002;
-    const TARGET_PEAK: f32 = 0.9;
-    let peak = samples.iter().fold(0.0f32, |m, &x| m.max(x.abs()));
-    let normalized_buf: Vec<f32>;
-    let samples: &[f32] = if peak > NOISE_FLOOR && (peak - TARGET_PEAK).abs() > 0.05 {
-        let scale = TARGET_PEAK / peak;
-        normalized_buf = samples
-            .iter()
-            .map(|&x| (x * scale).clamp(-1.0, 1.0))
-            .collect();
-        &normalized_buf
-    } else {
-        samples
-    };
+    let samples = normalize_peak_if_quiet(samples);
 
     let p = WHISPER_FRONTEND;
-    let padded = reflect_pad(samples, p.win_length / 2);
+    let padded = reflect_pad(&samples, p.win_length / 2);
     if padded.len() < p.win_length {
         return Vec::new();
     }
     let win = cached_window(WindowKind::PeriodicHann, p.win_length);
-    let fb = cached_filters(p, FilterKind::Slaney);
-    let bands = band_ranges(&fb);
+    let bands = cached_filters(p, FilterKind::Slaney);
     // center=True добавляет по half-window с каждой стороны; torch отдаёт на
     // один кадр больше, чем нужно модели, и эталон его отбрасывает.
     let n_frames = (1 + (padded.len() - p.win_length) / p.hop) - 1;
@@ -677,19 +695,8 @@ pub fn ensure_mel_width(mel: &[Vec<f32>], width: usize) -> Result<(), String> {
 }
 
 fn peak_normalized_mel(samples: &[f32], params: FrontendParams) -> Vec<Vec<f32>> {
-    const NOISE_FLOOR: f32 = 0.002;
-    const TARGET_PEAK: f32 = 0.9;
-    let peak = samples.iter().fold(0.0f32, |m, &x| m.max(x.abs()));
-    if peak > NOISE_FLOOR && (peak - TARGET_PEAK).abs() > 0.05 {
-        let scale = TARGET_PEAK / peak;
-        let norm: Vec<f32> = samples
-            .iter()
-            .map(|&x| (x * scale).clamp(-1.0, 1.0))
-            .collect();
-        log_mel_frames(&norm, params)
-    } else {
-        log_mel_frames(samples, params)
-    }
+    let norm = normalize_peak_if_quiet(samples);
+    log_mel_frames(&norm, params)
 }
 
 pub fn nemo_mel(samples: &[f32]) -> Vec<Vec<f32>> {
@@ -698,14 +705,6 @@ pub fn nemo_mel(samples: &[f32]) -> Vec<Vec<f32>> {
 
 pub fn nemo_mel_v4(samples: &[f32]) -> Vec<Vec<f32>> {
     peak_normalized_mel(samples, GIGAAM_V4_FRONTEND)
-}
-
-/// WeSpeaker/pyannote fbank [frames × 80] + глобальная CMN (минус среднее по utterance),
-/// как `WeSpeakerResNet34.compute_fbank` (waveform ×2^15 схлопывается в CMN-константу).
-pub fn wespeaker_fbank(samples: &[f32]) -> Vec<Vec<f32>> {
-    let mut frames = log_mel_frames(samples, WESPEAKER_FRONTEND);
-    cmn(&mut frames);
-    frames
 }
 
 /// ERes2NetV2/CAM++ (3D-Speaker) fbank [frames × 80] + CMN: кухня
@@ -762,13 +761,11 @@ mod tests {
             .collect();
         let w = whisper_mel(&tone);
         let n = nemo_mel(&tone);
-        let e = wespeaker_fbank(&tone);
         let v2 = eres2netv2_fbank(&tone);
         assert_eq!(w[0].len(), 128);
         assert_eq!(n[0].len(), 64);
-        assert_eq!(e[0].len(), 80);
         assert_eq!(v2[0].len(), 80);
-        assert!(!w.is_empty() && !n.is_empty() && !e.is_empty() && !v2.is_empty());
+        assert!(!w.is_empty() && !n.is_empty() && !v2.is_empty());
         assert!(w.iter().all(|r| r.iter().all(|x| x.is_finite())));
         assert!(v2.iter().all(|r| r.iter().all(|x| x.is_finite())));
         let m: Vec<f32> = (0..v2[0].len())
@@ -840,8 +837,31 @@ mod tests {
     fn degenerate_windows_have_no_nan() {
         assert!(hann(0).is_empty());
         assert_eq!(hann(1), vec![1.0]);
-        assert_eq!(hamming(0), Vec::<f64>::new());
-        assert_eq!(hamming(1), vec![1.0]);
+    }
+
+    #[test]
+    fn peak_norm_skips_quiet_noise_click_and_already_normalized_audio() {
+        let mut click_noise = vec![0.0f32; 16_000];
+        click_noise[100] = 0.005;
+        assert!(matches!(
+            normalize_peak_if_quiet(&click_noise),
+            Cow::Borrowed(_)
+        ));
+        let normalized: Vec<f32> = (0..16_000)
+            .map(|i| 0.90 * (std::f32::consts::TAU * 440.0 * i as f32 / 16_000.0).sin())
+            .collect();
+        assert!(matches!(
+            normalize_peak_if_quiet(&normalized),
+            Cow::Borrowed(_)
+        ));
+        let clipped: Vec<f32> = (0..16_000)
+            .map(|i| 0.99 * (std::f32::consts::TAU * 440.0 * i as f32 / 16_000.0).sin())
+            .collect();
+        let Cow::Owned(scaled) = normalize_peak_if_quiet(&clipped) else {
+            panic!("пик 0.99 должен масштабироваться к 0.9");
+        };
+        let max_scaled = scaled.iter().copied().fold(0.0f32, |a, b| a.max(b.abs()));
+        assert!((max_scaled - 0.9).abs() < 1e-3, "max={max_scaled}");
     }
 
     #[test]

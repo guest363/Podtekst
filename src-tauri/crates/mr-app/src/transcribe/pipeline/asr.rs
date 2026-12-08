@@ -5,7 +5,7 @@ use std::time::Instant;
 use mr_ml::dictionary::Dictionary;
 use mr_ml::hotwords::confidence_threshold;
 use mr_ml::onnx::ctc::{align_to_reference_timed, GigaCTC, TimedCtcHypothesis};
-use mr_ml::onnx::rnnt::GigaAM;
+use mr_ml::onnx::rnnt::{DecodeStats, GigaAM};
 use mr_ml::onnx::whisper::Whisper;
 
 use super::super::diag::{
@@ -53,6 +53,314 @@ fn asr_parallel_enabled() -> bool {
     default_asr_parallel(cpus)
 }
 
+const ASR_PARALLEL_BATCH: usize = 32;
+
+struct SegmentPrep<'a> {
+    seg_index: usize,
+    ch: usize,
+    label: &'a str,
+    a: f64,
+    b: f64,
+    chunk_buf: Cow<'a, [f32]>,
+    rms_raw: f32,
+    rms: f32,
+    mel: Option<Vec<Vec<f32>>>,
+    mel_frames: usize,
+    gigaam_is_v4: bool,
+    blank_penalty: f32,
+}
+
+fn prepare_segment<'a>(
+    seg_index: usize,
+    ch: usize,
+    label: &'a str,
+    (s, e): (f64, f64),
+    samples: &'a [f32],
+    gigaam: Option<&GigaAM>,
+) -> Result<Option<SegmentPrep<'a>>, String> {
+    let a = s;
+    let b = e.min(samples.len() as f64 / 16000.0);
+    if b <= a {
+        log::debug!(
+            target: "asr",
+            i = seg_index,
+            reason = "degenerate_after_padding";
+            "ev=asr.empty"
+        );
+        return Ok(None); // вырожденный сегмент после отсечения границей файла
+    }
+    let lo = (a * 16000.0) as usize;
+    let hi = ((b * 16000.0) as usize).min(samples.len());
+    let raw_chunk = &samples[lo..hi];
+
+    let (chunk_buf, rms_raw) = normalize_asr_chunk(raw_chunk);
+    let chunk: &[f32] = chunk_buf.as_ref();
+    let rms = if log::log_enabled!(target: "asr", log::Level::Debug)
+        || (cfg!(debug_assertions) && crate::logging::dump_enabled())
+    {
+        (chunk.iter().map(|x| x * x).sum::<f32>() / chunk.len().max(1) as f32).sqrt()
+    } else {
+        0.0
+    };
+    let (mel, gigaam_is_v4) = if let Some(g) = gigaam {
+        (Some(g.compute_mel(chunk)), g.is_v4())
+    } else {
+        (None, false)
+    };
+    // Штраф на blank поддерживает только декодер GigaAM-v3; у v4 декодирование
+    // зашито в rnnt_advance.onnx без этого входа.
+    let blank_penalty = if gigaam.is_some() && !gigaam_is_v4 {
+        quiet_blank_penalty(e - s, rms_raw)
+    } else {
+        0.0
+    };
+    log::trace!(
+        target: "asr",
+        i = seg_index,
+        dur_sec = e - s,
+        rms = rms,
+        blank_penalty = blank_penalty;
+        "ev=asr.blank_penalty"
+    );
+    let mel_frames = mel.as_ref().map(|m| m.len()).unwrap_or(0);
+    if log::log_enabled!(target: "asr", log::Level::Debug) {
+        let (mel_min, mel_max, mel_nan) = mel.as_deref().map(mel_stats).unwrap_or((0.0, 0.0, 0));
+        log::debug!(
+            target: "asr",
+            i = seg_index,
+            ch = ch as i64,
+            start_sec = a,
+            end_sec = b,
+            dur_sec = b - a,
+            rms = rms,
+            blank_penalty = blank_penalty,
+            mel_frames = mel_frames,
+            mel_min = mel_min,
+            mel_max = mel_max,
+            mel_nan = mel_nan;
+            "ev=asr.seg.start"
+        );
+    }
+    Ok(Some(SegmentPrep {
+        seg_index,
+        ch,
+        label,
+        a,
+        b,
+        chunk_buf,
+        rms_raw,
+        rms,
+        mel,
+        mel_frames,
+        gigaam_is_v4,
+        blank_penalty,
+    }))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finish_segment(
+    prep: &SegmentPrep<'_>,
+    text: String,
+    infer_ms: u64,
+    decode_stats: Option<DecodeStats>,
+    precomputed_ctc: Option<Result<TimedCtcHypothesis, String>>,
+    ctc_model: Option<&mut GigaCTC>,
+    use_gigaam: bool,
+    opts: &TranscribeOptions,
+    dictionary: &Dictionary,
+    total_segs: usize,
+    done_segs: &mut usize,
+    ctc_used_any: &mut bool,
+    dictionary_utts: &mut usize,
+    dictionary_words: &mut usize,
+    utts: &mut Vec<Utterance>,
+    on_event: &dyn Fn(u8, &str),
+) {
+    let seg_index = prep.seg_index;
+    let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let metrics = asr_loop_metrics(&text);
+    let looped = metrics_look_like_loop(metrics);
+    if looped {
+        log::warn!(
+            target: "asr",
+            i = seg_index,
+            max_run = metrics.max_run,
+            unique_ratio = metrics.unique_ratio,
+            max_count = metrics.max_count,
+            words = metrics.words,
+            text_preview = crate::logging::text_preview(&text);
+            "ev=asr.loop"
+        );
+    }
+    if text.is_empty() {
+        log::debug!(
+            target: "asr",
+            i = seg_index,
+            reason = "empty_text";
+            "ev=asr.empty"
+        );
+    } else if looped {
+        log::debug!(
+            target: "asr",
+            i = seg_index,
+            reason = "loop";
+            "ev=asr.empty"
+        );
+    }
+    let (tokens, blank_ratio) = decode_stats
+        .map(|stats| {
+            (
+                stats.tokens,
+                if stats.frames == 0 {
+                    0.0
+                } else {
+                    stats.blank as f64 / stats.frames as f64
+                },
+            )
+        })
+        .unwrap_or((0, 0.0));
+    *done_segs += 1;
+    let done = *done_segs;
+    let pct = (15.0 + 65.0 * done as f64 / total_segs.max(1) as f64) as u8;
+    // Второй проход CTC идёт внутри того же счётчика сегментов,
+    // поэтому прогресс его уже учитывает без отдельных стадий.
+    on_event(
+        pct.min(80),
+        &format!("Реплик распознано: {done} из {total_segs}"),
+    );
+    let mut ctc = CtcOutcome::default();
+    let mut final_text = text;
+    // Зацикленный вывод жадного декодера на шуме — не речь.
+    if !final_text.is_empty() && !looped {
+        if use_gigaam && opts.ctc_enabled {
+            let ctc_result = match precomputed_ctc {
+                Some(res) => Some(res),
+                None => ctc_model.map(|model| {
+                    let _perf_ctc = perf::stage("asr_ctc");
+                    run_ctc_mel(
+                        model,
+                        prep.mel.as_deref().unwrap_or(&[]),
+                        prep.chunk_buf.as_ref(),
+                        prep.gigaam_is_v4,
+                        &opts.hotwords,
+                    )
+                }),
+            };
+            ctc = apply_ctc_result(
+                ctc_result,
+                &mut final_text,
+                prep.a,
+                seg_index,
+                &opts.hotwords,
+            );
+            *ctc_used_any |= ctc.used;
+        }
+        if is_gigaam_quiet_latin_hallucination(
+            prep.gigaam_is_v4,
+            &opts.language,
+            prep.rms_raw,
+            ctc.used,
+            ctc.conf_min,
+            &final_text,
+        ) {
+            log::debug!(
+                target: "asr",
+                i = seg_index,
+                reason = "quiet_latin_hallucination";
+                "ev=asr.empty"
+            );
+            final_text.clear();
+            ctc.words.clear();
+        }
+        if !final_text.is_empty() {
+            let replaced = apply_dictionary(dictionary, ctc.used, &mut final_text);
+            if replaced > 0 {
+                *dictionary_utts += 1;
+                *dictionary_words += replaced;
+            }
+        }
+    } else {
+        drop(precomputed_ctc);
+    }
+    // Калибровка диаризации: эмбеддинги шума без текста создают ложные кластеры дикторов.
+    let words_count = final_text.split_whitespace().count();
+    if !final_text.trim().is_empty() && !looped {
+        utts.push(Utterance {
+            start: (prep.a * 100.0).round() / 100.0,
+            end: (prep.b * 100.0).round() / 100.0,
+            speaker: prep.label.to_string(),
+            channel: Some(prep.ch as i32),
+            text: final_text,
+            diarized: false,
+            silhouette: 0.0,
+            words: ctc.words,
+            ctc_used: ctc.used,
+        });
+        log::debug!(
+            target: "asr",
+            i = seg_index,
+            ch = prep.ch as i64,
+            dur_ms = infer_ms,
+            tokens = tokens,
+            blank_ratio = blank_ratio,
+            chars = utts.last().map(|u| u.text.chars().count()).unwrap_or(0),
+            words = words_count,
+            text_preview = utts
+                .last()
+                .map(|u| crate::logging::text_preview(&u.text))
+                .unwrap_or_default(),
+            loop = looped;
+            "ev=asr.seg.done"
+        );
+        if let Some(utterance) = utts.last() {
+            if cfg!(debug_assertions) && crate::logging::dump_enabled() {
+                crate::logging::append_artifact_jsonl(
+                    "asr/segments.jsonl",
+                    &serde_json::json!({
+                        "i": seg_index,
+                        "ch": prep.ch as i32,
+                        "start_sec": utterance.start,
+                        "end_sec": utterance.end,
+                        "rms": prep.rms,
+                        "blank_penalty": prep.blank_penalty,
+                        "mel_frames": prep.mel_frames,
+                        "tokens": tokens,
+                        "blank_ratio": blank_ratio,
+                        "chars": utterance.text.chars().count(),
+                        "words": utterance.text.split_whitespace().count(),
+                        "text": crate::logging::text_preview(&utterance.text),
+                        "ctc_used": utterance.ctc_used,
+                        "ctc_applied": ctc.applied,
+                        "ctc_skipped": ctc.skipped,
+                        "ctc_changed_words": ctc.changed,
+                        "infer_ms": infer_ms,
+                    }),
+                );
+            }
+            log::trace!(
+                target: "asr",
+                i = seg_index,
+                text = crate::logging::text_preview(&utterance.text);
+                "ev=asr.text"
+            );
+        }
+    } else {
+        log::debug!(
+            target: "asr",
+            i = seg_index,
+            ch = prep.ch as i64,
+            dur_ms = infer_ms,
+            tokens = tokens,
+            blank_ratio = blank_ratio,
+            chars = final_text.chars().count(),
+            words = words_count,
+            text_preview = crate::logging::text_preview(&final_text),
+            loop = looped;
+            "ev=asr.seg.skip"
+        );
+    }
+}
+
 pub(super) fn run(
     channel_grouped: &HashMap<usize, Vec<(f64, f64)>>,
     channel_samples: &HashMap<usize, Vec<f32>>,
@@ -87,103 +395,117 @@ pub(super) fn run(
     let asr_stage = Instant::now();
     let _perf = perf::stage("asr");
     stage_begin("asr");
+    let parallel_ctc = asr_parallel
+        && use_gigaam
+        && opts.ctc_enabled
+        && models.ctc.is_some()
+        && models.gigaam.is_some();
     for (ch, label) in chan_list.iter() {
         let samples = &channel_samples[ch];
         let mut utts = vec![];
-        for (s, e) in channel_grouped[ch].iter() {
-            let a = *s;
-            let b = e.min(samples.len() as f64 / 16000.0);
-            if b <= a {
-                log::debug!(
-                    target: "asr",
-                    i = seg_index,
-                    reason = "degenerate_after_padding";
-                    "ev=asr.empty"
-                );
-                seg_index += 1;
-                continue; // вырожденный сегмент после отсечения границей файла
-            }
-            let lo = (a * 16000.0) as usize;
-            let hi = ((b * 16000.0) as usize).min(samples.len());
-            let raw_chunk = &samples[lo..hi];
-
-            let (chunk_buf, rms_raw) = normalize_asr_chunk(raw_chunk);
-            let chunk: &[f32] = chunk_buf.as_ref();
-            let rms = (chunk.iter().map(|x| x * x).sum::<f32>() / chunk.len().max(1) as f32).sqrt();
-            // Штраф — по RMS сырого сегмента: после нормализации до пика 0.9
-            // любая речь даёт 0.09–0.6, и ветка «тихая короткая речь» недостижима.
-            let blank_penalty = if use_gigaam {
-                quiet_blank_penalty(*e - *s, rms_raw)
-            } else {
-                0.0
-            };
-            log::trace!(
-                target: "asr",
-                i = seg_index,
-                dur_sec = *e - *s,
-                rms = rms,
-                blank_penalty = blank_penalty;
-                "ev=asr.blank_penalty"
-            );
-            let (mel, gigaam_is_v4) = if use_gigaam {
+        if parallel_ctc {
+            for raw_batch in channel_grouped[ch].chunks(ASR_PARALLEL_BATCH) {
+                let mut batch = Vec::with_capacity(raw_batch.len());
                 let g = models.gigaam.as_ref().ok_or("нет GigaAM-модели")?;
-                (Some(g.compute_mel(chunk)), g.is_v4())
-            } else {
-                (None, false)
-            };
-            let mel_frames = mel.as_ref().map(|m| m.len()).unwrap_or(0);
-            if log::log_enabled!(target: "asr", log::Level::Debug) {
-                let (mel_min, mel_max, mel_nan) =
-                    mel.as_deref().map(mel_stats).unwrap_or((0.0, 0.0, 0));
-                log::debug!(
-                    target: "asr",
-                    i = seg_index,
-                    ch = *ch as i64,
-                    start_sec = a,
-                    end_sec = b,
-                    dur_sec = b - a,
-                    rms = rms,
-                    blank_penalty = blank_penalty,
-                    mel_frames = mel_frames,
-                    mel_min = mel_min,
-                    mel_max = mel_max,
-                    mel_nan = mel_nan;
-                    "ev=asr.seg.start"
-                );
-            }
-            let parallel_ctc = asr_parallel
-                && use_gigaam
-                && opts.ctc_enabled
-                && models.ctc.is_some()
-                && models.gigaam.is_some();
-            let (text, infer_ms, precomputed_ctc) = if parallel_ctc {
+                for &(s, e) in raw_batch {
+                    if let Some(prep) =
+                        prepare_segment(seg_index, *ch, label, (s, e), samples, Some(g))?
+                    {
+                        batch.push(prep);
+                    }
+                    seg_index += 1;
+                }
+                if batch.is_empty() {
+                    continue;
+                }
                 let perf_ctx = perf::context();
-                let mel_slice = mel.as_deref().unwrap_or(&[]);
-                let (rnnt_res, infer_ms, ctc_joined) = std::thread::scope(|scope| {
+                let (rnnt_results, ctc_results) = std::thread::scope(|scope| {
                     let ctc_ref = models.ctc.as_mut().expect("ctc_is_some");
                     let gigaam_ref = models.gigaam.as_mut().expect("gigaam_is_some");
+                    let batch_ref = &batch;
+                    // Непрерывный батч без барьера на каждом сегменте не даёт быстрому
+                    // CTC простаивать в ожидании RNNT и наоборот.
                     let ctc_handle = scope.spawn(move || {
                         let _perf_guard = perf::enter(perf_ctx);
                         let _perf_ctc = perf::stage("asr_ctc");
-                        run_ctc_mel(ctc_ref, mel_slice, chunk, gigaam_is_v4, &opts.hotwords)
+                        let mut out = Vec::with_capacity(batch_ref.len());
+                        for seg in batch_ref {
+                            out.push(run_ctc_mel(
+                                ctc_ref,
+                                seg.mel.as_deref().unwrap_or(&[]),
+                                seg.chunk_buf.as_ref(),
+                                seg.gigaam_is_v4,
+                                &opts.hotwords,
+                            ));
+                        }
+                        out
                     });
-                    let infer_started = Instant::now();
-                    let rnnt_res = {
+                    let rnnt_results = {
                         let _perf_rnnt = perf::stage("asr_rnnt");
-                        gigaam_ref.transcribe_mel_penalized(mel_slice, blank_penalty)
+                        let mut out = Vec::with_capacity(batch_ref.len());
+                        for seg in batch_ref {
+                            let infer_started = Instant::now();
+                            let res = gigaam_ref
+                                .transcribe_mel_penalized(
+                                    seg.mel.as_deref().unwrap_or(&[]),
+                                    seg.blank_penalty,
+                                )
+                                .map(|text| {
+                                    (
+                                        text,
+                                        gigaam_ref.last_stats(),
+                                        infer_started.elapsed().as_millis() as u64,
+                                    )
+                                });
+                            let failed = res.is_err();
+                            out.push(res);
+                            if failed {
+                                break;
+                            }
+                        }
+                        out
                     };
-                    let infer_ms = infer_started.elapsed().as_millis() as u64;
-                    let ctc_joined = ctc_handle
+                    let ctc_results = ctc_handle
                         .join()
                         .map_err(|_| "CTC: поток распознавания упал".to_string());
-                    (rnnt_res, infer_ms, ctc_joined)
+                    (rnnt_results, ctc_results)
                 });
-                let text =
-                    rnnt_res.map_err(|error| rnnt_infer_error(seg_index, mel_frames, &error))?;
-                (text, infer_ms, Some(ctc_joined?))
-            } else {
+                let ctc_results = ctc_results?;
+                for (seg, (rnnt_res, ctc_res)) in
+                    batch.iter().zip(rnnt_results.into_iter().zip(ctc_results))
+                {
+                    let (text, stats, infer_ms) = rnnt_res
+                        .map_err(|error| rnnt_infer_error(seg.seg_index, seg.mel_frames, &error))?;
+                    finish_segment(
+                        seg,
+                        text,
+                        infer_ms,
+                        Some(stats),
+                        Some(ctc_res),
+                        None,
+                        true,
+                        opts,
+                        &dictionary,
+                        total_segs,
+                        &mut done_segs,
+                        &mut ctc_used_any,
+                        &mut dictionary_utts,
+                        &mut dictionary_words,
+                        &mut utts,
+                        on_event,
+                    );
+                }
+            }
+        } else if use_gigaam {
+            for &(s, e) in channel_grouped[ch].iter() {
+                let g = models.gigaam.as_ref().ok_or("нет GigaAM-модели")?;
+                let Some(prep) = prepare_segment(seg_index, *ch, label, (s, e), samples, Some(g))?
+                else {
+                    seg_index += 1;
+                    continue;
+                };
                 let infer_started = Instant::now();
-                let text = if use_gigaam {
+                let text = {
                     // Тихая речь: жадный RNNT предпочитает blank и теряет слова.
                     // Штраф включаем только для коротких фрагментов с речевой
                     // громкостью: на длинном шуме и почти-тишине он заставляет
@@ -193,220 +515,127 @@ pub(super) fn run(
                         .gigaam
                         .as_mut()
                         .ok_or("нет GigaAM-модели")?
-                        .transcribe_mel_penalized(mel.as_deref().unwrap_or(&[]), blank_penalty)
-                        .map_err(|error| rnnt_infer_error(seg_index, mel_frames, &error))?
-                } else {
-                    let first = decode_whisper_segment(
-                        models.whisper.as_mut(),
-                        chunk,
-                        &opts.language,
-                        whisper_prompt.as_deref(),
-                        seg_index,
-                        mel_frames,
-                    )?;
+                        .transcribe_mel_penalized(
+                            prep.mel.as_deref().unwrap_or(&[]),
+                            prep.blank_penalty,
+                        )
+                        .map_err(|error| rnnt_infer_error(seg_index, prep.mel_frames, &error))?
+                };
+                let infer_ms = infer_started.elapsed().as_millis() as u64;
+                let decode_stats = models.gigaam.as_ref().map(|model| model.last_stats());
+                finish_segment(
+                    &prep,
+                    text,
+                    infer_ms,
+                    decode_stats,
+                    None,
+                    models.ctc.as_mut(),
+                    true,
+                    opts,
+                    &dictionary,
+                    total_segs,
+                    &mut done_segs,
+                    &mut ctc_used_any,
+                    &mut dictionary_utts,
+                    &mut dictionary_words,
+                    &mut utts,
+                    on_event,
+                );
+                seg_index += 1;
+            }
+        } else {
+            let mut ready = Vec::with_capacity(channel_grouped[ch].len());
+            for &(s, e) in channel_grouped[ch].iter() {
+                if let Some(prep) = prepare_segment(seg_index, *ch, label, (s, e), samples, None)? {
+                    ready.push(prep);
+                }
+                seg_index += 1;
+            }
+            if !ready.is_empty() {
+                let whisper = models.whisper.as_mut().ok_or("нет Whisper-модели")?;
+                let mut cur_enc = whisper
+                    .encode_segment(ready[0].chunk_buf.as_ref())
+                    .map_err(|error| {
+                        whisper_infer_error(ready[0].seg_index, ready[0].mel_frames, &error)
+                    })?;
+                for idx in 0..ready.len() {
+                    let cur = &ready[idx];
+                    perf::add_ms("asr_whisper_enc", cur_enc.enc_ms);
+                    let (next_enc_res, first_res) = if idx + 1 < ready.len() {
+                        whisper.encode_and_decode(
+                            ready[idx + 1].chunk_buf.as_ref(),
+                            &cur_enc,
+                            &opts.language,
+                            whisper_prompt.as_deref(),
+                        )
+                    } else {
+                        (
+                            Err(String::new()),
+                            whisper.decode_encoded(
+                                &cur_enc,
+                                &opts.language,
+                                whisper_prompt.as_deref(),
+                            ),
+                        )
+                    };
+                    let first = first_res.map_err(|error| {
+                        whisper_infer_error(cur.seg_index, cur.mel_frames, &error)
+                    })?;
+                    let stats = whisper.last_stats();
+                    perf::add_ms("asr_whisper_dec", stats.dec_ms);
+                    perf::add_whisper_steps(stats.steps);
+                    let mut dec_ms = stats.dec_ms;
+
                     let norm = first.split_whitespace().collect::<Vec<_>>().join(" ");
-                    if whisper_prompt.is_some() && metrics_look_like_loop(asr_loop_metrics(&norm)) {
+                    let text = if whisper_prompt.is_some()
+                        && metrics_look_like_loop(asr_loop_metrics(&norm))
+                    {
                         log::warn!(
                             target: "asr",
-                            i = seg_index;
+                            i = cur.seg_index;
                             "ev=asr.whisper_prompt_loop_retry"
                         );
-                        decode_whisper_segment(
-                            models.whisper.as_mut(),
-                            chunk,
-                            &opts.language,
-                            None,
-                            seg_index,
-                            mel_frames,
-                        )?
+                        // Состояния энкодера уже в памяти — повтор без подсказки обходит перекодирование.
+                        let retried = whisper
+                            .decode_encoded(&cur_enc, &opts.language, None)
+                            .map_err(|error| {
+                                whisper_infer_error(cur.seg_index, cur.mel_frames, &error)
+                            })?;
+                        let retry_stats = whisper.last_stats();
+                        perf::add_ms("asr_whisper_dec", retry_stats.dec_ms);
+                        perf::add_whisper_steps(retry_stats.steps);
+                        dec_ms += retry_stats.dec_ms;
+                        retried
                     } else {
                         first
-                    }
-                };
-                (text, infer_started.elapsed().as_millis() as u64, None)
-            };
-            let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
-            let metrics = asr_loop_metrics(&text);
-            let looped = metrics_look_like_loop(metrics);
-            if looped {
-                log::warn!(
-                    target: "asr",
-                    i = seg_index,
-                    max_run = metrics.max_run,
-                    unique_ratio = metrics.unique_ratio,
-                    max_count = metrics.max_count,
-                    words = metrics.words,
-                    text_preview = crate::logging::text_preview(&text);
-                    "ev=asr.loop"
-                );
-            }
-            if text.is_empty() {
-                log::debug!(
-                    target: "asr",
-                    i = seg_index,
-                    reason = "empty_text";
-                    "ev=asr.empty"
-                );
-            } else if looped {
-                log::debug!(
-                    target: "asr",
-                    i = seg_index,
-                    reason = "loop";
-                    "ev=asr.empty"
-                );
-            }
-            let decode_stats = if use_gigaam {
-                models.gigaam.as_ref().map(|model| model.last_stats())
-            } else {
-                None
-            };
-            let (tokens, blank_ratio) = decode_stats
-                .map(|stats| {
-                    (
-                        stats.tokens,
-                        if stats.frames == 0 {
-                            0.0
-                        } else {
-                            stats.blank as f64 / stats.frames as f64
-                        },
-                    )
-                })
-                .unwrap_or((0, 0.0));
-            done_segs += 1;
-            let pct = (15.0 + 65.0 * done_segs as f64 / total_segs.max(1) as f64) as u8;
-            // Второй проход CTC идёт внутри того же счётчика сегментов,
-            // поэтому прогресс его уже учитывает без отдельных стадий.
-            on_event(
-                pct.min(80),
-                &format!("Реплик распознано: {done_segs} из {total_segs}"),
-            );
-            let mut ctc = CtcOutcome::default();
-            let mut final_text = text;
-            // Зацикленный вывод жадного декодера на шуме — не речь.
-            if !final_text.is_empty() && !looped {
-                if use_gigaam && opts.ctc_enabled {
-                    let ctc_result = match precomputed_ctc {
-                        Some(res) => Some(res),
-                        None => models.ctc.as_mut().map(|ctc_model| {
-                            let _perf_ctc = perf::stage("asr_ctc");
-                            run_ctc_mel(
-                                ctc_model,
-                                mel.as_deref().unwrap_or(&[]),
-                                chunk,
-                                gigaam_is_v4,
-                                &opts.hotwords,
-                            )
-                        }),
                     };
-                    ctc =
-                        apply_ctc_result(ctc_result, &mut final_text, a, seg_index, &opts.hotwords);
-                    ctc_used_any |= ctc.used;
-                }
-                if is_gigaam_quiet_latin_hallucination(
-                    gigaam_is_v4,
-                    &opts.language,
-                    rms_raw,
-                    ctc.used,
-                    ctc.conf_min,
-                    &final_text,
-                ) {
-                    log::debug!(
-                        target: "asr",
-                        i = seg_index,
-                        reason = "quiet_latin_hallucination";
-                        "ev=asr.empty"
+                    let infer_ms = (cur_enc.enc_ms + dec_ms).round() as u64;
+                    finish_segment(
+                        cur,
+                        text,
+                        infer_ms,
+                        None,
+                        None,
+                        None,
+                        false,
+                        opts,
+                        &dictionary,
+                        total_segs,
+                        &mut done_segs,
+                        &mut ctc_used_any,
+                        &mut dictionary_utts,
+                        &mut dictionary_words,
+                        &mut utts,
+                        on_event,
                     );
-                    final_text.clear();
-                    ctc.words.clear();
-                }
-                if !final_text.is_empty() {
-                    let replaced = apply_dictionary(&dictionary, ctc.used, &mut final_text);
-                    if replaced > 0 {
-                        dictionary_utts += 1;
-                        dictionary_words += replaced;
+                    if idx + 1 < ready.len() {
+                        let next = &ready[idx + 1];
+                        cur_enc = next_enc_res.map_err(|error| {
+                            whisper_infer_error(next.seg_index, next.mel_frames, &error)
+                        })?;
                     }
                 }
-            } else {
-                drop(precomputed_ctc);
             }
-            // Калибровка диаризации: эмбеддинги шума без текста создают ложные кластеры дикторов.
-            let words_count = final_text.split_whitespace().count();
-            if !final_text.trim().is_empty() && !looped {
-                utts.push(Utterance {
-                    start: (a * 100.0).round() / 100.0,
-                    end: (b * 100.0).round() / 100.0,
-                    speaker: label.clone(),
-                    channel: Some(*ch as i32),
-                    text: final_text,
-                    diarized: false,
-                    silhouette: 0.0,
-                    words: ctc.words,
-                    ctc_used: ctc.used,
-                });
-                log::debug!(
-                    target: "asr",
-                    i = seg_index,
-                    ch = *ch as i64,
-                    dur_ms = infer_ms,
-                    tokens = tokens,
-                    blank_ratio = blank_ratio,
-                    chars = utts.last().map(|u| u.text.chars().count()).unwrap_or(0),
-                    words = words_count,
-                    text_preview = utts
-                        .last()
-                        .map(|u| crate::logging::text_preview(&u.text))
-                        .unwrap_or_default(),
-                    loop = looped;
-                    "ev=asr.seg.done"
-                );
-                if let Some(utterance) = utts.last() {
-                    if cfg!(debug_assertions) && crate::logging::dump_enabled() {
-                        crate::logging::append_artifact_jsonl(
-                            "asr/segments.jsonl",
-                            &serde_json::json!({
-                                "i": seg_index,
-                                "ch": *ch as i32,
-                                "start_sec": utterance.start,
-                                "end_sec": utterance.end,
-                                "rms": rms,
-                                "blank_penalty": blank_penalty,
-                                "mel_frames": mel_frames,
-                                "tokens": tokens,
-                                "blank_ratio": blank_ratio,
-                                "chars": utterance.text.chars().count(),
-                                "words": utterance.text.split_whitespace().count(),
-                                "text": crate::logging::text_preview(&utterance.text),
-                                "ctc_used": utterance.ctc_used,
-                                "ctc_applied": ctc.applied,
-                                "ctc_skipped": ctc.skipped,
-                                "ctc_changed_words": ctc.changed,
-                                "infer_ms": infer_ms,
-                            }),
-                        );
-                    }
-                    log::trace!(
-                        target: "asr",
-                        i = seg_index,
-                        text = crate::logging::text_preview(&utterance.text);
-                        "ev=asr.text"
-                    );
-                }
-            } else {
-                log::debug!(
-                    target: "asr",
-                    i = seg_index,
-                    ch = *ch as i64,
-                    dur_ms = infer_ms,
-                    tokens = tokens,
-                    blank_ratio = blank_ratio,
-                    chars = final_text.chars().count(),
-                    words = words_count,
-                    text_preview = crate::logging::text_preview(&final_text),
-                    loop = looped;
-                    "ev=asr.seg.skip"
-                );
-            }
-            seg_index += 1;
         }
         diarize::move_boundary_words(&mut utts);
         channel_utts.insert(*ch, utts);
@@ -629,33 +858,16 @@ fn normalize_asr_chunk(raw_chunk: &[f32]) -> (Cow<'_, [f32]>, f32) {
     (Cow::Owned(scaled), rms_raw)
 }
 
-fn decode_whisper_segment(
-    whisper: Option<&mut mr_ml::onnx::whisper::Whisper>,
-    chunk: &[f32],
-    language: &str,
-    prompt: Option<&str>,
-    seg_index: usize,
-    mel_frames: usize,
-) -> Result<String, String> {
-    let whisper = whisper.ok_or("нет Whisper-модели")?;
-    let text = whisper
-        .transcribe_segment_with_prompt(chunk, language, prompt)
-        .map_err(|error| {
-            log::error!(
-                target: "asr",
-                i = seg_index,
-                model = "whisper-large-v3-turbo-q",
-                mel_frames = mel_frames,
-                error = error;
-                "ev=asr.infer_error"
-            );
-            format!("Whisper: {error}")
-        })?;
-    let stats = whisper.last_stats();
-    perf::add_ms("asr_whisper_enc", stats.enc_ms);
-    perf::add_ms("asr_whisper_dec", stats.dec_ms);
-    perf::add_whisper_steps(stats.steps);
-    Ok(text)
+fn whisper_infer_error(seg_index: usize, mel_frames: usize, error: &str) -> String {
+    log::error!(
+        target: "asr",
+        i = seg_index,
+        model = "whisper-large-v3-turbo-q",
+        mel_frames = mel_frames,
+        error = error;
+        "ev=asr.infer_error"
+    );
+    format!("Whisper: {error}")
 }
 
 fn whisper_hotword_prompt(hotwords: &[String]) -> Option<String> {

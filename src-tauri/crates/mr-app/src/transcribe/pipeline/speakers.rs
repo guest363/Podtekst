@@ -122,10 +122,12 @@ pub(super) fn run(input: Input<'_>) -> (Vec<SpeakerInfo>, Vec<Utterance>, Vec<St
     let mut segmentations = HashMap::new();
     for (ch, label) in chan_list.iter() {
         let samples: &[f32] = verify_samples[ch];
+        let raw_channel = channel_samples[ch].as_slice();
         log::debug!(
             target: "diar",
             ch = *ch as i64,
-            normalized = samples != channel_samples[ch].as_slice();
+            normalized = !std::ptr::eq(samples.as_ptr(), raw_channel.as_ptr())
+                || samples.len() != raw_channel.len();
             "ev=diar.embedding_frontend"
         );
         let source_utts = channel_utts.remove(ch).unwrap_or_default();
@@ -149,7 +151,7 @@ pub(super) fn run(input: Input<'_>) -> (Vec<SpeakerInfo>, Vec<Utterance>, Vec<St
         let paused_utts = diarize::split_by_word_pauses(&source_utts, 0.8);
         // Микрофон (ch=0) не делим по паузам, чтобы не дробить остаточное эхо;
         // системный канал (ch=1) и моно несут несколько удалённых голосов.
-        let mut diar_utts = if is_stereo && *ch == 0 {
+        let diar_utts = if is_stereo && *ch == 0 {
             paused_utts
         } else {
             on_event(80, "Делю речь на паузы для спикеров…");
@@ -158,7 +160,7 @@ pub(super) fn run(input: Input<'_>) -> (Vec<SpeakerInfo>, Vec<Utterance>, Vec<St
         on_event(80, "Ищу смену голоса внутри реплик…");
         // Эхо бывает только в микрофонном канале (системный канал — источник).
         let ch_echo = if *ch == 0 { echo.as_ref() } else { None };
-        diar_utts = diarize::split_long_by_speaker_change(
+        let mut diar_utts = diarize::split_long_by_speaker_change(
             &frontend_samples[ch],
             diar_utts,
             &mut models.embed,

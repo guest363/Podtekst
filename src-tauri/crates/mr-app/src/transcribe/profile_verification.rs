@@ -578,9 +578,84 @@ pub(super) fn run(
     let Some(extractor) = extractor else {
         return;
     };
-    run_with_embedder(utterances, infos, channels, audio, profiles, |chunk| {
-        extractor.embed(chunk).ok().flatten()
-    });
+    let has_matched_on = |ch: usize| {
+        infos
+            .iter()
+            .any(|info| info.matched && info.channel.map(|c| c as usize) == Some(ch))
+    };
+    let mut queued_idx: Vec<usize> = Vec::new();
+    let mut queued_chunks: Vec<Vec<f32>> = Vec::new();
+    let mut queued_durs: Vec<f64> = Vec::new();
+    for (idx, utterance) in utterances.iter().enumerate() {
+        let Some(channel) = utterance
+            .channel
+            .and_then(|channel| usize::try_from(channel).ok())
+        else {
+            continue;
+        };
+        let may_need = (channel != 0 && !profiles.is_empty())
+            || has_matched_on(channel)
+            || infos
+                .iter()
+                .any(|info| info.name == utterance.speaker && info.matched);
+        if !may_need {
+            continue;
+        }
+        let Some(samples) = audio.samples.get(&channel) else {
+            continue;
+        };
+        let support = SpeechSupport {
+            vad_probs: audio.vad.get(&channel).map(Vec::as_slice),
+            segmentation: audio.segmentations.get(&channel),
+        };
+        let Some(chunk) = verification_chunk(
+            samples,
+            support,
+            audio.echo,
+            channel,
+            utterance.start,
+            utterance.end,
+        ) else {
+            continue;
+        };
+        let duration = chunk.len() as f64 / 16000.0;
+        if duration < MIN_VERIFY_SEC {
+            continue;
+        }
+        queued_idx.push(idx);
+        queued_chunks.push(chunk);
+        queued_durs.push(duration);
+    }
+    let mut precomputed: HashMap<usize, Option<(Vec<f64>, f64)>> =
+        HashMap::with_capacity(queued_idx.len());
+    const VERIFY_BATCH: usize = 64;
+    for base in (0..queued_chunks.len()).step_by(VERIFY_BATCH) {
+        let end = (base + VERIFY_BATCH).min(queued_chunks.len());
+        let refs: Vec<&[f32]> = queued_chunks[base..end].iter().map(Vec::as_slice).collect();
+        let embs = match extractor.embed_batch_exact(&refs) {
+            Ok(embs) => embs,
+            Err(_) => refs
+                .iter()
+                .map(|chunk| extractor.embed(chunk).ok().flatten())
+                .collect(),
+        };
+        for ((&idx, &dur), emb) in queued_idx[base..end]
+            .iter()
+            .zip(&queued_durs[base..end])
+            .zip(embs)
+        {
+            precomputed.insert(idx, emb.map(|v| (v, dur)));
+        }
+    }
+    run_with_precomputed(
+        utterances,
+        infos,
+        channels,
+        audio,
+        profiles,
+        &mut precomputed,
+        |chunk| extractor.embed(chunk).ok().flatten(),
+    );
 }
 
 fn embed_utterance(
@@ -692,12 +767,28 @@ impl VerificationSplitTracker {
     }
 }
 
+#[cfg(test)]
 fn run_with_embedder(
     utterances: &mut Vec<Utterance>,
     infos: &mut Vec<SpeakerInfo>,
     channels: &HashMap<usize, Vec<f32>>,
     audio: VerificationInput<'_>,
     profiles: &[SpeakerProfile],
+    embed: impl FnMut(&[f32]) -> Option<Vec<f64>>,
+) {
+    let mut empty = HashMap::new();
+    run_with_precomputed(
+        utterances, infos, channels, audio, profiles, &mut empty, embed,
+    );
+}
+
+fn run_with_precomputed(
+    utterances: &mut Vec<Utterance>,
+    infos: &mut Vec<SpeakerInfo>,
+    channels: &HashMap<usize, Vec<f32>>,
+    audio: VerificationInput<'_>,
+    profiles: &[SpeakerProfile],
+    precomputed: &mut HashMap<usize, Option<(Vec<f64>, f64)>>,
     mut embed: impl FnMut(&[f32]) -> Option<Vec<f64>>,
 ) {
     let mut names: HashSet<String> = infos.iter().map(|info| info.name.clone()).collect();
@@ -726,9 +817,15 @@ fn run_with_embedder(
         if chain_prev.is_none() && !verify_card && !verify_unmatched_remote {
             continue;
         }
-        let Some((embedding, duration)) =
-            embed_utterance(audio, channel, utterance, &mut embed, &mut failures)
-        else {
+        let embedded = match precomputed.remove(&idx) {
+            Some(Some(pair)) => Some(pair),
+            Some(None) => {
+                failures += 1;
+                None
+            }
+            None => embed_utterance(audio, channel, utterance, &mut embed, &mut failures),
+        };
+        let Some((embedding, duration)) = embedded else {
             continue;
         };
         let inherited = if verify_card {

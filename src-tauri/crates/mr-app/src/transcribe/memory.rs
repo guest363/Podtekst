@@ -27,10 +27,10 @@ pub(crate) fn fits(need: u64, available: u64) -> bool {
 }
 
 /// Защита от OOM до декодирования. При неизвестных метаданных пропускаем,
-/// опираясь на физический предел памяти.
-pub(crate) fn check(path: &Path) -> Result<(), String> {
+/// опираясь на физический предел памяти. Возвращает метаданные, если они прочитаны.
+pub(crate) fn check(path: &Path) -> Result<Option<(f64, usize)>, String> {
     let Some((duration, channels)) = mr_audio::decode::media_info(path) else {
-        return Ok(());
+        return Ok(None);
     };
     let need = peak_bytes(duration, channels);
     let available = available_bytes();
@@ -49,7 +49,8 @@ pub(crate) fn check(path: &Path) -> Result<(), String> {
         };
         "ev=memory.check"
     );
-    check_peak(need, available)
+    check_peak(need, available)?;
+    Ok(Some((duration, channels)))
 }
 
 fn check_peak(need: u64, available: Option<u64>) -> Result<(), String> {

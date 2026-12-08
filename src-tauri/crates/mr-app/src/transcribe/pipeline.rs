@@ -168,8 +168,9 @@ fn transcribe_file_inner(
     let perf_started = perf::begin();
     // Предел по памяти, а не по часам: весь файл лежит в памяти f32 16 кГц,
     // поэтому отказ выдаём до декодирования, пока память ещё не занята.
-    memory::check(audio_path)?;
-    if !mr_audio::has_audio_track(audio_path) {
+    let info = memory::check(audio_path)?;
+    if !info.is_some_and(|(dur, ch)| dur > 0.0 && ch > 0) && !mr_audio::has_audio_track(audio_path)
+    {
         return Err("Файл не содержит аудиодорожки".to_string());
     }
     let initial_engine = pick_asr_engine(
@@ -237,6 +238,16 @@ fn transcribe_file_inner(
                                 None,
                             );
                             precomputed.insert(*ch, seg);
+                        }
+                    }
+                    let total_vad_sec: f64 = channel_grouped_ref
+                        .values()
+                        .flatten()
+                        .map(|(s, e)| (e - s).max(0.0))
+                        .sum();
+                    if total_vad_sec >= 10.0 {
+                        if let Some(ext) = embed.as_mut() {
+                            ext.prewarm_workers();
                         }
                     }
                 }

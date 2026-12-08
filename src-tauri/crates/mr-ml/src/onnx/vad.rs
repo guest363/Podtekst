@@ -1,3 +1,5 @@
+use ort::value::TensorRef;
+
 use super::accel::{ExecutionProviderKind, SessionProfile};
 use super::session::OrtSession;
 
@@ -78,27 +80,31 @@ impl SileroVad {
         self.context
             .copy_from_slice(&self.input[real_len - VAD_CONTEXT..real_len]);
 
-        let input = self.input.as_slice();
-        let state = self.state.as_slice();
         let sample_rate = [self.sample_rate];
-        let out = self.session.run_mixed_views(
-            vec![
-                ("input", vec![1, (VAD_CONTEXT + VAD_WINDOW) as i64], input),
-                (
-                    "state",
-                    STATE_DIMS.iter().map(|&x| x as i64).collect(),
-                    state,
-                ),
-            ],
-            vec![("sr", Vec::new(), sample_rate.as_slice())],
-            Vec::new(),
-        )?;
+        let input_val =
+            TensorRef::from_array_view(([1usize, VAD_CONTEXT + VAD_WINDOW], self.input.as_slice()))
+                .map_err(|e| e.to_string())?;
+        let state_val = TensorRef::from_array_view((STATE_DIMS, self.state.as_slice()))
+            .map_err(|e| e.to_string())?;
+        let sr_val = TensorRef::from_array_view(([0usize; 0], sample_rate.as_slice()))
+            .map_err(|e| e.to_string())?;
+        let out = self
+            .session
+            .session_mut()
+            .run(ort::inputs![
+                "input" => input_val,
+                "state" => state_val,
+                "sr" => sr_val,
+            ])
+            .map_err(|e| e.to_string())?;
         let prob = out
             .get("output")
+            .and_then(|v| v.try_extract_tensor::<f32>().ok())
             .and_then(|(_, d)| d.first().copied())
             .unwrap_or(0.0);
         let state_ok = out
             .get("stateN")
+            .and_then(|v| v.try_extract_tensor::<f32>().ok())
             .filter(|(_, s)| s.len() == self.state.len())
             .map(|(_, s)| {
                 if s.iter().all(|x| x.is_finite()) {
@@ -109,6 +115,7 @@ impl SileroVad {
                 }
             })
             .unwrap_or(true);
+        drop(out);
         // Нефинитное состояние отравляет LSTM до конца канала.
         if !prob.is_finite() || !state_ok {
             self.reset();
