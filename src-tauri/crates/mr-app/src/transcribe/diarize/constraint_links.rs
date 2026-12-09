@@ -19,6 +19,17 @@ const CONTRADICTION_PURITY: f64 = 0.90;
 /// ниже 0.90; без сброса ложный cannot-link дробит моно-кластер на дубли.
 const HIGH_CONTRADICTION_SIM: f64 = 0.75;
 
+fn pair_sim(core_vecs: &[Vec<f64>], i: usize, j: usize) -> f64 {
+    match (core_vecs.get(i), core_vecs.get(j)) {
+        (Some(a), Some(b)) if !a.is_empty() && !b.is_empty() => cosine_similarity(a, b),
+        _ => f64::NAN,
+    }
+}
+
+fn pair_contradicts(sim: f64, purity: f64) -> bool {
+    sim >= HIGH_CONTRADICTION_SIM || (sim >= CONTRADICTION_SIM && purity >= CONTRADICTION_PURITY)
+}
+
 pub(super) fn cannot_link_units(
     units: &[AcoustUnit],
     core_pos: &HashMap<usize, usize>,
@@ -34,6 +45,7 @@ pub(super) fn cannot_link_units(
     let mut cross_turn_pairs = 0;
     let mut supported_memberships = 0;
     let mut evidence: HashMap<(usize, usize), PairStats> = HashMap::new();
+    let mut window_contradicted: HashSet<(usize, usize)> = HashSet::new();
     for window in &segmentation.windows {
         let window_start = window.start_sample as f64 / SR;
         let window_end = (window.start_sample + window.classes.len() * FRAME_SAMPLES) as f64 / SR;
@@ -84,12 +96,28 @@ pub(super) fn cannot_link_units(
         }
         for a in 0..3 {
             for b in (a + 1)..3 {
+                if members[a].is_empty() || members[b].is_empty() {
+                    continue;
+                }
+                let split_contradicts = members[a].iter().any(|ma| {
+                    members[b].iter().any(|mb| {
+                        let sim = pair_sim(core_vecs, ma.position, mb.position);
+                        pair_contradicts(sim, ma.purity.min(mb.purity))
+                    })
+                });
                 for member_a in &members[a] {
                     for member_b in &members[b] {
                         let key = (
                             member_a.position.min(member_b.position),
                             member_a.position.max(member_b.position),
                         );
+                        // Если сплит (a, b) в окне уже опровергнут уверенной парой одного голоса,
+                        // пограничная пара с тем же порогом сходства — тоже ложная.
+                        if split_contradicts
+                            && pair_sim(core_vecs, key.0, key.1) >= CONTRADICTION_SIM
+                        {
+                            window_contradicted.insert(key);
+                        }
                         let slot = evidence.entry(key).or_insert(PairStats {
                             utt_a: member_a.utterance,
                             utt_b: member_b.utterance,
@@ -115,12 +143,9 @@ pub(super) fn cannot_link_units(
     evidence.sort_unstable_by_key(|(key, _)| *key);
     let mut dropped: HashSet<(usize, usize)> = HashSet::new();
     for ((i, j), stats) in &evidence {
-        let sim = match (core_vecs.get(*i), core_vecs.get(*j)) {
-            (Some(a), Some(b)) if !a.is_empty() && !b.is_empty() => cosine_similarity(a, b),
-            _ => f64::NAN,
-        };
-        let conflicts = sim >= HIGH_CONTRADICTION_SIM
-            || (sim >= CONTRADICTION_SIM && stats.min_purity >= CONTRADICTION_PURITY);
+        let sim = pair_sim(core_vecs, *i, *j);
+        let conflicts =
+            pair_contradicts(sim, stats.min_purity) || window_contradicted.contains(&(*i, *j));
         if conflicts {
             dropped.insert((*i, *j));
         }

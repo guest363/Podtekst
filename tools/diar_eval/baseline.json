@@ -1,7 +1,7 @@
 {
   "schema": 2,
   "proof_sha256": "48a9a4b5faf5cc31bf575c43cc03c0f9d014d8836034823df1029c09113ca15f",
-  "app_sha256": "a41894e05d8ad70b5b127d0188ca3dd92df083f2f1f8aaa5a279255e9ce5e16e",
+  "app_sha256": "f6a7c26e3e12a1abb4319b64841508fb6ff182fca87344d0e573571b5d4b7842",
   "models_sha256": "3fbf5cbe617aecb852a526c31eb6827929d497701627fd65baf84e21f6c4e381",
   "known_gaps": [
     "3-4 спикера: часть сценариев теряет голос (3 -> 2, 4 -> 3), SCA ниже цели",
@@ -98,10 +98,10 @@
           "speakers_hyp": 2,
           "WER": 0.010417,
           "CER": 0.005051,
-          "DER": 0.285958,
+          "DER": 0.239519,
           "SCA": 1.0,
-          "cpWER": 0.552083,
-          "attribution": 0.729167
+          "cpWER": 0.46875,
+          "attribution": 0.770833
         },
         "synth-ru-2spk-60s-ov0-spk2-18db-quieter": {
           "language": "ru",
@@ -6083,10 +6083,10 @@
           "speakers_hyp": 2,
           "WER": 0.0,
           "CER": 0.0,
-          "DER": 0.442074,
+          "DER": 0.347151,
           "SCA": 1.0,
-          "cpWER": 0.892308,
-          "attribution": 0.553846
+          "cpWER": 0.717949,
+          "attribution": 0.641026
         },
         "synth-ru-2spk-120s-ov0-spk2-18db-quieter": {
           "language": "ru",
@@ -6161,10 +6161,10 @@
           "speakers_hyp": 2,
           "WER": 0.010417,
           "CER": 0.005051,
-          "DER": 0.285958,
+          "DER": 0.239519,
           "SCA": 1.0,
-          "cpWER": 0.552083,
-          "attribution": 0.729167
+          "cpWER": 0.46875,
+          "attribution": 0.770833
         },
         "synth-ru-2spk-60s-ov0-spk2-18db-quieter": {
           "language": "ru",
@@ -6265,10 +6265,10 @@
           "speakers_hyp": 3,
           "WER": 0.077273,
           "CER": 0.041499,
-          "DER": 0.431001,
+          "DER": 0.203524,
           "SCA": 1.0,
-          "cpWER": 0.727273,
-          "attribution": 0.615764
+          "cpWER": 0.231818,
+          "attribution": 0.91133
         },
         "synth-ru-3spk-120s-ov15-spk2-18db-quieter": {
           "language": "ru",
@@ -6330,10 +6330,10 @@
           "speakers_hyp": 3,
           "WER": 0.066667,
           "CER": 0.024217,
-          "DER": 0.326205,
+          "DER": 0.103394,
           "SCA": 1.0,
-          "cpWER": 0.555556,
-          "attribution": 0.744186
+          "cpWER": 0.066667,
+          "attribution": 1.0
         },
         "synth-ru-3spk-60s-ov15": {
           "language": "ru",
@@ -6572,7 +6572,7 @@
       "speakers_hyp": 2
     },
     "synth-ru-2spk-60s-ov0": {
-      "DER": 0.285958,
+      "DER": 0.239519,
       "speakers_hyp": 2
     },
     "synth-ru-2spk-60s-ov0-spk2-18db-quieter": {
@@ -6602,9 +6602,9 @@
       "cpWER": 0.04180790960451977,
       "cpwer_version": "speaker-stream-v2",
       "attribution": null,
-      "rtf_p50": 0.284916,
-      "rtf_p95": 0.48249555,
-      "rss_max": 2048820.0
+      "rtf_p50": 0.2721535,
+      "rtf_p95": 0.4421518,
+      "rss_max": 1796984.0
     },
     "golos-crowd/crowd": {
       "files": 300,
@@ -6619,9 +6619,9 @@
       "cpWER": 0.13355263157894737,
       "cpwer_version": "speaker-stream-v2",
       "attribution": null,
-      "rtf_p50": 0.575685,
-      "rtf_p95": 1.0844255500000002,
-      "rss_max": 1576228.0
+      "rtf_p50": 0.5765804999999999,
+      "rtf_p95": 1.0816713500000001,
+      "rss_max": 1500872.0
     },
     "golos-farfield/farfield": {
       "files": 100,
@@ -6636,9 +6636,9 @@
       "cpWER": 0.06170212765957447,
       "cpwer_version": "speaker-stream-v2",
       "attribution": null,
-      "rtf_p50": 0.8725815,
-      "rtf_p95": 1.5458679999999998,
-      "rss_max": 1444280.0
+      "rtf_p50": 0.8730045,
+      "rtf_p95": 1.5810159499999998,
+      "rss_max": 1360032.0
     },
     "synth/en": {
       "files": 4,
@@ -6653,9 +6653,9 @@
       "cpWER": 0.2079207920792079,
       "cpwer_version": "speaker-stream-v2",
       "attribution": 0.8989637305699482,
-      "rtf_p50": 0.5146985,
-      "rtf_p95": 0.54015035,
-      "rss_max": 4519340.0
+      "rtf_p50": 0.36747850000000004,
+      "rtf_p95": 0.39094035,
+      "rss_max": 4604212.0
     },
     "synth/ru": {
       "files": 38,
@@ -6664,15 +6664,15 @@
       "duration_sec": 3360.0,
       "WER": 0.058430130235832455,
       "CER": 0.034899534965341754,
-      "DER": 0.2732143457456943,
+      "DER": 0.25665460168760307,
       "SCA": 0.6578947368421053,
       "MAE": 0.34210526315789475,
-      "cpWER": 0.405667018655403,
+      "cpWER": 0.3713481168602605,
       "cpwer_version": "speaker-stream-v2",
-      "attribution": 0.8070697674418604,
-      "rtf_p50": 0.098302,
-      "rtf_p95": 0.12282354999999999,
-      "rss_max": 2824360.0
+      "attribution": 0.8262325581395349,
+      "rtf_p50": 0.0971185,
+      "rtf_p95": 0.1251739,
+      "rss_max": 2876020.0
     }
   }
 }

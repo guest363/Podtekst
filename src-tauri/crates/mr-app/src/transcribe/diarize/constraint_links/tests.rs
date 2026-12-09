@@ -309,3 +309,33 @@ fn pairs_above_sim_keeps_only_pairs_contradicting_embedding_closeness() {
     assert_eq!(pairs_above_sim(&vecs, &pairs, 0.999), vec![]);
     assert_eq!(pairs_above_sim(&[], &pairs, 0.5), vec![]);
 }
+
+#[test]
+fn window_contradiction_drops_boundary_same_voice_pair_but_keeps_distinct_voice() {
+    let mut classes = vec![1u8; 100];
+    classes.extend(std::iter::repeat_n(1u8, 80));
+    classes.extend(std::iter::repeat_n(3u8, 20));
+    classes.extend(std::iter::repeat_n(2u8, 100));
+    classes.extend(std::iter::repeat_n(1u8, 100));
+    let seg = segmentation(classes);
+    let vec_with_cos = |c: f64| vec![c, (1.0 - c * c).sqrt()];
+    let mut units = [
+        unit(0, time(0), time(100)),
+        unit(1, time(100), time(200)),
+        unit(2, time(200), time(300)),
+        unit(3, time(300), time(400)),
+    ];
+    units[0].embedding = vec_with_cos(0.70);
+    units[1].embedding = vec_with_cos(0.68);
+    units[2].embedding = vec![1.0, 0.0];
+    units[3].embedding = vec_with_cos(0.55);
+
+    assert_eq!(links_with_vectors(&seg, &units), vec![(2, 3)]);
+
+    // Без подтверждённого противоречия в окне пограничная пара (0.68, purity 0.80) сохраняется.
+    units[0].embedding = vec_with_cos(0.55);
+    assert_eq!(
+        links_with_vectors(&seg, &units),
+        vec![(0, 2), (1, 2), (2, 3)]
+    );
+}

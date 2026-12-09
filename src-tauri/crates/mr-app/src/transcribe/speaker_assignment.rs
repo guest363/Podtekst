@@ -56,6 +56,7 @@ pub(super) fn apply(
     quals: &[f64],
     label_of: &mut HashMap<usize, usize>,
     protected: &HashSet<usize>,
+    separated_labels: &HashSet<(usize, usize)>,
     max_speakers: usize,
 ) -> Outcome {
     let mut members: HashMap<usize, Vec<usize>> = HashMap::new();
@@ -89,6 +90,7 @@ pub(super) fn apply(
     let mut voice_runs = Vec::new();
     let mut votes: HashMap<usize, HashMap<usize, f64>> = HashMap::new();
     let mut cooccur: HashMap<(usize, usize), f64> = HashMap::new();
+    let mut multi_local_votes: HashSet<(usize, usize)> = HashSet::new();
     let starts: Vec<f64> = utterances.iter().map(|u| u.start).collect();
     let assign_min_sim = crate::config::configured_diar_assign_min_sim();
     let new_speaker_min_sim = crate::config::configured_diar_new_speaker_min_sim();
@@ -274,6 +276,17 @@ pub(super) fn apply(
         let locals = local_frames(&window.classes);
         collect_spans(window, &locals, &assignment, &mut spans);
         collect_voice_runs(window, &assignment, &mut voice_runs);
+        let mut globals_iter = assignment.values().copied();
+        let multi_speaker = globals_iter
+            .next()
+            .is_some_and(|first| globals_iter.any(|gid| gid != first));
+        if multi_speaker {
+            for (&local, &global) in &assignment {
+                for &index in &local_members[local] {
+                    multi_local_votes.insert((index, global));
+                }
+            }
+        }
         for (index, local, weight) in frame_weights {
             if let Some(&global) = assignment.get(&local) {
                 *votes.entry(index).or_default().entry(global).or_default() += weight;
@@ -297,6 +310,8 @@ pub(super) fn apply(
         durs,
         &globals,
         protected,
+        separated_labels,
+        &multi_local_votes,
         label_of,
     );
     Outcome {
@@ -314,8 +329,20 @@ fn apply_resolved_labels(
     durs: &[f64],
     globals: &HashMap<usize, Vec<f64>>,
     protected: &HashSet<usize>,
+    separated_labels: &HashSet<(usize, usize)>,
+    multi_local_votes: &HashSet<(usize, usize)>,
     label_of: &mut HashMap<usize, usize>,
 ) {
+    // Снимок меток до записи защищает кластеры от каскадного размывания, пока цикл идёт по порядку.
+    let initial_labels = label_of.clone();
+    let is_separated = |a: usize, b: usize| {
+        separated_labels.contains(&(a, b)) || separated_labels.contains(&(b, a))
+    };
+    let blind_separated_overwrite = |index: usize, old_label: usize, new_label: usize| {
+        old_label != new_label
+            && is_separated(old_label, new_label)
+            && !multi_local_votes.contains(&(index, new_label))
+    };
     let mut conflict_peers: HashMap<usize, Vec<usize>> = HashMap::new();
     for (&(i, j), &overlap) in cooccur {
         if overlap > COOCCUR_CONFLICT_MIN_OVERLAP {
@@ -338,7 +365,7 @@ fn apply_resolved_labels(
                     cosine_similarity(embedding, global) >= PROMOTED_OVERRIDE_MIN_SIM
                 });
             if !supported {
-                if let Some(&old_label) = label_of.get(&index) {
+                if let Some(&old_label) = initial_labels.get(&index) {
                     planned.insert(index, old_label);
                 }
                 continue;
@@ -352,31 +379,30 @@ fn apply_resolved_labels(
         label_of.insert(index, label);
     }
     for (index, label) in deferred {
-        let keep_old = label_of.get(&index).is_some_and(|&old_label| {
+        if let Some(&old_label) = initial_labels.get(&index) {
             let conflict = conflict_peers.get(&index).is_some_and(|peers| {
                 peers.iter().any(|peer| {
                     planned
                         .get(peer)
-                        .or_else(|| label_of.get(peer))
+                        .or_else(|| initial_labels.get(peer))
                         .is_some_and(|&peer_label| peer_label == old_label)
                 })
             });
-            old_label != label
+            if old_label != label
                 && !conflict
                 && should_keep_self_cluster(
                     index,
                     old_label,
                     embs,
                     durs,
-                    label_of,
+                    &initial_labels,
                     globals.get(&label).map(Vec::as_slice),
+                    blind_separated_overwrite(index, old_label, label),
                 )
-        });
-        if keep_old {
-            if let Some(&old_label) = label_of.get(&index) {
+            {
                 planned.insert(index, old_label);
+                continue;
             }
-            continue;
         }
         label_of.insert(index, label);
     }
@@ -387,8 +413,9 @@ fn should_keep_self_cluster(
     old_label: usize,
     embs: &[Option<Vec<f64>>],
     durs: &[f64],
-    label_of: &HashMap<usize, usize>,
+    initial_labels: &HashMap<usize, usize>,
     new_centroid: Option<&[f64]>,
+    blind_separated: bool,
 ) -> bool {
     let (Some(embedding), Some(new_centroid)) =
         (embs.get(index).and_then(Option::as_deref), new_centroid)
@@ -397,7 +424,7 @@ fn should_keep_self_cluster(
     };
     // ЗАЧЕМ: центроид без самого проверяемого фрагмента исключает самоутечку в микро-кластере
     // из 1-2 коротких реплик, а порог SAME_SPEAKER_MERGE_SIM не мешает окну вернуть осколок того же голоса.
-    let mut peers: Vec<usize> = label_of
+    let mut peers: Vec<usize> = initial_labels
         .iter()
         .filter(|&(&i, &label)| i != index && label == old_label)
         .map(|(&i, _)| i)
@@ -420,7 +447,7 @@ fn should_keep_self_cluster(
     let old_centroid = weighted_centroid(&vecs, &ws);
     let old_sim = cosine_similarity(embedding, &old_centroid);
     let new_sim = cosine_similarity(embedding, new_centroid);
-    new_sim < mr_ml::SAME_SPEAKER_MERGE_SIM
+    (blind_separated || new_sim < mr_ml::SAME_SPEAKER_MERGE_SIM)
         && old_sim >= SELF_CLUSTER_MIN_SIM
         && old_sim - new_sim >= SELF_CLUSTER_MIN_MARGIN
 }
@@ -817,6 +844,7 @@ mod tests {
             &[1.0, 1.0],
             &mut labels,
             &HashSet::new(),
+            &HashSet::new(),
             2,
         );
         assert_ne!(labels[&0], labels[&1]);
@@ -846,6 +874,7 @@ mod tests {
             &[1.0, 1.0],
             &mut labels,
             &HashSet::new(),
+            &HashSet::new(),
             1,
         );
         assert_eq!(labels[&0], labels[&1]);
@@ -873,6 +902,7 @@ mod tests {
             &[5.0, 5.0],
             &[1.0, 1.0],
             &mut labels,
+            &HashSet::new(),
             &HashSet::new(),
             2,
         );
@@ -1010,6 +1040,7 @@ mod tests {
             &[1.0, 1.0, 1.0],
             &mut labels,
             &HashSet::from([2usize]),
+            &HashSet::new(),
             0,
         );
         assert_eq!(labels[&2], 1, "чужой голос нельзя вернуть соседу по окну");
@@ -1043,6 +1074,7 @@ mod tests {
             &[1.0, 1.0, 1.0],
             &mut labels,
             &HashSet::from([2usize]),
+            &HashSet::new(),
             0,
         );
         assert_eq!(labels[&2], 0, "подтверждённый голос должен следовать окну");
@@ -1077,6 +1109,7 @@ mod tests {
             &[2.5, 2.5, 2.0, 2.5],
             &[1.0; 4],
             &mut labels,
+            &HashSet::new(),
             &HashSet::new(),
             0,
         );
@@ -1117,6 +1150,7 @@ mod tests {
             &[1.0; 6],
             &mut labels,
             &HashSet::new(),
+            &HashSet::new(),
             0,
         );
         assert_eq!(labels[&2], 0);
@@ -1156,6 +1190,7 @@ mod tests {
             &[5.0, 7.0, 5.0],
             &[1.0; 3],
             &mut conflict_labels,
+            &HashSet::new(),
             &HashSet::new(),
             0,
         );
@@ -1204,6 +1239,7 @@ mod tests {
             &[1.0; 6],
             &mut labels,
             &HashSet::new(),
+            &HashSet::new(),
             0,
         );
         assert_eq!(labels[&1], 1);
@@ -1241,6 +1277,7 @@ mod tests {
             &[1.0; 3],
             &mut labels,
             &HashSet::new(),
+            &HashSet::new(),
             0,
         );
         assert_eq!(labels[&0], 0);
@@ -1269,6 +1306,7 @@ mod tests {
             &[5.0, 0.6],
             &[1.0; 2],
             &mut labels,
+            &HashSet::new(),
             &HashSet::new(),
             0,
         );
@@ -1299,6 +1337,7 @@ mod tests {
             &[1.0; 2],
             &mut labels,
             &HashSet::new(),
+            &HashSet::new(),
             0,
         );
         assert_eq!(labels[&0], 0);
@@ -1323,6 +1362,7 @@ mod tests {
             &durs,
             &label_of,
             Some(&[1.0, 0.0]),
+            false,
         ));
 
         // При независимой паре с sim >= SAME_SPEAKER_MERGE_SIM к цели окно всё равно возвращает осколок.
@@ -1340,6 +1380,7 @@ mod tests {
             &pair_durs,
             &pair_labels,
             Some(&[1.0, 0.0]),
+            false,
         ));
     }
 
@@ -1366,9 +1407,169 @@ mod tests {
             &[1.0; 2],
             &mut labels,
             &HashSet::new(),
+            &HashSet::new(),
             0,
         );
         assert_eq!(labels[&0], 0);
         assert_eq!(labels[&1], 1);
+    }
+
+    #[test]
+    fn separated_close_voices_resist_single_local_window_overwrite() {
+        let segmentation = Segmentation {
+            frames: vec![],
+            windows: vec![SegmentationWindow {
+                start_sample: 0,
+                classes: vec![1u8; 1650],
+            }],
+        };
+        let voice_a = vec![1.0, 0.0];
+        let voice_b = vec![0.84, (1.0f64 - 0.84 * 0.84).sqrt()];
+        let border_mid = vec![0.94, (1.0f64 - 0.94 * 0.94).sqrt()];
+        let utterances = vec![
+            utterance(0.0, 8.0),
+            utterance(8.1, 16.1),
+            utterance(16.2, 18.2),
+            utterance(18.4, 19.5),
+            utterance(19.7, 21.7),
+            utterance(21.9, 23.9),
+            utterance(24.1, 26.6),
+        ];
+        let embs = vec![
+            Some(voice_a.clone()),
+            Some(voice_a.clone()),
+            Some(voice_a),
+            Some(voice_b.clone()),
+            Some(border_mid),
+            Some(voice_b.clone()),
+            Some(voice_b),
+        ];
+        let mut labels = HashMap::from([
+            (0usize, 0usize),
+            (1, 0),
+            (2, 1),
+            (3, 1),
+            (4, 1),
+            (5, 1),
+            (6, 1),
+        ]);
+        apply(
+            &segmentation,
+            &utterances,
+            &embs,
+            &[8.0, 8.0, 2.0, 1.1, 2.0, 2.0, 2.5],
+            &[1.0; 7],
+            &mut labels,
+            &HashSet::new(),
+            &HashSet::from([(0usize, 1usize)]),
+            0,
+        );
+        assert_eq!(labels[&0], 0);
+        assert_eq!(labels[&1], 0);
+        assert_eq!(labels[&2], 0);
+        assert_eq!(labels[&3], 0);
+        assert_eq!(labels[&4], 0);
+        assert_eq!(labels[&5], 1);
+        assert_eq!(labels[&6], 1);
+    }
+
+    #[test]
+    fn separated_close_voices_follow_multi_speaker_window_assignment() {
+        let mut classes = vec![1u8; 296];
+        classes.extend(vec![2u8; 293]);
+        let segmentation = Segmentation {
+            frames: vec![],
+            windows: vec![SegmentationWindow {
+                start_sample: 0,
+                classes,
+            }],
+        };
+        let voice_a = vec![1.0, 0.0];
+        let voice_b = vec![0.84, (1.0f64 - 0.84 * 0.84).sqrt()];
+        let boundary_mid = vec![0.98, (1.0f64 - 0.98 * 0.98).sqrt()];
+        let utterances = vec![
+            utterance(0.0, 5.0),
+            utterance(5.1, 7.5),
+            utterance(7.6, 10.0),
+        ];
+        let embs = vec![Some(voice_a), Some(boundary_mid), Some(voice_b)];
+        let mut labels = HashMap::from([(0usize, 0usize), (1, 0), (2, 1)]);
+        apply(
+            &segmentation,
+            &utterances,
+            &embs,
+            &[5.0, 2.4, 2.4],
+            &[1.0; 3],
+            &mut labels,
+            &HashSet::new(),
+            &HashSet::from([(0usize, 1usize)]),
+            0,
+        );
+        assert_eq!(labels[&0], 0);
+        assert_eq!(labels[&1], 1);
+        assert_eq!(labels[&2], 1);
+    }
+
+    #[test]
+    fn monologue_collapse_keeps_separated_protection_with_non_canonical_pair() {
+        let frames = |sec: f64| ((sec * 16000.0) / FRAME_SAMPLES as f64).round() as usize;
+        let first = frames(4.05);
+        let total = frames(14.0);
+        let mut classes = vec![1u8; first];
+        classes.extend(vec![2u8; total - first]);
+        let segmentation = Segmentation {
+            frames: vec![],
+            windows: vec![SegmentationWindow {
+                start_sample: 0,
+                classes,
+            }],
+        };
+        let voice_a = vec![1.0, 0.0, 0.0];
+        let voice_b = vec![0.56, 0.0, (1.0f64 - 0.56 * 0.56).sqrt()];
+        let voice_b_anchor = vec![-0.20, 0.0, (1.0f64 - 0.20 * 0.20).sqrt()];
+        let utterances = vec![
+            utterance(0.0, 4.0),
+            utterance(4.1, 12.1),
+            utterance(12.2, 13.8),
+            utterance(20.0, 28.0),
+        ];
+        let embs = vec![
+            Some(voice_a.clone()),
+            Some(voice_a),
+            Some(voice_b),
+            Some(voice_b_anchor),
+        ];
+        let durs = [4.0, 8.0, 1.6, 8.0];
+        let quals = [1.0; 4];
+
+        let mut protected_labels = HashMap::from([(0usize, 0usize), (1, 0), (2, 1), (3, 1)]);
+        apply(
+            &segmentation,
+            &utterances,
+            &embs,
+            &durs,
+            &quals,
+            &mut protected_labels,
+            &HashSet::new(),
+            &HashSet::from([(1usize, 0usize)]),
+            0,
+        );
+        assert_eq!(protected_labels[&2], 1);
+        assert_eq!(protected_labels[&3], 1);
+
+        // При пустом множестве разделённых пар сходство 0.56 >= 0.55 позволяет слияние с voice_a.
+        let mut unprotected_labels = HashMap::from([(0usize, 0usize), (1, 0), (2, 1), (3, 1)]);
+        apply(
+            &segmentation,
+            &utterances,
+            &embs,
+            &durs,
+            &quals,
+            &mut unprotected_labels,
+            &HashSet::new(),
+            &HashSet::new(),
+            0,
+        );
+        assert_eq!(unprotected_labels[&2], 0);
     }
 }

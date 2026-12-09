@@ -948,6 +948,7 @@ mod tests {
             &[1.0, 1.0],
             &mut labels,
             &std::collections::HashSet::new(),
+            &std::collections::HashSet::new(),
             2,
         );
         let names: std::collections::HashMap<usize, &str> =

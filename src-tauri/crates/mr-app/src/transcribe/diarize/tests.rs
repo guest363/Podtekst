@@ -2461,6 +2461,7 @@ fn ch0_strong_echo_caps_speaker_assignment_to_existing_k() {
     let quals = vec![1.0, 1.0];
     let protected = HashSet::new();
 
+    let empty_sep = HashSet::new();
     let mut uncapped_labels = HashMap::from([(0usize, 0usize), (1, 0)]);
     let uncapped_max = super::core::assignment_max_speakers(&uncapped_labels, 0, None);
     assert_eq!(uncapped_max, 0);
@@ -2472,6 +2473,7 @@ fn ch0_strong_echo_caps_speaker_assignment_to_existing_k() {
         &quals,
         &mut uncapped_labels,
         &protected,
+        &empty_sep,
         uncapped_max,
     );
     assert_eq!(
@@ -2496,6 +2498,7 @@ fn ch0_strong_echo_caps_speaker_assignment_to_existing_k() {
         &quals,
         &mut capped_labels,
         &protected,
+        &empty_sep,
         capped_max,
     );
     assert_eq!(
@@ -2554,6 +2557,7 @@ fn post_assign_merge_consolidates_duplicate_clusters_and_voice_runs() {
         &quals,
         &mut label_of,
         &mut voice_runs,
+        &HashSet::new(),
         1,
     );
     assert_eq!(label_of[&0], 0);
@@ -2570,10 +2574,116 @@ fn post_assign_merge_consolidates_duplicate_clusters_and_voice_runs() {
         &quals[..2],
         &mut min_keep_labels,
         &mut voice_runs[..2],
+        &HashSet::new(),
         2,
     );
     assert_eq!(min_keep_labels[&0], 0);
     assert_eq!(min_keep_labels[&1], 1);
+}
+
+#[test]
+fn post_assign_merge_preserves_bimodal_separated_pair_and_merges_unimodal_split() {
+    let vec_with_cos = |c: f64| vec![c, (1.0 - c * c).sqrt()];
+
+    let embs_bimodal = vec![
+        Some(vec![1.0, 0.0]),
+        Some(vec![1.0, 0.0]),
+        Some(vec_with_cos(0.90)),
+        Some(vec_with_cos(0.90)),
+    ];
+    let mut bimodal_labels = HashMap::from([(0usize, 0usize), (1, 0), (2, 1), (3, 1)]);
+    super::core::merge_duplicate_clusters_post_assign(
+        -1,
+        &embs_bimodal,
+        &[6.0, 6.0, 6.0, 6.0],
+        &[1.0; 4],
+        &mut bimodal_labels,
+        &mut [],
+        &HashSet::from([(1, 0)]),
+        1,
+    );
+    assert_eq!(bimodal_labels[&0], 0);
+    assert_eq!(bimodal_labels[&2], 1);
+
+    let embs_unimodal = vec![
+        Some(vec![1.0, 0.0]),
+        Some(vec![1.0, 0.0]),
+        Some(vec![1.0, 0.0]),
+        Some(vec_with_cos(0.60)),
+    ];
+    let mut unimodal_labels = HashMap::from([(0usize, 0usize), (1, 0), (2, 1), (3, 1)]);
+    super::core::merge_duplicate_clusters_post_assign(
+        -1,
+        &embs_unimodal,
+        &[8.0, 8.0, 6.0, 6.0],
+        &[1.0; 4],
+        &mut unimodal_labels,
+        &mut [],
+        &HashSet::from([(0, 1)]),
+        1,
+    );
+    assert_eq!(unimodal_labels[&0], 0);
+    assert_eq!(unimodal_labels[&2], 0);
+    assert_eq!(unimodal_labels[&3], 0);
+
+    let embs_remap = vec![
+        Some(vec![1.0, 0.0]),
+        Some(vec![1.0, 0.0]),
+        Some(vec_with_cos(0.90)),
+        Some(vec_with_cos(0.90)),
+        Some(vec_with_cos(0.90)),
+    ];
+    let mut remap_labels = HashMap::from([(0usize, 0usize), (1, 0), (2, 1), (3, 1), (4, 2)]);
+    super::core::merge_duplicate_clusters_post_assign(
+        -1,
+        &embs_remap,
+        &[8.0, 8.0, 6.0, 6.0, 5.0],
+        &[1.0; 5],
+        &mut remap_labels,
+        &mut [],
+        &HashSet::from([(0, 2)]),
+        1,
+    );
+    assert_eq!(remap_labels[&0], 0);
+    assert_eq!(remap_labels[&2], 1);
+    assert_eq!(remap_labels[&4], 1);
+
+    let embs_single_utt = vec![
+        Some(vec![1.0, 0.0]),
+        Some(vec![1.0, 0.0]),
+        Some(vec_with_cos(0.90)),
+    ];
+    let mut single_labels = HashMap::from([(0usize, 0usize), (1, 0), (2, 1)]);
+    super::core::merge_duplicate_clusters_post_assign(
+        -1,
+        &embs_single_utt,
+        &[8.0, 8.0, 15.0],
+        &[1.0; 3],
+        &mut single_labels,
+        &mut [],
+        &HashSet::from([(0, 1)]),
+        1,
+    );
+    assert_eq!(single_labels[&2], 0);
+
+    let embs_clone = vec![
+        Some(vec![1.0, 0.0]),
+        Some(vec![1.0, 0.0]),
+        Some(vec_with_cos(0.93)),
+        Some(vec_with_cos(0.93)),
+    ];
+    let mut clone_labels = HashMap::from([(0usize, 0usize), (1, 0), (2, 1), (3, 1)]);
+    super::core::merge_duplicate_clusters_post_assign(
+        -1,
+        &embs_clone,
+        &[8.0, 8.0, 6.0, 6.0],
+        &[1.0; 4],
+        &mut clone_labels,
+        &mut [],
+        &HashSet::from([(0, 1)]),
+        1,
+    );
+    assert_eq!(clone_labels[&2], 0);
 }
 
 #[test]
