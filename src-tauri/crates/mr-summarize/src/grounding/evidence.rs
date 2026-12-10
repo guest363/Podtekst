@@ -473,19 +473,6 @@ fn mark_missing_verifier(mut item: SummaryItem, language: Language) -> SummaryIt
     item
 }
 
-/// Защищает сопоставление вердиктов от сдвига `id` и `assignee` при неполном,
-/// дублированном или сбойном ответе батча: при сбое батча > 1 перепроверяет по одному.
-#[cfg(test)]
-pub(super) fn collect_batch_verdicts(
-    verifier: &mut dyn ClaimVerifier,
-    batch: &[VerifyCandidate],
-    ctx: &CheckCtx<'_>,
-    preset: &Preset,
-) -> HashMap<usize, super::verify::VerifyVerdict> {
-    let first = verifier.verify_claims(batch, ctx.transcript, preset, ctx.language);
-    resolve_batch_verdicts(verifier, batch, first, ctx, preset)
-}
-
 fn resolve_batch_verdicts(
     verifier: &mut dyn ClaimVerifier,
     batch: &[VerifyCandidate],

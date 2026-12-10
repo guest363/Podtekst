@@ -210,15 +210,6 @@ pub(super) fn quote_in_window_text(quote: &str, window_text: &str) -> bool {
             .all(|part| quote_part_in_window(part, &norm_window, &window_stems))
 }
 
-#[cfg(test)]
-pub(super) fn quote_in_window(
-    quote: &str,
-    window_turns: &[usize],
-    utterances: &[Utterance],
-) -> bool {
-    quote_in_window_text(quote, &join_texts(window_turns, utterances))
-}
-
 /// Пост-аудит вердикта LLM: отказ верификатора окончателен (не перекрывается
 /// эвристикой), а подтверждение дополнительно проверяется по цитате, числам, именам,
 /// дословному сроку и отменам (P10). Вердикт без цитаты (детерминированный верификатор)
