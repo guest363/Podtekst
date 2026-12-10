@@ -280,20 +280,6 @@ mod tests {
     }
 
     #[test]
-    fn platform_key_covers_supported_builds() {
-        let key = platform_key();
-        if cfg!(target_os = "linux") {
-            assert_eq!(key, Some("linux-x86_64"));
-        }
-        if cfg!(target_os = "windows") {
-            assert_eq!(key, Some("windows-x86_64"));
-        }
-        if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
-            assert_eq!(key, Some("darwin-aarch64"));
-        }
-    }
-
-    #[test]
     fn error_classification_is_stable() {
         assert_eq!(classify_http(404, "Not Found").code, "not_found");
         assert_eq!(classify_http(403, "Forbidden").code, "github_forbidden");

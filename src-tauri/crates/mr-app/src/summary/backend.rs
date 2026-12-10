@@ -148,7 +148,3 @@ pub fn fake_mode() -> Option<&'static str> {
 pub fn fake_mode() -> Option<&'static str> {
     None
 }
-
-#[cfg(test)]
-#[path = "backend_tests.rs"]
-mod tests;

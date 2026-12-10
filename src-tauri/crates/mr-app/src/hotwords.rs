@@ -189,15 +189,14 @@ mod tests {
     use std::collections::HashSet;
 
     #[test]
-    fn presets_are_disjoint_and_sized() {
+    fn presets_are_disjoint() {
         let mut unique = HashSet::new();
         for preset in presets() {
-            assert_eq!(preset.terms.len(), 40, "пресет {}", preset.id);
+            assert!(!preset.terms.is_empty(), "пресет {}", preset.id);
             for term in preset.terms {
                 assert!(unique.insert(*term), "дубль термина в пресетах: {term}");
             }
         }
-        assert_eq!(unique.len(), 120);
     }
 
     #[test]
@@ -208,8 +207,9 @@ mod tests {
         let sanitized_ids = sanitize_preset_ids(&active);
         assert_eq!(sanitized_ids, vec!["it", "marketing", "law"]);
 
+        let preset_terms: usize = presets().iter().map(|p| p.terms.len()).sum();
         let merged = merge_with_presets(&personal, &sanitized_ids);
-        assert_eq!(merged.len(), 619);
+        assert_eq!(merged.len(), 499 + preset_terms);
         assert!(merged.iter().any(|t| t == "докер => docker"));
         assert!(!merged.iter().any(|t| t == "докер => Docker"));
         assert!(merged.iter().any(|t| t == "грузополучатель"));

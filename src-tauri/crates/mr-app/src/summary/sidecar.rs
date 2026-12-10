@@ -466,17 +466,6 @@ fn completion_body(req: &GenerateRequest, include_grammar: bool) -> serde_json::
     body
 }
 
-#[cfg(test)]
-fn read_stream<R: BufRead>(
-    reader: R,
-    max_tokens: u32,
-    cap: usize,
-    cancel: &CancelToken,
-    on_event: &mut dyn FnMut(BackendEvent),
-) -> Result<String, BackendError> {
-    read_stream_with_meta(reader, max_tokens, cap, cancel, on_event).map(|(text, _)| text)
-}
-
 fn read_stream_with_meta<R: BufRead>(
     reader: R,
     max_tokens: u32,
@@ -830,30 +819,14 @@ mod tests;
 mod guard_tests {
     use super::*;
 
-    struct EnvRestore(Option<std::ffi::OsString>);
-    impl Drop for EnvRestore {
-        fn drop(&mut self) {
-            match self.0.take() {
-                Some(v) => std::env::set_var("MEETING_RECORDER_DATA_DIR", v),
-                None => std::env::remove_var("MEETING_RECORDER_DATA_DIR"),
-            }
-        }
-    }
-
     #[test]
     fn spawn_failure_removes_token_file() {
-        let _guard = crate::TEST_ENV_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let dir = std::env::temp_dir().join(format!("mr-sidecar-guard-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let _restore = EnvRestore(std::env::var_os("MEETING_RECORDER_DATA_DIR"));
-        std::env::set_var("MEETING_RECORDER_DATA_DIR", &dir);
+        let env = crate::TempDataDir::new("sidecar-guard");
+        let dir = env.path();
 
         let rt = RuntimeInfo {
             exe: dir.join("missing-llama-server"),
-            dir: dir.clone(),
+            dir: dir.to_path_buf(),
             version: "1".to_string(),
             commit: "test".to_string(),
         };
@@ -881,6 +854,5 @@ mod guard_tests {
             !api_key_path().exists(),
             "токен должен удаляться при сбое spawn"
         );
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

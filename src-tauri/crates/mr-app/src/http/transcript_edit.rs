@@ -601,20 +601,7 @@ mod tests {
 
     #[test]
     fn edit_transcript_commits_json_last_and_updates_all_files() {
-        let _guard = crate::TEST_ENV_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let base = std::env::temp_dir().join(format!("mr-edit-commit-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&base);
-        std::fs::create_dir_all(&base).unwrap();
-        let prev = std::env::var("MEETING_RECORDER_DATA_DIR").ok();
-        std::env::set_var("MEETING_RECORDER_DATA_DIR", &base);
-        std::fs::write(
-            base.join("config.json"),
-            serde_json::to_vec(&json!({"save_dir": base.to_string_lossy()})).unwrap(),
-        )
-        .unwrap();
-
+        let (_env, base) = crate::TempDataDir::new("edit-commit").with_save_dir("");
         let wav = base.join("take.wav");
         let json_p = base.join("take.transcript.json");
         let md_p = base.join("take.md");
@@ -659,12 +646,5 @@ mod tests {
         assert!(std::fs::read_to_string(&json_p).unwrap().contains("новый"));
         assert!(std::fs::read_to_string(&md_p).unwrap().contains("новый"));
         assert!(std::fs::read_to_string(&txt_p).unwrap().contains("новый"));
-
-        if let Some(p) = prev {
-            std::env::set_var("MEETING_RECORDER_DATA_DIR", p);
-        } else {
-            std::env::remove_var("MEETING_RECORDER_DATA_DIR");
-        }
-        let _ = std::fs::remove_dir_all(&base);
     }
 }

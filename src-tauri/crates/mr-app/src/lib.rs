@@ -42,4 +42,4 @@ pub use boot::set_transcribing_for_test;
 pub use boot::{shutdown_summary_for_test, spawn_test_http_server};
 
 #[cfg(test)]
-pub(crate) use tests::TEST_ENV_LOCK;
+pub(crate) use tests::{TempDataDir, TEST_ENV_LOCK};

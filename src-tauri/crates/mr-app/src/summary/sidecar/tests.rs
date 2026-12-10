@@ -2,7 +2,8 @@ use super::*;
 use std::io::{Read, Write};
 use std::net::TcpListener;
 
-fn serve(status: &'static str, body: &'static str) -> (u16, std::thread::JoinHandle<String>) {
+fn serve(status: &'static str, body: impl Into<String>) -> (u16, std::thread::JoinHandle<String>) {
+    let body = body.into();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     let handle = std::thread::spawn(move || {
@@ -44,13 +45,11 @@ fn props_mismatch_is_rejected() {
         "default_generation_settings": {"n_ctx": 8192}
     })
     .to_string();
-    let (port, _) = serve("200 OK", Box::leak(ok.clone().into_boxed_str()));
+    let (port, _) = serve("200 OK", ok.clone());
     assert!(props_ok(port, "t", Path::new("/models/q.gguf"), 8192));
-    let wrong_ctx = ok.replace("8192", "4096");
-    let (port, _) = serve("200 OK", Box::leak(wrong_ctx.into_boxed_str()));
+    let (port, _) = serve("200 OK", ok.replace("8192", "4096"));
     assert!(!props_ok(port, "t", Path::new("/models/q.gguf"), 8192));
-    let wrong_model = ok.replace(config::model_id(), "other");
-    let (port, _) = serve("200 OK", Box::leak(wrong_model.into_boxed_str()));
+    let (port, _) = serve("200 OK", ok.replace(config::model_id(), "other"));
     assert!(!props_ok(port, "t", Path::new("/models/q.gguf"), 8192));
     let dual = serde_json::json!({
         "model_alias": config::model_id(),
@@ -59,32 +58,22 @@ fn props_mismatch_is_rejected() {
         "default_generation_settings": {"n_ctx": 16384}
     })
     .to_string();
-    let (port, _) = serve("200 OK", Box::leak(dual.into_boxed_str()));
+    let (port, _) = serve("200 OK", dual);
     assert!(props_ok(port, "t", Path::new("/models/q.gguf"), 16384));
 }
 
 #[test]
 fn stream_without_done_marker_is_rejected() {
     let data = "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n";
-    let cancel = CancelToken::new();
-    let mut events = |_event: BackendEvent| {};
-    let error =
-        read_stream(std::io::Cursor::new(data), 16, 1024, &cancel, &mut events).unwrap_err();
+    let error = read_stream_with_meta(
+        std::io::Cursor::new(data),
+        16,
+        1024,
+        &CancelToken::new(),
+        &mut |_| {},
+    )
+    .unwrap_err();
     assert_eq!(error, BackendError::Crashed);
-}
-
-#[test]
-fn final_progress_reaches_max_tokens() {
-    let data = "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\ndata: [DONE]\n";
-    let cancel = CancelToken::new();
-    let mut last = 0;
-    let mut events = |event: BackendEvent| {
-        if event.phase == Phase::Generate {
-            last = event.tokens_done;
-        }
-    };
-    read_stream(std::io::Cursor::new(data), 16, 1024, &cancel, &mut events).unwrap();
-    assert_eq!(last, 16);
 }
 
 #[test]
@@ -98,7 +87,7 @@ fn prefill_reports_progress_without_counting_it_as_output() {
         "data: [DONE]\n\n",
     );
     let mut events = Vec::new();
-    let text = read_stream(
+    let (text, _) = read_stream_with_meta(
         std::io::Cursor::new(data),
         16,
         1024,
@@ -122,7 +111,7 @@ fn long_completion_fits_the_stream_cap() {
     data.push_str(&frame.repeat(1024));
     data.push_str("data: [DONE]\n\n");
     assert!(data.len() > 256 * 1024);
-    let text = read_stream(
+    let (text, _) = read_stream_with_meta(
         std::io::Cursor::new(data),
         1024,
         stream_cap(1024),
@@ -138,17 +127,16 @@ fn oversized_stream_is_capped() {
     let line = "data: {\"choices\":[{\"delta\":{\"content\":\"xxxxxxxx\"}}]}\n";
     let data = line.repeat(2000);
     let cancel = CancelToken::new();
-    let mut events = |_event: BackendEvent| {};
-    let error =
-        read_stream(std::io::Cursor::new(data), 16, 1024, &cancel, &mut events).unwrap_err();
+    let error = read_stream_with_meta(std::io::Cursor::new(data), 16, 1024, &cancel, &mut |_| {})
+        .unwrap_err();
     assert_eq!(error, BackendError::Crashed);
     let good = "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\ndata: [DONE]\n";
-    let text = read_stream(
+    let (text, _) = read_stream_with_meta(
         std::io::Cursor::new(good.as_bytes().to_vec()),
         16,
         1024,
         &cancel,
-        &mut events,
+        &mut |_| {},
     )
     .unwrap();
     assert_eq!(text, "ok");

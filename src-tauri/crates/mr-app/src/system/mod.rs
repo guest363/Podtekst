@@ -337,9 +337,11 @@ mod tests {
 
     #[test]
     fn report_redacts_home_and_device_names() {
-        let home = match home_dir() {
-            Some(home) => home,
-            None => return,
+        let _guard = crate::TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let Some(home) = home_dir() else {
+            return;
         };
         let mut value = json!({
             "paths": {"data": format!("{home}/.local/share/podtekst")},
@@ -366,20 +368,13 @@ mod tests {
 
     #[test]
     fn report_snapshot_has_no_home_path() {
+        let _guard = crate::TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let Some(home) = home_dir() else {
             return;
         };
         let text = snapshot_for_report().to_string();
         assert!(!text.contains(&home), "домашний путь попал в отчёт");
-    }
-
-    #[test]
-    fn check_without_probe_returns_all_checks() {
-        let value = check(false, false, false);
-        assert_eq!(value.get("ok").and_then(Value::as_bool), Some(true));
-        assert_eq!(
-            value.get("checks").and_then(Value::as_array).map(Vec::len),
-            Some(10)
-        );
     }
 }

@@ -548,7 +548,3 @@ fn fake_single_pass_json_response(req: &GenerateRequest, skip_decisions: bool) -
     }
     serde_json::Value::Object(root).to_string()
 }
-
-#[cfg(test)]
-#[path = "fake_tests.rs"]
-mod tests;

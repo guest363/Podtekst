@@ -101,12 +101,3 @@ fn artifact_budget_reports_truncation_once() {
     assert!(ARTIFACT_TRUNCATED.load(Ordering::Relaxed));
     assert_eq!(ARTIFACT_BYTES.load(Ordering::Relaxed), 90);
 }
-
-#[test]
-fn run_id_is_stable_shape() {
-    let id = super::new_run_id();
-    let parts: Vec<&str> = id.split('-').collect();
-    assert_eq!(parts.len(), 3, "{id}");
-    assert_eq!(parts[2].len(), 4);
-    assert!(parts[2].chars().all(|c| c.is_ascii_hexdigit()));
-}

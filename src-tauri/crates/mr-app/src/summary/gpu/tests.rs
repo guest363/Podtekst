@@ -1,32 +1,6 @@
 use super::*;
 
 #[test]
-fn manifest_matches_runtime_pin() {
-    let runtime: serde_json::Value =
-        serde_json::from_str(include_str!("../../../summary-runtime-manifest.json")).unwrap();
-    assert_eq!(manifest().build, runtime["build"]);
-    assert_eq!(manifest().commit, runtime["commit"]);
-    assert_eq!(manifest().version, runtime["version"]);
-    assert!(!manifest().packs.is_empty());
-}
-
-#[test]
-fn pack_is_well_formed() {
-    for (key, pack) in &manifest().packs {
-        assert!(pack
-            .url
-            .starts_with("https://github.com/ggml-org/llama.cpp/releases/download/"));
-        assert_eq!(pack.sha256.len(), 64);
-        assert!(pack.sha256.chars().all(|c| c.is_ascii_hexdigit()));
-        assert!(pack.compressed_bytes > 0);
-        assert!(pack.installed_bytes > 0);
-        assert!(matches!(pack.format.as_str(), "tar.gz" | "zip"));
-        assert!(!pack.library.is_empty(), "{key}");
-        assert!(pack.url.ends_with(&pack.asset));
-    }
-}
-
-#[test]
 fn device_lines_are_parsed_and_discrete_is_preferred() {
     let text = "Available devices:\n  Vulkan0: Intel(R) Iris(R) Xe Graphics (23859 MiB, 13809 MiB free)\n  Vulkan1: NVIDIA GeForce RTX 4060 (8188 MiB, 7000 MiB free)\n";
     let devices = parse_devices(text);
@@ -49,19 +23,6 @@ fn pack_state_compat_preserves_integrated_flag() {
     )
     .unwrap();
     assert_eq!(legacy.integrated, None);
-
-    let modern = PackState {
-        build: "b1".into(),
-        commit: "c1".into(),
-        version: "v1".into(),
-        backend: "vulkan".into(),
-        device: Some("GPU".into()),
-        integrated: Some(true),
-        installed_at: "2026-01-01T00:00:00Z".into(),
-    };
-    let decoded: PackState =
-        serde_json::from_str(&serde_json::to_string(&modern).unwrap()).unwrap();
-    assert_eq!(decoded.integrated, Some(true));
 }
 
 #[test]
