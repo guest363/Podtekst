@@ -329,33 +329,31 @@ mod tests {
 
     #[test]
     fn version_line_variants() {
-        assert_eq!(
-            parse_version("ffmpeg version 9.0.2 Copyright (c) 2000-2025").as_deref(),
-            Some("9.0.2")
-        );
-        assert_eq!(
-            parse_version("ffmpeg version 7.0.2-static https://johnvansickle.com").as_deref(),
-            Some("7.0.2")
-        );
-        assert_eq!(
-            parse_version("ffmpeg version n7.0.2-static https://johnvansickle.com").as_deref(),
-            Some("7.0.2")
-        );
-        assert_eq!(
-            parse_version("ffmpeg version 9.0.2-tessus").as_deref(),
-            Some("9.0.2")
-        );
-        assert_eq!(
-            parse_version("ffprobe version 9.0.2 Copyright (c) 2007-2025"),
-            Some("9.0.2".to_string())
-        );
-        assert_eq!(
-            parse_version("ffmpeg version N-113341-g8f2c1d3ef2 Copyright"),
-            None
-        );
-        assert_eq!(parse_version("ffmpeg version git-2024-01-01"), None);
-        assert_eq!(parse_version("not a probe"), None);
-        assert_eq!(parse_version(""), None);
+        for (line, expected) in [
+            (
+                "ffmpeg version 9.0.2 Copyright (c) 2000-2025",
+                Some("9.0.2"),
+            ),
+            (
+                "ffmpeg version 7.0.2-static https://johnvansickle.com",
+                Some("7.0.2"),
+            ),
+            (
+                "ffmpeg version n7.0.2-static https://johnvansickle.com",
+                Some("7.0.2"),
+            ),
+            ("ffmpeg version 9.0.2-tessus", Some("9.0.2")),
+            (
+                "ffprobe version 9.0.2 Copyright (c) 2007-2025",
+                Some("9.0.2"),
+            ),
+            ("ffmpeg version N-113341-g8f2c1d3ef2 Copyright", None),
+            ("ffmpeg version git-2024-01-01", None),
+            ("not a probe", None),
+            ("", None),
+        ] {
+            assert_eq!(parse_version(line).as_deref(), expected, "{line}");
+        }
     }
 
     #[test]

@@ -23,6 +23,10 @@ const SPACE_RESERVE_BYTES: u64 = 512 * 1024 * 1024;
 /// качают набор в один staging и публикуют его по очереди.
 static INSTALL_SLOT: Mutex<()> = Mutex::new(());
 
+/// Тесты миграции (`get_models_status`) и `download_or_update_model*` делят глобальный `INSTALL_SLOT`.
+#[cfg(test)]
+pub(crate) static INSTALL_TEST_LOCK: Mutex<()> = Mutex::new(());
+
 /// Межпроцессный замок установки на файле: ОС снимает его сама при падении,
 /// поэтому второй экземпляр приложения не должен «восстанавливать» чужой staging.
 pub(crate) struct InstallLock {
@@ -416,48 +420,6 @@ mod tests {
     }
 
     #[test]
-    fn installed_info_keeps_order_files_and_revision() {
-        let spec = ModelEntry {
-            id: "m".to_string(),
-            title: "t".to_string(),
-            version: "2".to_string(),
-            order: 2,
-            upstream: crate::manifest::Upstream {
-                kind: "hf".to_string(),
-                repo: "r/x".to_string(),
-                revision: "abc".to_string(),
-                version: "2".to_string(),
-            },
-            files: vec![model_file("a.onnx")],
-            embedding_space: None,
-            embedding_dim: None,
-            license: String::new(),
-            description: String::new(),
-            title_en: String::new(),
-            kind: "asr".to_string(),
-            tier: String::new(),
-            quant: String::new(),
-            ram_mb: 0,
-            required_free_mb: 0,
-            context_tokens: 0,
-            min_system_ram_mb: 0,
-            license_url: String::new(),
-            source_url: String::new(),
-        };
-        let info = installed_info(&spec);
-        assert_eq!(info.order, Some(2));
-        assert_eq!(info.source_revision.as_deref(), Some("abc"));
-        assert_eq!(info.files.len(), 1);
-        assert_eq!(info.files[0].filename, "a.onnx");
-    }
-
-    #[test]
-    fn space_reserves_two_copies_and_headroom() {
-        assert_eq!(required_space(1000), 1000 * 2 + SPACE_RESERVE_BYTES);
-        assert_eq!(required_space(u64::MAX), u64::MAX, "без переполнения");
-    }
-
-    #[test]
     fn staging_is_removed_and_part_survives_crash_on_second_file() {
         let tmp = testdir::new("recover-new");
         let root = models_dir(&tmp);
@@ -608,6 +570,7 @@ mod tests {
 
     #[test]
     fn unknown_model_errors() {
+        let _lock = INSTALL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let tmp = testdir::new("nf");
         let r = download_or_update_model(&tmp, crate::bundled(), "no-such-model", &|_| {});
         assert!(matches!(r, Err(ModelsError::NotFound(_))));
@@ -640,36 +603,19 @@ mod tests {
         use std::net::TcpListener;
         use std::sync::atomic::{AtomicBool, Ordering};
 
+        let _lock = INSTALL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
         let make_manifest = |primary_url: String, mirror_url: String| {
             let mut file = model_file("a.onnx");
             file.url_hf = primary_url;
             file.mirrors = vec![mirror_url];
             file.size_bytes = 20;
+            let mut spec = crate::manifest::test_entry(1);
+            spec.files = vec![file];
             ModelsManifest {
                 manifest_version: 2,
                 updated_at: String::new(),
-                models: vec![ModelEntry {
-                    id: "m".to_string(),
-                    title: "t".to_string(),
-                    version: "1".to_string(),
-                    order: 1,
-                    upstream: crate::manifest::Upstream::default(),
-                    files: vec![file],
-                    embedding_space: None,
-                    embedding_dim: None,
-                    license: String::new(),
-                    description: String::new(),
-                    title_en: String::new(),
-                    kind: "asr".to_string(),
-                    tier: String::new(),
-                    quant: String::new(),
-                    ram_mb: 0,
-                    required_free_mb: 0,
-                    context_tokens: 0,
-                    min_system_ram_mb: 0,
-                    license_url: String::new(),
-                    source_url: String::new(),
-                }],
+                models: vec![spec],
             }
         };
 

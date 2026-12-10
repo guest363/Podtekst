@@ -263,23 +263,33 @@ mod tests {
             bandwidth_hz: Some(7_000.0),
             ..Quality::default()
         };
-        assert!(clean.permits_prosody());
-        let clipped = Quality {
-            clipping_ratio: Some(0.2),
-            ..clean.clone()
-        };
-        assert!(clipped.permits_prosody(), "перегрузка не мешает F0");
-        let noisy = Quality {
-            snr_db: Some(12.0),
-            ..clean.clone()
-        };
-        assert!(!noisy.permits_prosody());
-        let narrow = Quality {
-            bandwidth_hz: Some(3_400.0),
-            ..clean
-        };
-        assert!(!narrow.permits_prosody());
-        assert!(!Quality::default().permits_prosody());
+        for (q, want) in [
+            (clean.clone(), true),
+            (
+                Quality {
+                    clipping_ratio: Some(0.2),
+                    ..clean.clone()
+                },
+                true,
+            ),
+            (
+                Quality {
+                    snr_db: Some(12.0),
+                    ..clean.clone()
+                },
+                false,
+            ),
+            (
+                Quality {
+                    bandwidth_hz: Some(3_400.0),
+                    ..clean
+                },
+                false,
+            ),
+            (Quality::default(), false),
+        ] {
+            assert_eq!(q.permits_prosody(), want);
+        }
     }
 
     #[test]

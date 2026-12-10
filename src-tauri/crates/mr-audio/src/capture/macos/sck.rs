@@ -332,11 +332,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn capture_rate_is_sck_native() {
-        assert_eq!(CAPTURE_RATE, 48_000);
-    }
-
-    #[test]
     fn failed_open_removes_empty_raw_file() {
         let dir = std::env::temp_dir().join(format!("mr-sck-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);

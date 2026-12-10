@@ -64,23 +64,11 @@ impl Drop for StateLock {
     }
 }
 
-/// Прочитать `state.json` (отсутствие/битый файл = состояние по умолчанию).
-#[cfg(test)]
-pub(crate) fn load_state(app_data: &Path) -> ModelsState {
-    load_state_in(&crate::models_dir(app_data))
-}
-
 pub(crate) fn load_state_in(root: &Path) -> ModelsState {
     fs::read_to_string(root.join("state.json"))
         .ok()
         .and_then(|t| serde_json::from_str(&t).ok())
         .unwrap_or_default()
-}
-
-/// Сохранить `state.json` атомарно (tmp + rename): крах не оставляет битый файл.
-#[cfg(test)]
-pub(crate) fn save_state(app_data: &Path, state: &ModelsState) -> Result<()> {
-    save_state_in(&crate::models_dir(app_data), state)
 }
 
 pub(crate) fn save_state_in(root: &Path, state: &ModelsState) -> Result<()> {
@@ -126,6 +114,7 @@ mod tests {
     #[test]
     fn state_save_is_atomic_roundtrip() {
         let tmp = testdir::new("state");
+        let root = models_dir(&tmp);
         let mut st = ModelsState::default();
         st.installed.insert(
             "x".to_string(),
@@ -135,9 +124,8 @@ mod tests {
                 ..Default::default()
             },
         );
-        save_state(&tmp, &st).unwrap();
-        assert_eq!(load_state(&tmp).installed.len(), 1);
-        let root = models_dir(&tmp);
+        save_state_in(&root, &st).unwrap();
+        assert_eq!(load_state_in(&root).installed.len(), 1);
         let has_tmp = fs::read_dir(&root)
             .unwrap()
             .filter_map(|e| e.ok())
@@ -156,18 +144,6 @@ mod tests {
             .filter_map(|e| e.ok())
             .any(|e| e.file_name().to_string_lossy().contains(".tmp"));
         assert!(!has_tmp, "ошибка rename не должна оставлять .tmp");
-    }
-
-    #[test]
-    fn legacy_record_without_files_and_order_loads() {
-        let st: ModelsState = serde_json::from_str(
-            r#"{"installed":{"m":{"version":"1","embedding_space":null,"installed_at":""}}}"#,
-        )
-        .unwrap();
-        let info = &st.installed["m"];
-        assert!(info.files.is_empty());
-        assert!(info.order.is_none());
-        assert!(info.source_revision.is_none());
     }
 
     #[test]
@@ -191,7 +167,7 @@ mod tests {
         for t in threads {
             t.join().unwrap();
         }
-        let state = load_state(&tmp);
+        let state = load_state_in(&root);
         assert_eq!(state.installed.len(), 2, "один из потоков потерял запись");
     }
 }

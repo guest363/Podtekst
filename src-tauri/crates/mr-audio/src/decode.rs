@@ -650,18 +650,39 @@ fn ffmpeg_extract_to_wav(path: &Path, range: Option<(f64, f64)>) -> Result<std::
 mod tests {
     use super::*;
 
+    struct TempDir(std::path::PathBuf);
+
+    impl TempDir {
+        fn new(tag: &str) -> Self {
+            use std::sync::atomic::{AtomicU64, Ordering};
+            static SEQ: AtomicU64 = AtomicU64::new(0);
+            let dir = std::env::temp_dir().join(format!(
+                "mr-{tag}-{}-{}",
+                std::process::id(),
+                SEQ.fetch_add(1, Ordering::Relaxed)
+            ));
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn has_ffmpeg() -> bool {
+        std::process::Command::new("ffmpeg")
+            .arg("-version")
+            .output()
+            .is_ok()
+    }
+
     #[test]
     fn wav_range_reads_only_requested_slice() {
-        let dir = std::env::temp_dir().join(format!(
-            "mr-wav-range-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0)
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("stereo.wav");
+        let dir = TempDir::new("wav-range");
+        let path = dir.0.join("stereo.wav");
         let spec = hound::WavSpec {
             channels: 2,
             sample_rate: 16_000,
@@ -683,8 +704,6 @@ mod tests {
         assert!((left[0] * 32_768.0 - 1.0).abs() < 1e-3);
         assert!((left[0] + right[0]).abs() < 1e-9);
         assert!(decode_wav_range_16k(&path, 5.0, 6.0, None).is_err());
-
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -697,16 +716,8 @@ mod tests {
     /// has_audio_track должен решать через symphonia-зонд, декодер — нативно.
     #[test]
     fn adpcm_wav_has_audio_and_decodes() {
-        let dir = std::env::temp_dir().join(format!(
-            "mr-adpcm-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0)
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("adpcm.wav");
+        let dir = TempDir::new("adpcm");
+        let path = dir.0.join("adpcm.wav");
         let (block_align, samples_per_block, blocks) = (512u16, 1017u16, 3u16);
         let le16 = |v: &mut Vec<u8>, x: u16| v.extend_from_slice(&x.to_le_bytes());
         let le32 = |v: &mut Vec<u8>, x: u32| v.extend_from_slice(&x.to_le_bytes());
@@ -758,32 +769,18 @@ mod tests {
             chans[0].iter().any(|&x| x > 0.5),
             "декодер выдал тишину вместо нарастающего тона"
         );
-
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Видео требует ffmpeg-извлечения: MKV symphonia не берёт, `auto` — берёт.
     /// Пропускается без ffmpeg в PATH (как onnx_real без моделей).
     #[test]
     fn video_needs_ffmpeg_fallback() {
-        if std::process::Command::new("ffmpeg")
-            .arg("-version")
-            .output()
-            .is_err()
-        {
+        if !has_ffmpeg() {
             return;
         }
-        let dir = std::env::temp_dir().join(format!(
-            "mr-av-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0)
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        let mkv = dir.join("probe.mkv");
-        let mkv_mp4 = dir.join("probe.mp4");
+        let dir = TempDir::new("av");
+        let mkv = dir.0.join("probe.mkv");
+        let mkv_mp4 = dir.0.join("probe.mp4");
         // 1 с тона + 64x64 видео; mpeg4/aac — всегда встроенные кодировщики ffmpeg.
         for out in [&mkv, &mkv_mp4] {
             let st = std::process::Command::new("ffmpeg")
@@ -826,34 +823,21 @@ mod tests {
             decode_to_channels_16k(&mkv).is_err(),
             "symphonia не должен брать MKV напрямую"
         );
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// OGG Vorbis и OGG Opus декодируются нативно (второй — без ffmpeg-фолбэка).
     /// Пропускается без ffmpeg или без нужного кодировщика.
     #[test]
     fn ogg_vorbis_and_opus_decode_natively() {
-        if std::process::Command::new("ffmpeg")
-            .arg("-version")
-            .output()
-            .is_err()
-        {
+        if !has_ffmpeg() {
             return;
         }
-        let dir = std::env::temp_dir().join(format!(
-            "mr-ogg-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0)
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = TempDir::new("ogg");
         for (name, codec) in [
             ("probe-vorbis.ogg", "libvorbis"),
             ("probe-opus.ogg", "libopus"),
         ] {
-            let path = dir.join(name);
+            let path = dir.0.join(name);
             let ok = std::process::Command::new("ffmpeg")
                 .args([
                     "-nostdin",
@@ -886,29 +870,16 @@ mod tests {
                 "{name}: тишина вместо тона 440 Гц"
             );
         }
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn video_without_audio_detected_cleanly() {
-        if std::process::Command::new("ffmpeg")
-            .arg("-version")
-            .output()
-            .is_err()
-        {
+        if !has_ffmpeg() {
             return;
         }
-        let dir = std::env::temp_dir().join(format!(
-            "mr-no-audio-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0)
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        let no_audio_mp4 = dir.join("no_audio.mp4");
-        let with_audio_mp4 = dir.join("with_audio.mp4");
+        let dir = TempDir::new("no-audio");
+        let no_audio_mp4 = dir.0.join("no_audio.mp4");
+        let with_audio_mp4 = dir.0.join("with_audio.mp4");
 
         let ok_no = std::process::Command::new("ffmpeg")
             .args([
@@ -964,21 +935,12 @@ mod tests {
             let err = decode_to_channels_16k_auto(&no_audio_mp4).unwrap_err();
             assert_eq!(err.to_string(), "Файл не содержит аудиодорожки");
         }
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn float_wav_sanitizes_non_finite_samples() {
-        let dir = std::env::temp_dir().join(format!(
-            "mr-decode-nan-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0)
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        let wav = dir.join("nan.wav");
+        let dir = TempDir::new("decode-nan");
+        let wav = dir.0.join("nan.wav");
         let spec = hound::WavSpec {
             channels: 1,
             sample_rate: 16_000,
@@ -999,31 +961,17 @@ mod tests {
         let range = decode_wav_range_16k(&wav, 0.0, 0.01, Some(0)).unwrap();
         assert!(range.iter().all(|s| s.is_finite()));
         assert_eq!(range[1], 0.0);
-
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn compressed_range_decode_hits_target_window_without_resetting_to_start() {
-        if std::process::Command::new("ffmpeg")
-            .arg("-version")
-            .output()
-            .is_err()
-        {
+        if !has_ffmpeg() {
             return;
         }
-        let dir = std::env::temp_dir().join(format!(
-            "mr-range-dec-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0)
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = TempDir::new("range-dec");
         // 0..1.5s тихо, 1.5..2.8s тон 0.6 в ch0 / тишина в ch1, 2.8..4.0s тихо:
         // если seek сбросится в 0, окно 1.7..2.6 получит тишину вместо сигнала.
-        let src_wav = dir.join("fixture.wav");
+        let src_wav = dir.0.join("fixture.wav");
         let n_total = 48_000 * 4;
         let mut ch0 = vec![0.005f32; n_total];
         let mut ch1 = vec![0.005f32; n_total];
@@ -1055,7 +1003,7 @@ mod tests {
             ("sample.flac", "flac"),
             ("sample.m4a", "aac"),
         ] {
-            let path = dir.join(name);
+            let path = dir.0.join(name);
             let ok = std::process::Command::new("ffmpeg")
                 .args(["-nostdin", "-v", "error", "-y", "-i"])
                 .arg(&src_wav)
@@ -1102,6 +1050,5 @@ mod tests {
             assert!(decode_range_16k(&path, 10.0, 11.0).is_err());
             assert!(decode_range_16k(&path, 2.0, 2.0).is_err());
         }
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

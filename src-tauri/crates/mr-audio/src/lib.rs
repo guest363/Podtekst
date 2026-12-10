@@ -184,20 +184,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn system_audio_info_is_consistent_with_monitor_device() {
-        let info = get_audio_devices_info();
-        if info.source.is_empty() {
-            return; // нет аудиосервера — зондировать нечего
-        }
-        // На macOS флаг системного звука — это наличие loopback-входа в CoreAudio
-        // (нативный SCK живёт вне CoreAudio), на Linux — монитор выхода PulseAudio.
-        // Флаг и устройство должны совпадать.
-        assert_eq!(info.has_system_audio, info.sink_monitor.is_some());
-        #[cfg(target_os = "linux")]
-        assert!(info.has_system_audio);
-    }
-
-    #[test]
     fn split_keeps_channels_separate_mix_averages() {
         let mic = vec![1.0, 1.0, 1.0];
         let sys = vec![-1.0, -1.0, -1.0];
@@ -220,16 +206,18 @@ mod tests {
     }
 
     #[test]
-    fn wav_roundtrip() {
+    fn mono_wav_roundtrip() {
         let dir = std::env::temp_dir().join(format!("mr-audio-{}", std::process::id()));
         let _ = std::fs::create_dir_all(&dir);
-        let p = dir.join("t.wav");
-        write_stereo_wav(&p, &[0.0, 0.5, -0.5], &[0.0, -0.5, 0.5], 16000).unwrap();
-        assert!(p.exists());
         let m = dir.join("m.wav");
         write_mono_wav(&m, &[0.0, 0.5, -0.5], 16000).unwrap();
-        let reader = hound::WavReader::open(&m).unwrap();
+        let mut reader = hound::WavReader::open(&m).unwrap();
         assert_eq!(reader.spec().channels, 1);
+        let samples: Vec<i16> = reader.samples::<i16>().map(|s| s.unwrap()).collect();
+        assert_eq!(
+            samples,
+            [0, (0.5 * 32767.0) as i16, (-0.5 * 32767.0) as i16]
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

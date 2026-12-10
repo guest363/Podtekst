@@ -391,10 +391,6 @@ mod tests {
         }
     }
 
-    fn names() -> HashMap<String, String> {
-        HashMap::new()
-    }
-
     #[test]
     fn share_sums_to_one() {
         let turns = [
@@ -402,7 +398,7 @@ mod tests {
             turn(10.0, 14.0, "B"),
             turn(14.0, 16.0, "A"),
         ];
-        let result = compute(&turns, 16.0, &names());
+        let result = compute(&turns, 16.0, &HashMap::new());
         let total: f64 = result.speakers.iter().map(|s| s.share).sum();
         assert!((total - 1.0).abs() < 1e-9);
         assert_eq!(result.speech_sec, 16.0);
@@ -415,7 +411,7 @@ mod tests {
             turn(5.5, 35.0, "A"),
             turn(35.0, 37.0, "B"),
         ];
-        let result = compute(&turns, 37.0, &names());
+        let result = compute(&turns, 37.0, &HashMap::new());
         assert_eq!(result.speakers[0].monologues_over_30s, 1);
         assert!(result.speakers[0].monologue_max_sec.unwrap() > 34.0);
     }
@@ -423,7 +419,7 @@ mod tests {
     #[test]
     fn pause_over_five_seconds_found() {
         let turns = [turn(0.0, 3.0, "A"), turn(9.0, 12.0, "B")];
-        let result = compute(&turns, 12.0, &names());
+        let result = compute(&turns, 12.0, &HashMap::new());
         let pause = result.navigation.first_long_pause.unwrap();
         assert!((pause.start - 3.0).abs() < 1e-9);
         assert!((pause.end - 9.0).abs() < 1e-9);
@@ -435,25 +431,24 @@ mod tests {
     fn fillers_counted_per_100_words() {
         let mut turn = turn(0.0, 1.0, "A");
         turn.text = "ну как бы э да".to_string();
-        let result = compute(&[turn], 1.0, &names());
+        let result = compute(&[turn], 1.0, &HashMap::new());
         let speaker = &result.speakers[0];
         assert_eq!(speaker.fillers, 3);
         assert!((speaker.fillers_per_100_words.unwrap() - 60.0).abs() < 0.01);
     }
 
     #[test]
-    fn mono_has_no_interruptions() {
-        let turns = [
-            turn(0.0, 5.0, "A"),
-            turn(4.0, 8.0, "B"),
-            turn(8.0, 10.0, "A"),
-        ];
-        let result = compute(&turns, 10.0, &names());
-        assert!(result.navigation.first_interruption.is_none());
-        assert!(result
-            .warnings
-            .iter()
-            .any(|warning| warning == "mono_no_overlap"));
+    fn single_channel_warns_without_interruptions() {
+        for ch in [None, Some(0)] {
+            let mut first = turn(0.0, 5.0, "A");
+            first.channel = ch;
+            let mut second = turn(4.0, 8.0, "B");
+            second.channel = ch;
+            let result = compute(&[first, second], 8.0, &HashMap::new());
+            assert!(result.navigation.first_interruption.is_none());
+            assert!(result.warnings.iter().any(|w| w == "mono_no_overlap"));
+            assert!(result.totals.overlap_sec > 0.0);
+        }
     }
 
     #[test]
@@ -462,24 +457,10 @@ mod tests {
         first.channel = Some(0);
         let mut second = turn(4.0, 8.0, "B");
         second.channel = Some(1);
-        let result = compute(&[first, second], 8.0, &names());
+        let result = compute(&[first, second], 8.0, &HashMap::new());
         assert!(result.navigation.first_interruption.is_some());
         assert_eq!(result.speakers[1].interruptions_made, 1);
         assert!((result.totals.overlap_sec - 1.0).abs() < 1e-9);
         assert!((result.totals.overlap_share.unwrap() - 0.125).abs() < 1e-9);
-    }
-
-    #[test]
-    fn single_channel_warns_about_missing_overlap() {
-        let mut first = turn(0.0, 5.0, "A");
-        first.channel = Some(0);
-        let mut second = turn(4.0, 8.0, "B");
-        second.channel = Some(0);
-        let result = compute(&[first, second], 8.0, &names());
-        assert!(result
-            .warnings
-            .iter()
-            .any(|warning| warning == "mono_no_overlap"));
-        assert!(result.totals.overlap_sec > 0.0);
     }
 }

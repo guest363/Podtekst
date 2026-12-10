@@ -302,23 +302,27 @@ mod tests {
             desired: vec![5.0; 7],
             active: vec![false, true, false, true, true, true, false],
         };
-        assert!((window_gain(&plan, 0, 2, 5) - 1.0).abs() < 1e-6);
-
-        assert!((window_gain(&plan, 1, 0, 5) - 1.0).abs() < 1e-6);
-        assert!((window_gain(&plan, 1, 2, 5) - 5.0).abs() < 1e-6);
-        assert!((window_gain(&plan, 1, 4, 5) - 1.0).abs() < 1e-6);
-
-        assert!((window_gain(&plan, 3, 0, 5) - 1.0).abs() < 1e-6);
-        assert!((window_gain(&plan, 3, 2, 5) - 3.0).abs() < 1e-6);
-        assert!((window_gain(&plan, 3, 4, 5) - 5.0).abs() < 1e-6);
-
-        assert!((window_gain(&plan, 4, 0, 5) - 5.0).abs() < 1e-6);
-        assert!((window_gain(&plan, 4, 2, 5) - 5.0).abs() < 1e-6);
-        assert!((window_gain(&plan, 4, 4, 5) - 5.0).abs() < 1e-6);
-
-        assert!((window_gain(&plan, 5, 0, 5) - 5.0).abs() < 1e-6);
-        assert!((window_gain(&plan, 5, 2, 5) - 3.0).abs() < 1e-6);
-        assert!((window_gain(&plan, 5, 4, 5) - 1.0).abs() < 1e-6);
+        for (idx, pos, expected) in [
+            (0, 2, 1.0),
+            (1, 0, 1.0),
+            (1, 2, 5.0),
+            (1, 4, 1.0),
+            (3, 0, 1.0),
+            (3, 2, 3.0),
+            (3, 4, 5.0),
+            (4, 0, 5.0),
+            (4, 2, 5.0),
+            (4, 4, 5.0),
+            (5, 0, 5.0),
+            (5, 2, 3.0),
+            (5, 4, 1.0),
+        ] {
+            let got = window_gain(&plan, idx, pos, 5);
+            assert!(
+                (got - expected).abs() < 1e-6,
+                "({idx}, {pos}): {got} != {expected}"
+            );
+        }
     }
 
     #[test]

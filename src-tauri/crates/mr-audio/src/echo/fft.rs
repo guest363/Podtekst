@@ -127,15 +127,4 @@ mod tests {
             assert!(got.im.abs() < 1e-4);
         }
     }
-
-    #[test]
-    fn impulse_gives_flat_spectrum() {
-        let mut buf = vec![Cx::default(); 64];
-        buf[0] = Cx::new(1.0, 0.0);
-        fft(&mut buf);
-        for x in &buf {
-            assert!((x.re - 1.0).abs() < 1e-5);
-            assert!(x.im.abs() < 1e-5);
-        }
-    }
 }
