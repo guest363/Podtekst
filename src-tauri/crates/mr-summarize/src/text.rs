@@ -652,14 +652,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn normalize_folds_case_yo_and_punctuation() {
+    fn normalize_folds_case_yo_punctuation_and_decomposed_cyrillic() {
         assert_eq!(normalize("  ЁЖИК, «тест»!  "), "ежик тест");
-    }
-
-    #[test]
-    fn normalize_composes_decomposed_cyrillic_before_folding() {
-        assert_eq!(normalize("И\u{0306}"), "й");
-        assert_eq!(normalize("е\u{0308}"), "е");
+        assert_eq!(normalize("И\u{0306} е\u{0308}"), "й е");
     }
 
     #[test]
@@ -692,13 +687,35 @@ mod tests {
     }
 
     #[test]
-    fn transcript_ignores_extra_fields() {
-        let t = Transcript::from_json(
-            r#"{"meta":{"x":1},"utterances":[{"start":0,"end":1,"speaker":"S","text":"ok","words":[]}]}"#,
-        )
-        .unwrap();
-        assert_eq!(t.utterances.len(), 1);
-        assert_eq!(t.utterances[0].text, "ok");
+    fn prune_far_turn_cluster_and_top_relevant_prefer_matching_numbers() {
+        let mut utterances: Vec<Utterance> = (0..=90)
+            .map(|i| Utterance {
+                start: i as f64,
+                end: i as f64 + 1.0,
+                speaker: "Анна".into(),
+                text: "Очередная рабочая реплика по плану.".into(),
+            })
+            .collect();
+        utterances[5].text = "Проверили договор от 10.04.2025 на встрече.".into();
+        utterances[6].text = "Обсудили перенос раздела и регламент.".into();
+        utterances[7].text = "Отложили выбор формата документа.".into();
+        utterances[80].text = "Следующая сессия назначена на 15 мая 2026 года в 14:00.".into();
+
+        let item = "Назначить следующую сессию на 15 мая 2026 года в 14:00";
+        assert_eq!(
+            prune_far_turn_cluster(vec![5, 6, 7, 80], item, |t| utterances[t].text.clone()),
+            vec![80]
+        );
+        let kept = prune_far_turn_cluster(
+            vec![5, 6, 7, 80],
+            "Сопоставить регламент 10.04.2025 и дату 15 мая 2026",
+            |t| utterances[t].text.clone(),
+        );
+        assert!(kept.contains(&80), "{kept:?}");
+
+        let mut ranked = vec![5, 6, 7, 80];
+        top_relevant_turns(&mut ranked, item, &utterances, 3);
+        assert!(ranked.contains(&80), "{ranked:?}");
     }
 
     #[test]

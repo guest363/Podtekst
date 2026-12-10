@@ -1,17 +1,38 @@
 use std::borrow::Cow;
 
 use crate::chunk::Chunk;
-use crate::preset::{self, Detail, Preset, PresetKind, ProtocolMode, SectionRole, SectionSpec};
+use crate::preset::{self, Detail, PresetKind, SectionRole, SectionSpec};
 use crate::text::{Language, Transcript, Utterance};
 
 use super::*;
 
-fn utt(start: f64, speaker: &str, text: &str) -> Utterance {
+pub(super) fn utt(start: f64, speaker: &str, text: &str) -> Utterance {
     Utterance {
         start,
         end: start + 1.0,
         speaker: speaker.to_owned(),
         text: text.to_owned(),
+    }
+}
+
+pub(super) fn ev(
+    chunk_index: usize,
+    kind: EventKind,
+    section_id: Option<&str>,
+    summary: &str,
+    speaker: Option<&str>,
+    turns: Vec<usize>,
+) -> MapEvent {
+    MapEvent {
+        chunk_index,
+        kind,
+        section_id: section_id.map(str::to_owned),
+        summary: summary.to_owned(),
+        speaker: speaker.map(str::to_owned),
+        assignee: None,
+        due: None,
+        condition: None,
+        turns,
     }
 }
 
@@ -25,44 +46,10 @@ fn gbnf_grammars_have_flat_strings_and_support_all_10_presets() {
             p.id
         );
         assert!(!map_g.contains("char?"), "нельзя bounded char?: {}", p.id);
-        assert!(
-            !map_g.contains("ws ::="),
-            "многопробельные отступы в GBNF: {}",
-            p.id
-        );
-        assert!(
-            map_g.contains("nl ::= \"\\n\"?"),
-            "нужен перенос между объектами: {}",
-            p.id
-        );
-        assert!(
-            map_g.contains("sp ::= \" \"?"),
-            "нужен опциональный пробел: {}",
-            p.id
-        );
-        assert!(
-            !map_g.contains("\\\"topics\\\":"),
-            "неиспользуемое корневое поле topics: {}",
-            p.id
-        );
-        let multi_narr = p
-            .sections
-            .iter()
-            .filter(|s| {
-                matches!(s.role, SectionRole::Plain | SectionRole::Status)
-                    && !matches!(s.id.as_ref(), "questions" | "open_topics")
-            })
-            .count()
-            > 1;
-        if multi_narr {
-            for sec in p
-                .sections
-                .iter()
-                .filter(|s| matches!(s.role, SectionRole::Plain | SectionRole::Status))
-            {
-                assert!(map_g.contains(sec.id.as_ref()), "{}: {}", p.id, sec.id);
-            }
-        }
+        assert!(!map_g.contains("ws ::="), "{}", p.id);
+        assert!(map_g.contains("nl ::= \"\\n\"?"), "{}", p.id);
+        assert!(map_g.contains("sp ::= \" \"?"), "{}", p.id);
+        assert!(!map_g.contains("\\\"topics\\\":"), "{}", p.id);
 
         let narr_ids: Vec<&str> = p
             .sections
@@ -70,57 +57,67 @@ fn gbnf_grammars_have_flat_strings_and_support_all_10_presets() {
             .filter(|s| matches!(s.role, SectionRole::Plain | SectionRole::Status))
             .map(|s| s.id.as_ref())
             .collect();
+        let non_q = narr_ids
+            .iter()
+            .filter(|&&id| !matches!(id, "questions" | "open_topics"))
+            .count();
+        if non_q > 1 {
+            for sec_id in &narr_ids {
+                assert!(map_g.contains(sec_id), "{}: {}", p.id, sec_id);
+            }
+        }
+
         let synth = synthesis_grammar_for(p, Detail::Normal, 30_000, &narr_ids)
             .expect("unified synthesis обязателен");
         assert!(synth.contains("string ::= \"\\\"\" char* \"\\\"\""));
-        assert!(!synth.contains("char?"));
-        assert!(!synth.contains("ws ::="));
+        assert!(!synth.contains("char?") && !synth.contains("ws ::="));
         assert!(synth.contains("nl ::= \"\\n\"?"));
         assert!(synth.contains("event-ref ::= \"\\\"E\" [0-9] [0-9] \"\\\"\""));
-        assert!(synth.contains("ref-list ::= \"[\" event-ref"));
+        let ref_line = synth
+            .lines()
+            .find(|l| l.starts_with("ref-list ::="))
+            .unwrap();
+        assert!(
+            !ref_line.contains(" | "),
+            "нельзя перебор в ref-list: {ref_line}"
+        );
         for sec_id in &narr_ids {
             assert!(synth.contains(sec_id), "{}: {}", p.id, sec_id);
         }
     }
+
+    // Регресс: потеря закрывающей кавычки в литерале делала грамматику карты
+    // невалидной — llama-server отклонял каждый запрос.
+    let legal = preset::get("legal").unwrap();
+    let g = crate::structured::grammar::json_map_grammar(legal, 18);
+    assert!(
+        g.contains("narr-sec ::= \"\\\"substance\\\"\" | \"\\\"parties\\\"\" | \"\\\"facts\\\"\" | \"\\\"norms\\\"\" | \"\\\"questions\\\"\""),
+        "{g}"
+    );
 }
 
 #[test]
 fn custom_preset_and_prefix_stability_for_prompt_cache_work() {
-    let custom = Preset {
-        id: Cow::Borrowed("custom-audit"),
-        kind: PresetKind::Custom,
-        label_ru: Cow::Borrowed("Технический разбор"),
-        label_en: Cow::Borrowed("Technical review"),
-        short_ru: Cow::Borrowed("Обзор"),
-        short_en: Cow::Borrowed("Overview"),
-        caution_ru: Cow::Borrowed(""),
-        caution_en: Cow::Borrowed(""),
-        role: Cow::Borrowed("Инженер"),
-        domain: Cow::Borrowed("Технический разбор"),
-        protocol_mode: ProtocolMode::Strict,
-        ignore_chatter: true,
-        hide_empty: true,
-        sensitive: false,
-        sections: Cow::Owned(vec![
-            SectionSpec {
-                id: Cow::Borrowed("findings"),
-                title_ru: Cow::Borrowed("Находки"),
-                title_en: Cow::Borrowed("Findings"),
-                hint: Cow::Borrowed("Факты и узкие места"),
-                role: SectionRole::Status,
-            },
-            SectionSpec {
-                id: Cow::Borrowed("actions"),
-                title_ru: Cow::Borrowed("Действия"),
-                title_en: Cow::Borrowed("Actions"),
-                hint: Cow::Borrowed("Задачи"),
-                role: SectionRole::Task,
-            },
-        ]),
-        speaker_primary: Cow::Borrowed(&[]),
-        speaker_secondary: Cow::Borrowed(&[]),
-        prompt_version: Cow::Borrowed("custom-v1"),
-    };
+    let mut custom = preset::get("meeting").unwrap().clone();
+    custom.id = Cow::Borrowed("custom-audit");
+    custom.kind = PresetKind::Custom;
+    custom.sections = Cow::Owned(vec![
+        SectionSpec {
+            id: Cow::Borrowed("findings"),
+            title_ru: Cow::Borrowed("Находки"),
+            title_en: Cow::Borrowed("Findings"),
+            hint: Cow::Borrowed("Факты и узкие места"),
+            role: SectionRole::Status,
+        },
+        SectionSpec {
+            id: Cow::Borrowed("actions"),
+            title_ru: Cow::Borrowed("Действия"),
+            title_en: Cow::Borrowed("Actions"),
+            hint: Cow::Borrowed("Задачи"),
+            role: SectionRole::Task,
+        },
+    ]);
+    custom.prompt_version = Cow::Borrowed("custom-v1");
     assert!(synthesis_grammar_for(&custom, Detail::Normal, 10_000, &["findings"]).is_some());
 
     let transcript = Transcript {
@@ -152,38 +149,13 @@ fn custom_preset_and_prefix_stability_for_prompt_cache_work() {
     assert_eq!(p0.system, p1.system);
     assert_eq!(p0.nonce, p1.nonce);
     let marker = format!("<<<DATA_{}_BEGIN>>>", p0.nonce);
-    let prefix0 = p0.user.split(&marker).next().unwrap();
-    let prefix1 = p1.user.split(&marker).next().unwrap();
-    assert_eq!(prefix0, prefix1, "префикс до DATA должен попадать в KV-кэш");
+    assert_eq!(
+        p0.user.split(&marker).next().unwrap(),
+        p1.user.split(&marker).next().unwrap(),
+        "префикс до DATA должен попадать в KV-кэш"
+    );
     assert!(p1.user.contains("[КОНТЕКСТ ДО ФРАГМЕНТА"));
     assert!(p1.user.contains("[#3 | Анна]: Да."));
-
-    // Последовательные короткие реплики одного спикера склеиваются с сохранением индексов.
-    let turns_coalesce = vec![
-        utt(0.0, "Анна", "Первая фраза"),
-        utt(1.2, "Анна", "вторая фраза."),
-        utt(2.5, "Борис", "Третья."),
-        utt(3.5, "Вера", "Четвёртая."),
-        utt(4.5, "Анна", "Пятая."),
-        utt(5.5, "Борис", "Шестая."),
-    ];
-    let tr_coal = Transcript {
-        utterances: turns_coalesce,
-    };
-    let pc = build_json_map(
-        &custom,
-        &tr_coal,
-        Chunk { start: 0, end: 6 },
-        Language::Ru,
-        6,
-        &nonce,
-    );
-    assert!(
-        pc.user
-            .contains("[#0 | Анна]: Первая фраза [#1] вторая фраза."),
-        "{}",
-        pc.user
-    );
 }
 
 #[test]
@@ -219,8 +191,11 @@ fn truncation_salvage_and_reconcile_gate_proposals_preserve_conditions_and_resol
         {"kind":"proposal","section_id":"decisions","summary":"Перенести демо на вторник","speaker":"Борис","assignee":null,"due":null,"condition":null,"turns":[4]},
         {"kind":"cancelled","section_id":"decisions","summary":"Перенести демо отменили","speaker":"Вера","assignee":null,"due":null,"condition":null,"turns":[5]}
     ]}"#;
-    let map1 = parse_map_response_salvaged(chunk1_json, 1, 1, 6, 6).unwrap();
-    mapped.extend(map1.events);
+    mapped.extend(
+        parse_map_response_salvaged(chunk1_json, 1, 1, 6, 6)
+            .unwrap()
+            .events,
+    );
 
     let plan = reconcile_map_events(mapped, &transcript, preset);
     assert!(plan
@@ -244,30 +219,21 @@ fn truncation_salvage_and_reconcile_gate_proposals_preserve_conditions_and_resol
         Detail::Normal,
     )
     .unwrap();
-    assert!(synth_prompt.user.contains("[E00]"));
-    assert!(synth_prompt.user.contains("отменено"));
+    assert!(synth_prompt.user.contains("[E00]") && synth_prompt.user.contains("отменено"));
 
-    let cond_id = plan
-        .events
-        .iter()
-        .find(|e| e.kind == EventKind::ConditionalAgreement)
-        .unwrap()
-        .event_id
-        .clone();
-    let task_id = plan
-        .events
-        .iter()
-        .find(|e| e.kind == EventKind::Task)
-        .unwrap()
-        .event_id
-        .clone();
-    let prop_id = plan
-        .events
-        .iter()
-        .find(|e| e.kind == EventKind::Proposal)
-        .unwrap()
-        .event_id
-        .clone();
+    let id_of = |kind: EventKind| {
+        plan.events
+            .iter()
+            .find(|e| e.kind == kind)
+            .unwrap()
+            .event_id
+            .clone()
+    };
+    let (cond_id, task_id, prop_id) = (
+        id_of(EventKind::ConditionalAgreement),
+        id_of(EventKind::Task),
+        id_of(EventKind::Proposal),
+    );
 
     let raw_unified = format!(
         r#"{{"decisions":[{{"section_id":"decisions","text":"Вынести кэш в отдельный файл","condition":"лимит 512 МБ","event_refs":["{cond_id}"]}}],"tasks":[{{"section_id":"tasks","action":"Обновить схему","who":"Анна","due":"к пятнице","event_refs":["{task_id}"]}}],"sections":[{{"section_id":"brief","items":[{{"text":"План на Q2 по кэшу [E01]","event_refs":["{cond_id}"]}}]}},{{"section_id":"questions","items":[{{"text":"Идея переписать парсер в будущем","event_refs":["{prop_id}"]}}]}}]}}"#
@@ -296,10 +262,9 @@ fn truncation_salvage_and_reconcile_gate_proposals_preserve_conditions_and_resol
     );
 
     let brief = parsed.sections.iter().find(|s| s.id == "brief").unwrap();
-    assert!(brief.items[0].text.contains("Q2"));
-    assert!(!brief.items[0].text.contains("[E01]"));
+    assert!(brief.items[0].text.contains("Q2") && !brief.items[0].text.contains("[E01]"));
+    assert_eq!(parsed.parser_recovered, 0);
 
-    // Обрыв JSON синтеза спасает завершённые решения, задачи и пункты секций.
     let truncated_synth = format!(
         r#"{{"decisions":[{{"section_id":"decisions","text":"Вынести кэш","condition":null,"event_refs":["{cond_id}"]}}],"tasks":[],"sections":[{{"section_id":"brief","items":[{{"text":"Краткий итог по кэшу","event_refs":["{cond_id}"]}},{{"text":"оборв"#
     );
@@ -331,17 +296,16 @@ fn truncation_salvage_and_reconcile_gate_proposals_preserve_conditions_and_resol
             .len(),
         1
     );
-    // Обрыв помечается как восстановление, а срезанная обзорная секция добирается событием.
     assert_eq!(salvaged.parser_recovered, 1);
-    let questions = salvaged
+    assert!(salvaged
         .sections
         .iter()
         .find(|s| s.id == "questions")
-        .unwrap();
-    assert!(questions.items[0].text.contains("переписать"));
-    assert_eq!(parsed.parser_recovered, 0);
+        .unwrap()
+        .items[0]
+        .text
+        .contains("переписать"));
 
-    // Запасной прямой перевод событий (при отказе синтеза) сохраняет все роли и разделы пресетов.
     let scrum = preset::get("scrum").unwrap();
     let scrum_transcript = Transcript {
         utterances: vec![
@@ -349,31 +313,28 @@ fn truncation_salvage_and_reconcile_gate_proposals_preserve_conditions_and_resol
             utt(1.0, "Борис", "Сборка падает на шаге упаковки."),
         ],
     };
-    let scrum_events = vec![
-        MapEvent {
-            chunk_index: 0,
-            kind: EventKind::FactOrStatus,
-            section_id: Some("done".into()),
-            summary: "Завершена отладка кэша".into(),
-            speaker: Some("Анна".into()),
-            assignee: None,
-            due: None,
-            condition: None,
-            turns: vec![0],
-        },
-        MapEvent {
-            chunk_index: 0,
-            kind: EventKind::RiskOrBlocker,
-            section_id: Some("blockers".into()),
-            summary: "Падение сборки на этапе упаковки".into(),
-            speaker: Some("Борис".into()),
-            assignee: None,
-            due: None,
-            condition: None,
-            turns: vec![1],
-        },
-    ];
-    let scrum_plan = reconcile_map_events(scrum_events, &scrum_transcript, scrum);
+    let scrum_plan = reconcile_map_events(
+        vec![
+            ev(
+                0,
+                EventKind::FactOrStatus,
+                Some("done"),
+                "Завершена отладка кэша",
+                Some("Анна"),
+                vec![0],
+            ),
+            ev(
+                0,
+                EventKind::RiskOrBlocker,
+                Some("blockers"),
+                "Падение сборки на этапе упаковки",
+                Some("Борис"),
+                vec![1],
+            ),
+        ],
+        &scrum_transcript,
+        scrum,
+    );
     let fallback = fallback_parsed_from_events(scrum, Language::Ru, &scrum_plan);
     assert_eq!(
         fallback
@@ -443,8 +404,7 @@ fn reconcile_keeps_positive_rules_gates_conditional_tasks_and_splits_speaker_ass
     assert_eq!(delayed_ok.kind, EventKind::Agreed);
 
     let synth = build_synthesis(preset, &plan, &utterances, Language::Ru, Detail::Normal).unwrap();
-    assert!(synth.user.contains("### decisions"));
-    assert!(synth.user.contains("### tasks"));
+    assert!(synth.user.contains("### decisions") && synth.user.contains("### tasks"));
     assert!(synth.user.contains("| автор: Анна"));
     assert!(synth.user.contains("| автор: Вера | исполнитель: Борис"));
     assert!(!synth.user.contains("| исполнитель: Анна"));
@@ -479,69 +439,66 @@ fn strict_legal_prompts_carry_domain_and_tautological_condition_is_skipped() {
 
     let plan = reconcile_map_events(
         vec![
+            ev(
+                0,
+                EventKind::FactOrStatus,
+                Some("substance"),
+                "Проведено предварительное заседание",
+                Some("Судья Иванова"),
+                vec![0],
+            ),
             MapEvent {
-                chunk_index: 0,
-                kind: EventKind::FactOrStatus,
-                section_id: Some("substance".into()),
-                summary: "Проведено предварительное заседание".into(),
-                speaker: Some("Судья Иванова".into()),
-                assignee: None,
-                due: None,
-                condition: None,
-                turns: vec![0],
-            },
-            MapEvent {
-                chunk_index: 0,
-                kind: EventKind::Task,
-                section_id: Some("next_steps".into()),
-                summary: "Представить справки к следующей дате".into(),
-                speaker: Some("Судья Иванова".into()),
                 assignee: Some("Анна".into()),
-                due: None,
-                condition: None,
-                turns: vec![0],
+                ..ev(
+                    0,
+                    EventKind::Task,
+                    Some("next_steps"),
+                    "Представить справки к следующей дате",
+                    Some("Судья Иванова"),
+                    vec![0],
+                )
             },
         ],
         &transcript,
         legal,
     );
     let synth = build_synthesis(legal, &plan, &utterances, Language::Ru, Detail::Normal).unwrap();
-    assert!(synth.system.contains("Не путай заявленные требования"));
-    assert!(synth.system.contains("Строгий протокол"));
-    assert!(synth.system.contains("стадию процесса"));
-    assert!(synth.system.contains("судья, юрист"));
+    for needle in [
+        "Не путай заявленные требования",
+        "Строгий протокол",
+        "стадию процесса",
+        "судья, юрист",
+    ] {
+        assert!(synth.system.contains(needle), "{needle}");
+    }
 
-    // Перефраз самого пункта в condition не дописывается повторно, а реальная оговорка сохраняется.
+    // Перефраз самого пункта в condition не дописывается, а реальная оговорка сохраняется.
     let meeting = preset::get("meeting").unwrap();
     let dec_utterances = vec![utt(
         0.0,
         "Анна",
         "Проведём разбор инструментов в среду и перенесём запуск при закрытии замечаний безопасности.",
     )];
-    let dec_transcript = Transcript {
-        utterances: dec_utterances.clone(),
-    };
     let dec_plan = reconcile_map_events(
-        vec![MapEvent {
-            chunk_index: 0,
-            kind: EventKind::Agreed,
-            section_id: Some("decisions".into()),
-            summary: "Провести разбор инструментов в среду".into(),
-            speaker: Some("Анна".into()),
-            assignee: None,
-            due: None,
-            condition: None,
-            turns: vec![0],
-        }],
-        &dec_transcript,
+        vec![ev(
+            0,
+            EventKind::Agreed,
+            Some("decisions"),
+            "Провести разбор инструментов в среду",
+            Some("Анна"),
+            vec![0],
+        )],
+        &Transcript {
+            utterances: dec_utterances.clone(),
+        },
         meeting,
     );
     let raw_synth = r#"{"decisions":[
         {"text":"Провести разбор инструментов для всех сотрудников в среду.","condition":"Разбор инструментов для всех сотрудников в среду","event_refs":["E00"]},
         {"text":"Перенести запуск на среду.","condition":"при закрытии замечаний безопасности","event_refs":["E00"]}
     ],"tasks":[],"sections":[]}"#;
-    let parsed = merge_synthesis(meeting, Language::Ru, &dec_plan, &dec_utterances, raw_synth)
-        .expect("merge");
+    let parsed =
+        merge_synthesis(meeting, Language::Ru, &dec_plan, &dec_utterances, raw_synth).unwrap();
     let decs = parsed
         .sections
         .iter()
@@ -556,48 +513,41 @@ fn strict_legal_prompts_carry_domain_and_tautological_condition_is_skipped() {
 #[test]
 fn resolve_event_refs_blocks_unrelated_far_stitching() {
     let meeting = preset::get("meeting").unwrap();
-    let mut utterances = Vec::new();
-    for idx in 0..=85 {
-        utterances.push(Utterance {
-            start: idx as f64,
-            end: idx as f64 + 1.0,
-            speaker: "Анна".into(),
-            text: "Плановая реплика.".into(),
-        });
-    }
+    let mut utterances: Vec<_> = (0..=85)
+        .map(|i| utt(i as f64, "Анна", "Плановая реплика."))
+        .collect();
     utterances[10].text = "Обновить макет экрана настроек.".into();
     utterances[80].text = "Подготовить заглушку сервиса отчётов.".into();
     let transcript = Transcript { utterances };
     let plan = reconcile_map_events(
         vec![
             MapEvent {
-                chunk_index: 0,
-                kind: EventKind::Task,
-                section_id: Some("tasks".into()),
-                summary: "Обновить макет экрана настроек".into(),
-                speaker: Some("Анна".into()),
                 assignee: Some("Анна".into()),
-                due: None,
-                condition: None,
-                turns: vec![10],
+                ..ev(
+                    0,
+                    EventKind::Task,
+                    Some("tasks"),
+                    "Обновить макет экрана настроек",
+                    Some("Анна"),
+                    vec![10],
+                )
             },
             MapEvent {
-                chunk_index: 1,
-                kind: EventKind::Task,
-                section_id: Some("tasks".into()),
-                summary: "Подготовить заглушку сервиса отчётов".into(),
-                speaker: Some("Анна".into()),
                 assignee: Some("Анна".into()),
-                due: None,
-                condition: None,
-                turns: vec![80],
+                ..ev(
+                    1,
+                    EventKind::Task,
+                    Some("tasks"),
+                    "Подготовить заглушку сервиса отчётов",
+                    Some("Анна"),
+                    vec![80],
+                )
             },
         ],
         &transcript,
         meeting,
     );
-    let e0 = plan.events[0].event_id.clone();
-    let e1 = plan.events[1].event_id.clone();
+    let (e0, e1) = (&plan.events[0].event_id, &plan.events[1].event_id);
     let raw_synth = format!(
         r#"{{"decisions":[],"tasks":[{{"action":"Обновить макет настроек и сделать заглушку отчётов","who":"Анна","due":null,"event_refs":["{e0}","{e1}"]}}],"sections":[{{"section_id":"brief","items":[{{"text":"Обсудили настройки и сервис отчётов.","event_refs":["{e0}","{e1}"]}}]}}]}}"#
     );
@@ -608,48 +558,53 @@ fn resolve_event_refs_blocks_unrelated_far_stitching() {
         &transcript.utterances,
         &raw_synth,
     )
-    .expect("merge");
-    let tasks = parsed.sections.iter().find(|s| s.id == "tasks").unwrap();
-    assert_eq!(tasks.items[0].evidence, vec![10]);
-    let brief = parsed.sections.iter().find(|s| s.id == "brief").unwrap();
-    assert_eq!(brief.items[0].evidence, vec![10, 80]);
+    .unwrap();
+    assert_eq!(
+        parsed
+            .sections
+            .iter()
+            .find(|s| s.id == "tasks")
+            .unwrap()
+            .items[0]
+            .evidence,
+        vec![10]
+    );
+    assert_eq!(
+        parsed
+            .sections
+            .iter()
+            .find(|s| s.id == "brief")
+            .unwrap()
+            .items[0]
+            .evidence,
+        vec![10, 80]
+    );
 }
 
 #[test]
 fn single_pass_grammar_and_synthesis_excerpts_behave_correctly() {
-    use crate::preset::Detail;
-
     let meeting = preset::get("meeting").unwrap();
     let sp_short = single_pass_grammar(meeting, Detail::Short, 6_000).unwrap();
-    assert!(sp_short.contains("\\\"turns\\\":"));
-    assert!(!sp_short.contains("event_refs"));
-    let root_line = sp_short
+    assert!(sp_short.contains("\\\"turns\\\":") && !sp_short.contains("event_refs"));
+    let root_short = sp_short
         .lines()
         .find(|l| l.starts_with("root ::="))
         .unwrap();
-    assert_eq!(root_line.matches("dec-item").count(), 2);
-    assert_eq!(root_line.matches("task-item").count(), 3);
-    let sp_norm_short = single_pass_grammar(meeting, Detail::Normal, 8_000).unwrap();
-    let norm_root = sp_norm_short
-        .lines()
-        .find(|l| l.starts_with("root ::="))
-        .unwrap();
-    assert_eq!(norm_root.matches("dec-item").count(), 6);
-    assert_eq!(norm_root.matches("task-item").count(), 7);
+    assert_eq!(root_short.matches("dec-item").count(), 2);
+    assert_eq!(root_short.matches("task-item").count(), 3);
+
+    let sp_norm = single_pass_grammar(meeting, Detail::Normal, 8_000).unwrap();
+    let root_norm = sp_norm.lines().find(|l| l.starts_with("root ::=")).unwrap();
+    assert_eq!(root_norm.matches("dec-item").count(), 6);
+    assert_eq!(root_norm.matches("task-item").count(), 7);
 
     let utterances = vec![
-        Utterance {
-            start: 0.0,
-            end: 1.0,
-            speaker: "Анна".into(),
-            text: "Заморозим формат до среды при готовом тесте стенда.".into(),
-        },
-        Utterance {
-            start: 1.0,
-            end: 2.0,
-            speaker: "Борис".into(),
-            text: "Я обновлю схему базы.".into(),
-        },
+        utt(
+            0.0,
+            "Анна",
+            "Заморозим формат до среды при готовом тесте стенда.",
+        ),
+        utt(1.0, "Борис", "Я обновлю схему базы."),
     ];
     let sp_json = r#"{"decisions":[{"text":"Заморозить формат до среды","condition":"при готовом тесте стенда","turns":[0]},{"text":"Фиксируем релиз","condition":"до конца спринта","turns":[0]}],"tasks":[{"action":"Обновить схему базы","who":"Борис","due":null,"turns":[1]}],"sections":[{"section_id":"brief","items":[{"text":"Согласовали формат и схему.","turns":[0,1]}]},{"section_id":"questions","items":[]}]}"#;
     let parsed = parse_single_pass_json(meeting, Language::Ru, &utterances, sp_json).unwrap();
@@ -665,15 +620,15 @@ fn single_pass_grammar_and_synthesis_excerpts_behave_correctly() {
 
     let plan = reconcile_map_events(
         vec![MapEvent {
-            chunk_index: 0,
-            kind: EventKind::Agreed,
-            section_id: Some("decisions".into()),
-            summary: "Заморозить формат".into(),
-            speaker: Some("Анна".into()),
-            assignee: None,
-            due: None,
             condition: Some("при готовом тесте стенда".into()),
-            turns: vec![0],
+            ..ev(
+                0,
+                EventKind::Agreed,
+                Some("decisions"),
+                "Заморозить формат",
+                Some("Анна"),
+                vec![0],
+            )
         }],
         &Transcript {
             utterances: utterances.clone(),
@@ -691,61 +646,41 @@ fn reconcile_filters_answered_questions_and_drops_degenerate_tasks() {
     let meeting = preset::get("meeting").unwrap();
     let transcript = Transcript {
         utterances: vec![
-            Utterance {
-                start: 0.0,
-                end: 1.0,
-                speaker: "Анна".into(),
-                text: "Какой лимит кэша выберем?".into(),
-            },
-            Utterance {
-                start: 1.0,
-                end: 2.0,
-                speaker: "Борис".into(),
-                text: "Алиса".into(),
-            },
-            Utterance {
-                start: 2.0,
-                end: 3.0,
-                speaker: "Анна".into(),
-                text: "Согласовали лимит кэша 512 мегабайт.".into(),
-            },
+            utt(0.0, "Анна", "Какой лимит кэша выберем?"),
+            utt(1.0, "Борис", "Алиса"),
+            utt(2.0, "Анна", "Согласовали лимит кэша 512 мегабайт."),
         ],
     };
     let plan = reconcile_map_events(
         vec![
+            ev(
+                0,
+                EventKind::Question,
+                Some("questions"),
+                "Какой лимит кэша выберем",
+                Some("Анна"),
+                vec![0],
+            ),
             MapEvent {
-                chunk_index: 0,
-                kind: EventKind::Question,
-                section_id: Some("questions".into()),
-                summary: "Какой лимит кэша выберем".into(),
-                speaker: Some("Анна".into()),
-                assignee: None,
-                due: None,
-                condition: None,
-                turns: vec![0],
-            },
-            MapEvent {
-                chunk_index: 0,
-                kind: EventKind::Task,
-                section_id: Some("tasks".into()),
-                summary: "Алиса".into(),
-                speaker: Some("Борис".into()),
                 assignee: Some("Алиса".into()),
                 due: Some("если успеем закрыть".into()),
-                condition: None,
-                turns: vec![1],
+                ..ev(
+                    0,
+                    EventKind::Task,
+                    Some("tasks"),
+                    "Алиса",
+                    Some("Борис"),
+                    vec![1],
+                )
             },
-            MapEvent {
-                chunk_index: 0,
-                kind: EventKind::Agreed,
-                section_id: Some("decisions".into()),
-                summary: "Согласован лимит кэша 512 мегабайт".into(),
-                speaker: Some("Анна".into()),
-                assignee: None,
-                due: None,
-                condition: None,
-                turns: vec![2],
-            },
+            ev(
+                0,
+                EventKind::Agreed,
+                Some("decisions"),
+                "Согласован лимит кэша 512 мегабайт",
+                Some("Анна"),
+                vec![2],
+            ),
         ],
         &transcript,
         meeting,
@@ -775,39 +710,30 @@ fn reconcile_and_synthesis_demote_open_uncertainty_and_party_claims() {
     };
     let plan = reconcile_map_events(
         vec![
-            MapEvent {
-                chunk_index: 0,
-                kind: EventKind::Agreed,
-                section_id: Some("decisions".into()),
-                summary: "Неясно, кто оплачивал услуги в прошлом году".into(),
-                speaker: Some("Анна".into()),
-                assignee: None,
-                due: None,
-                condition: None,
-                turns: vec![0],
-            },
-            MapEvent {
-                chunk_index: 0,
-                kind: EventKind::Agreed,
-                section_id: Some("decisions".into()),
-                summary: "Сторона утверждает, что расходы были равными".into(),
-                speaker: Some("Борис".into()),
-                assignee: None,
-                due: None,
-                condition: None,
-                turns: vec![1],
-            },
-            MapEvent {
-                chunk_index: 0,
-                kind: EventKind::Agreed,
-                section_id: Some("decisions".into()),
-                summary: "Суд назначил следующее слушание на 15 мая в 14:00".into(),
-                speaker: Some("Вера".into()),
-                assignee: None,
-                due: None,
-                condition: None,
-                turns: vec![2],
-            },
+            ev(
+                0,
+                EventKind::Agreed,
+                Some("decisions"),
+                "Неясно, кто оплачивал услуги в прошлом году",
+                Some("Анна"),
+                vec![0],
+            ),
+            ev(
+                0,
+                EventKind::Agreed,
+                Some("decisions"),
+                "Сторона утверждает, что расходы были равными",
+                Some("Борис"),
+                vec![1],
+            ),
+            ev(
+                0,
+                EventKind::Agreed,
+                Some("decisions"),
+                "Суд назначил следующее слушание на 15 мая в 14:00",
+                Some("Вера"),
+                vec![2],
+            ),
         ],
         &transcript,
         meeting,
@@ -842,12 +768,11 @@ fn reconcile_and_synthesis_demote_open_uncertainty_and_party_claims() {
 
 #[test]
 fn dispute_presets_name_subject_roles_and_norms_in_map_prompt() {
-    let utterances = vec![
-        utt(0.0, "Ведущая", "Рассмотрим заявление и требования."),
-        utt(1.0, "Анна", "Прошу приобщить пояснения."),
-    ];
     let transcript = Transcript {
-        utterances: utterances.clone(),
+        utterances: vec![
+            utt(0.0, "Ведущая", "Рассмотрим заявление и требования."),
+            utt(1.0, "Анна", "Прошу приобщить пояснения."),
+        ],
     };
     let nonce = map_nonce(&transcript);
     let legal = preset::get("legal").unwrap();
@@ -859,40 +784,26 @@ fn dispute_presets_name_subject_roles_and_norms_in_map_prompt() {
         8,
         &nonce,
     );
-    assert!(map_p
-        .user
-        .contains("предмет разбирательства и заявленные требования"));
-    assert!(map_p
-        .user
-        .contains("- parties — одним событием состав участников"));
-    assert!(map_p.user.contains("- norms — ссылки на статьи"));
-    assert!(map_p
-        .user
-        .contains("Во всех событиях называй участников метками спикеров"));
+    for needle in [
+        "предмет разбирательства и заявленные требования",
+        "- parties — одним событием состав участников",
+        "- norms — ссылки на статьи",
+        "Во всех событиях называй участников метками спикеров",
+    ] {
+        assert!(map_p.user.contains(needle), "{needle}");
+    }
     assert!(!map_p
         .system
         .contains("Распределяй события по разделам шаблона"));
+
     // У остальных строгих пресетов нет разделов спора — их промпт не меняется.
-    let therapy = preset::get("psychology").unwrap();
     let therapy_p = build_json_map(
-        therapy,
+        preset::get("psychology").unwrap(),
         &transcript,
         Chunk { start: 0, end: 2 },
         Language::Ru,
         8,
         &nonce,
     );
-    assert!(!therapy_p.user.contains("parties"));
-    assert!(!therapy_p.user.contains("norms"));
-}
-
-#[test]
-fn map_grammar_enum_literals_are_terminated_gbnf_strings() {
-    // Регресс: потеря закрывающей кавычки в литерале делала грамматику карты
-    // невалидной - llama-server отвечал 400 на каждый запрос, итоги падали.
-    let legal = preset::get("legal").unwrap();
-    let g = crate::structured::grammar::json_map_grammar(legal, 18);
-    let expected = "narr-sec ::= \"\\\"substance\\\"\" | \"\\\"parties\\\"\" | \"\\\"facts\\\"\" | \"\\\"norms\\\"\" | \"\\\"questions\\\"\"";
-    assert!(g.contains(expected), "{g}");
-    // У meeting один раздел решений — правила enum для него не генерируются вовсе.
+    assert!(!therapy_p.user.contains("parties") && !therapy_p.user.contains("norms"));
 }

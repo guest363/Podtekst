@@ -53,11 +53,6 @@ fn bounded_list_with(
     out
 }
 
-#[cfg(test)]
-pub(super) fn bounded_list(item_rule: &str, min_items: usize, max_items: usize) -> String {
-    bounded_list_with(item_rule, min_items, max_items, "\",\"", "")
-}
-
 /// Допускает один необязательный перенос строки на границах объектов без отступов:
 /// без `\n` после `[` и `,` модель Qwen проваливается в пустой массив `[]` или обрывает список на минимуме.
 fn bounded_block_list(item_rule: &str, min_items: usize, max_items: usize) -> String {

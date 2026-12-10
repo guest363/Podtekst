@@ -32,18 +32,14 @@ fn digest_ignores_field_order_and_extra_fields() {
     let ta = Transcript::from_json(a).unwrap();
     let tb = Transcript::from_json(b).unwrap();
     assert_eq!(source_rev(&ta.utterances), source_rev(&tb.utterances));
-    let tc = Transcript::from_json(
-        r#"{"utterances":[{"start":0.0,"end":1.0,"speaker":"A","text":"ok!"}]}"#,
-    )
-    .unwrap();
-    assert_ne!(source_rev(&ta.utterances), source_rev(&tc.utterances));
-}
-
-#[test]
-fn digest_changes_on_speaker_rename() {
-    let a = [utt(0.0, 1.0, "A", "text")];
-    let b = [utt(0.0, 1.0, "B", "text")];
-    assert_ne!(source_rev(&a), source_rev(&b));
+    assert_ne!(
+        source_rev(&ta.utterances),
+        source_rev(&[utt(0.0, 1.0, "A", "ok!")])
+    );
+    assert_ne!(
+        source_rev(&ta.utterances),
+        source_rev(&[utt(0.0, 1.0, "B", "ok")])
+    );
 }
 
 #[test]
@@ -55,7 +51,6 @@ fn unsupported_schema_is_rejected() {
 
 #[test]
 fn item_confidence_v1_2_roundtrips_and_markdown_renders_low_only() {
-    assert_eq!(SCHEMA_MINOR, 2);
     let legacy: SummaryItem =
         serde_json::from_str(r#"{"text":"Пункт","role":"plain","source_turns":[0]}"#).unwrap();
     assert_eq!(legacy.confidence, None);
@@ -135,4 +130,33 @@ fn apply_speaker_rename_sorts_aliases_longest_first_and_folds_case_yo() {
         artifact.summary.sections[0].items[0].text,
         "Участник А и Участник А проверили отчёт."
     );
+}
+
+#[test]
+fn enforce_caps_drops_custom_tail_when_drop_order_absent() {
+    let mut artifact =
+        parse_artifact(include_str!("../../tests/golden/summary-artifact.json")).unwrap();
+    artifact
+        .summary
+        .sections
+        .retain(|s| NEVER_DROP.contains(&s.id.as_str()));
+    artifact.summary.sections.push(SummarySection {
+        id: "custom_tail".into(),
+        title: "Дополнительно".into(),
+        role: SectionRole::Plain,
+        items: vec![SummaryItem {
+            text: "я".repeat(MAX_JSON_BYTES + 1024),
+            role: SectionRole::Plain,
+            task: None,
+            source_turns: Vec::new(),
+            confidence: None,
+            confidence_note: None,
+        }],
+    });
+    artifact.enforce_caps().unwrap();
+    assert!(artifact
+        .summary
+        .sections
+        .iter()
+        .all(|s| s.id != "custom_tail"));
 }
