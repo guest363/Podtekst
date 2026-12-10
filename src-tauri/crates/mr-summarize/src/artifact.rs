@@ -287,15 +287,22 @@ impl SummaryArtifact {
         let over_cap = |a: &Self| -> Result<bool, SummaryError> {
             Ok(a.to_json()?.len() > MAX_JSON_BYTES || a.to_markdown().len() > MAX_MD_BYTES)
         };
+        if !over_cap(self)? {
+            return Ok(());
+        }
         for id in DROP_ORDER {
+            let before = self.summary.sections.len();
+            self.summary.sections.retain(|s| s.id != *id);
+            if self.summary.sections.len() == before {
+                continue;
+            }
+            self.summary.items_total = self.summary.sections.iter().map(|s| s.items.len()).sum();
             if !over_cap(self)? {
                 return Ok(());
             }
-            self.summary.sections.retain(|s| s.id != *id);
-            self.summary.items_total = self.summary.sections.iter().map(|s| s.items.len()).sum();
         }
         // Кастомные и методические id отсутствуют в DROP_ORDER: дорезаем хвост при переполнении.
-        while over_cap(self)? && self.summary.sections.len() > 1 {
+        while self.summary.sections.len() > 1 {
             let Some(pos) = self
                 .summary
                 .sections
@@ -306,6 +313,9 @@ impl SummaryArtifact {
             };
             self.summary.sections.remove(pos);
             self.summary.items_total = self.summary.sections.iter().map(|s| s.items.len()).sum();
+            if !over_cap(self)? {
+                return Ok(());
+            }
         }
         if over_cap(self)? {
             return Err(SummaryError::OutputCapped);
@@ -469,3 +479,37 @@ pub fn parse_artifact(json: &str) -> Result<SummaryArtifact, SummaryError> {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod cap_tests {
+    use super::*;
+
+    #[test]
+    fn enforce_caps_drops_custom_tail_when_drop_order_absent() {
+        let mut artifact =
+            parse_artifact(include_str!("../tests/golden/summary-artifact.json")).unwrap();
+        artifact
+            .summary
+            .sections
+            .retain(|s| NEVER_DROP.contains(&s.id.as_str()));
+        artifact.summary.sections.push(SummarySection {
+            id: "custom_tail".into(),
+            title: "Дополнительно".into(),
+            role: SectionRole::Plain,
+            items: vec![SummaryItem {
+                text: "я".repeat(MAX_JSON_BYTES + 1024),
+                role: SectionRole::Plain,
+                task: None,
+                source_turns: Vec::new(),
+                confidence: None,
+                confidence_note: None,
+            }],
+        });
+        artifact.enforce_caps().unwrap();
+        assert!(artifact
+            .summary
+            .sections
+            .iter()
+            .all(|s| s.id != "custom_tail"));
+    }
+}

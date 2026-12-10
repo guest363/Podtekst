@@ -353,4 +353,20 @@ mod tests {
         // Экстраполяция (frac > 1) вывела бы значение за диапазон входов.
         assert!(out.iter().all(|&x| (0.0..=0.99 + 1e-6).contains(&x)));
     }
+
+    #[test]
+    fn resample_8k_to_16k_interpolates_endpoints_midpoint_and_constant() {
+        let ramp = [0.0f32, 1.0, 2.0, 3.0];
+        let up = resample_to(&ramp, 8_000, 16_000);
+        assert_eq!(up.len(), 8);
+        assert!((up[0] - 0.0).abs() < 1e-6);
+        assert!((up[1] - 0.5).abs() < 1e-6);
+        assert!((up[2] - 1.0).abs() < 1e-6);
+        assert!((up[7] - 3.0).abs() < 1e-6);
+
+        let constant = vec![0.42f32; 120];
+        let up_const = resample_to(&constant, 8_000, 16_000);
+        assert_eq!(up_const.len(), 240);
+        assert!(up_const.iter().all(|&x| (x - 0.42).abs() < 1e-6));
+    }
 }

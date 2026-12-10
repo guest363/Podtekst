@@ -149,10 +149,6 @@ fn spawn_pulse(
         let mut buf = vec![0u8; 1024];
         while !stop.load(Ordering::Relaxed) {
             match lib.read(&handle, &mut buf) {
-                Ok(0) => {
-                    // Пауза против busy-loop, если сервер отдал пустой блок без блокировки.
-                    std::thread::sleep(std::time::Duration::from_millis(10));
-                }
                 Ok(n) => {
                     let samples = s16le_to_f32(&buf[..n]);
                     if samples.is_empty() {

@@ -36,25 +36,42 @@ pub(crate) fn cleanup_stale() {
     }
 }
 
+struct BusyGuard(&'static std::sync::atomic::AtomicBool);
+
+impl Drop for BusyGuard {
+    fn drop(&mut self) {
+        self.0.store(false, std::sync::atomic::Ordering::Release);
+    }
+}
+
 pub(super) fn run() -> Outcome {
-    use std::sync::atomic::{AtomicBool, Ordering};
-    static BUSY: AtomicBool = AtomicBool::new(false);
+    static BUSY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    run_with(&BUSY, capture_probe)
+}
+
+fn run_with(
+    busy: &'static std::sync::atomic::AtomicBool,
+    probe: impl FnOnce() -> Outcome + Send + 'static,
+) -> Outcome {
     // Зависшая проба держит поток захвата: второй запуск открыл бы ещё один
     // микрофонный поток поверх первого.
-    if BUSY.swap(true, Ordering::AcqRel) {
+    if busy.swap(true, std::sync::atomic::Ordering::AcqRel) {
         return Outcome::warn(
             "Проверка микрофона уже идёт",
             "Дождитесь окончания предыдущей проверки",
         );
     }
+    let guard = BusyGuard(busy);
     // Открытие потока libpulse — блокирующий вызов без таймаута: уводим пробу
     // в поток, чтобы HTTP-запрос и UI не ждали зависший звуковой сервер.
     // shortcut: при зависшем звуковом сервере поток и захват остаются до его
     // ответа; второй параллельный захват при этом не открывается.
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
-        let outcome = capture_probe();
-        BUSY.store(false, Ordering::Release);
+        let _guard = guard;
+        let outcome = probe();
+        // Сбрасываем занятость до пробуждения получателя, чтобы повторный вызов сразу после ответа не споткнулся.
+        drop(_guard);
         let _ = tx.send(outcome);
     });
     match rx.recv_timeout(Duration::from_secs(12)) {
@@ -141,4 +158,22 @@ fn now_nanos() -> u128 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[test]
+    fn busy_resets_after_probe_panic() {
+        static TEST_BUSY: AtomicBool = AtomicBool::new(false);
+        let first = run_with(&TEST_BUSY, || panic!("simulated probe panic"));
+        assert_eq!(first.status, "warn");
+        assert!(!TEST_BUSY.load(Ordering::Acquire));
+
+        let second = run_with(&TEST_BUSY, || Outcome::ok("ok"));
+        assert_eq!(second.status, "ok");
+        assert!(!TEST_BUSY.load(Ordering::Acquire));
+    }
 }

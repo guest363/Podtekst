@@ -178,8 +178,21 @@ pub(crate) fn recover_interrupted(dir: &Path, min_age: Duration) -> usize {
         else {
             continue;
         };
-        if older_than(&path, min_age) && recover_one(dir, stem).is_ok() {
-            recovered += 1;
+        if older_than(&path, min_age) {
+            match recover_one(dir, stem) {
+                Ok(frames) if frames > 0 => recovered += 1,
+                Ok(_) => {}
+                Err(e) => {
+                    let token = crate::logging::file_token(&path);
+                    log::warn!(
+                        target: "recording",
+                        path = token.as_str(),
+                        error = e.as_str();
+                        "ev=recording.recover_failed"
+                    );
+                    crate::note!("Не удалось восстановить запись {token}: {e}");
+                }
+            }
         }
     }
     recovered
@@ -192,7 +205,7 @@ fn older_than(path: &Path, age: Duration) -> bool {
         .unwrap_or(true)
 }
 
-fn recover_one(dir: &Path, stem: &str) -> Result<(), String> {
+fn recover_one(dir: &Path, stem: &str) -> Result<u64, String> {
     let mic_path = dir.join(format!(".{stem}.mic.f32"));
     let sys_path = dir.join(format!(".{stem}.sys.f32"));
     let has_sys = sys_path.is_file();
@@ -251,7 +264,7 @@ fn recover_one(dir: &Path, stem: &str) -> Result<(), String> {
         let _ = std::fs::remove_file(&tmp);
         let _ = std::fs::remove_file(&mic_path);
         let _ = std::fs::remove_file(&sys_path);
-        return Ok(());
+        return Ok(0);
     }
     if std::fs::rename(&tmp, &out).is_err() {
         let _ = std::fs::remove_file(&tmp);
@@ -260,7 +273,7 @@ fn recover_one(dir: &Path, stem: &str) -> Result<(), String> {
     crate::note!("Восстановлен хвост прерванной записи: {} с", frames / 16000);
     let _ = std::fs::remove_file(&mic_path);
     let _ = std::fs::remove_file(&sys_path);
-    Ok(())
+    Ok(frames)
 }
 
 #[derive(Default)]
@@ -494,7 +507,18 @@ pub(crate) fn unique_media_path(dir: &Path, fname: &str) -> PathBuf {
             return cand;
         }
     }
-    first
+    static FALLBACK_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    loop {
+        let seq = FALLBACK_SEQ.fetch_add(1, Ordering::Relaxed);
+        let cand = dir.join(format!("{stem} ({nanos}-{seq}){ext}"));
+        if !cand.exists() {
+            return cand;
+        }
+    }
 }
 
 pub(crate) fn start_recording_inner(
@@ -723,102 +747,47 @@ pub(crate) fn stop_recording_inner(
     let mut sys_peak: Option<f32> = None;
     let mut mic_missing = false;
     if let Some(capture) = st.capture.take() {
-        let mut finalize = || -> std::result::Result<(f32, Vec<String>, bool), String> {
-            let (mic_path, sys_path, session_peak) = {
-                let mut session = capture.lock().map_err(|_| "захват занят".to_string())?;
-                let mic = session.mic.as_ref().map(|s| s.path.clone());
-                let sys = session.system.as_ref().map(|s| s.path.clone());
-                let peak = session.mic_peak();
-                session.stop();
-                (mic, sys, peak)
-            };
-            // Ошибка чтения дорожки — не «тишина»: иначе WAV с нулями и `ok: true`.
-            let (mic, mic_error) = match mic_path.as_ref() {
-                Some(path) => match mr_audio::capture::read_raw_f32(path) {
-                    Ok(samples) => (samples, None),
-                    Err(e) => (Vec::new(), Some(format!("микрофон: {e}"))),
-                },
-                None => (Vec::new(), None),
-            };
-            let (sys, sys_error) = match sys_path.as_ref() {
-                Some(path) => match mr_audio::capture::read_raw_f32(path) {
-                    Ok(samples) => (samples, None),
-                    Err(e) => (Vec::new(), Some(format!("система: {e}"))),
-                },
-                None => (Vec::new(), None),
-            };
-            let warnings: Vec<String> = [mic_error, sys_error].into_iter().flatten().collect();
-            let mic_missing = mic_path.is_some() && mic.is_empty();
-            if mic.is_empty() && sys.is_empty() {
-                for p in [mic_path.as_ref(), sys_path.as_ref()].into_iter().flatten() {
-                    let _ = std::fs::remove_file(p);
-                }
-                let hint = if cfg!(target_os = "macos") {
-                    ": проверьте доступ к микрофону в «Системные настройки» → «Конфиденциальность и безопасность» → «Микрофон»"
-                } else {
-                    ""
+        let mut sys_none: Option<bool> = None;
+        let finalize_res =
+            (|| -> std::result::Result<(f32, Vec<String>, bool, Option<f32>), String> {
+                let (mic_path, sys_path, session_peak) = {
+                    let mut session = capture.lock().map_err(|_| "захват занят".to_string())?;
+                    let mic = session.mic.as_ref().map(|s| s.path.clone());
+                    let sys = session.system.as_ref().map(|s| s.path.clone());
+                    let peak = session.mic_peak();
+                    session.stop();
+                    (mic, sys, peak)
                 };
-                if let Some(warning) = warnings.first() {
-                    return Err(format!("дорожки не прочитаны ({warning}){hint}"));
-                }
-                return Err(format!("запись пустая (0 сэмплов){hint}"));
-            }
-            let mut mic = mic;
-            let mut sys = sys;
-            let max_len = mic.len().max(sys.len());
-            mic.resize(max_len, 0.0);
-            sys.resize(max_len, 0.0);
-            if sys_path.is_some() {
-                sys_peak = Some(sys.iter().fold(0.0f32, |acc, &s| acc.max(s.abs())));
-            }
-            let (l, r) = if mode == "mix" && sys_path.is_none() {
-                (std::mem::take(&mut mic), Vec::new())
-            } else {
-                mr_audio::mix_channels(&mic, &sys, ChannelMode::parse(&mode))
-            };
-            // Финал пишем во временный файл рядом с целевым: сбой не обрезает
-            // уже сохранённый WAV, а rename атомарно подменяет его целиком.
-            let tmp_path = out_path.with_extension("tmp.wav");
-            let written = if mode == "mix" {
-                mr_audio::write_mono_wav(&tmp_path, &l, 16000)
-            } else {
-                mr_audio::write_stereo_wav(&tmp_path, &l, &r, 16000)
-            };
-            if let Err(e) = written.map_err(|e| e.to_string()) {
-                let _ = std::fs::remove_file(&tmp_path);
-                return Err(e);
-            }
-            if let Err(e) = std::fs::rename(&tmp_path, &out_path) {
-                let _ = std::fs::remove_file(&tmp_path);
-                return Err(e.to_string());
-            }
-            for p in [mic_path.as_ref(), sys_path.as_ref()].into_iter().flatten() {
-                let _ = std::fs::remove_file(p);
-            }
-            let true_peak = mic
-                .iter()
-                .chain(sys.iter())
-                .fold(session_peak, |acc, &s| acc.max(s.abs()));
-            Ok((true_peak, warnings, mic_missing))
-        };
-        match finalize() {
-            Ok((p, warnings, missing)) => {
+                sys_none = Some(sys_path.is_none());
+                finalize_tracks(
+                    mic_path.as_deref(),
+                    sys_path.as_deref(),
+                    session_peak,
+                    &out_path,
+                    &mode,
+                )
+            })();
+        match finalize_res {
+            Ok((p, warnings, missing, sp)) => {
                 peak = Some(p);
                 mic_missing = missing;
+                sys_peak = sp;
                 st.warnings.extend(warnings);
             }
-            Err(e) => {
-                crate::media_registry::unmark_owned(&out_path);
-                st.current_file = None;
-                crate::journal::error(
-                    session.as_deref(),
-                    "finalize",
-                    "finalize_failed",
-                    &format!("Не удалось склеить запись: {e}"),
-                );
-                st.session_id = None;
-                return json!({"ok": false, "error": format!("Не удалось склеить запись: {e}")});
-            }
+            Err(e) => match recover_after_finalize_failure(&out_path, &mode, sys_none, &e) {
+                Ok(warning) => {
+                    st.warnings.push(warning);
+                }
+                Err((msg, remove_owned)) => {
+                    if remove_owned {
+                        crate::media_registry::unmark_owned(&out_path);
+                    }
+                    st.current_file = None;
+                    crate::journal::error(session.as_deref(), "finalize", "finalize_failed", &msg);
+                    st.session_id = None;
+                    return json!({"ok": false, "error": msg});
+                }
+            },
         }
     }
     let old_path = PathBuf::from(&file);
@@ -902,6 +871,123 @@ pub(crate) fn stop_recording_inner(
         maybe_autotranscribe(&file);
     }
     resp
+}
+
+fn finalize_tracks(
+    mic_path: Option<&Path>,
+    sys_path: Option<&Path>,
+    session_peak: f32,
+    out_path: &Path,
+    mode: &str,
+) -> std::result::Result<(f32, Vec<String>, bool, Option<f32>), String> {
+    // Ошибка чтения дорожки — не «тишина»: иначе WAV с нулями и `ok: true`.
+    let (mic, mic_error) = match mic_path {
+        Some(path) => match mr_audio::capture::read_raw_f32(path) {
+            Ok(samples) => (samples, None),
+            Err(e) => (Vec::new(), Some(format!("микрофон: {e}"))),
+        },
+        None => (Vec::new(), None),
+    };
+    let (sys, sys_error) = match sys_path {
+        Some(path) => match mr_audio::capture::read_raw_f32(path) {
+            Ok(samples) => (samples, None),
+            Err(e) => (Vec::new(), Some(format!("система: {e}"))),
+        },
+        None => (Vec::new(), None),
+    };
+    let warnings: Vec<String> = [mic_error, sys_error].into_iter().flatten().collect();
+    let mic_missing = mic_path.is_some() && mic.is_empty();
+    if mic.is_empty() && sys.is_empty() {
+        // При ошибке чтения сохраняем сырые файлы на диске для восстановления по частям.
+        if warnings.is_empty() {
+            for p in [mic_path, sys_path].into_iter().flatten() {
+                let _ = std::fs::remove_file(p);
+            }
+        }
+        let hint = if cfg!(target_os = "macos") {
+            ": проверьте доступ к микрофону в «Системные настройки» → «Конфиденциальность и безопасность» → «Микрофон»"
+        } else {
+            ""
+        };
+        if let Some(warning) = warnings.first() {
+            return Err(format!("дорожки не прочитаны ({warning}){hint}"));
+        }
+        return Err(format!("запись пустая (0 сэмплов){hint}"));
+    }
+    let mut mic = mic;
+    let mut sys = sys;
+    let max_len = mic.len().max(sys.len());
+    mic.resize(max_len, 0.0);
+    sys.resize(max_len, 0.0);
+    let sys_peak = sys_path.map(|_| sys.iter().fold(0.0f32, |acc, &s| acc.max(s.abs())));
+    let (l, r) = if mode == "mix" && sys_path.is_none() {
+        (std::mem::take(&mut mic), Vec::new())
+    } else {
+        mr_audio::mix_channels(&mic, &sys, ChannelMode::parse(mode))
+    };
+    // Финал пишем во временный файл рядом с целевым: сбой не обрезает
+    // уже сохранённый WAV, а rename атомарно подменяет его целиком.
+    let parent = out_path.parent().unwrap_or_else(|| Path::new("."));
+    let stem = out_path
+        .file_stem()
+        .map(|s| s.to_string_lossy())
+        .unwrap_or_else(|| std::borrow::Cow::Borrowed("take"));
+    let tmp_path = parent.join(format!(".{stem}.tmp.wav"));
+    let written = if mode == "mix" {
+        mr_audio::write_mono_wav(&tmp_path, &l, 16000)
+    } else {
+        mr_audio::write_stereo_wav(&tmp_path, &l, &r, 16000)
+    };
+    if let Err(e) = written.map_err(|e| e.to_string()) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(e);
+    }
+    if let Err(e) = std::fs::rename(&tmp_path, out_path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(e.to_string());
+    }
+    for p in [mic_path, sys_path].into_iter().flatten() {
+        let _ = std::fs::remove_file(p);
+    }
+    let true_peak = mic
+        .iter()
+        .chain(sys.iter())
+        .fold(session_peak, |acc, &s| acc.max(s.abs()));
+    Ok((true_peak, warnings, mic_missing, sys_peak))
+}
+
+fn recover_after_finalize_failure(
+    out_path: &Path,
+    mode: &str,
+    sys_none: Option<bool>,
+    err: &str,
+) -> std::result::Result<String, (String, bool)> {
+    let dir = out_path.parent().unwrap_or_else(|| Path::new("."));
+    let stem = out_path
+        .file_stem()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|| "take".to_string());
+    let mic_raw = dir.join(format!(".{stem}.mic.f32"));
+    let sys_raw = dir.join(format!(".{stem}.sys.f32"));
+    let sys_missing = sys_none.unwrap_or_else(|| !sys_raw.is_file());
+    if mic_raw.is_file() && (mode != "mix" || sys_missing) {
+        match recover_one(dir, &stem) {
+            Ok(frames) if frames > 0 => {
+                return Ok(format!("восстановлено из сырья: {err}"));
+            }
+            Ok(_) => {}
+            Err(rec_err) => {
+                crate::note!("[RECORD] Немедленное восстановление не удалось: {rec_err}");
+            }
+        }
+    }
+    let raw_preserved = mic_raw.is_file() || sys_raw.is_file();
+    let msg = if raw_preserved {
+        format!("Не удалось склеить запись: {err}; сырые дорожки сохранены")
+    } else {
+        format!("Не удалось склеить запись: {err}")
+    };
+    Err((msg, !out_path.is_file()))
 }
 
 pub(crate) fn maybe_autotranscribe(file: &str) {
@@ -1183,6 +1269,137 @@ mod checkpoint_tests {
         std::fs::write(&mic, raw_bytes(&[0.5])).unwrap();
         assert_eq!(recover_interrupted(&dir, Duration::from_secs(15)), 0);
         assert!(mic.exists(), "свежее сырьё может принадлежать живой записи");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unique_media_path_covers_free_suffixes_extensionless_and_fallback() {
+        let dir = std::env::temp_dir().join(format!("mr-unique-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let free = unique_media_path(&dir, "clip.wav");
+        assert_eq!(free, dir.join("clip.wav"));
+        std::fs::write(&free, b"").unwrap();
+
+        let second = unique_media_path(&dir, "clip.wav");
+        assert_eq!(second, dir.join("clip (2).wav"));
+        std::fs::write(&second, b"").unwrap();
+
+        let third = unique_media_path(&dir, "clip.wav");
+        assert_eq!(third, dir.join("clip (3).wav"));
+
+        let no_ext = dir.join("take");
+        std::fs::write(&no_ext, b"").unwrap();
+        assert_eq!(unique_media_path(&dir, "take"), dir.join("take (2)"));
+
+        for i in 3..1000 {
+            std::fs::write(dir.join(format!("clip ({i}).wav")), b"").unwrap();
+        }
+        let fallback_a = unique_media_path(&dir, "clip.wav");
+        assert_ne!(fallback_a, free);
+        assert!(!fallback_a.exists());
+        std::fs::write(&fallback_a, b"").unwrap();
+        let fallback_b = unique_media_path(&dir, "clip.wav");
+        assert_ne!(fallback_b, fallback_a);
+        assert!(!fallback_b.exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn finalize_read_error_preserves_raw_files_and_recovers_immediately() {
+        let dir = std::env::temp_dir().join(format!("mr-finalize-rec-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mic_empty = dir.join(".empty.mic.f32");
+        std::fs::write(&mic_empty, b"").unwrap();
+        let missing_sys = dir.join(".empty.sys.f32");
+        assert!(finalize_tracks(
+            Some(&mic_empty),
+            Some(&missing_sys),
+            0.0,
+            &dir.join("empty.wav"),
+            "split"
+        )
+        .is_err());
+        assert!(
+            mic_empty.exists(),
+            "при ошибке чтения сырьё должно остаться на месте"
+        );
+
+        assert!(
+            finalize_tracks(Some(&mic_empty), None, 0.0, &dir.join("empty.wav"), "mix").is_err()
+        );
+        assert!(
+            !mic_empty.exists(),
+            "при нуле сэмплов без ошибок пустое сырьё удаляется"
+        );
+
+        let out_ok = dir.join("rec.wav");
+        let mic_raw = dir.join(".rec.mic.f32");
+        let sys_raw = dir.join(".rec.sys.f32");
+        std::fs::write(
+            &mic_raw,
+            [0.5f32, -0.5]
+                .iter()
+                .flat_map(|s| s.to_le_bytes())
+                .collect::<Vec<u8>>(),
+        )
+        .unwrap();
+        std::fs::write(
+            &sys_raw,
+            [0.25f32]
+                .iter()
+                .flat_map(|s| s.to_le_bytes())
+                .collect::<Vec<u8>>(),
+        )
+        .unwrap();
+        let warn =
+            recover_after_finalize_failure(&out_ok, "split", Some(false), "disk full").unwrap();
+        assert!(warn.contains("disk full"));
+        assert!(out_ok.is_file());
+        assert!(!mic_raw.exists() && !sys_raw.exists());
+
+        let mix_out = dir.join("mix.wav");
+        let mix_mic = dir.join(".mix.mic.f32");
+        let mix_sys = dir.join(".mix.sys.f32");
+        std::fs::write(&mix_out, b"checkpoint").unwrap();
+        std::fs::write(&mix_mic, 0.5f32.to_le_bytes()).unwrap();
+        std::fs::write(&mix_sys, 0.25f32.to_le_bytes()).unwrap();
+        let (msg, remove_owned) =
+            recover_after_finalize_failure(&mix_out, "mix", Some(false), "io err").unwrap_err();
+        assert!(msg.contains("сырые дорожки сохранены"));
+        assert!(
+            !remove_owned,
+            "существующий WAV чекпоинта не снимается с owned"
+        );
+        assert!(mix_mic.exists() && mix_sys.exists());
+
+        let missing_out = dir.join("absent.wav");
+        let (_, remove_absent) =
+            recover_after_finalize_failure(&missing_out, "split", Some(true), "io err")
+                .unwrap_err();
+        assert!(remove_absent);
+
+        let clean_mic = dir.join(".clean.mic.f32");
+        std::fs::write(&clean_mic, 0.25f32.to_le_bytes()).unwrap();
+        let clean_out = dir.join("clean.wav");
+        finalize_tracks(Some(&clean_mic), None, 0.0, &clean_out, "mix").unwrap();
+        assert!(clean_out.is_file());
+        assert!(!dir.join(".clean.tmp.wav").exists());
+        assert!(!dir.join("clean.tmp.wav").exists());
+
+        let broken_dir = dir.join("broken_only");
+        std::fs::create_dir_all(broken_dir.join(".broken.mic.f32")).unwrap();
+        assert_eq!(recover_interrupted(&broken_dir, Duration::ZERO), 0);
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
