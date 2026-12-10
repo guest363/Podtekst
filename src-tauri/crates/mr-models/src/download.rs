@@ -67,7 +67,7 @@ pub(crate) fn file_matches(path: &Path, size_bytes: u64, sha256: &str) -> bool {
         return false;
     }
     if crate::is_placeholder_sha(sha256) {
-        return true;
+        return false;
     }
     sha256_of_file(path)
         .map(|h| h.eq_ignore_ascii_case(sha256))
@@ -140,6 +140,9 @@ pub(crate) fn download_with_resume(
     on_progress: &dyn Fn(ProgressEvent),
 ) -> Result<()> {
     use std::io::{Read, Write};
+    if should_abort() {
+        return Err(ModelsError::Cancelled);
+    }
     let agent = http_agent();
     let mut already = if dest_part.exists() {
         dest_part.metadata().map(|m| m.len()).unwrap_or(0)
@@ -153,6 +156,9 @@ pub(crate) fn download_with_resume(
         Err(ureq::Error::Status(416, _)) if already > 0 => {
             already = 0;
             let _ = std::fs::remove_file(dest_part);
+            if should_abort() {
+                return Err(ModelsError::Cancelled);
+            }
             range_request(&agent, url, 0)
                 .call()
                 .map_err(|e| ModelsError::Net(e.to_string()))?
@@ -168,6 +174,9 @@ pub(crate) fn download_with_resume(
     if range_mismatch {
         already = 0;
         let _ = std::fs::remove_file(dest_part);
+        if should_abort() {
+            return Err(ModelsError::Cancelled);
+        }
         resp = range_request(&agent, url, 0)
             .call()
             .map_err(|e| ModelsError::Net(e.to_string()))?;
@@ -288,5 +297,147 @@ mod tests {
             &|_| {}
         )
         .is_err());
+    }
+
+    fn read_http_request(stream: &mut std::net::TcpStream) -> String {
+        use std::io::Read;
+        let mut raw = Vec::new();
+        let mut buf = [0u8; 1024];
+        while !raw.windows(4).any(|w| w == b"\r\n\r\n") {
+            let n = stream.read(&mut buf).unwrap_or(0);
+            if n == 0 {
+                break;
+            }
+            raw.extend_from_slice(&buf[..n]);
+        }
+        String::from_utf8_lossy(&raw).to_string()
+    }
+
+    fn serve_sequence(
+        responses: Vec<(String, Vec<u8>)>,
+    ) -> (String, std::thread::JoinHandle<Vec<String>>) {
+        use std::io::Write;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/asset.bin", listener.local_addr().unwrap());
+        let handle = std::thread::spawn(move || {
+            let mut requests = Vec::with_capacity(responses.len());
+            for (head, body) in responses {
+                let (mut stream, _) = listener.accept().unwrap();
+                requests.push(read_http_request(&mut stream));
+                let _ = stream.write_all(head.as_bytes());
+                let _ = stream.write_all(&body);
+            }
+            requests
+        });
+        (url, handle)
+    }
+
+    fn has_range_header(req: &str, expected: Option<u64>) -> bool {
+        match expected {
+            Some(start) => {
+                let target = format!("range: bytes={start}-");
+                req.lines().any(|line| line.eq_ignore_ascii_case(&target))
+            }
+            None => req
+                .lines()
+                .any(|line| line.to_ascii_lowercase().starts_with("range:")),
+        }
+    }
+
+    #[test]
+    fn resume_truncates_part_when_server_ignores_range_with_200() {
+        let tmp = testdir::new("resume-200");
+        let part = tmp.join("a.bin.part");
+        fs::write(&part, b"stale-prefix").unwrap();
+        let (url, server) = serve_sequence(vec![(
+            "HTTP/1.1 200 OK\r\nContent-Length: 10\r\nConnection: close\r\n\r\n".to_string(),
+            b"0123456789".to_vec(),
+        )]);
+        download_with_resume(&url, &part, 10, &|| false, &|_| {}).unwrap();
+        assert_eq!(fs::read(&part).unwrap(), b"0123456789");
+        let reqs = server.join().unwrap();
+        assert_eq!(reqs.len(), 1);
+        assert!(has_range_header(&reqs[0], Some(12)));
+    }
+
+    #[test]
+    fn resume_restarts_from_zero_on_mismatched_content_range() {
+        let tmp = testdir::new("resume-mismatch");
+        let part = tmp.join("a.bin.part");
+        fs::write(&part, b"prefix").unwrap();
+        let (url, server) = serve_sequence(vec![
+            (
+                "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 2-9/10\r\nContent-Length: 8\r\nConnection: close\r\n\r\n"
+                    .to_string(),
+                b"23456789".to_vec(),
+            ),
+            (
+                "HTTP/1.1 200 OK\r\nContent-Length: 10\r\nConnection: close\r\n\r\n".to_string(),
+                b"0123456789".to_vec(),
+            ),
+        ]);
+        download_with_resume(&url, &part, 10, &|| false, &|_| {}).unwrap();
+        assert_eq!(fs::read(&part).unwrap(), b"0123456789");
+        let reqs = server.join().unwrap();
+        assert_eq!(reqs.len(), 2);
+        assert!(has_range_header(&reqs[0], Some(6)));
+        assert!(!has_range_header(&reqs[1], None));
+    }
+
+    #[test]
+    fn resume_restarts_from_zero_on_416() {
+        let tmp = testdir::new("resume-416");
+        let part = tmp.join("a.bin.part");
+        fs::write(&part, b"oversized-part-data").unwrap();
+        let (url, server) = serve_sequence(vec![
+            (
+                "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */10\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    .to_string(),
+                Vec::new(),
+            ),
+            (
+                "HTTP/1.1 200 OK\r\nContent-Length: 10\r\nConnection: close\r\n\r\n".to_string(),
+                b"0123456789".to_vec(),
+            ),
+        ]);
+        download_with_resume(&url, &part, 10, &|| false, &|_| {}).unwrap();
+        assert_eq!(fs::read(&part).unwrap(), b"0123456789");
+        let reqs = server.join().unwrap();
+        assert_eq!(reqs.len(), 2);
+        assert!(has_range_header(&reqs[0], Some(19)));
+        assert!(!has_range_header(&reqs[1], None));
+    }
+
+    #[test]
+    fn download_asset_removes_part_on_sha_mismatch() {
+        let tmp = testdir::new("asset-sha-mismatch");
+        let (url, server) = serve_sequence(vec![(
+            "HTTP/1.1 200 OK\r\nContent-Length: 7\r\nConnection: close\r\n\r\n".to_string(),
+            b"payload".to_vec(),
+        )]);
+        let err = download_asset(
+            &tmp,
+            "asset.bin",
+            &url,
+            7,
+            &"f".repeat(64),
+            &|| false,
+            &|_| {},
+        )
+        .unwrap_err();
+        assert!(matches!(err, ModelsError::ShaMismatch { .. }), "{err}");
+        assert!(!tmp_dir(&tmp).join("asset.bin.part").exists());
+        assert!(!tmp.join("asset.bin").exists());
+        assert_eq!(server.join().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn file_matches_rejects_empty_and_placeholder_sha() {
+        let tmp = testdir::new("placeholder-sha");
+        let path = tmp.join("a.bin");
+        fs::write(&path, b"payload").unwrap();
+        assert!(!file_matches(&path, 7, ""));
+        assert!(!file_matches(&path, 7, "REPLACE_ME"));
+        assert!(file_matches(&path, 7, &sha256_of_file(&path).unwrap()));
     }
 }

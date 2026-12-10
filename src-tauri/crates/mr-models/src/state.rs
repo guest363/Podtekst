@@ -6,7 +6,7 @@ use std::path::Path;
 use fs2::FileExt;
 use serde::{Deserialize, Serialize};
 
-use crate::{models_dir, Result};
+use crate::Result;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InstalledFile {
@@ -65,8 +65,9 @@ impl Drop for StateLock {
 }
 
 /// Прочитать `state.json` (отсутствие/битый файл = состояние по умолчанию).
-pub fn load_state(app_data: &Path) -> ModelsState {
-    load_state_in(&models_dir(app_data))
+#[cfg(test)]
+pub(crate) fn load_state(app_data: &Path) -> ModelsState {
+    load_state_in(&crate::models_dir(app_data))
 }
 
 pub(crate) fn load_state_in(root: &Path) -> ModelsState {
@@ -77,19 +78,31 @@ pub(crate) fn load_state_in(root: &Path) -> ModelsState {
 }
 
 /// Сохранить `state.json` атомарно (tmp + rename): крах не оставляет битый файл.
-pub fn save_state(app_data: &Path, state: &ModelsState) -> Result<()> {
-    save_state_in(&models_dir(app_data), state)
+#[cfg(test)]
+pub(crate) fn save_state(app_data: &Path, state: &ModelsState) -> Result<()> {
+    save_state_in(&crate::models_dir(app_data), state)
 }
 
 pub(crate) fn save_state_in(root: &Path, state: &ModelsState) -> Result<()> {
-    let tmp = root.join(format!("state.json.tmp.{}", std::process::id()));
-    {
-        let mut f = fs::File::create(&tmp)?;
-        f.write_all(serde_json::to_string_pretty(state)?.as_bytes())?;
-        // sync_all до rename: после переименования данные обязаны уже быть на диске.
-        f.sync_all()?;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = root.join(format!("state.json.tmp.{}.{seq}", std::process::id()));
+    let text = serde_json::to_string_pretty(state)?;
+    let write_and_rename = || -> Result<()> {
+        {
+            let mut f = fs::File::create(&tmp)?;
+            f.write_all(text.as_bytes())?;
+            // sync_all до rename: после переименования данные обязаны уже быть на диске.
+            f.sync_all()?;
+        }
+        fs::rename(&tmp, root.join("state.json"))?;
+        Ok(())
+    };
+    if let Err(err) = write_and_rename() {
+        let _ = fs::remove_file(&tmp);
+        return Err(err);
     }
-    fs::rename(&tmp, root.join("state.json"))?;
     // Каталог синхронизируем best-effort: на Windows дескриптор каталога не открыть.
     if let Ok(dir) = fs::File::open(root) {
         let _ = dir.sync_all();
@@ -108,7 +121,7 @@ pub(crate) fn update_state(root: &Path, apply: impl FnOnce(&mut ModelsState)) ->
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testdir;
+    use crate::{models_dir, testdir};
 
     #[test]
     fn state_save_is_atomic_roundtrip() {
@@ -125,13 +138,24 @@ mod tests {
         save_state(&tmp, &st).unwrap();
         assert_eq!(load_state(&tmp).installed.len(), 1);
         let root = models_dir(&tmp);
-        assert!(!root
-            .join(format!("state.json.tmp.{}", std::process::id()))
-            .exists());
-        assert!(
-            !root.join("state.json.tmp").exists(),
-            "старое имя временного файла"
-        );
+        let has_tmp = fs::read_dir(&root)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .any(|e| e.file_name().to_string_lossy().contains(".tmp"));
+        assert!(!has_tmp, "временных файлов после сохранения не остаётся");
+    }
+
+    #[test]
+    fn save_state_cleans_up_tmp_on_failure() {
+        let tmp = testdir::new("state-fail");
+        let root = models_dir(&tmp);
+        fs::create_dir_all(root.join("state.json")).unwrap();
+        assert!(save_state_in(&root, &ModelsState::default()).is_err());
+        let has_tmp = fs::read_dir(&root)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .any(|e| e.file_name().to_string_lossy().contains(".tmp"));
+        assert!(!has_tmp, "ошибка rename не должна оставлять .tmp");
     }
 
     #[test]

@@ -83,7 +83,7 @@ pub fn list_packs(app_data: &Path) -> Result<Vec<PackInfo>> {
     });
     for entry in entries {
         let dir = entry.path();
-        if !dir.is_dir() {
+        if !dir.is_dir() || entry.file_name().to_string_lossy().starts_with('.') {
             continue;
         }
         let m = match read_manifest(&dir) {
@@ -127,7 +127,10 @@ pub fn get_active_packs(app_data: &Path) -> Result<Vec<std::path::PathBuf>> {
     let mut out = Vec::new();
     for entry in fs::read_dir(&root)?.filter_map(|e| e.ok()) {
         let dir = entry.path();
-        if dir.is_dir() && read_manifest(&dir).map(|m| m.enabled).unwrap_or(false) {
+        if !dir.is_dir() || entry.file_name().to_string_lossy().starts_with('.') {
+            continue;
+        }
+        if read_manifest(&dir).map(|m| m.enabled).unwrap_or(false) {
             out.push(dir);
         }
     }
@@ -345,5 +348,30 @@ mod tests {
         let packs = list_packs(&app).unwrap();
         assert!(packs.iter().any(|p| p.id == good.id));
         assert!(!packs.iter().any(|p| p.id == bad.id));
+    }
+
+    #[test]
+    fn hidden_dot_dirs_are_skipped_by_list_and_active() {
+        let _l = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (_g, app) = tmp_app("skip-dot");
+        let hidden = packs_root_dir(&app).join(".staging-123");
+        fs::create_dir_all(&hidden).unwrap();
+        write_json_atomic(
+            &hidden.join("manifest.json"),
+            &PackManifest {
+                id: "staging".to_string(),
+                name: "Hidden".to_string(),
+                version: 2,
+                enabled: true,
+                description: String::new(),
+                created_at: String::new(),
+            },
+        )
+        .unwrap();
+
+        let packs = list_packs(&app).unwrap();
+        assert!(!packs.iter().any(|p| p.id == "staging" || p.path == hidden));
+        let active = get_active_packs(&app).unwrap();
+        assert!(!active.iter().any(|p| p == &hidden));
     }
 }

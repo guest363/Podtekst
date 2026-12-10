@@ -17,6 +17,72 @@ const MAX_TOTAL_BYTES: u64 = 256 * 1024 * 1024;
 /// Защита от архива из миллионов пустых записей.
 const MAX_ENTRIES: usize = 4096;
 
+enum CleanupKind {
+    Dir,
+    File,
+}
+
+struct TempGuard {
+    path: PathBuf,
+    kind: CleanupKind,
+    armed: bool,
+}
+
+impl TempGuard {
+    fn dir(path: PathBuf) -> Self {
+        Self {
+            path,
+            kind: CleanupKind::Dir,
+            armed: true,
+        }
+    }
+
+    fn file(path: PathBuf) -> Self {
+        Self {
+            path,
+            kind: CleanupKind::File,
+            armed: true,
+        }
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for TempGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            match self.kind {
+                CleanupKind::Dir => {
+                    let _ = fs::remove_dir_all(&self.path);
+                }
+                CleanupKind::File => {
+                    let _ = fs::remove_file(&self.path);
+                }
+            }
+        }
+    }
+}
+
+fn staging_dir_path(root: &Path, pid: &str) -> PathBuf {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    root.join(format!(
+        ".staging-{pid}-{}-{nanos}-{seq}",
+        std::process::id()
+    ))
+}
+
 /// Битый JSON — ошибка, а не пустое значение: иначе экспорт молча потеряет данные.
 fn read_json_or_empty(path: &Path, empty: Value) -> Result<Value> {
     match fs::read_to_string(path) {
@@ -37,7 +103,7 @@ pub fn export_pack(
     if !dir.is_dir() {
         return Err(PacksError::NotFound(pack_id.to_string()));
     }
-    if let Some(parent) = out_path.parent() {
+    if let Some(parent) = out_path.parent().filter(|p| !p.as_os_str().is_empty()) {
         fs::create_dir_all(parent)?;
     }
     let is_json = out_path.extension().is_some_and(|e| e == "json");
@@ -57,7 +123,17 @@ pub fn export_pack(
         write_json_atomic(out_path, &bundle)?;
         return Ok(out_path.to_path_buf());
     }
-    let file = fs::File::create(out_path)?;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let parent = out_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let name = out_path.file_name().unwrap_or_default().to_string_lossy();
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = parent.join(format!(".{name}.{}.{seq}.tmp", std::process::id()));
+    let mut guard = TempGuard::file(tmp);
+    let file = fs::File::create(guard.path())?;
     let mut zipw = zip::ZipWriter::new(file);
     let opts = zip::write::SimpleFileOptions::default()
         .compression_method(zip::CompressionMethod::Deflated);
@@ -88,7 +164,12 @@ pub fn export_pack(
             }
         }
     }
-    zipw.finish().map_err(|e| PacksError::Zip(e.to_string()))?;
+    let file = zipw.finish().map_err(|e| PacksError::Zip(e.to_string()))?;
+    // sync_all до rename: после переименования архив обязан уже быть на диске.
+    file.sync_all()?;
+    drop(file);
+    fs::rename(guard.path(), out_path)?;
+    guard.disarm();
     Ok(out_path.to_path_buf())
 }
 
@@ -278,26 +359,42 @@ fn import_zip(
                 .unwrap_or_else(|| "imported-pack".to_string())
         });
     let pid = unique_pid(app_data, &hint);
-    let target = packs_root_dir(app_data).join(&pid);
-    fs::create_dir_all(target.join("snippets"))?;
+    let root = packs_root_dir(app_data);
+    let target = root.join(&pid);
+    let mut guard = TempGuard::dir(staging_dir_path(&root, &pid));
+    let staging = guard.path().to_path_buf();
+    fs::create_dir_all(staging.join("snippets"))?;
     for (name, buf) in named {
         // Отпечатки пишем нормализованными ниже, иначе снова потеряем v3.
         if name == "voiceprints.json" {
             continue;
         }
-        fs::write(target.join(name), buf)?;
+        fs::write(staging.join(name), buf)?;
     }
-    write_json_atomic(&target.join("voiceprints.json"), &vp_val)?;
+    write_json_atomic(&staging.join("voiceprints.json"), &vp_val)?;
     for (fname, blob) in snippet_blobs {
-        fs::write(target.join("snippets").join(fname), blob)?;
+        fs::write(staging.join("snippets").join(fname), blob)?;
     }
-    let mut m = super::manifest::read_manifest(&target)?;
+    let mut m = if staging.join("manifest.json").exists() {
+        super::manifest::read_manifest(&staging)?
+    } else {
+        PackManifest {
+            id: pid.clone(),
+            name: pid.clone(),
+            version: 2,
+            enabled: true,
+            description: String::new(),
+            created_at: now_epoch_secs(),
+        }
+    };
     m.id = pid.clone();
     m.enabled = true;
     if m.name.is_empty() {
         m.name = pid.clone();
     }
-    write_json_atomic(&target.join("manifest.json"), &m)?;
+    write_json_atomic(&staging.join("manifest.json"), &m)?;
+    fs::rename(&staging, &target)?;
+    guard.disarm();
     pack_info_of(app_data, &pid)
 }
 
@@ -342,8 +439,11 @@ fn import_json(
                 .unwrap_or_else(|| "imported-pack".to_string())
         });
     let pid = unique_pid(app_data, &hint);
-    let target = packs_root_dir(app_data).join(&pid);
-    fs::create_dir_all(target.join("snippets"))?;
+    let root = packs_root_dir(app_data);
+    let target = root.join(&pid);
+    let mut guard = TempGuard::dir(staging_dir_path(&root, &pid));
+    let staging = guard.path().to_path_buf();
+    fs::create_dir_all(staging.join("snippets"))?;
     let m = PackManifest {
         id: pid.clone(),
         name: raw
@@ -357,9 +457,11 @@ fn import_json(
         description: "Импортированный голосовой пакет".to_string(),
         created_at: now_epoch_secs(),
     };
-    write_json_atomic(&target.join("manifest.json"), &m)?;
-    write_json_atomic(&target.join("people.json"), &people_val)?;
-    write_json_atomic(&target.join("voiceprints.json"), &vp_val)?;
+    write_json_atomic(&staging.join("manifest.json"), &m)?;
+    write_json_atomic(&staging.join("people.json"), &people_val)?;
+    write_json_atomic(&staging.join("voiceprints.json"), &vp_val)?;
+    fs::rename(&staging, &target)?;
+    guard.disarm();
     pack_info_of(app_data, &pid)
 }
 
@@ -697,5 +799,65 @@ mod tests {
         .unwrap();
         assert_eq!(v2["version"], 3);
         assert_eq!(v2["embedding_space"], "space-b");
+    }
+
+    #[test]
+    fn failed_import_leaves_no_visible_pack_or_staging() {
+        let _l = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (_g, app) = tmp_app("import-atomic-fail");
+        let src = app.join("broken.voicepack.zip");
+        write_zip(
+            &src,
+            &[
+                ("people.json", r#"[{"name": "Спикер 1"}]"#.as_bytes()),
+                ("manifest.json", br#"{"id": "broken", "name": 123}"#),
+            ],
+        );
+        assert!(import_pack(&app, &src, false).is_err());
+
+        let packs = crate::list_packs(&app).unwrap();
+        assert_eq!(packs.len(), 1);
+        assert_eq!(packs[0].id, "default");
+
+        let entries: Vec<String> = fs::read_dir(packs_root_dir(&app))
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .collect();
+        assert_eq!(entries, vec!["default".to_string()]);
+    }
+
+    #[test]
+    fn zip_export_is_atomic_and_cleans_up_tmp() {
+        let _l = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (_g, app) = tmp_app("zip-atomic-export");
+        ensure_default_pack(&app).unwrap();
+
+        let out_dir = app.join("exports");
+        let ok_path = out_dir.join("ok.voicepack.zip");
+        export_pack(&app, "default", &ok_path, false).unwrap();
+        assert!(ok_path.is_file());
+
+        let missing_path = out_dir.join("missing.voicepack.zip");
+        assert!(matches!(
+            export_pack(&app, "no-such-pack", &missing_path, false),
+            Err(PacksError::NotFound(_))
+        ));
+        assert!(!missing_path.exists());
+
+        fs::create_dir_all(packs_root_dir(&app).join("default/snippets/bad.wav")).unwrap();
+        let fail_path = out_dir.join("fail.voicepack.zip");
+        assert!(export_pack(&app, "default", &fail_path, true).is_err());
+        assert!(!fail_path.exists());
+
+        let dir_target = out_dir.join("existing-dir.voicepack.zip");
+        fs::create_dir_all(&dir_target).unwrap();
+        assert!(export_pack(&app, "default", &dir_target, false).is_err());
+
+        let has_tmp = fs::read_dir(&out_dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .any(|e| e.file_name().to_string_lossy().ends_with(".tmp"));
+        assert!(!has_tmp, "после экспорта не должно оставаться .tmp");
     }
 }
