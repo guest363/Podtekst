@@ -267,10 +267,13 @@ mod tests {
     fn cuda_memory_limit_respects_headroom_and_floor() {
         assert_eq!(cuda_memory_limit(0), None);
         let mib = 1024 * 1024usize;
-        assert_eq!(cuda_memory_limit(1536 * mib as u64), Some(1024 * mib));
-        assert_eq!(cuda_memory_limit(4096 * mib as u64), Some(3072 * mib));
-        assert_eq!(cuda_memory_limit(10240 * mib as u64), Some(7680 * mib));
-        assert_eq!(cuda_memory_limit(24576 * mib as u64), Some(18432 * mib));
+        for (vram_mib, expected_mib) in [(1536, 1024), (4096, 3072), (10240, 7680), (24576, 18432)]
+        {
+            assert_eq!(
+                cuda_memory_limit(vram_mib * mib as u64),
+                Some(expected_mib * mib)
+            );
+        }
     }
 
     #[test]

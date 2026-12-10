@@ -140,11 +140,15 @@ mod tests {
 
     #[test]
     fn confidence_override_accepts_only_probabilities() {
-        assert_eq!(parse_confidence("0.4"), Some(0.4));
-        assert_eq!(parse_confidence(" 1 "), Some(1.0));
-        assert_eq!(parse_confidence("1.1"), None);
-        assert_eq!(parse_confidence("-0.1"), None);
-        assert_eq!(parse_confidence("нет"), None);
+        for (raw, expected) in [
+            ("0.4", Some(0.4)),
+            (" 1 ", Some(1.0)),
+            ("1.1", None),
+            ("-0.1", None),
+            ("нет", None),
+        ] {
+            assert_eq!(parse_confidence(raw), expected, "raw={raw}");
+        }
     }
 
     #[test]

@@ -202,81 +202,54 @@ mod tests {
     }
 
     #[test]
-    fn replaces_aliases_by_words_and_keeps_punctuation() {
-        let dictionary = dictionary(&["мерши => merge"]);
-        assert_eq!(
-            corrected(&dictionary, "Мы обсудили мерши, и всё."),
-            "Мы обсудили merge, и всё."
-        );
-        assert_eq!(corrected(&dictionary, "МЕРШИ!"), "merge!");
-        assert_eq!(corrected(&dictionary, "мершинг"), "мершинг");
+    fn applies_aliases_with_boundaries_normalization_and_protection() {
+        let cases: &[(&[&str], &str, &str)] = &[
+            (
+                &["мерши => merge"],
+                "Мы обсудили мерши, и всё.",
+                "Мы обсудили merge, и всё.",
+            ),
+            (&["мерши => merge"], "МЕРШИ! мершинг", "merge! мершинг"),
+            (
+                &["юзер флоу => User Flow"],
+                "юзер  флоу, юзер-флоу, юзер, флоу, юзер. флоу",
+                "User Flow, юзер-флоу, юзер, флоу, юзер. флоу",
+            ),
+            (
+                &["юзер флоу готов => User Flow Ready"],
+                "юзер флоу готов сейчас",
+                "User Flow Ready сейчас",
+            ),
+            (
+                &["Сбер Банк", "сбер => Сбербанк"],
+                "Сбер Банк и сбер",
+                "Сбер Банк и Сбербанк",
+            ),
+            (
+                &["секс-баг => фикс багов"],
+                "секс-баг готов",
+                "фикс багов готов",
+            ),
+            (&["ёлка => Ёлочка"], "ЁЛКА стоит", "Ёлочка стоит"),
+            (
+                &["альфа => бета", "альфарий => гамма"],
+                "альфарий альфа",
+                "гамма бета",
+            ),
+        ];
+        for (rules, input, expected) in cases {
+            assert_eq!(
+                corrected(&dictionary(rules), input),
+                *expected,
+                "input={input}"
+            );
+        }
     }
 
     #[test]
-    fn replaces_multi_word_aliases_only_with_spaces_between() {
-        let dictionary = dictionary(&["юзер флоу => User Flow"]);
-        assert_eq!(
-            corrected(&dictionary, "юзер  флоу готов"),
-            "User Flow готов"
-        );
-        assert_eq!(corrected(&dictionary, "юзер-флоу готов"), "юзер-флоу готов");
-        assert_eq!(
-            corrected(&dictionary, "юзер, флоу готов"),
-            "юзер, флоу готов"
-        );
-        assert_eq!(
-            corrected(&dictionary, "юзер. флоу готов"),
-            "юзер. флоу готов"
-        );
-    }
-
-    #[test]
-    fn replaces_three_word_aliases() {
-        let dictionary = dictionary(&["юзер флоу готов => User Flow Ready"]);
-        assert_eq!(
-            corrected(&dictionary, "юзер флоу готов сейчас"),
-            "User Flow Ready сейчас"
-        );
-    }
-
-    #[test]
-    fn protects_terms_from_other_aliases() {
-        let dictionary = dictionary(&["Сбер Банк", "сбер => Сбербанк"]);
-        assert_eq!(
-            corrected(&dictionary, "Сбер Банк и сбер"),
-            "Сбер Банк и Сбербанк"
-        );
-    }
-
-    #[test]
-    fn skips_empty_short_and_equal_aliases() {
-        let dictionary = dictionary(&["я => I", "merge => merge", " => пусто"]);
+    fn skips_short_empty_and_identity_aliases() {
+        let dictionary = dictionary(&["я => I", "merge => merge", "api => API", " => пусто"]);
         assert_eq!(dictionary.alias_count(), 0);
-        assert_eq!(corrected(&dictionary, "я merge"), "я merge");
-    }
-
-    #[test]
-    fn case_only_pair_stays_listen_only() {
-        let dictionary = dictionary(&["api => API"]);
-        assert_eq!(dictionary.alias_count(), 0);
-        assert_eq!(corrected(&dictionary, "api"), "api");
-    }
-
-    #[test]
-    fn hyphenated_alias_matches_one_token() {
-        let dictionary = dictionary(&["секс-баг => фикс багов"]);
-        assert_eq!(corrected(&dictionary, "секс-баг готов"), "фикс багов готов");
-    }
-
-    #[test]
-    fn normalized_words_match_case_and_yo() {
-        let dictionary = dictionary(&["ёлка => Ёлочка"]);
-        assert_eq!(corrected(&dictionary, "ЁЛКА стоит"), "Ёлочка стоит");
-    }
-
-    #[test]
-    fn longest_alias_wins_and_outputs_are_not_rescanned() {
-        let dictionary = dictionary(&["альфа => бета", "альфарий => гамма"]);
-        assert_eq!(corrected(&dictionary, "альфарий альфа"), "гамма бета");
+        assert_eq!(corrected(&dictionary, "я merge api"), "я merge api");
     }
 }

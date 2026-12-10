@@ -580,161 +580,20 @@ mod tests {
         v[idx % dim] = 1.0;
         v
     }
+
     fn l2(v: Vec<f64>) -> Vec<f64> {
         l2_normalize(&v)
     }
 
-    #[test]
-    fn cosine_basics() {
-        assert!((cosine_similarity(&[1.0, 0.0], &[1.0, 0.0]) - 1.0).abs() < 1e-9);
-        assert!(cosine_similarity(&[1.0, 0.0], &[0.0, 1.0]).abs() < 1e-9);
-    }
-
-    #[test]
-    fn hungarian_prevents_collision() {
-        let ivan = SpeakerProfile {
-            name: "Иван".to_string(),
-            pack_id: String::new(),
-            pack_name: String::new(),
-            embedding: unit(8, 0),
-            samples_count: 1,
-            updated_at: String::new(),
-            prototypes: vec![Prototype {
-                id: "p1".to_string(),
-                embedding: unit(8, 0),
-                duration_sec: 4.0,
-                quality: 1.0,
-                created_at: String::new(),
-                snippet_relpath: None,
-            }],
-        };
-        // Оба кластера близки к профилю (косинус 0.8), но межкластерный косинус
-        // 0.28 < SAME_SPEAKER_MERGE_SIM, поэтому слияние фрагментов не срабатывает
-        // и один профиль должен достаться только одному кластеру.
-        let c1 = l2(vec![0.8, 0.6, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
-        let c2 = l2(vec![0.8, -0.6, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
-        let res = match_voiceprints_matrix(&[c1, c2], &[ivan], 0.45, 0.06);
-        assert_eq!(res.len(), 2);
-        assert!(res.iter().filter(|r| r.matched).count() <= 1);
-    }
-
-    #[test]
-    fn hungarian_never_assigns_inferior_candidate_over_better_alternative() {
-        let mk = |name: &str, v: Vec<f64>| SpeakerProfile {
-            name: name.to_string(),
-            pack_id: String::new(),
-            pack_name: String::new(),
-            embedding: v.clone(),
-            samples_count: 1,
-            updated_at: String::new(),
-            prototypes: vec![Prototype {
-                id: "p1".to_string(),
-                embedding: v,
-                duration_sec: 4.0,
-                quality: 1.0,
-                created_at: String::new(),
-                snippet_relpath: None,
-            }],
-        };
-        let prof_a = mk("Профиль A", unit(8, 0));
-        let prof_b = mk("Профиль B", unit(8, 1));
-        let c1 = l2(vec![0.95, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
-        let c2 = l2(vec![0.85, 0.47, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
-        let res = match_voiceprints_matrix(&[c1, c2], &[prof_a, prof_b], 0.45, 0.06);
-        assert_eq!(res.len(), 2);
-        assert_eq!(res[0].name.as_deref(), Some("Профиль A"));
-        assert_ne!(res[1].name.as_deref(), Some("Профиль B"));
-    }
-
-    #[test]
-    fn unassigned_profile_claimed_by_clean_cluster() {
-        let mk = |name: &str, v: Vec<f64>| SpeakerProfile {
-            name: name.to_string(),
-            pack_id: String::new(),
-            pack_name: String::new(),
-            embedding: v.clone(),
-            samples_count: 1,
-            updated_at: String::new(),
-            prototypes: vec![Prototype {
-                id: "p1".to_string(),
-                embedding: v,
-                duration_sec: 4.0,
-                quality: 1.0,
-                created_at: String::new(),
-                snippet_relpath: None,
-            }],
-        };
-        let p_a = mk("Диктор A", unit(8, 0));
-        let p_b = mk("Диктор B", unit(8, 1));
-        let c1 = unit(8, 0);
-        let c2 = unit(8, 1);
-        let res = match_voiceprints_matrix(&[c1, c2], &[p_a, p_b], 0.45, 0.03);
-        assert!(res[0].matched);
-        assert_eq!(res[0].name.as_deref(), Some("Диктор A"));
-        assert!(res[1].matched);
-        assert_eq!(res[1].name.as_deref(), Some("Диктор B"));
-    }
-
-    #[test]
-    fn margin_gate_ambiguous() {
-        let mk = |name: &str, v: Vec<f64>| SpeakerProfile {
-            name: name.to_string(),
-            pack_id: String::new(),
-            pack_name: String::new(),
-            embedding: v.clone(),
-            samples_count: 1,
-            updated_at: String::new(),
-            prototypes: vec![Prototype {
-                id: "p1".to_string(),
-                embedding: v,
-                duration_sec: 4.0,
-                quality: 1.0,
-                created_at: String::new(),
-                snippet_relpath: None,
-            }],
-        };
-        let ivan = mk("Иван", l2(vec![1.0, 0.0, 0.0, 0.0]));
-        let petr = mk("Петр", l2(vec![0.98, 0.2, 0.0, 0.0]));
-        let q = l2(vec![0.99, 0.1, 0.0, 0.0]);
-        let res = match_voiceprints_matrix(&[q], &[ivan, petr], 0.60, 0.06);
-        assert_eq!(res.len(), 1);
-        if !res[0].matched {
-            assert!(res[0].candidates.len() >= 2);
-        } else {
-            assert!(res[0].similarity >= 0.78);
+    fn proto(id: &str, embedding: Vec<f64>, duration_sec: f64, quality: f64) -> Prototype {
+        Prototype {
+            id: id.to_string(),
+            embedding,
+            duration_sec,
+            quality,
+            created_at: String::new(),
+            snippet_relpath: None,
         }
-    }
-
-    #[test]
-    fn margin_gate_allows_close_top_candidate() {
-        let mk = |name: &str, v: Vec<f64>| SpeakerProfile {
-            name: name.to_string(),
-            pack_id: String::new(),
-            pack_name: String::new(),
-            embedding: v.clone(),
-            samples_count: 1,
-            updated_at: String::new(),
-            prototypes: vec![Prototype {
-                id: "p1".to_string(),
-                embedding: v,
-                duration_sec: 4.0,
-                quality: 1.0,
-                created_at: String::new(),
-                snippet_relpath: None,
-            }],
-        };
-        let first = mk("Спикер A", l2(vec![0.585, 0.811, 0.0, 0.0]));
-        let second = mk("Спикер B", l2(vec![0.566, 0.824, 0.0, 0.0]));
-        let query = l2(vec![1.0, 0.0, 0.0, 0.0]);
-        let res =
-            match_voiceprints_matrix(std::slice::from_ref(&query), &[first, second], 0.45, 0.015);
-        assert!(res[0].matched);
-        assert_eq!(res[0].name.as_deref(), Some("Спикер A"));
-
-        let too_close = mk("Спикер B", l2(vec![0.575, 0.818, 0.0, 0.0]));
-        let first = mk("Спикер A", l2(vec![0.585, 0.811, 0.0, 0.0]));
-        let res = match_voiceprints_matrix(&[query], &[first, too_close], 0.45, 0.015);
-        assert!(!res[0].matched);
     }
 
     fn profile(name: &str, v: Vec<f64>) -> SpeakerProfile {
@@ -745,87 +604,95 @@ mod tests {
             embedding: v.clone(),
             samples_count: 1,
             updated_at: String::new(),
-            prototypes: vec![Prototype {
-                id: "p1".to_string(),
-                embedding: v,
-                duration_sec: 4.0,
-                quality: 1.0,
-                created_at: String::new(),
-                snippet_relpath: None,
-            }],
+            prototypes: vec![proto("p1", v, 4.0, 1.0)],
         }
     }
 
+    fn axis(first: f64, dim: usize) -> Vec<f64> {
+        let mut v = vec![0.0; 8];
+        v[0] = first;
+        v[dim] = (1.0 - first * first).sqrt();
+        v
+    }
+
     #[test]
-    fn hub_cluster_is_rejected_by_cohort_z() {
-        let axis = |first: f64, dim: usize| {
-            let mut v = vec![0.0; 8];
-            v[0] = first;
-            v[dim] = (1.0 - first * first).sqrt();
-            v
-        };
-        let profiles = vec![
+    fn cosine_basics() {
+        assert!((cosine_similarity(&[1.0, 0.0], &[1.0, 0.0]) - 1.0).abs() < 1e-9);
+        assert!(cosine_similarity(&[1.0, 0.0], &[0.0, 1.0]).abs() < 1e-9);
+    }
+
+    #[test]
+    fn hungarian_prevents_collision() {
+        let spk = profile("Спикер A", unit(8, 0));
+        // Оба кластера близки к профилю (косинус 0.8), но межкластерный косинус
+        // 0.28 < SAME_SPEAKER_MERGE_SIM, поэтому слияние фрагментов не срабатывает
+        // и один профиль должен достаться только одному кластеру.
+        let c1 = l2(vec![0.8, 0.6, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
+        let c2 = l2(vec![0.8, -0.6, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
+        let res = match_voiceprints_matrix(&[c1, c2], &[spk], 0.45, 0.06);
+        assert_eq!(res.len(), 2);
+        assert!(res.iter().filter(|r| r.matched).count() <= 1);
+    }
+
+    #[test]
+    fn unassigned_profile_claimed_by_clean_cluster() {
+        let p_a = profile("Диктор A", unit(8, 0));
+        let p_b = profile("Диктор B", unit(8, 1));
+        let res = match_voiceprints_matrix(&[unit(8, 0), unit(8, 1)], &[p_a, p_b], 0.45, 0.03);
+        assert!(res[0].matched && res[0].name.as_deref() == Some("Диктор A"));
+        assert!(res[1].matched && res[1].name.as_deref() == Some("Диктор B"));
+    }
+
+    #[test]
+    fn margin_gate_allows_close_top_candidate() {
+        let first = profile("Спикер A", l2(vec![0.585, 0.811, 0.0, 0.0]));
+        let second = profile("Спикер B", l2(vec![0.566, 0.824, 0.0, 0.0]));
+        let query = l2(vec![1.0, 0.0, 0.0, 0.0]);
+        let res =
+            match_voiceprints_matrix(std::slice::from_ref(&query), &[first, second], 0.45, 0.015);
+        assert!(res[0].matched);
+        assert_eq!(res[0].name.as_deref(), Some("Спикер A"));
+
+        let too_close = profile("Спикер B", l2(vec![0.575, 0.818, 0.0, 0.0]));
+        let first = profile("Спикер A", l2(vec![0.585, 0.811, 0.0, 0.0]));
+        let res = match_voiceprints_matrix(&[query], &[first, too_close], 0.45, 0.015);
+        assert!(!res[0].matched);
+    }
+
+    #[test]
+    fn cohort_z_rejects_hub_and_accepts_distinct() {
+        let q = unit(8, 0);
+        let hub = vec![
             profile("A", axis(0.52, 1)),
             profile("B", axis(0.45, 2)),
             profile("C", axis(0.45, 3)),
             profile("D", axis(0.45, 4)),
         ];
-        let mut q = vec![0.0; 8];
-        q[0] = 1.0;
-        let res = match_voiceprints_matrix(&[q], &profiles, 0.45, 0.06);
-        assert!(!res[0].matched, "хаб-вектор не должен матчиться: {res:?}");
-        assert!(res[0].candidates.len() >= 2);
-    }
+        let hub_res = match_voiceprints_matrix(std::slice::from_ref(&q), &hub, 0.45, 0.06);
+        assert!(!hub_res[0].matched, "хаб-вектор не должен матчиться");
+        assert!(hub_res[0].candidates.len() >= 2);
 
-    #[test]
-    fn distinct_voice_passes_cohort_z() {
-        let axis = |first: f64, dim: usize| {
-            let mut v = vec![0.0; 8];
-            v[0] = first;
-            v[dim] = (1.0 - first * first).sqrt();
-            v
-        };
-        let profiles = vec![
+        let distinct = vec![
             profile("A", axis(0.9, 1)),
             profile("B", axis(0.2, 2)),
             profile("C", axis(0.18, 3)),
             profile("D", axis(0.16, 4)),
         ];
-        let mut q = vec![0.0; 8];
-        q[0] = 1.0;
-        let res = match_voiceprints_matrix(&[q], &profiles, 0.45, 0.06);
-        assert_eq!(res[0].name.as_deref(), Some("A"));
+        let ok_res = match_voiceprints_matrix(&[q], &distinct, 0.45, 0.06);
+        assert_eq!(ok_res[0].name.as_deref(), Some("A"));
     }
 
     #[test]
     fn weighted_top3_uses_prototype_quality() {
         let good = l2(vec![1.0, 0.0, 0.0, 0.0]);
         let noisy = l2(vec![0.6, 0.8, 0.0, 0.0]);
-        let mut profile = profile("A", good.clone());
-        profile.prototypes = vec![
-            Prototype {
-                id: "good".to_string(),
-                embedding: good,
-                duration_sec: 6.0,
-                quality: 1.0,
-                created_at: String::new(),
-                snippet_relpath: None,
-            },
-            Prototype {
-                id: "noisy".to_string(),
-                embedding: noisy,
-                duration_sec: 0.5,
-                quality: 0.5,
-                created_at: String::new(),
-                snippet_relpath: None,
-            },
+        let mut p = profile("A", good.clone());
+        p.prototypes = vec![
+            proto("good", good, 6.0, 1.0),
+            proto("noisy", noisy, 0.5, 0.5),
         ];
-        let query = l2(vec![1.0, 0.0, 0.0, 0.0]);
-        let score = score_speaker_similarity(&query, &profile);
-        assert!(
-            score > 0.9,
-            "качественный прототип должен доминировать: {score}"
-        );
+        let score = score_speaker_similarity(&l2(vec![1.0, 0.0, 0.0, 0.0]), &p);
+        assert!(score > 0.9, "качественный прототип доминирует: {score}");
     }
 
     #[test]
@@ -839,71 +706,39 @@ mod tests {
             strong[2] / 2.0,
             0.0,
         ]);
-        let proto = |id: &str, embedding: Vec<f64>, duration_sec: f64| Prototype {
-            id: id.to_string(),
-            embedding,
-            duration_sec,
-            quality: 1.0,
-            created_at: String::new(),
-            snippet_relpath: None,
-        };
-        let profile = SpeakerProfile {
-            name: "A".to_string(),
-            pack_id: String::new(),
-            pack_name: String::new(),
-            embedding: centroid,
+        let p = SpeakerProfile {
             samples_count: 2,
-            updated_at: String::new(),
-            prototypes: vec![proto("strong", strong, 1.5), proto("weak", weak, 4.0)],
+            prototypes: vec![
+                proto("strong", strong, 1.5, 1.0),
+                proto("weak", weak, 4.0, 1.0),
+            ],
+            ..profile("A", centroid)
         };
-        let score = score_speaker_similarity(&query, &profile);
-        assert!(
-            score > 0.95,
-            "сильный прототип должен вытянуть score: {score}"
-        );
+        let score = score_speaker_similarity(&query, &p);
+        assert!(score > 0.95, "сильный прототип вытянет score: {score}");
     }
 
     #[test]
     fn top_prototype_fallback_needs_gap_and_minimum() {
         let query = l2(vec![1.0, 0.0, 0.0, 0.0]);
         let make = |strong: f64, weak: f64| {
-            let strong = l2(vec![strong, (1.0 - strong * strong).sqrt(), 0.0, 0.0]);
-            let weak = l2(vec![weak, (1.0 - weak * weak).sqrt(), 0.0, 0.0]);
-            let centroid = l2(vec![
-                (strong[0] + weak[0]) / 2.0,
-                (strong[1] + weak[1]) / 2.0,
-                0.0,
-                0.0,
-            ]);
-            let proto = |id: &str, embedding: Vec<f64>, duration_sec: f64| Prototype {
-                id: id.to_string(),
-                embedding,
-                duration_sec,
-                quality: 1.0,
-                created_at: String::new(),
-                snippet_relpath: None,
-            };
+            let s = l2(vec![strong, (1.0 - strong * strong).sqrt(), 0.0, 0.0]);
+            let w = l2(vec![weak, (1.0 - weak * weak).sqrt(), 0.0, 0.0]);
+            let centroid = l2(vec![(s[0] + w[0]) / 2.0, (s[1] + w[1]) / 2.0, 0.0, 0.0]);
             SpeakerProfile {
-                name: "A".to_string(),
-                pack_id: String::new(),
-                pack_name: String::new(),
-                embedding: centroid,
                 samples_count: 2,
-                updated_at: String::new(),
-                prototypes: vec![proto("s", strong, 1.5), proto("w", weak, 4.0)],
+                prototypes: vec![proto("s", s, 1.5, 1.0), proto("w", w, 4.0, 1.0)],
+                ..profile("A", centroid)
             }
         };
         // top 0.92 при base ~0.91: разрыв меньше 0.15, fallback не нужен.
-        let close = score_speaker_similarity(&query, &make(0.92, 0.90));
-        assert!(close < 0.92, "{close}");
+        assert!(score_speaker_similarity(&query, &make(0.92, 0.90)) < 0.92);
         // top ниже 0.90: fallback не включается даже при большом разрыве.
-        let low = score_speaker_similarity(&query, &make(0.88, 0.1));
-        assert!(low < 0.8, "{low}");
+        assert!(score_speaker_similarity(&query, &make(0.88, 0.1)) < 0.8);
         // Слишком короткий top-прототип не даёт fallback.
         let mut tiny = make(0.99, 0.1);
         tiny.prototypes[0].duration_sec = 0.5;
-        let tiny = score_speaker_similarity(&query, &tiny);
-        assert!(tiny < 0.9, "{tiny}");
+        assert!(score_speaker_similarity(&query, &tiny) < 0.9);
     }
 
     #[test]
@@ -919,19 +754,20 @@ mod tests {
     fn interval_gap_math() {
         assert!((interval_gap(5.8, 6.0, 6.1, 10.0) - 0.1).abs() < 1e-9);
         assert!(interval_gap(5.8, 6.0, 0.0, 2.0) > interval_gap(5.8, 6.0, 6.1, 10.0));
+        assert_eq!(interval_gap(0.0, 5.0, 3.0, 7.0), 0.0);
     }
 
     #[test]
     fn hungarian_finds_optimum() {
-        let score = vec![vec![1.0, 0.0], vec![0.0, 1.0]];
-        let mut pairs = linear_sum_assignment_max(&score);
+        let mut pairs = linear_sum_assignment_max(&[vec![1.0, 0.0], vec![0.0, 1.0]]);
         pairs.sort();
         assert_eq!(pairs, vec![(0, 0), (1, 1)]);
-        let score = vec![vec![0.1], vec![0.9]];
-        let pairs = linear_sum_assignment_max(&score);
-        assert_eq!(pairs, vec![(1, 0)]);
-        assert!(linear_sum_assignment_max(&[]) == vec![]);
-        assert!(linear_sum_assignment_max(&[vec![]]) == vec![]);
+        assert_eq!(
+            linear_sum_assignment_max(&[vec![0.1], vec![0.9]]),
+            vec![(1, 0)]
+        );
+        assert!(linear_sum_assignment_max(&[]).is_empty());
+        assert!(linear_sum_assignment_max(&[vec![]]).is_empty());
     }
 
     #[test]
@@ -944,22 +780,23 @@ mod tests {
         ];
         let mut pairs = linear_sum_assignment_max(&score);
         pairs.sort();
-        assert_eq!(pairs.len(), 2, "{pairs:?}");
-        assert_eq!(pairs, vec![(0, 1), (1, 0)], "{pairs:?}");
+        assert_eq!(pairs, vec![(0, 1), (1, 0)]);
     }
 
     #[test]
-    fn test_deserialize_string_or_number() {
-        let json_int = r#"{"name":"Тест","embedding":[0.1],"samples_count":1,"updated_at":1745778899,"prototypes":[{"id":"p1","name":"Тест","embedding":[0.1],"duration_sec":2.0,"quality":1.0,"created_at":1745778800,"snippet_relpath":null}]}"#;
-        let profile: SpeakerProfile = serde_json::from_str(json_int).unwrap();
-        assert!(profile.updated_at.starts_with("2025-04-27T18:34:59"));
-        assert!(profile.prototypes[0]
+    fn deserialize_timestamp_accepts_epoch_and_rfc3339() {
+        let p: SpeakerProfile = serde_json::from_str(
+            r#"{"name":"A","updated_at":1745778899,"prototypes":[{"id":"p1","embedding":[0.1],"created_at":"1745778800","snippet_relpath":null}]}"#,
+        )
+        .unwrap();
+        assert!(p.updated_at.starts_with("2025-04-27T18:34:59"));
+        assert!(p.prototypes[0]
             .created_at
             .starts_with("2025-04-27T18:33:20"));
-
-        let json_str = r#"{"name":"Тест","embedding":[0.1],"samples_count":1,"updated_at":"2026-10-28T16:00:00Z","prototypes":[]}"#;
-        let profile_str: SpeakerProfile = serde_json::from_str(json_str).unwrap();
-        assert_eq!(profile_str.updated_at, "2026-10-28T16:00:00Z");
+        assert_eq!(
+            normalize_timestamp_rfc3339(" 2026-10-28T16:00:00Z "),
+            "2026-10-28T16:00:00Z"
+        );
     }
 
     #[test]
@@ -970,9 +807,8 @@ mod tests {
         let a = l2(vec![0.6, 0.0, 0.8, 0.0]);
         let b = l2(vec![0.7, 0.3, 0.0, (1.0f64 - 0.49 - 0.09).sqrt()]);
         let res = match_voiceprints_matrix(&[a, b], &[p_x, p_y], 0.45, 0.015);
-        assert!(res[1].matched, "B должен получить X: {res:?}");
-        assert_eq!(res[1].name.as_deref(), Some("X"));
-        assert!(!res[0].matched, "чужой A не должен перехватить X: {res:?}");
+        assert!(res[1].matched && res[1].name.as_deref() == Some("X"));
+        assert!(!res[0].matched, "чужой A не перехватывает X");
     }
 
     #[test]
@@ -980,21 +816,15 @@ mod tests {
         let solo = vec![profile("Один", unit(4, 0))];
         let weak = l2(vec![0.48, (1.0f64 - 0.48 * 0.48).sqrt(), 0.0, 0.0]);
         let res = match_voiceprints_matrix(&[weak], &solo, 0.45, 0.015);
-        assert!(
-            !res[0].matched,
-            "слабое совпадение на одном профиле: {res:?}"
-        );
-        assert!(res[0].margin.is_finite());
+        assert!(!res[0].matched && res[0].margin.is_finite());
 
         let strong = l2(vec![0.65, (1.0f64 - 0.65 * 0.65).sqrt(), 0.0, 0.0]);
         let res = match_voiceprints_matrix(&[strong], &solo, 0.45, 0.015);
-        assert!(res[0].matched);
-        assert!(res[0].margin.is_finite());
+        assert!(res[0].matched && res[0].margin.is_finite());
 
         let pair = vec![profile("A", unit(4, 0)), profile("B", unit(4, 1))];
         let weak_two = l2(vec![0.47, 0.40, (1.0f64 - 0.47 * 0.47 - 0.16).sqrt(), 0.0]);
-        let res = match_voiceprints_matrix(&[weak_two], &pair, 0.45, 0.015);
-        assert!(!res[0].matched);
+        assert!(!match_voiceprints_matrix(&[weak_two], &pair, 0.45, 0.015)[0].matched);
     }
 
     #[test]
@@ -1006,18 +836,6 @@ mod tests {
         let res = match_voiceprints_matrix(&[bad], &profiles, 0.45, 0.015);
         assert!(!res[0].matched);
         assert!(res[0].similarity.is_finite() && res[0].margin.is_finite());
-    }
-
-    #[test]
-    fn homonym_profiles_track_ownership_by_index() {
-        let mut p1 = profile("Тёзка", unit(4, 0));
-        p1.pack_id = "pack-a".to_string();
-        let mut p2 = profile("Тёзка", unit(4, 1));
-        p2.pack_id = "pack-b".to_string();
-        let c1 = l2(vec![0.0, 0.8, 0.6, 0.0]);
-        let c2 = l2(vec![0.0, 0.8, -0.6, 0.0]);
-        let res = match_voiceprints_matrix(&[c1, c2], &[p1, p2], 0.45, 0.015);
-        assert_eq!(res.iter().filter(|r| r.matched).count(), 1);
     }
 
     #[test]

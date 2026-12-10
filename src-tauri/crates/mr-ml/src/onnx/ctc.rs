@@ -1326,75 +1326,96 @@ mod tests {
     use super::*;
     use crate::hotwords::DEFAULT_CONFIDENCE_THRESHOLD;
 
+    fn vocab4() -> Vec<String> {
+        ["<unk>", "▁", "▁а", "▁б", "<blk>"]
+            .into_iter()
+            .map(str::to_string)
+            .collect()
+    }
+
+    fn char_vocab() -> Vec<String> {
+        [
+            " ", ".", "А", "И", "С", "а", "б", "г", "и", "л", "м", "н", "о", "т", "у", "<blk>",
+        ]
+        .into_iter()
+        .map(str::to_string)
+        .collect()
+    }
+
+    fn ctc_hyp(words: &[(&str, f64)]) -> CtcHypothesis {
+        CtcHypothesis {
+            text: words.iter().map(|(w, _)| *w).collect::<Vec<_>>().join(" "),
+            words: words
+                .iter()
+                .map(|&(w, confidence)| CtcWord {
+                    text: w.to_string(),
+                    confidence,
+                })
+                .collect(),
+        }
+    }
+
+    fn aligned_texts(rnnt_text: &str, ctc: &CtcHypothesis, hotwords: &[&str]) -> Vec<String> {
+        let hw: Vec<String> = hotwords.iter().map(|s| (*s).to_string()).collect();
+        align_to_reference(rnnt_text, ctc, &hw, DEFAULT_CONFIDENCE_THRESHOLD)
+            .into_iter()
+            .map(|w| w.text)
+            .collect()
+    }
+
     #[test]
     fn bonus_override_accepts_only_bounded_values() {
-        assert_eq!(parse_bonus("2.5"), Some(2.5));
-        assert_eq!(parse_bonus(" 0 "), Some(0.0));
-        assert_eq!(parse_bonus("10"), Some(10.0));
-        assert_eq!(parse_bonus("10.1"), None);
-        assert_eq!(parse_bonus("-1"), None);
-        assert_eq!(parse_bonus("нет"), None);
-    }
-
-    fn vocab4() -> Vec<String> {
-        vec![
-            "<unk>".to_string(),
-            "▁".to_string(),
-            "▁а".to_string(),
-            "▁б".to_string(),
-            "<blk>".to_string(),
-        ]
-    }
-
-    fn lp(row: &[f32]) -> Vec<f32> {
-        row.to_vec()
+        for (raw, expected) in [
+            ("2.5", Some(2.5)),
+            (" 0 ", Some(0.0)),
+            ("10", Some(10.0)),
+            ("10.1", None),
+            ("-1", None),
+            ("нет", None),
+        ] {
+            assert_eq!(parse_bonus(raw), expected, "raw={raw}");
+        }
     }
 
     #[test]
-    fn greedy_collapses_repeats_and_blank() {
+    fn greedy_collapses_repeats_blank_and_tracks_spans() {
         let v = vocab4();
         let frames = vec![
-            lp(&[0.0, 0.0, 5.0, 0.0, 0.0]),
-            lp(&[0.0, 0.0, 5.0, 0.0, 0.0]),
-            lp(&[0.0, 0.0, 0.0, 0.0, 5.0]),
-            lp(&[0.0, 0.0, 0.0, 5.0, 0.0]),
+            vec![0.0, 0.0, 5.0, 0.0, 0.0],
+            vec![0.0, 0.0, 5.0, 0.0, 0.0],
+            vec![0.0, 0.0, 0.0, 0.0, 5.0],
+            vec![0.0, 0.0, 0.0, 5.0, 0.0],
         ];
-        let h = decode_ctc_greedy(&frames, &v, 4);
+        let (h, spans) = decode_ctc_greedy_timed(&frames, &v, 4);
         assert_eq!(h.text, "а б");
-        assert_eq!(h.words.len(), 2);
+        assert_eq!(spans, vec![Some((0, 1)), Some((3, 3))]);
         assert!(h.words.iter().all(|w| (0.0..=1.0).contains(&w.confidence)));
     }
 
     #[test]
-    fn probability_rows_are_converted_to_log_probs() {
+    fn to_log_row_normalizes_probs_logprobs_and_negative_logits() {
         let v = vocab4();
         // Вход — softmax-вероятности, а не лог-вероятности: без ln уверенность
         // вышла бы exp(0.9) ≈ 2.46 и выпала бы из диапазона [0, 1].
-        let frames = vec![
+        let prob_frames = vec![
             vec![0.02, 0.03, 0.9, 0.03, 0.02],
             vec![0.02, 0.03, 0.03, 0.02, 0.9],
         ];
-        let h = decode_ctc_greedy(&frames, &v, 4);
+        let h = decode_ctc_greedy(&prob_frames, &v, 4);
         assert_eq!(h.text, "а");
         assert!((h.words[0].confidence - 0.9).abs() < 1e-5);
-    }
 
-    #[test]
-    fn log_probability_rows_keep_previous_decoding() {
-        let row = [
+        let log_row = [
             0.1f32.ln(),
             0.2f32.ln(),
             0.6f32.ln(),
             0.05f32.ln(),
             0.05f32.ln(),
         ];
-        for (actual, expected) in to_log_row(&row).into_iter().zip(row) {
+        for (actual, expected) in to_log_row(&log_row).into_iter().zip(log_row) {
             assert!((actual - expected).abs() < 1e-6);
         }
-    }
 
-    #[test]
-    fn negative_raw_logits_are_normalized() {
         // Все логиты < 0 — это ещё не лог-вероятности: сумма exp должна быть 1.
         let out = to_log_row(&[-3.0, -1.0, -2.0]);
         let sum: f32 = out.iter().map(|x| x.exp()).sum();
@@ -1403,51 +1424,36 @@ mod tests {
     }
 
     #[test]
-    fn hotword_does_not_match_prefix_of_longer_word() {
-        let v = vec![
-            "<unk>".to_string(),
-            "▁".to_string(),
-            "▁ит".to_string(),
-            "о".to_string(),
-            "г".to_string(),
-            "<blk>".to_string(),
-        ];
-        let wb = build_word_boundaries(&v);
-        let cm = is_char_vocab(&v);
-        assert!(contains_seq(&[2], &[2], &wb, cm));
-        assert!(contains_seq(&[2, 0, 3], &[2], &wb, cm));
-        assert!(!contains_seq(&[2, 3, 4], &[2], &wb, cm));
-        assert!(!contains_seq(&[1, 2, 3, 4], &[1, 2, 3], &wb, cm));
+    fn contains_seq_respects_subword_and_char_boundaries() {
+        let sub_v: Vec<String> = ["<unk>", "▁", "▁ит", "о", "г", "<blk>"]
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+        let sub_wb = build_word_boundaries(&sub_v);
+        assert!(contains_seq(&[2], &[2], &sub_wb, false));
+        assert!(contains_seq(&[2, 0, 3], &[2], &sub_wb, false));
+        assert!(!contains_seq(&[2, 3, 4], &[2], &sub_wb, false));
+        assert!(!contains_seq(&[1, 2, 3, 4], &[1, 2, 3], &sub_wb, false));
+
+        let char_v = char_vocab();
+        let hw = tokenize_term("ит", &char_v);
+        assert!(hw.contains(&vec![8, 13]) && hw.contains(&vec![3, 13]));
+        let char_wb = build_word_boundaries(&char_v);
+        assert!(contains_seq(&[8, 13, 0, 5], &[8, 13], &char_wb, true));
+        assert!(contains_seq(&[5, 0, 8, 13], &[8, 13], &char_wb, true));
+        assert!(contains_seq(&[5, 0, 8, 13, 1], &[8, 13], &char_wb, true));
+        assert!(!contains_seq(&[8, 13, 12, 7], &[8, 13], &char_wb, true));
+        assert!(!contains_seq(
+            &[10, 5, 7, 11, 8, 13],
+            &[8, 13],
+            &char_wb,
+            true
+        ));
     }
 
     #[test]
-    fn greedy_words_carry_frame_spans() {
-        let v = vocab4();
-        let frames = vec![
-            lp(&[0.0, 0.0, 5.0, 0.0, 0.0]),
-            lp(&[0.0, 0.0, 0.0, 0.0, 5.0]),
-            lp(&[0.0, 0.0, 0.0, 5.0, 0.0]),
-        ];
-        let (hypothesis, spans) = decode_ctc_greedy_timed(&frames, &v, 4);
-        assert_eq!(hypothesis.text, "а б");
-        assert_eq!(spans, vec![Some((0, 0)), Some((2, 2))]);
-    }
-
-    #[test]
-    fn timed_alignment_propagates_word_spans() {
-        let ctc = CtcHypothesis {
-            text: "сбер банк".to_string(),
-            words: vec![
-                CtcWord {
-                    text: "сбер".to_string(),
-                    confidence: 0.9,
-                },
-                CtcWord {
-                    text: "банк".to_string(),
-                    confidence: 0.8,
-                },
-            ],
-        };
+    fn align_corrects_flags_and_propagates_spans() {
+        let ctc = ctc_hyp(&[("сбер", 0.9), ("банк", 0.2)]);
         let times = [Some((0.5, 0.8)), Some((0.9, 1.2))];
         let aligned = align_to_reference_timed(
             "сбир банк",
@@ -1456,285 +1462,162 @@ mod tests {
             &["Сбер".to_string()],
             DEFAULT_CONFIDENCE_THRESHOLD,
         );
-        assert_eq!(aligned[0].start_sec, 0.5);
-        assert_eq!(aligned[0].end_sec, 0.8);
-        assert_eq!(aligned[1].start_sec, 0.9);
-        assert_eq!(aligned[1].end_sec, 1.2);
+        assert_eq!(aligned.len(), 2);
+        assert_eq!(aligned[0].text, "Сбер");
+        assert!(!aligned[0].needs_review);
+        assert!(aligned[1].needs_review);
+        assert_eq!((aligned[0].start_sec, aligned[0].end_sec), (0.5, 0.8));
+        assert_eq!((aligned[1].start_sec, aligned[1].end_sec), (0.9, 1.2));
     }
 
     #[test]
     fn beam_bonus_prefers_hotword() {
         let v = vocab4();
-        // Кадр 2: «а» и «б» почти равны — без бонуса побеждает «а».
-        let frames = vec![
-            lp(&[0.0, 0.0, 3.0, 2.9, 0.0]),
-            lp(&[0.0, 0.0, 0.0, 0.0, 5.0]),
-        ];
-        let plain = decode_ctc_beam(&frames, &v, 4, 4, &[], 0.0);
-        assert_eq!(plain.text, "а");
+        // Кадр 0: «а» и «б» почти равны — без бонуса побеждает «а».
+        let frames = vec![vec![0.0, 0.0, 3.0, 2.9, 0.0], vec![0.0, 0.0, 0.0, 0.0, 5.0]];
+        assert_eq!(decode_ctc_beam(&frames, &v, 4, 4, &[], 0.0).text, "а");
         let hw = tokenize_term("б", &v);
         assert!(!hw.is_empty());
-        let boosted = decode_ctc_beam(&frames, &v, 4, 4, &hw, 5.0);
-        assert_eq!(boosted.text, "б");
+        assert_eq!(decode_ctc_beam(&frames, &v, 4, 4, &hw, 5.0).text, "б");
     }
 
     #[test]
-    fn tokenize_falls_back_to_separator_and_chars() {
-        // Вокаб без ▁-куска на старте слова: оба варианта дают разделитель + буквы.
-        let v = vec![
-            "<unk>".to_string(),
-            "▁".to_string(),
-            "м".to_string(),
-            "е".to_string(),
-            "<blk>".to_string(),
-        ];
-        let vars = tokenize_term("ме", &v);
-        assert_eq!(vars, vec![vec![1, 2, 3]]);
-        // Нет ни кусков, ни букв — термин без вариантов, бонуса не будет.
-        let vars = tokenize_term("ме", &["<unk>".to_string(), "▁".to_string()]);
-        assert!(vars.is_empty());
-    }
+    fn tokenize_term_prefers_pieces_keeps_chars_and_skips_missing() {
+        // Вокаб без ▁-куска на старте слова: даёт разделитель + буквы; без букв — пусто.
+        let chars_only: Vec<String> = ["<unk>", "▁", "м", "е", "<blk>"]
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+        assert_eq!(tokenize_term("ме", &chars_only), vec![vec![1, 2, 3]]);
+        assert!(tokenize_term("ме", &["<unk>".to_string(), "▁".to_string()]).is_empty());
 
-    #[test]
-    fn tokenize_prefers_longest_piece_but_keeps_char_variant() {
-        let v = vec![
-            "<unk>".to_string(),
-            "▁".to_string(),
-            "▁на".to_string(),
-            "н".to_string(),
-            "а".to_string(),
-            "д".to_string(),
-            "о".to_string(),
-            "до".to_string(),
-            "<blk>".to_string(),
-        ];
-        let vars = tokenize_term("надо", &v);
+        let with_pieces: Vec<String> = ["<unk>", "▁", "▁на", "н", "а", "д", "о", "до", "<blk>"]
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+        let vars = tokenize_term("надо", &with_pieces);
         assert!(vars.contains(&vec![2, 7]));
         assert!(vars.contains(&vec![1, 3, 4, 5, 6]));
     }
 
     #[test]
-    fn align_corrects_and_flags() {
-        let ctc = CtcHypothesis {
-            text: "сбер банк".to_string(),
-            words: vec![
-                CtcWord {
-                    text: "сбер".to_string(),
-                    confidence: 0.9,
-                },
-                CtcWord {
-                    text: "банк".to_string(),
-                    confidence: 0.2,
-                },
-            ],
-        };
-        let aligned = align_to_reference(
-            "сбир банк",
-            &ctc,
-            &["Сбер".to_string()],
-            DEFAULT_CONFIDENCE_THRESHOLD,
-        );
-        assert_eq!(aligned.len(), 2);
-        assert_eq!(aligned[0].text, "Сбер");
-        assert!(!aligned[0].needs_review);
-        assert!(aligned[1].needs_review);
-    }
-
-    #[test]
     fn align_rejects_unrelated_dict_word_and_low_confidence() {
-        let ctc = CtcHypothesis {
-            text: "объект".to_string(),
-            words: vec![CtcWord {
-                text: "объект".to_string(),
-                confidence: 0.9,
-            }],
-        };
-        let aligned = align_to_reference(
-            "проект готов",
-            &ctc,
-            &["объект".to_string()],
-            DEFAULT_CONFIDENCE_THRESHOLD,
+        let unrelated = ctc_hyp(&[("объект", 0.9)]);
+        assert_eq!(
+            aligned_texts("проект готов", &unrelated, &["объект"])[0],
+            "проект"
         );
-        assert_eq!(aligned[0].text, "проект");
-        let ctc = CtcHypothesis {
-            text: "сбер".to_string(),
-            words: vec![CtcWord {
-                text: "сбер".to_string(),
-                confidence: 0.2,
-            }],
-        };
-        let aligned = align_to_reference(
+
+        let weak = align_to_reference(
             "сбир",
-            &ctc,
+            &ctc_hyp(&[("сбер", 0.2)]),
             &["Сбер".to_string()],
             DEFAULT_CONFIDENCE_THRESHOLD,
         );
-        assert_eq!(aligned[0].text, "сбир");
-        assert!(aligned[0].needs_review);
+        assert_eq!(weak[0].text, "сбир");
+        assert!(weak[0].needs_review);
     }
 
     #[test]
-    fn align_applies_heard_to_correct_pairs() {
-        let ctc = CtcHypothesis {
-            text: "секс баг".to_string(),
-            words: vec![
-                CtcWord {
-                    text: "секс".to_string(),
-                    confidence: 0.4,
-                },
-                CtcWord {
-                    text: "баг".to_string(),
-                    confidence: 0.3,
-                },
-            ],
-        };
-        let aligned = align_to_reference(
+    fn align_applies_pairs_and_protects_canonical_terms() {
+        let ctc = ctc_hyp(&[("секс", 0.4), ("баг", 0.3)]);
+        let paired = align_to_reference(
             "секс-баг вылез",
             &ctc,
             &["секс-баг => фикс багов".to_string()],
             DEFAULT_CONFIDENCE_THRESHOLD,
         );
-        assert_eq!(aligned.len(), 3);
-        assert_eq!(aligned[0].text, "фикс");
-        assert_eq!(aligned[1].text, "багов");
-        assert!(!aligned[0].needs_review);
-        assert!(!aligned[1].needs_review);
+        assert_eq!(paired.len(), 3);
+        assert_eq!(
+            (paired[0].text.as_str(), paired[1].text.as_str()),
+            ("фикс", "багов")
+        );
+        assert!(!paired[0].needs_review && !paired[1].needs_review);
+
+        let empty = ctc_hyp(&[]);
+        assert_eq!(
+            aligned_texts(
+                "опен код хаб",
+                &empty,
+                &["опен код => OpenCode", "опен код хаб"],
+            ),
+            vec!["опен", "код", "хаб"]
+        );
+        assert_eq!(
+            aligned_texts(
+                "я мерши, юзер, флоу и юзер флоу!",
+                &empty,
+                &["я => I", "мерши => merge", "юзер флоу => User Flow",],
+            ),
+            vec!["я", "merge,", "юзер,", "флоу", "и", "User", "Flow!"]
+        );
     }
 
     #[test]
-    fn pair_does_not_rewrite_canonical_term() {
-        let ctc = CtcHypothesis {
-            text: String::new(),
-            words: Vec::new(),
-        };
-        let aligned = align_to_reference(
-            "опен код хаб",
-            &ctc,
-            &[
-                "опен код => OpenCode".to_string(),
-                "опен код хаб".to_string(),
-            ],
-            DEFAULT_CONFIDENCE_THRESHOLD,
-        );
+    fn align_preserves_punct_and_allows_two_char_abbr() {
         assert_eq!(
-            aligned
-                .iter()
-                .map(|word| word.text.as_str())
-                .collect::<Vec<_>>(),
-            ["опен", "код", "хаб"]
+            aligned_texts("«сбир,»", &ctc_hyp(&[("сбер", 0.9)]), &["Сбер"]),
+            vec!["«Сбер,»"]
         );
+        assert_eq!(preserve_punct("С++.", "C++"), "C++.");
+        assert_eq!(preserve_punct(".net,", ".NET"), ".NET,");
+        assert_eq!(preserve_punct("«Сбир»", "«Сбер»"), "«Сбер»");
+        assert_eq!(
+            aligned_texts("в том числе.", &ctc_hyp(&[]), &["в том числе => т.ч."]),
+            vec!["т.ч."]
+        );
+
+        let ctc = ctc_hyp(&[("ск", 0.9), ("рф", 0.9)]);
+        assert_eq!(aligned_texts("ук рф", &ctc, &["СК РФ"]), vec!["СК", "рф"]);
+        assert_eq!(aligned_texts("на рф", &ctc, &["СК РФ"]), vec!["на", "рф"]);
     }
 
     #[test]
     fn beam_trie_keeps_multitoken_hotword_alive_before_completion() {
-        let v = vec![
-            "<unk>".to_string(),
-            "▁".to_string(),
-            "▁у".to_string(),
-            "г".to_string(),
-            "л".to_string(),
-            "▁л".to_string(),
-            "<blk>".to_string(),
-        ];
+        let v: Vec<String> = ["<unk>", "▁", "▁у", "г", "л", "▁л", "<blk>"]
+            .into_iter()
+            .map(str::to_string)
+            .collect();
         // На кадре 0 дистрактор `▁л` (3.6) сильнее `▁у` (3.0): при beam_width=1 без trie
         // префикс `▁у` отбрасывается сразу и до окончания `гл` не доживает.
         let frames = vec![
-            lp(&[0.0, 0.0, 3.0, 0.0, 0.0, 3.6, 0.0]),
-            lp(&[0.0, 0.0, 0.0, 5.0, 0.0, 0.0, 4.9]),
-            lp(&[0.0, 0.0, 0.0, 0.0, 5.0, 0.0, 4.9]),
+            vec![0.0, 0.0, 3.0, 0.0, 0.0, 3.6, 0.0],
+            vec![0.0, 0.0, 0.0, 5.0, 0.0, 0.0, 4.9],
+            vec![0.0, 0.0, 0.0, 0.0, 5.0, 0.0, 4.9],
         ];
-        let plain = decode_ctc_beam(&frames, &v, 6, 1, &[], 0.0);
-        assert_eq!(plain.text, "лгл");
+        assert_eq!(decode_ctc_beam(&frames, &v, 6, 1, &[], 0.0).text, "лгл");
         let hw = tokenize_term("угл", &v);
         assert!(hw.contains(&vec![2, 3, 4]));
-        let boosted = decode_ctc_beam(&frames, &v, 6, 1, &hw, 3.0);
-        assert_eq!(boosted.text, "угл");
+        assert_eq!(decode_ctc_beam(&frames, &v, 6, 1, &hw, 3.0).text, "угл");
     }
 
     #[test]
     fn beam_trie_does_not_force_prefix_of_longer_word() {
-        let v = vec![
-            "<unk>".to_string(),
-            "▁".to_string(),
-            "▁ит".to_string(),
-            "о".to_string(),
-            "г".to_string(),
-            "<blk>".to_string(),
-        ];
+        let v: Vec<String> = ["<unk>", "▁", "▁ит", "о", "г", "<blk>"]
+            .into_iter()
+            .map(str::to_string)
+            .collect();
         let frames = vec![
-            lp(&[0.0, 0.0, 5.0, 0.0, 0.0, 0.0]),
-            lp(&[0.0, 0.0, 0.0, 5.0, 0.0, 0.0]),
-            lp(&[0.0, 0.0, 0.0, 0.0, 5.0, 0.0]),
+            vec![0.0, 0.0, 5.0, 0.0, 0.0, 0.0],
+            vec![0.0, 0.0, 0.0, 5.0, 0.0, 0.0],
+            vec![0.0, 0.0, 0.0, 0.0, 5.0, 0.0],
         ];
         let hw = tokenize_term("ит", &v);
-        let res = decode_ctc_beam(&frames, &v, 5, 4, &hw, 3.0);
-        assert_eq!(res.text, "итог");
-    }
-
-    #[test]
-    fn align_allows_single_edit_for_two_char_abbreviation() {
-        let ctc = CtcHypothesis {
-            text: "ск рф".to_string(),
-            words: vec![
-                CtcWord {
-                    text: "ск".to_string(),
-                    confidence: 0.9,
-                },
-                CtcWord {
-                    text: "рф".to_string(),
-                    confidence: 0.9,
-                },
-            ],
-        };
-        let aligned = align_to_reference(
-            "ук рф",
-            &ctc,
-            &["СК РФ".to_string()],
-            DEFAULT_CONFIDENCE_THRESHOLD,
-        );
-        assert_eq!(aligned[0].text, "СК");
-        assert_eq!(aligned[1].text, "рф");
-        let rejected = align_to_reference(
-            "на рф",
-            &ctc,
-            &["СК РФ".to_string()],
-            DEFAULT_CONFIDENCE_THRESHOLD,
-        );
-        assert_eq!(rejected[0].text, "на");
-    }
-
-    fn char_vocab() -> Vec<String> {
-        vec![
-            " ".to_string(),
-            ".".to_string(),
-            "А".to_string(),
-            "И".to_string(),
-            "С".to_string(),
-            "а".to_string(),
-            "б".to_string(),
-            "г".to_string(),
-            "и".to_string(),
-            "л".to_string(),
-            "м".to_string(),
-            "н".to_string(),
-            "о".to_string(),
-            "т".to_string(),
-            "у".to_string(),
-            "<blk>".to_string(),
-        ]
+        assert_eq!(decode_ctc_beam(&frames, &v, 5, 4, &hw, 3.0).text, "итог");
     }
 
     #[test]
     fn parse_vocab_line_preserves_space_token_zero() {
-        assert_eq!(parse_vocab_line("  0"), Some((0, " ".to_string())));
-        assert_eq!(parse_vocab_line("  0\r"), Some((0, " ".to_string())));
-        assert_eq!(parse_vocab_line("а 110"), Some((110, "а".to_string())));
-        assert_eq!(
-            parse_vocab_line("<blk> 145"),
-            Some((145, "<blk>".to_string()))
-        );
-        assert_eq!(parse_vocab_line("▁ 1"), Some((1, "▁".to_string())));
-        assert_eq!(parse_vocab_line(""), None);
+        for (line, expected) in [
+            ("  0", Some((0, " ".to_string()))),
+            ("  0\r", Some((0, " ".to_string()))),
+            ("а 110", Some((110, "а".to_string()))),
+            ("<blk> 145", Some((145, "<blk>".to_string()))),
+            ("▁ 1", Some((1, "▁".to_string()))),
+            ("", None),
+        ] {
+            assert_eq!(parse_vocab_line(line), expected, "line={line:?}");
+        }
     }
 
     #[test]
@@ -1749,80 +1632,10 @@ mod tests {
         let frames = vec![row(2), row(0), row(0), row(5), row(blank), row(5)];
         let (hyp, spans) = decode_ctc_greedy_timed(&frames, &v, blank);
         assert_eq!(hyp.text, "А аа");
-        assert_eq!(hyp.words.len(), 2);
         assert_eq!(spans, vec![Some((0, 0)), Some((3, 5))]);
         assert!(hyp.words.iter().all(|w| w.confidence > 0.9));
         let (_, repeated_spans) = decode_ctc_greedy_timed(&[row(5), row(5)], &v, blank);
         assert_eq!(repeated_spans, vec![Some((0, 1))]);
-    }
-
-    #[test]
-    fn char_vocab_hotword_checks_both_word_boundaries() {
-        let v = char_vocab();
-        let hw = tokenize_term("ит", &v);
-        assert!(hw.contains(&vec![8, 13]));
-        assert!(hw.contains(&vec![3, 13]));
-        let wb = build_word_boundaries(&v);
-        let cm = is_char_vocab(&v);
-        assert!(contains_seq(&[8, 13, 0, 5], &[8, 13], &wb, cm));
-        assert!(contains_seq(&[5, 0, 8, 13], &[8, 13], &wb, cm));
-        assert!(contains_seq(&[5, 0, 8, 13, 1], &[8, 13], &wb, cm));
-        assert!(!contains_seq(&[8, 13, 12, 7], &[8, 13], &wb, cm));
-        assert!(!contains_seq(&[10, 5, 7, 11, 8, 13], &[8, 13], &wb, cm));
-    }
-
-    #[test]
-    fn align_preserves_punctuation_skips_short_pairs_and_inner_punct() {
-        let ctc = CtcHypothesis {
-            text: "сбер".to_string(),
-            words: vec![CtcWord {
-                text: "сбер".to_string(),
-                confidence: 0.9,
-            }],
-        };
-        let aligned = align_to_reference(
-            "«сбир,»",
-            &ctc,
-            &["Сбер".to_string()],
-            DEFAULT_CONFIDENCE_THRESHOLD,
-        );
-        assert_eq!(aligned[0].text, "«Сбер,»");
-
-        let empty = CtcHypothesis {
-            text: String::new(),
-            words: Vec::new(),
-        };
-        let words: Vec<String> = align_to_reference(
-            "я мерши, юзер, флоу и юзер флоу!",
-            &empty,
-            &[
-                "я => I".to_string(),
-                "мерши => merge".to_string(),
-                "юзер флоу => User Flow".to_string(),
-            ],
-            DEFAULT_CONFIDENCE_THRESHOLD,
-        )
-        .into_iter()
-        .map(|w| w.text)
-        .collect();
-        assert_eq!(
-            words,
-            vec!["я", "merge,", "юзер,", "флоу", "и", "User", "Flow!"]
-        );
-
-        assert_eq!(preserve_punct("С++.", "C++"), "C++.");
-        assert_eq!(preserve_punct(".net,", ".NET"), ".NET,");
-        assert_eq!(preserve_punct("«Сбир»", "«Сбер»"), "«Сбер»");
-        let abbr: Vec<String> = align_to_reference(
-            "в том числе.",
-            &empty,
-            &["в том числе => т.ч.".to_string()],
-            DEFAULT_CONFIDENCE_THRESHOLD,
-        )
-        .into_iter()
-        .map(|w| w.text)
-        .collect();
-        assert_eq!(abbr, vec!["т.ч."]);
     }
 
     #[test]
@@ -1836,51 +1649,44 @@ mod tests {
             r
         };
         let frames = vec![frame((2, 3.6), (3, 3.0)), frame((13, 5.0), (blank, 0.0))];
-        let plain = decode_ctc_beam(&frames, &v, blank, 4, &[], 0.0);
-        assert_eq!(plain.text, "Ат");
+        assert_eq!(decode_ctc_beam(&frames, &v, blank, 4, &[], 0.0).text, "Ат");
         let hw = tokenize_term("Ит", &v);
-        let boosted = decode_ctc_beam(&frames, &v, blank, 4, &hw, 3.0);
-        assert_eq!(boosted.text, "Ит");
+        assert_eq!(decode_ctc_beam(&frames, &v, blank, 4, &hw, 3.0).text, "Ит");
     }
 
     #[test]
     fn beam_search_handles_prefix_collisions_repeats_and_determinism() {
-        let v = vec![
-            "<unk>".to_string(),
-            "▁".to_string(),
-            "▁а".to_string(),
-            "б".to_string(),
-            "▁в".to_string(),
-            "<blk>".to_string(),
-        ];
+        let v: Vec<String> = ["<unk>", "▁", "▁а", "б", "▁в", "<blk>"]
+            .into_iter()
+            .map(str::to_string)
+            .collect();
         let blank = 5;
         let frames = vec![
-            lp(&[-5.0, -5.0, -0.3, -4.0, -0.4, -2.5]),
-            lp(&[-5.0, -5.0, -0.5, -4.0, -4.0, -0.6]),
-            lp(&[-5.0, -5.0, -4.0, -0.2, -4.0, -2.0]),
-            lp(&[-5.0, -5.0, -4.0, -0.3, -4.0, -1.8]),
-            lp(&[-5.0, -5.0, -4.0, -4.0, -0.2, -2.0]),
+            vec![-5.0, -5.0, -0.3, -4.0, -0.4, -2.5],
+            vec![-5.0, -5.0, -0.5, -4.0, -4.0, -0.6],
+            vec![-5.0, -5.0, -4.0, -0.2, -4.0, -2.0],
+            vec![-5.0, -5.0, -4.0, -0.3, -4.0, -1.8],
+            vec![-5.0, -5.0, -4.0, -4.0, -0.2, -2.0],
         ];
         let hw = tokenize_term("аб в", &v);
         let first = decode_ctc_beam_timed(&frames, &v, blank, 4, &hw, 2.0);
+        assert_eq!(first.0.text, "аб в");
         for _ in 0..8 {
             let next = decode_ctc_beam_timed(&frames, &v, blank, 4, &hw, 2.0);
             assert_eq!(next.0.text, first.0.text);
             assert_eq!(next.1, first.1);
-            assert_eq!(next.0.words.len(), first.0.words.len());
             for (a, b) in next.0.words.iter().zip(&first.0.words) {
                 assert_eq!(a.text, b.text);
                 assert_eq!(a.confidence.to_bits(), b.confidence.to_bits());
             }
         }
-        assert_eq!(first.0.text, "аб в");
 
-        let tied = vec![lp(&[-5.0, -5.0, -0.5, -4.0, -0.5, -3.0])];
-        let tied_first = decode_ctc_beam(&tied, &v, blank, 1, &[], 0.0);
+        let tied = vec![vec![-5.0, -5.0, -0.5, -4.0, -0.5, -3.0]];
+        let tied_first = decode_ctc_beam(&tied, &v, blank, 1, &[], 0.0).text;
         for _ in 0..8 {
             assert_eq!(
                 decode_ctc_beam(&tied, &v, blank, 1, &[], 0.0).text,
-                tied_first.text
+                tied_first
             );
         }
     }

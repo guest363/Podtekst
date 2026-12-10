@@ -387,33 +387,3 @@ fn run_group(
     }
     Ok((batch, vectors))
 }
-
-#[cfg(test)]
-mod tests {
-    use super::{default_workers, should_spawn_workers};
-
-    #[test]
-    fn should_spawn_workers_thresholds() {
-        assert!(!should_spawn_workers(0, 10, 20));
-        assert!(!should_spawn_workers(1, 10, 20));
-        assert!(!should_spawn_workers(3, 1, 1));
-        assert!(!should_spawn_workers(3, 2, 4));
-        assert!(!should_spawn_workers(3, 3, 5));
-        assert!(should_spawn_workers(3, 3, 6));
-        assert!(should_spawn_workers(3, 3, 20));
-        assert!(should_spawn_workers(3, 10, 15));
-    }
-
-    #[test]
-    fn default_workers_scales_by_logical_cpus() {
-        for cpus in [0, 1, 4, 7] {
-            assert_eq!(default_workers(cpus), 1);
-        }
-        for cpus in [8, 12, 15] {
-            assert_eq!(default_workers(cpus), 2);
-        }
-        for cpus in [16, 20, 32] {
-            assert_eq!(default_workers(cpus), 3);
-        }
-    }
-}

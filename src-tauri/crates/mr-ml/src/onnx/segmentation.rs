@@ -422,7 +422,7 @@ mod tests {
     }
 
     #[test]
-    fn overlap_is_removed_and_clean_audio_compacted() {
+    fn exclude_overlap_compacts_and_keeps_out_of_window_audio() {
         let segmentation = Segmentation {
             frames: vec![1, 4, 0, 0],
             windows: vec![],
@@ -436,18 +436,17 @@ mod tests {
             &samples[FRAME_SAMPLES..clean],
             &original[FRAME_SAMPLES * 2..]
         );
-    }
 
-    #[test]
-    fn overlap_outside_window_keeps_offsets() {
-        let segmentation = Segmentation {
+        let outside = Segmentation {
             frames: vec![1, 4, 6, 0, 2],
             windows: vec![],
         };
-        let mut samples = vec![1.0; FRAME_SAMPLES * 2];
-        let clean = segmentation.exclude_overlap(&mut samples, FRAME_SAMPLES * 3);
-        assert_eq!(clean, FRAME_SAMPLES * 2);
-        assert!(samples.iter().all(|&sample| sample == 1.0));
+        let mut kept = vec![1.0; FRAME_SAMPLES * 2];
+        assert_eq!(
+            outside.exclude_overlap(&mut kept, FRAME_SAMPLES * 3),
+            FRAME_SAMPLES * 2
+        );
+        assert!(kept.iter().all(|&sample| sample == 1.0));
     }
 
     #[test]

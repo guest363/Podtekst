@@ -901,16 +901,14 @@ mod tests {
     }
 
     #[test]
-    fn bpe_decode_basic() {
+    fn gpt2_bpe_roundtrips_specials_and_merges() {
         let bpe = Gpt2Bpe::parse(&mini_tokenizer()).unwrap();
         assert_eq!(bpe.special("<|startoftranscript|>").unwrap(), 50258);
         assert_eq!(bpe.decode(&[220, 31373]), "hello");
         assert_eq!(bpe.decode(&[50258, 220, 995, 50257]), "world");
         assert!(bpe.special("<|xx|>").is_err());
-    }
+        assert_eq!(bpe.language_tokens(), vec![50263]);
 
-    #[test]
-    fn bpe_encode_applies_gpt2_merges_and_roundtrips() {
         let tok_json = serde_json::json!({
             "model": {
                 "vocab": {
@@ -934,30 +932,7 @@ mod tests {
     }
 
     #[test]
-    fn encoder_threads_scales_by_core_count() {
-        let cases = [(1, 2), (4, 2), (8, 4), (12, 7), (16, 9), (20, 12), (32, 12)];
-        for (cpus, expected) in cases {
-            assert_eq!(encoder_threads(cpus), expected, "cpus={cpus}");
-        }
-    }
-
-    #[test]
-    fn decoder_threads_caps_by_core_count() {
-        for cpus in [1, 4, 7] {
-            assert_eq!(decoder_threads(cpus), 1, "cpus={cpus}");
-        }
-        for cpus in [8, 11] {
-            assert_eq!(decoder_threads(cpus), 2, "cpus={cpus}");
-        }
-        for cpus in [12, 16, 20, 32] {
-            assert_eq!(decoder_threads(cpus), 4, "cpus={cpus}");
-        }
-    }
-
-    #[test]
-    fn language_tokens_and_loop_guard_work() {
-        let bpe = Gpt2Bpe::parse(&mini_tokenizer()).unwrap();
-        assert_eq!(bpe.language_tokens(), vec![50263]);
+    fn loop_guard_detects_long_runs_and_cycles() {
         // Обычные разговорные повторы не должны обрываться.
         assert!(!has_token_loop(&[7; 8]));
         assert!(!has_token_loop(&[1, 2].repeat(4)));

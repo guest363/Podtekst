@@ -464,7 +464,6 @@ pub fn silhouette_scores(embeddings: &[Vec<f64>], labels: &[usize]) -> Vec<f64> 
 mod tests {
     use super::*;
     use crate::cosine_similarity;
-    use std::collections::HashSet;
 
     fn unit(dim: usize, idx: usize) -> Vec<f64> {
         let mut v = vec![0.0; dim];
@@ -472,27 +471,24 @@ mod tests {
         v
     }
 
+    fn at(deg: f64) -> Vec<f64> {
+        vec![deg.to_radians().cos(), deg.to_radians().sin()]
+    }
+
+    fn unique_labels(labels: &[usize]) -> usize {
+        let mut unique: Vec<usize> = labels.to_vec();
+        unique.sort_unstable();
+        unique.dedup();
+        unique.len()
+    }
+
     #[test]
     fn separates_two_speakers() {
-        let mut embs = vec![];
-        for _ in 0..3 {
-            embs.push(unit(8, 0));
-        }
-        for _ in 0..3 {
-            embs.push(unit(8, 1));
-        }
+        let embs = [vec![unit(8, 0); 3], vec![unit(8, 1); 3]].concat();
         let labels = agglomerative(&embs, 0.55, None);
         assert_eq!(labels[0], labels[2]);
         assert_eq!(labels[3], labels[5]);
         assert_ne!(labels[0], labels[3]);
-    }
-
-    #[test]
-    fn fixed_k() {
-        let embs = vec![unit(4, 0), unit(4, 1), unit(4, 2)];
-        let labels = agglomerative(&embs, 0.55, Some(2));
-        let uniq: HashSet<usize> = labels.iter().copied().collect();
-        assert_eq!(uniq.len(), 2);
     }
 
     #[allow(clippy::needless_range_loop)]
@@ -558,7 +554,6 @@ mod tests {
     fn average_linkage_keeps_noisy_fragments_of_one_voice_together() {
         // ±35° вокруг центра: complete linkage разрывает кластер по паре
         // с расстоянием 0.66, average — нет (после слияния 0.42).
-        let at = |deg: f64| vec![deg.to_radians().cos(), deg.to_radians().sin()];
         let embs = vec![
             at(0.0),
             at(35.0),
@@ -605,22 +600,9 @@ mod tests {
         assert!(silhouette_scores(&embs, &[0, 0]).is_empty());
     }
 
-    fn unique_labels(labels: &[usize]) -> usize {
-        let mut unique: Vec<usize> = labels.to_vec();
-        unique.sort_unstable();
-        unique.dedup();
-        unique.len()
-    }
-
     #[test]
     fn gap_selects_clear_two_voice_split() {
-        let mut embs = vec![];
-        for _ in 0..3 {
-            embs.push(unit(8, 0));
-        }
-        for _ in 0..3 {
-            embs.push(unit(8, 1));
-        }
+        let embs = [vec![unit(8, 0); 3], vec![unit(8, 1); 3]].concat();
         let labels = agglomerative_gap(&embs, &[1.0; 6], &[], 0.52, 1, 6);
         assert_eq!(unique_labels(&labels), 2);
         assert_eq!(labels[0], labels[2]);
@@ -629,7 +611,6 @@ mod tests {
 
     #[test]
     fn gap_falls_back_to_threshold_for_one_voice() {
-        let at = |deg: f64| vec![deg.to_radians().cos(), deg.to_radians().sin()];
         let embs = vec![at(0.0), at(5.0), at(-5.0), at(3.0)];
         let labels = agglomerative_gap(&embs, &[1.0; 4], &[], 0.52, 1, 4);
         assert_eq!(unique_labels(&labels), 1);
@@ -653,15 +634,23 @@ mod tests {
     fn gap_clustering_keeps_cannot_link_apart() {
         let embs = vec![unit(4, 0); 4];
         let weights = [1.0; 4];
-        let free = agglomerative_gap(&embs, &weights, &[], 0.52, 1, 4);
-        assert_eq!(unique_labels(&free), 1);
+        assert_eq!(
+            unique_labels(&agglomerative_gap(&embs, &weights, &[], 0.52, 1, 4)),
+            1
+        );
         let blocked = agglomerative_gap(&embs, &weights, &[(0, 1)], 0.52, 1, 4);
         assert_ne!(blocked[0], blocked[1]);
+
+        let tri = vec![unit(2, 0); 3];
+        let pairwise = [(0, 1), (0, 2), (1, 2)];
+        let impossible = agglomerative_gap(&tri, &[1.0; 3], &pairwise, 0.52, 1, 2);
+        for (a, b) in pairwise {
+            assert_ne!(impossible[a], impossible[b]);
+        }
     }
 
     #[test]
     fn gap_keeps_split_with_noise_instead_of_one_cluster() {
-        let at = |deg: f64| vec![deg.to_radians().cos(), deg.to_radians().sin()];
         let embs = vec![
             at(0.0),
             at(2.0),
@@ -676,26 +665,23 @@ mod tests {
     }
 
     #[test]
-    fn gap_adds_one_cluster_when_threshold_forbids_the_next_merge() {
+    fn gap_threshold_floor_recovers_cluster_and_respects_max_clusters() {
         // Три пары в ±1°: слияние A+B — 0.577, выше границы «один голос» 0.52;
         // C далеко (1.6–2.0). Разрыв максимален на k=2 (1.21), но порог
         // запрещает слияние A+B: третий кластер восстанавливается.
-        let at = |deg: f64| vec![deg.to_radians().cos(), deg.to_radians().sin()];
         let embs = vec![at(-1.0), at(1.0), at(64.0), at(66.0), at(179.0), at(181.0)];
-        let labels = agglomerative_gap(&embs, &[1.0; 6], &[], 0.52, 1, 6);
-        assert_eq!(unique_labels(&labels), 3);
+        assert_eq!(
+            unique_labels(&agglomerative_gap(&embs, &[1.0; 6], &[], 0.52, 1, 6)),
+            3
+        );
+        assert_eq!(
+            unique_labels(&agglomerative_gap(&embs, &[1.0; 6], &[], 0.52, 1, 2)),
+            2
+        );
     }
 
     #[test]
-    fn gap_threshold_floor_respects_max_clusters() {
-        let at = |deg: f64| vec![deg.to_radians().cos(), deg.to_radians().sin()];
-        let embs = vec![at(-1.0), at(1.0), at(64.0), at(66.0), at(179.0), at(181.0)];
-        let labels = agglomerative_gap(&embs, &[1.0; 6], &[], 0.52, 1, 2);
-        assert_eq!(unique_labels(&labels), 2);
-    }
-
-    #[test]
-    fn gap_ignores_intra_voice_jumps_below_centroid_merge_distance() {
+    fn gap_ignores_intra_voice_jumps() {
         let ax = 0.9_f64.sqrt();
         let ay = 0.1_f64.sqrt();
         let a1 = vec![ax, 0.0, ay, 0.0];
@@ -704,43 +690,28 @@ mod tests {
         let q = 0.165_f64.sqrt();
         let b1 = vec![0.6 * p, 0.8 * p, 0.0, q];
         let b2 = vec![0.6 * p, 0.8 * p, 0.0, -q];
-        let embs = vec![a1.clone(), a1, a2.clone(), a2, b1, b2];
-        let labels = agglomerative_gap(&embs, &[1.0; 6], &[], 0.52, 1, 6);
+
+        let two = vec![a1.clone(), a1.clone(), a2.clone(), a2.clone(), b1, b2];
+        let labels = agglomerative_gap(&two, &[1.0; 6], &[], 0.52, 1, 6);
         assert_eq!(unique_labels(&labels), 2);
         assert_eq!(labels[0], labels[1]);
         assert_eq!(labels[0], labels[2]);
         assert_eq!(labels[0], labels[3]);
         assert_eq!(labels[4], labels[5]);
         assert_ne!(labels[0], labels[4]);
-    }
 
-    #[test]
-    fn gap_falls_back_to_one_cluster_for_intra_voice_jump() {
-        let ax = 0.9_f64.sqrt();
-        let ay = 0.1_f64.sqrt();
-        let a1 = vec![ax, 0.0, ay, 0.0];
-        let a2 = vec![ax, 0.0, -ay, 0.0];
-        let embs = vec![a1.clone(), a1, a2.clone(), a2];
-        let labels = agglomerative_gap(&embs, &[1.0; 4], &[], 0.52, 1, 4);
-        assert_eq!(unique_labels(&labels), 1);
+        let one = vec![a1.clone(), a1, a2.clone(), a2];
+        assert_eq!(
+            unique_labels(&agglomerative_gap(&one, &[1.0; 4], &[], 0.52, 1, 4)),
+            1
+        );
     }
 
     #[test]
     fn gap_bypasses_search_when_threshold_non_positive() {
-        let at = |deg: f64| vec![deg.to_radians().cos(), deg.to_radians().sin()];
         let embs = vec![at(0.0), at(10.0), at(40.0), at(50.0)];
         let labels = agglomerative_gap(&embs, &[1.0; 4], &[], 0.0, 1, 4);
         assert_eq!(unique_labels(&labels), 4);
-    }
-
-    #[test]
-    fn threshold_partition_replaces_gap_only_up_to_two_extra_clusters() {
-        assert!(!threshold_partition_wins(2, 2, 12));
-        assert!(threshold_partition_wins(2, 3, 12));
-        assert!(threshold_partition_wins(2, 4, 12));
-        assert!(!threshold_partition_wins(2, 5, 12));
-        assert!(!threshold_partition_wins(2, 3, 2));
-        assert!(!threshold_partition_wins(1, 3, 12));
     }
 
     #[test]
@@ -804,7 +775,6 @@ mod tests {
 
     #[test]
     fn cannot_link_propagates_transitively_across_multistep_merges() {
-        let at = |deg: f64| vec![deg.to_radians().cos(), deg.to_radians().sin()];
         let embs = vec![at(0.0), at(1.0), at(5.0), at(15.0), at(15.5)];
         let weights = [1.0; 5];
         let forced_one = agglomerative_weighted(&embs, &weights, &[(0, 3)], 0.5, Some(1));

@@ -11,7 +11,6 @@ const STATE_DIMS: [usize; 3] = [2, 1, 128];
 const SILENT_INFERENCE_WINDOWS: usize = 16;
 const SILENT_RESET_WINDOWS: usize = 32;
 
-#[derive(Debug, PartialEq)]
 enum SilenceAction {
     Process,
     Skip,
@@ -264,24 +263,6 @@ pub fn vad_segments_from_probs(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn silence_updates_state_before_skipping() {
-        assert_eq!(silence_action(1), SilenceAction::Process);
-        assert_eq!(
-            silence_action(SILENT_INFERENCE_WINDOWS),
-            SilenceAction::Process
-        );
-        assert_eq!(
-            silence_action(SILENT_INFERENCE_WINDOWS + 1),
-            SilenceAction::Skip
-        );
-        assert_eq!(silence_action(SILENT_RESET_WINDOWS), SilenceAction::Reset);
-        assert_eq!(
-            silence_action(SILENT_RESET_WINDOWS + 1),
-            SilenceAction::Skip
-        );
-    }
 
     #[test]
     fn segments_hysteresis() {

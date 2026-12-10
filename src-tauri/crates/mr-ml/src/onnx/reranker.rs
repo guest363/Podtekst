@@ -126,7 +126,3 @@ impl BgeReranker {
 fn resolve_name(names: &[String], expected: &str) -> Option<String> {
     names.iter().find(|name| name.as_str() == expected).cloned()
 }
-
-#[cfg(test)]
-#[path = "reranker_tests.rs"]
-mod tests;

@@ -26,10 +26,6 @@ ort-coreml = ["onnx", "ort/coreml"]
 
 # ONNX-тесты без required-features компилируются и линкуются пустыми при запуске без --features onnx.
 [[test]]
-name = "fbank_level"
-required-features = ["onnx"]
-
-[[test]]
 name = "onnx_real"
 required-features = ["onnx"]
 

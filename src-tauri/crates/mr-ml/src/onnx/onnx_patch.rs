@@ -471,6 +471,21 @@ mod tests {
         out
     }
 
+    fn parse_inits(patched: &[u8]) -> HashMap<String, (u64, Vec<u8>, Vec<i32>)> {
+        let mf = parse_fields(patched).unwrap();
+        let gf = parse_fields(mf.iter().find(|f| f.num == 7).unwrap().payload).unwrap();
+        let mut seen = HashMap::new();
+        for f in gf.iter().filter(|f| f.num == 5) {
+            let tf = parse_fields(f.payload).unwrap();
+            let name = tensor_name(&tf).unwrap().to_string();
+            let dt = tensor_data_type(&tf).unwrap();
+            let raw = tensor_raw_data(&tf).map(|r| r.to_vec()).unwrap_or_default();
+            let i32s = tensor_int32_values(&tf).unwrap();
+            seen.insert(name, (dt, raw, i32s));
+        }
+        seen
+    }
+
     #[test]
     fn matmul_u8_to_s8_rewrites_unshared_and_skips_shared() {
         let n1 = encode_node(
@@ -502,18 +517,7 @@ mod tests {
 
         let model = encode_model(&encode_graph(&[n1, n2, n3], &[w1, zp1, w_shared, zp2]));
         let patched = patch_matmul_u8_to_s8(&model).expect("patched");
-
-        let mf = parse_fields(&patched).unwrap();
-        let gf = parse_fields(mf.iter().find(|f| f.num == 7).unwrap().payload).unwrap();
-        let mut seen = HashMap::new();
-        for f in gf.iter().filter(|f| f.num == 5) {
-            let tf = parse_fields(f.payload).unwrap();
-            let name = tensor_name(&tf).unwrap().to_string();
-            let dt = tensor_data_type(&tf).unwrap();
-            let raw = tensor_raw_data(&tf).map(|r| r.to_vec()).unwrap_or_default();
-            let i32s = tensor_int32_values(&tf).unwrap();
-            seen.insert(name, (dt, raw, i32s));
-        }
+        let seen = parse_inits(&patched);
 
         assert_eq!(
             seen["w1"],
@@ -550,18 +554,7 @@ mod tests {
 
         let model = encode_model(&encode_graph(&[n1, n2], &[w1, zp_low, w2, zp_hi]));
         let patched = patch_matmul_u8_to_s8(&model).expect("patched");
-
-        let mf = parse_fields(&patched).unwrap();
-        let gf = parse_fields(mf.iter().find(|f| f.num == 7).unwrap().payload).unwrap();
-        let mut seen = HashMap::new();
-        for f in gf.iter().filter(|f| f.num == 5) {
-            let tf = parse_fields(f.payload).unwrap();
-            let name = tensor_name(&tf).unwrap().to_string();
-            let dt = tensor_data_type(&tf).unwrap();
-            let raw = tensor_raw_data(&tf).map(|r| r.to_vec()).unwrap_or_default();
-            let i32s = tensor_int32_values(&tf).unwrap();
-            seen.insert(name, (dt, raw, i32s));
-        }
+        let seen = parse_inits(&patched);
 
         assert_eq!(seen["w1"], (ONNX_TENSOR_INT8, vec![0x80, 0x7f], vec![]));
         assert_eq!(seen["w2"], (ONNX_TENSOR_INT8, vec![0xff, 0x00], vec![]));
