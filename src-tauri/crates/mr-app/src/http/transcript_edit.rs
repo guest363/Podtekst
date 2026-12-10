@@ -81,14 +81,12 @@ fn edit_transcript(body: &Value) -> Result<Value, (u16, String)> {
         .ok()
         .map(|items| mr_summarize::artifact::source_rev(&items));
     let json = serde_json::to_string_pretty(&data).map_err(|e| (500, e.to_string()))?;
-    for (path, contents) in [
-        (&json_path, json),
-        (&md_path, markdown.clone()),
-        (&txt_path, text),
-    ] {
-        crate::fsutil::write_atomic(path, contents.as_bytes())
-            .map_err(|e| (500, format!("Не удалось записать {}: {e}", path.display())))?;
-    }
+    // Все три артефакта готовятся на диске до переименования; .transcript.json идёт последним как точка коммита.
+    write_staged_files(&[
+        (&md_path, markdown.as_bytes()),
+        (&txt_path, text.as_bytes()),
+        (&json_path, json.as_bytes()),
+    ])?;
 
     Ok(json!({
         "ok": true,
@@ -97,6 +95,52 @@ fn edit_transcript(body: &Value) -> Result<Value, (u16, String)> {
         "markdown": markdown,
         "rev": rev,
     }))
+}
+
+fn write_staged_files(files: &[(&Path, &[u8])]) -> Result<(), (u16, String)> {
+    static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    struct TempFilesGuard(Vec<PathBuf>);
+    impl Drop for TempFilesGuard {
+        fn drop(&mut self) {
+            for tmp in &self.0 {
+                if !tmp.as_os_str().is_empty() {
+                    let _ = std::fs::remove_file(tmp);
+                }
+            }
+        }
+    }
+
+    let mut staged = TempFilesGuard(Vec::with_capacity(files.len()));
+    for (path, contents) in files {
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let tmp = parent.join(format!(".{name}.{}.{seq}.tmp", std::process::id()));
+        staged.0.push(tmp.clone());
+        let res = (|| -> std::io::Result<()> {
+            use std::io::Write;
+            let mut file = std::fs::File::create(&tmp)?;
+            file.write_all(contents)?;
+            file.sync_all()
+        })();
+        res.map_err(|e| (500, format!("Не удалось записать {}: {e}", path.display())))?;
+    }
+    for (idx, (path, _)) in files.iter().enumerate() {
+        std::fs::rename(&staged.0[idx], path)
+            .map_err(|e| (500, format!("Не удалось записать {}: {e}", path.display())))?;
+        staged.0[idx].clear();
+    }
+    if let Some((last_path, _)) = files.last() {
+        if let Some(parent) = last_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            if let Ok(dir) = std::fs::File::open(parent) {
+                let _ = dir.sync_all();
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Правка приходит вместе с `rev`, который видел пользователь: если файл уже
@@ -519,5 +563,108 @@ mod tests {
         apply_edit(&mut data, &json!({"index": 0, "text": "два"})).expect("Null создаёт объект");
         assert_eq!(data["stats"]["segments"], 1);
         assert_eq!(data["stats"]["words"], 1);
+    }
+
+    #[test]
+    fn staging_failure_cleans_up_temp_files_and_keeps_originals() {
+        let dir = std::env::temp_dir().join(format!("mr-edit-stage-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let md = dir.join("rec.md");
+        let txt = dir.join("rec.txt");
+        let bad_json = dir.join("missing_subdir").join("rec.transcript.json");
+        std::fs::write(&md, b"old md").unwrap();
+        std::fs::write(&txt, b"old txt").unwrap();
+
+        let err = write_staged_files(&[
+            (&md, b"new md"),
+            (&txt, b"new txt"),
+            (&bad_json, b"new json"),
+        ])
+        .unwrap_err();
+        assert_eq!(err.0, 500);
+        assert_eq!(std::fs::read(&md).unwrap(), b"old md");
+        assert_eq!(std::fs::read(&txt).unwrap(), b"old txt");
+
+        let leftovers: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "остались временные файлы: {leftovers:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn edit_transcript_commits_json_last_and_updates_all_files() {
+        let _guard = crate::TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let base = std::env::temp_dir().join(format!("mr-edit-commit-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let prev = std::env::var("MEETING_RECORDER_DATA_DIR").ok();
+        std::env::set_var("MEETING_RECORDER_DATA_DIR", &base);
+        std::fs::write(
+            base.join("config.json"),
+            serde_json::to_vec(&json!({"save_dir": base.to_string_lossy()})).unwrap(),
+        )
+        .unwrap();
+
+        let wav = base.join("take.wav");
+        let json_p = base.join("take.transcript.json");
+        let md_p = base.join("take.md");
+        let txt_p = base.join("take.txt");
+        std::fs::write(&wav, b"").unwrap();
+        let initial = serde_json::to_string_pretty(&json!({
+            "meta": {"speakers": ["Спикер"], "speakers_info": [{"name": "Спикер"}]},
+            "stats": {},
+            "utterances": [{"start": 0.0, "end": 1.0, "speaker": "Спикер", "text": "исходный"}]
+        }))
+        .unwrap();
+        std::fs::write(&json_p, &initial).unwrap();
+
+        // Блокируем переименование .md каталогом: .transcript.json должен остаться прежним.
+        std::fs::create_dir_all(&md_p).unwrap();
+        let err = edit_transcript(&json!({
+            "file": wav.to_string_lossy(),
+            "index": 0,
+            "text": "новый",
+        }))
+        .unwrap_err();
+        assert_eq!(err.0, 500);
+        assert_eq!(std::fs::read_to_string(&json_p).unwrap(), initial);
+        let leftovers: Vec<_> = std::fs::read_dir(&base)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "остались временные файлы: {leftovers:?}"
+        );
+
+        std::fs::remove_dir_all(&md_p).unwrap();
+        let res = edit_transcript(&json!({
+            "file": wav.to_string_lossy(),
+            "index": 0,
+            "text": "новый",
+        }))
+        .unwrap();
+        assert_eq!(res["ok"], true);
+        assert!(std::fs::read_to_string(&json_p).unwrap().contains("новый"));
+        assert!(std::fs::read_to_string(&md_p).unwrap().contains("новый"));
+        assert!(std::fs::read_to_string(&txt_p).unwrap().contains("новый"));
+
+        if let Some(p) = prev {
+            std::env::set_var("MEETING_RECORDER_DATA_DIR", p);
+        } else {
+            std::env::remove_var("MEETING_RECORDER_DATA_DIR");
+        }
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

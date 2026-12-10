@@ -418,15 +418,9 @@ pub(super) fn handle_extract_audio(request: tiny_http::Request, body: serde_json
         .and_then(|v| v.as_str())
         .unwrap_or("mp3")
         .to_string();
-    if media.is_empty() || !Path::new(&media).exists() {
-        json_response(
-            request,
-            json!({"ok": false, "error": "Видеофайл не найден. Проверьте путь и повторите."}),
-            400,
-        );
-        return;
-    }
-    if !inside_save_dir(Path::new(&media)) {
+    let src = super::media::resolve_media_path(&media);
+    // Защита от зондирования чужих путей по тексту ошибки.
+    if media.is_empty() || !inside_save_dir(&src) {
         json_response(
             request,
             json!({"ok": false, "error": "Файл вне папки записей"}),
@@ -434,7 +428,14 @@ pub(super) fn handle_extract_audio(request: tiny_http::Request, body: serde_json
         );
         return;
     }
-    let src = PathBuf::from(&media);
+    if !src.is_file() {
+        json_response(
+            request,
+            json!({"ok": false, "error": "Видеофайл не найден. Проверьте путь и повторите."}),
+            400,
+        );
+        return;
+    }
     let dir = src.parent().unwrap_or(Path::new("."));
     let ext = if codec == "wav" { "wav" } else { "mp3" };
     let candidate = format!(
@@ -453,11 +454,12 @@ pub(super) fn handle_extract_audio(request: tiny_http::Request, body: serde_json
         return;
     }
     let out = crate::recording::unique_media_path(dir, &candidate);
+    let src_arg = src.to_string_lossy().to_string();
     let args: Vec<String> = if codec == "wav" {
         vec![
             "-y".into(),
             "-i".into(),
-            media.clone(),
+            src_arg,
             "-vn".into(),
             "-ac".into(),
             "1".into(),
@@ -469,7 +471,7 @@ pub(super) fn handle_extract_audio(request: tiny_http::Request, body: serde_json
         vec![
             "-y".into(),
             "-i".into(),
-            media.clone(),
+            src_arg,
             "-vn".into(),
             "-codec:a".into(),
             "libmp3lame".into(),
@@ -809,5 +811,93 @@ mod tests {
         assert_eq!(std::fs::read(&free).unwrap(), b"audio");
         assert!(!from.exists());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn extract_audio_rejects_outside_paths_without_existence_oracle() {
+        let _guard = crate::TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let base = std::env::temp_dir().join(format!("mr-extract-oracle-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let save = base.join("rec");
+        let outside_dir = base.join("outside");
+        std::fs::create_dir_all(&save).unwrap();
+        std::fs::create_dir_all(&outside_dir).unwrap();
+        let outside_existing = outside_dir.join("secret.mp4");
+        std::fs::write(&outside_existing, b"secret").unwrap();
+        let outside_missing = outside_dir.join("missing.mp4");
+        let inside_missing = save.join("missing.mp4");
+
+        let prev = std::env::var("MEETING_RECORDER_DATA_DIR").ok();
+        std::env::set_var("MEETING_RECORDER_DATA_DIR", &base);
+        std::fs::write(
+            base.join("config.json"),
+            serde_json::to_vec(&json!({"save_dir": save.to_string_lossy()})).unwrap(),
+        )
+        .unwrap();
+
+        assert!(inside_save_dir(&inside_missing));
+        assert!(!inside_save_dir(&outside_missing));
+        assert!(!inside_save_dir(&outside_existing));
+
+        let call = |file: &str| -> (u16, serde_json::Value) {
+            let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+            let port = server.server_addr().to_ip().unwrap().port();
+            let body = serde_json::to_vec(&json!({"file": file})).unwrap();
+            let client = std::thread::spawn(move || {
+                use std::io::{Read, Write};
+                let mut s = std::net::TcpStream::connect(format!("127.0.0.1:{port}")).unwrap();
+                let head = format!(
+                    "POST /api/media/extract_audio HTTP/1.0\r\nHost: 127.0.0.1\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                s.write_all(head.as_bytes()).unwrap();
+                s.write_all(&body).unwrap();
+                let mut raw = Vec::new();
+                s.read_to_end(&mut raw).unwrap();
+                let text = String::from_utf8_lossy(&raw).into_owned();
+                let (h, bstart) = text.find("\r\n\r\n").map(|i| (&text[..i], i + 4)).unwrap();
+                let status: u16 = h
+                    .lines()
+                    .next()
+                    .unwrap()
+                    .split_whitespace()
+                    .nth(1)
+                    .unwrap()
+                    .parse()
+                    .unwrap();
+                let v: serde_json::Value = serde_json::from_slice(&raw[bstart..]).unwrap();
+                (status, v)
+            });
+            let mut req = server.recv().unwrap();
+            let body = super::super::read_body_to_json(&mut req);
+            handle_extract_audio(req, body);
+            client.join().unwrap()
+        };
+
+        let r_existing = call(&outside_existing.to_string_lossy());
+        let r_missing = call(&outside_missing.to_string_lossy());
+        assert_eq!(r_existing, r_missing);
+        assert_eq!(r_existing.0, 400);
+        assert_eq!(r_existing.1["error"], "Файл вне папки записей");
+
+        let r_empty = call("");
+        assert_eq!(r_empty.0, 400);
+        assert_eq!(r_empty.1["error"], "Файл вне папки записей");
+
+        let r_inside = call(&inside_missing.to_string_lossy());
+        assert_eq!(r_inside.0, 400);
+        assert_eq!(
+            r_inside.1["error"],
+            "Видеофайл не найден. Проверьте путь и повторите."
+        );
+
+        if let Some(p) = prev {
+            std::env::set_var("MEETING_RECORDER_DATA_DIR", p);
+        } else {
+            std::env::remove_var("MEETING_RECORDER_DATA_DIR");
+        }
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

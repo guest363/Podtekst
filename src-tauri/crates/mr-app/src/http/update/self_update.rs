@@ -121,6 +121,9 @@ async fn install(app: &tauri::AppHandle) -> Result<(), String> {
     if let Ok(mut p) = progress_state().lock() {
         p.version = Some(update.version.clone());
         p.stage = "download";
+        p.downloaded = 0;
+        p.total = 0;
+        p.pct = 0;
     }
     update
         .download_and_install(

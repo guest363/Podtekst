@@ -576,20 +576,27 @@ fn is_browser_pcm_wav(path: &Path) -> bool {
         .is_some_and(|info| info.audio_format == 1 && matches!(info.bits, 8 | 16 | 24 | 32))
 }
 
-/// Для не-PCM WAV один раз декодирует аудио в 16-битный PCM WAV в кэше:
-/// исходный файл остаётся нетронутым, а повторные `Range`-запросы отдаются с диска.
-fn playable_wav_path(src: &Path) -> std::path::PathBuf {
-    playable_wav_path_in(src, &crate::config::app_data_dir().join("audio_cache"))
+fn is_cached_wav(path: &Path) -> bool {
+    path.metadata().is_ok_and(|m| m.is_file() && m.len() > 44)
 }
 
-fn playable_wav_path_in(src: &Path, cache_dir: &Path) -> std::path::PathBuf {
-    if is_browser_pcm_wav(src) {
-        return src.to_path_buf();
+fn cache_key_lock(key: &Path) -> Arc<Mutex<()>> {
+    static LOCKS: OnceLock<Mutex<std::collections::HashMap<PathBuf, std::sync::Weak<Mutex<()>>>>> =
+        OnceLock::new();
+    let map = LOCKS.get_or_init(|| Mutex::new(std::collections::HashMap::new()));
+    let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(existing) = guard.get(key).and_then(std::sync::Weak::upgrade) {
+        return existing;
     }
-    let meta = match std::fs::metadata(src) {
-        Ok(m) => m,
-        Err(_) => return src.to_path_buf(),
-    };
+    // Подчищаем отработанные ключи, чтобы таблица не росла за время длинной сессии.
+    guard.retain(|_, w| w.strong_count() > 0);
+    let lock = Arc::new(Mutex::new(()));
+    guard.insert(key.to_path_buf(), Arc::downgrade(&lock));
+    lock
+}
+
+fn cached_wav_path(src: &Path, cache_dir: &Path) -> Option<PathBuf> {
+    let meta = std::fs::metadata(src).ok()?;
     let mtime = meta
         .modified()
         .ok()
@@ -607,16 +614,44 @@ fn playable_wav_path_in(src: &Path, cache_dir: &Path) -> std::path::PathBuf {
         .take(16)
         .map(|b| format!("{b:02x}"))
         .collect();
+    Some(cache_dir.join(format!("{key}.wav")))
+}
 
-    let cache_path = cache_dir.join(format!("{key}.wav"));
-    if cache_path
-        .metadata()
-        .is_ok_and(|m| m.is_file() && m.len() > 44)
-    {
+/// Для не-PCM WAV один раз декодирует аудио в 16-битный PCM WAV в кэше:
+/// исходный файл остаётся нетронутым, а повторные `Range`-запросы отдаются с диска.
+fn playable_wav_path(src: &Path) -> std::path::PathBuf {
+    playable_wav_path_in(src, &crate::config::app_data_dir().join("audio_cache"))
+}
+
+fn playable_wav_path_in(src: &Path, cache_dir: &Path) -> std::path::PathBuf {
+    playable_wav_path_with(
+        src,
+        cache_dir,
+        mr_audio::decode::decode_to_channels_16k_auto,
+    )
+}
+
+fn playable_wav_path_with<F, E>(src: &Path, cache_dir: &Path, decode: F) -> std::path::PathBuf
+where
+    F: FnOnce(&Path) -> Result<Vec<Vec<f32>>, E>,
+{
+    if is_browser_pcm_wav(src) {
+        return src.to_path_buf();
+    }
+    let Some(cache_path) = cached_wav_path(src, cache_dir) else {
+        return src.to_path_buf();
+    };
+    if is_cached_wav(&cache_path) {
+        return cache_path;
+    }
+    // Singleflight на ключ кэша: параллельные Range-запросы не декодируют один файл дважды.
+    let key_lock = cache_key_lock(&cache_path);
+    let _guard = key_lock.lock().unwrap_or_else(|e| e.into_inner());
+    if is_cached_wav(&cache_path) {
         return cache_path;
     }
 
-    let Ok(chans) = mr_audio::decode::decode_to_channels_16k_auto(src) else {
+    let Ok(chans) = decode(src) else {
         return src.to_path_buf();
     };
     let frames = chans.iter().map(|c| c.len()).max().unwrap_or(0);
@@ -627,6 +662,10 @@ fn playable_wav_path_in(src: &Path, cache_dir: &Path) -> std::path::PathBuf {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
+    let key = cache_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("wav");
     let part = cache_dir.join(format!(".{key}.{}.{nanos}.part", std::process::id()));
     let spec = hound::WavSpec {
         channels: chans.len() as u16,

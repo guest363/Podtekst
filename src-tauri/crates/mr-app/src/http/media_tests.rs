@@ -201,3 +201,77 @@ fn non_pcm_wav_is_transcoded_to_cached_pcm16_for_playback() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn playable_wav_path_singleflight_decodes_once_under_contention() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{mpsc, Arc};
+
+    let dir = std::env::temp_dir().join(format!("mr-play-wav-sf-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let float_wav = dir.join("float.wav");
+    let spec = hound::WavSpec {
+        channels: 1,
+        sample_rate: 16_000,
+        bits_per_sample: 32,
+        sample_format: hound::SampleFormat::Float,
+    };
+    let mut w = hound::WavWriter::create(&float_wav, spec).unwrap();
+    for _ in 0..1600 {
+        w.write_sample(0.25f32).unwrap();
+    }
+    w.finalize().unwrap();
+
+    let cache_dir = dir.join("audio_cache");
+    let expected_cache = cached_wav_path(&float_wav, &cache_dir).unwrap();
+    let probe = cache_key_lock(&expected_cache);
+
+    let decode_calls = Arc::new(AtomicUsize::new(0));
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+
+    let p1 = float_wav.clone();
+    let c1 = cache_dir.clone();
+    let calls1 = Arc::clone(&decode_calls);
+    let t1 = std::thread::spawn(move || {
+        playable_wav_path_with(&p1, &c1, |src| {
+            calls1.fetch_add(1, Ordering::SeqCst);
+            entered_tx.send(()).unwrap();
+            release_rx.recv().unwrap();
+            mr_audio::decode::decode_to_channels_16k_auto(src)
+        })
+    });
+
+    entered_rx.recv().unwrap();
+
+    let p2 = float_wav.clone();
+    let c2 = cache_dir.clone();
+    let calls2 = Arc::clone(&decode_calls);
+    let t2 = std::thread::spawn(move || {
+        playable_wav_path_with(&p2, &c2, |src| {
+            calls2.fetch_add(1, Ordering::SeqCst);
+            mr_audio::decode::decode_to_channels_16k_auto(src)
+        })
+    });
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while Arc::strong_count(&probe) < 3 {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "второй поток не дошёл до singleflight-блокировки"
+        );
+        std::thread::yield_now();
+    }
+    release_tx.send(()).unwrap();
+
+    let r1 = t1.join().unwrap();
+    let r2 = t2.join().unwrap();
+    assert_eq!(r1, expected_cache);
+    assert_eq!(r2, expected_cache);
+    assert_eq!(decode_calls.load(Ordering::SeqCst), 1);
+    assert!(is_browser_pcm_wav(&expected_cache));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

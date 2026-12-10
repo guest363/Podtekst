@@ -1508,4 +1508,87 @@ mod live_api_tests {
         std::env::remove_var("MEETING_RECORDER_DATA_DIR");
         let _ = std::fs::remove_dir_all(&base);
     }
+
+    #[test]
+    fn people_get_syncs_and_deduplicates_external_under_lock() {
+        let _guard = super::TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let base = std::env::temp_dir().join(format!(
+            "mr-people-sync-{}-{}",
+            std::process::id(),
+            now_secs()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("packs/default")).unwrap();
+        let prev = std::env::var("MEETING_RECORDER_DATA_DIR").ok();
+        std::env::set_var("MEETING_RECORDER_DATA_DIR", &base);
+        std::fs::write(
+            base.join("config.json"),
+            serde_json::to_vec(&json!({"save_dir": base.to_string_lossy()})).unwrap(),
+        )
+        .unwrap();
+
+        let port = free_port();
+        let state = Arc::new(Mutex::new(recording::RecordingState::default()));
+        std::thread::spawn(move || run_http_server(state, port));
+        let (st, _) = json(http(port, "GET", "/api/status", &[], &[]));
+        assert_eq!(st, 200);
+
+        let emb: Vec<f64> = (0..mr_ml::EMBEDDING_DIM).map(|_| 0.1).collect();
+        std::fs::write(
+            base.join("packs/default/voiceprints.json"),
+            serde_json::to_vec(&json!({
+                "version": 3,
+                "embedding_space": crate::voiceprints::EMBEDDING_SPACE,
+                "profiles": [
+                    {"name": "Спикер 1", "embedding": emb},
+                    {"name": "Спикер 2", "embedding": emb}
+                ]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            base.join("external_people.json"),
+            serde_json::to_vec(
+                &json!([{"name": "  спикер 1  ", "role": "Гость", "is_external": true}]),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+
+        let workers: Vec<_> = (0..4)
+            .map(|_| {
+                std::thread::spawn(move || {
+                    let (st, v) = json(http(port, "GET", "/api/people", &[], &[]));
+                    assert_eq!(st, 200);
+                    v
+                })
+            })
+            .collect();
+        for w in workers {
+            let v = w.join().unwrap();
+            let names: Vec<&str> = v["people"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|p| p["name"].as_str())
+                .collect();
+            assert_eq!(names.len(), 2, "{names:?}");
+        }
+
+        let saved: Vec<serde_json::Value> = serde_json::from_str(
+            &std::fs::read_to_string(base.join("external_people.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(saved.len(), 2, "{saved:?}");
+
+        if let Some(p) = prev {
+            std::env::set_var("MEETING_RECORDER_DATA_DIR", p);
+        } else {
+            std::env::remove_var("MEETING_RECORDER_DATA_DIR");
+        }
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }
