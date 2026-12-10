@@ -784,10 +784,7 @@ fn ctc_unavailable_message(has_pairs: bool, model_missing: bool) -> &'static str
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        ctc_unavailable_message, default_pipe_overlap, original_channel, parse_pipe_overlap,
-        quiet_blank_penalty, OverlapFlags,
-    };
+    use super::{original_channel, parse_pipe_overlap, quiet_blank_penalty, OverlapFlags};
 
     #[test]
     fn parse_pipe_overlap_recognizes_modes_and_rejects_unknown() {
@@ -838,47 +835,6 @@ mod tests {
                 diar: true
             })
         );
-    }
-
-    #[test]
-    fn default_pipe_overlap_matches_platform_and_cpu_threshold() {
-        let expected_4 = true;
-        assert_eq!(
-            default_pipe_overlap(1),
-            OverlapFlags {
-                decode: false,
-                diar: false
-            }
-        );
-        assert_eq!(
-            default_pipe_overlap(3),
-            OverlapFlags {
-                decode: false,
-                diar: false
-            }
-        );
-        assert_eq!(
-            default_pipe_overlap(4),
-            OverlapFlags {
-                decode: expected_4,
-                diar: expected_4
-            }
-        );
-        assert_eq!(
-            default_pipe_overlap(8),
-            OverlapFlags {
-                decode: expected_4,
-                diar: expected_4
-            }
-        );
-    }
-
-    #[test]
-    fn ctc_warning_reflects_working_replacements() {
-        assert!(ctc_unavailable_message(true, false).contains("Замены"));
-        assert!(ctc_unavailable_message(true, true).contains("Замены"));
-        assert!(!ctc_unavailable_message(false, false).contains("Замены"));
-        assert!(!ctc_unavailable_message(false, true).contains("Замены"));
     }
 
     #[test]

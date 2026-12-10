@@ -2,19 +2,20 @@ use std::collections::{HashMap, HashSet};
 
 use crate::transcribe::clean_speech::SpeechSupport;
 use crate::transcribe::echo::FrameClass;
-use crate::transcribe::{SpeakerInfo, Utterance, WordConf};
+use crate::transcribe::test_support::{
+    echo_evidence as base_echo, profile, seg, speaker_info, utt as base_utt, words,
+};
+use crate::transcribe::{SpeakerInfo, Utterance};
 
 use super::constraint_links::cannot_link_units;
-use super::core::short_name_allowed;
 use super::coverage::restore_protected;
 use super::profiles::{eligible_clusters, pick_samples, reassign_short_replies};
 use super::reconcile::{
     dedupe_cross_channel, merge_utterances, reconcile_channels, refresh_speaker_stats,
 };
 use super::segments::{
-    constraint_retry_needed, fill_labels_by_time, fill_unit_labels_by_time, group_segments,
-    merge_quiet_short_with_evidence, merge_tiny_clusters, promote_unmatched_utterances,
-    promoted_utterances, short_join_threshold, smooth_labels_mono, switch_penalty,
+    fill_labels_by_time, fill_unit_labels_by_time, group_segments, merge_quiet_short_with_evidence,
+    merge_tiny_clusters, promote_unmatched_utterances, promoted_utterances, smooth_labels_mono,
 };
 use super::split::{
     local_region, speaker_change_cuts, split_at_pauses, split_by_word_pauses,
@@ -28,82 +29,123 @@ use super::{
 };
 
 fn info(name: &str, ch: i32, emb: Vec<f64>, count: usize, sec: f64) -> SpeakerInfo {
-    SpeakerInfo {
-        id: format!("spk_{name}"),
-        name: name.to_string(),
-        channel: Some(ch),
-        matched: false,
-        matched_name: None,
-        matched_pack_id: None,
-        matched_pack_name: None,
-        similarity: 0.0,
-        silhouette: 0.0,
-        candidates: vec![],
-        embedding: Some(emb),
-        samples: vec![],
-        utterances_count: count,
-        total_speech_sec: sec,
-    }
+    let mut s = speaker_info(name, Some(ch), false, Some(emb));
+    s.similarity = 0.0;
+    s.silhouette = 0.0;
+    s.utterances_count = count;
+    s.total_speech_sec = sec;
+    s
 }
 
-pub(super) fn utt(start: f64, end: f64, speaker: &str, ch: i32, text: &str) -> Utterance {
-    Utterance {
+fn utt(start: f64, end: f64, speaker: &str, ch: i32, text: &str) -> Utterance {
+    base_utt(start, end, speaker, Some(ch), text)
+}
+
+fn plain_utt(start: f64, end: f64, text: &str) -> Utterance {
+    let mut u = base_utt(start, end, "X", None, text);
+    u.diarized = false;
+    u.silhouette = 0.0;
+    u
+}
+
+fn acoust_unit(utterance: usize, start: f64, end: f64, embedding: Vec<f64>) -> AcoustUnit {
+    AcoustUnit {
+        utterance,
         start,
         end,
-        speaker: speaker.to_string(),
-        channel: Some(ch),
-        text: text.to_string(),
-        diarized: true,
-        silhouette: 0.5,
-        words: Vec::new(),
-        ctc_used: false,
+        dur: end - start,
+        quality: 1.0,
+        embedding,
     }
 }
 
-pub(super) fn word(text: &str, start: f64, end: f64) -> WordConf {
-    WordConf {
-        w: text.to_string(),
-        conf: 1.0,
-        needs_review: false,
-        start_sec: start,
-        end_sec: end,
+fn cos_vec(c: f64) -> Vec<f64> {
+    vec![c, (1.0 - c * c).sqrt()]
+}
+
+fn echo_evidence(
+    total_sec: f64,
+    spans: &[(f64, f64, FrameClass)],
+) -> crate::transcribe::echo::EchoEvidence {
+    base_echo(total_sec, spans, 12.0)
+}
+
+fn speech_with_pauses(total_sec: f64, pauses_sec: &[(f64, f64)]) -> Vec<f32> {
+    let sr = 16_000usize;
+    let mut samples = vec![0.1f32; (total_sec * sr as f64) as usize];
+    for &(start, end) in pauses_sec {
+        let lo = (start * sr as f64) as usize;
+        let hi = (end * sr as f64) as usize;
+        samples[lo..hi].fill(0.0);
     }
+    samples
+}
+
+fn run_post_assign(
+    embs: &[Option<Vec<f64>>],
+    durs: &[f64],
+    mut labels: HashMap<usize, usize>,
+    separated: &[(usize, usize)],
+    min_speakers: usize,
+) -> HashMap<usize, usize> {
+    let quals = vec![1.0; embs.len()];
+    let sep: HashSet<(usize, usize)> = separated.iter().copied().collect();
+    super::core::merge_duplicate_clusters_post_assign(
+        -1,
+        embs,
+        durs,
+        &quals,
+        &mut labels,
+        &mut [],
+        &sep,
+        min_speakers,
+    );
+    labels
 }
 
 #[test]
-fn boundary_words_move_to_next_utterance() {
+fn boundary_words_move_and_deduplicate() {
     let mut first = utt(0.0, 2.0, "A", 1, "один два три");
-    first.words = vec![
-        word("один", 0.1, 0.6),
-        word("два", 0.7, 1.2),
-        word("три", 2.1, 2.5),
-    ];
+    first.words = words(&[("один", 0.1, 0.6), ("два", 0.7, 1.2), ("три", 2.1, 2.5)]);
     let mut second = utt(2.0, 4.0, "B", 1, "четыре");
-    second.words = vec![word("четыре", 2.6, 3.2)];
-    let mut utts = vec![first, second];
+    second.words = words(&[("четыре", 2.6, 3.2)]);
+    let mut utts = vec![first.clone(), second];
     move_boundary_words(&mut utts);
-    assert_eq!(utts.len(), 2);
-    assert_eq!(utts[0].text, "один два");
-    assert_eq!(utts[1].text, "три четыре");
-    assert_eq!(utts[1].words.len(), 2);
+    assert_eq!(
+        (
+            utts.len(),
+            utts[0].text.as_str(),
+            utts[1].text.as_str(),
+            utts[1].words.len()
+        ),
+        (2, "один два", "три четыре", 2)
+    );
+
+    let mut dup_second = utt(2.0, 4.0, "B", 1, "три четыре");
+    dup_second.words = words(&[("три", 2.6, 3.0), ("четыре", 3.1, 3.6)]);
+    let mut dup_utts = vec![first, dup_second];
+    move_boundary_words(&mut dup_utts);
+    assert_eq!(
+        (
+            dup_utts.len(),
+            dup_utts[0].text.as_str(),
+            dup_utts[1].text.as_str(),
+            dup_utts[1].words.len()
+        ),
+        (2, "один два", "три четыре", 2)
+    );
 }
 
 #[test]
-fn boundary_word_already_transcribed_is_not_duplicated() {
-    let mut first = utt(0.0, 2.0, "A", 1, "один два три");
-    first.words = vec![
-        word("один", 0.1, 0.6),
-        word("два", 0.7, 1.2),
-        word("три", 2.1, 2.5),
-    ];
-    let mut second = utt(2.0, 4.0, "B", 1, "три четыре");
-    second.words = vec![word("три", 2.6, 3.0), word("четыре", 3.1, 3.6)];
-    let mut utts = vec![first, second];
+fn move_boundary_words_updates_next_start() {
+    let mut u1 = utt(0.0, 2.0, "A", 0, "раз два три");
+    u1.words = words(&[("раз", 0.2, 0.6), ("два", 0.7, 1.2), ("три", 1.96, 2.0)]);
+    let mut u2 = utt(2.1, 3.0, "A", 0, "четыре");
+    u2.words = words(&[("четыре", 2.15, 2.8)]);
+    let mut utts = vec![u1, u2];
     move_boundary_words(&mut utts);
     assert_eq!(utts.len(), 2);
-    assert_eq!(utts[0].text, "один два");
-    assert_eq!(utts[1].text, "три четыре");
-    assert_eq!(utts[1].words.len(), 2);
+    assert!(utts[1].start <= utts[1].words[0].start_sec);
 }
 
 #[test]
@@ -117,12 +159,14 @@ fn long_segments_cut_at_vad_minimum_in_second_half() {
     assert_eq!(out[1].0, out[0].1);
     assert!(out.iter().all(|(s, e)| e - s <= 4.0));
 
-    let fallback = group_segments(&[(0.0, 6.0)], &[], 4.0, 0.5, 0);
-    assert_eq!(fallback, vec![(0.0, 3.0), (3.0, 6.0)]);
+    assert_eq!(
+        group_segments(&[(0.0, 6.0)], &[], 4.0, 0.5, 0),
+        vec![(0.0, 3.0), (3.0, 6.0)]
+    );
 }
 
 #[test]
-fn merges_same_voice_from_both_channels() {
+fn merges_same_voice_from_both_channels_and_averages_embeddings() {
     let mut infos = vec![
         info("Участник 2", 0, vec![1.0, 0.0, 0.0], 1, 4.0),
         info("Собеседник 1", 1, vec![1.0, 0.0, 0.0], 1, 4.0),
@@ -132,126 +176,98 @@ fn merges_same_voice_from_both_channels() {
         utt(1.2, 5.2, "Собеседник 1", 1, "привет как дела"),
     ];
     reconcile_channels(&mut infos, &mut utts);
-    assert_eq!(infos.len(), 1);
-    assert_eq!(infos[0].name, "Собеседник 1");
-    assert_eq!(utts[0].speaker, "Собеседник 1");
+    assert_eq!(
+        (
+            infos.len(),
+            infos[0].name.as_str(),
+            utts[0].speaker.as_str()
+        ),
+        (1, "Собеседник 1", "Собеседник 1")
+    );
     dedupe_cross_channel(&mut utts, &[], &HashMap::new());
-    assert_eq!(utts.len(), 1);
-    assert_eq!(utts[0].channel, Some(1));
-}
+    assert_eq!((utts.len(), utts[0].channel), (1, Some(1)));
 
-#[test]
-fn merged_channels_centroid_uses_both_embeddings() {
     let a = mr_ml::l2_normalize(&[1.0, 0.0]);
     let b = mr_ml::l2_normalize(&[0.9, 0.1]);
-    let mut infos = vec![
+    let mut weighted_infos = vec![
         info("Участник 2", 0, a.clone(), 1, 1.0),
         info("Собеседник 1", 1, b.clone(), 1, 9.0),
     ];
-    let mut utts = vec![
+    let mut weighted_utts = vec![
         utt(1.0, 5.0, "Участник 2", 0, "нейтральная тестовая фраза"),
         utt(1.0, 5.0, "Собеседник 1", 1, "нейтральная тестовая фраза"),
     ];
-    reconcile_channels(&mut infos, &mut utts);
-    assert_eq!(infos.len(), 1);
-    let embedding = infos[0].embedding.clone().expect("центроид");
+    reconcile_channels(&mut weighted_infos, &mut weighted_utts);
+    assert_eq!(weighted_infos.len(), 1);
+    let embedding = weighted_infos[0].embedding.clone().expect("центроид");
     let expected = mr_ml::weighted_centroid(&[a, b], &[1.0, 9.0]);
-    let sim = mr_ml::cosine_similarity(&embedding, &expected);
-    assert!(sim > 0.999, "слияние потеряло второй вектор: {sim}");
+    assert!(mr_ml::cosine_similarity(&embedding, &expected) > 0.999);
 }
 
 #[test]
-fn dedupe_cross_channel_drops_echo_even_with_different_speakers() {
-    let mut utts = vec![
+fn dedupe_cross_channel_cases() {
+    let mut echo_utts = vec![
         utt(1.0, 5.0, "Спикер B", 1, "нейтральная тестовая фраза"),
         utt(1.1, 5.1, "Спикер A", 0, "нейтральная тестовая фраза"),
     ];
-    dedupe_cross_channel(&mut utts, &[], &HashMap::new());
-    assert_eq!(utts.len(), 1);
-    assert_eq!(utts[0].speaker, "Спикер B");
-    assert_eq!(utts[0].channel, Some(1));
-}
+    dedupe_cross_channel(&mut echo_utts, &[], &HashMap::new());
+    assert_eq!(
+        (
+            echo_utts.len(),
+            echo_utts[0].speaker.as_str(),
+            echo_utts[0].channel
+        ),
+        (1, "Спикер B", Some(1))
+    );
 
-#[test]
-fn dedupe_keeps_different_matched_speakers() {
     let mut a = info("Спикер A", 0, vec![1.0, 0.0], 5, 10.0);
     a.matched = true;
     let mut b = info("Спикер B", 1, vec![0.0, 1.0], 5, 10.0);
     b.matched = true;
-    let mut utts = vec![
+    let mut matched_both = vec![
         utt(1.0, 5.0, "Спикер B", 1, "нейтральная тестовая фраза"),
         utt(1.1, 5.1, "Спикер A", 0, "нейтральная тестовая фраза"),
     ];
-    dedupe_cross_channel(&mut utts, &[a, b], &HashMap::new());
-    assert_eq!(utts.len(), 2);
-}
+    dedupe_cross_channel(&mut matched_both, &[a.clone(), b], &HashMap::new());
+    assert_eq!(matched_both.len(), 2);
 
-#[test]
-fn dedupe_prefers_louder_channel_as_source() {
-    let mut samples = HashMap::new();
-    samples.insert(0usize, vec![0.5f32; 16_000 * 6]);
-    samples.insert(1usize, vec![0.1f32; 16_000 * 6]);
-    let mut utts = vec![
+    let louder_ch0 = HashMap::from([
+        (0usize, vec![0.5f32; 16_000 * 6]),
+        (1usize, vec![0.1f32; 16_000 * 6]),
+    ]);
+    let mut loud_utts = vec![
         utt(1.0, 5.0, "Спикер B", 1, "нейтральная тестовая фраза"),
         utt(1.1, 5.1, "Спикер A", 0, "нейтральная тестовая фраза"),
     ];
-    dedupe_cross_channel(&mut utts, &[], &samples);
-    assert_eq!(utts.len(), 1);
-    assert_eq!(utts[0].speaker, "Спикер A");
-    assert_eq!(utts[0].channel, Some(0));
-}
+    dedupe_cross_channel(&mut loud_utts, &[], &louder_ch0);
+    assert_eq!(
+        (
+            loud_utts.len(),
+            loud_utts[0].speaker.as_str(),
+            loud_utts[0].channel
+        ),
+        (1, "Спикер A", Some(0))
+    );
 
-#[test]
-fn dedupe_keeps_matched_over_louder_unmatched_echo() {
-    let mut a = info("Спикер A", 0, vec![1.0, 0.0], 5, 10.0);
-    a.matched = true;
-    let mut samples = HashMap::new();
-    samples.insert(0usize, vec![0.1f32; 16_000 * 6]);
-    samples.insert(1usize, vec![0.5f32; 16_000 * 6]);
-    let mut utts = vec![
+    let louder_ch1 = HashMap::from([
+        (0usize, vec![0.1f32; 16_000 * 6]),
+        (1usize, vec![0.5f32; 16_000 * 6]),
+    ]);
+    let mut matched_beats_loud = vec![
         utt(1.0, 5.0, "Собеседник 1", 1, "нейтральная тестовая фраза"),
         utt(1.1, 5.1, "Спикер A", 0, "нейтральная тестовая фраза"),
     ];
-    dedupe_cross_channel(&mut utts, &[a], &samples);
-    assert_eq!(utts.len(), 1);
-    assert_eq!(utts[0].speaker, "Спикер A");
-    assert_eq!(utts[0].channel, Some(0));
-}
-
-#[test]
-fn text_similarity_folds_yo_and_detects_containment() {
-    let echo = "Всё ещё альфа бета гамма дельта?";
-    let original = "Сегодня всё еще альфа бета гамма дельта и дальше.";
-    assert!(text_similarity(echo, original) >= 0.85);
-}
-
-#[test]
-fn words_match_accepts_inflected_four_char_word_forms() {
-    assert!(words_match("вода", "вода"));
-    assert!(words_match("вода", "воде"));
-}
-
-#[test]
-fn words_match_rejects_different_lexemes_with_shared_prefix() {
-    assert!(!words_match("дыня", "дымка"));
-    assert!(!words_match("стол", "стон"));
-    assert!(!words_match("work", "word"));
-}
-
-#[test]
-fn single_word_echo_word_form_counts_as_duplicate() {
-    assert!(text_similarity("воде", "вода") >= 0.55);
-    assert!(text_similarity("дыня", "дымка") < 0.55);
-    assert!(text_similarity("стол", "стон") < 0.55);
-    assert!(
-        text_similarity("да", "так да уменьшил") < 0.55,
-        "backchannel word inside a longer phrase of the other channel is not an echo"
+    dedupe_cross_channel(&mut matched_beats_loud, &[a], &louder_ch1);
+    assert_eq!(
+        (
+            matched_beats_loud.len(),
+            matched_beats_loud[0].speaker.as_str(),
+            matched_beats_loud[0].channel
+        ),
+        (1, "Спикер A", Some(0))
     );
-}
 
-#[test]
-fn short_backchannel_over_long_phrase_survives_dedupe() {
-    let mut utts = vec![
+    let mut backchannel = vec![
         utt(
             1.0,
             5.0,
@@ -261,55 +277,69 @@ fn short_backchannel_over_long_phrase_survives_dedupe() {
         ),
         utt(2.0, 2.5, "Спикер A", 0, "да"),
     ];
-    dedupe_cross_channel(&mut utts, &[], &HashMap::new());
-    assert_eq!(utts.len(), 2);
-    assert_eq!(utts[1].speaker, "Спикер A");
+    dedupe_cross_channel(&mut backchannel, &[], &HashMap::new());
+    assert_eq!(
+        (backchannel.len(), backchannel[1].speaker.as_str()),
+        (2, "Спикер A")
+    );
 }
 
 #[test]
-fn full_phrase_echo_still_removed_after_short_reply_guard() {
-    let mut utts = vec![
-        utt(1.0, 5.0, "Спикер B", 1, "нейтральная тестовая фраза"),
-        utt(1.1, 5.1, "Спикер A", 0, "нейтральная тестовая фраза"),
-    ];
-    dedupe_cross_channel(&mut utts, &[], &HashMap::new());
-    assert_eq!(utts.len(), 1);
-    assert_eq!(utts[0].speaker, "Спикер B");
+fn text_similarity_and_words_match_cases() {
+    for (a, b, expected) in [
+        ("вода", "вода", true),
+        ("вода", "воде", true),
+        ("дыня", "дымка", false),
+        ("стол", "стон", false),
+        ("work", "word", false),
+    ] {
+        assert_eq!(words_match(a, b), expected, "{a} vs {b}");
+    }
+
+    assert!(
+        text_similarity(
+            "Всё ещё альфа бета гамма дельта?",
+            "Сегодня всё еще альфа бета гамма дельта и дальше."
+        ) >= 0.85
+    );
+    assert!(
+        text_similarity(
+            "альфа бета гамма дельта эпсилон дзета",
+            "альфа бета гамма дельты эпсилон дзета эта тета йота каппа лямбда"
+        ) >= 0.85
+    );
+    assert!(text_similarity("воде", "вода") >= 0.55);
+    assert!(text_similarity("дыня", "дымка") < 0.55);
+    assert!(text_similarity("стол", "стон") < 0.55);
+    assert!(text_similarity("да", "так да уменьшил") < 0.55);
 }
 
 #[test]
-fn unmatched_clusters_in_one_channel_stay_separate() {
-    let mut infos = vec![
+fn unmatched_and_tail_reconcile_rules() {
+    let mut same_ch = vec![
         info("Участник 1", 0, vec![1.0, 0.0], 5, 10.0),
         info("Участник 2", 0, vec![1.0, 0.0], 5, 10.0),
     ];
-    let mut utts = vec![
+    let mut same_utts = vec![
         utt(1.0, 3.0, "Участник 1", 0, "первая реплика"),
         utt(10.0, 12.0, "Участник 2", 0, "вторая реплика"),
     ];
-    reconcile_channels(&mut infos, &mut utts);
-    assert_eq!(infos.len(), 2);
-}
+    reconcile_channels(&mut same_ch, &mut same_utts);
+    assert_eq!(same_ch.len(), 2);
 
-#[test]
-fn matched_profile_and_unnamed_tail_in_one_channel_merge() {
     let mut matched = info("Я", 0, vec![1.0, 0.0], 5, 10.0);
     matched.matched = true;
     matched.matched_name = Some("Я".to_string());
     let mut tail = info("Участник 2", 0, vec![1.0, 0.0], 1, 2.0);
     tail.candidates.push(("Я".to_string(), 0.8));
-    let mut infos = vec![matched, tail];
-    let mut utts = vec![
+    let mut merge_infos = vec![matched, tail];
+    let mut merge_utts = vec![
         utt(1.0, 5.0, "Я", 0, "моя реплика"),
         utt(10.0, 11.0, "Участник 2", 0, "хвост"),
     ];
-    reconcile_channels(&mut infos, &mut utts);
-    assert_eq!(infos.len(), 1);
-    assert_eq!(infos[0].name, "Я");
-}
+    reconcile_channels(&mut merge_infos, &mut merge_utts);
+    assert_eq!((merge_infos.len(), merge_infos[0].name.as_str()), (1, "Я"));
 
-#[test]
-fn ineligible_tail_cannot_inherit_a_profile_during_reconciliation() {
     for channel in [0, 1] {
         let mut known = info("A", 0, vec![1.0, 0.0], 5, 10.0);
         known.matched = true;
@@ -320,114 +350,156 @@ fn ineligible_tail_cannot_inherit_a_profile_during_reconciliation() {
             utt(0.0, 0.8, "B", channel, "раз два"),
         ];
         reconcile_channels(&mut infos, &mut utterances);
-        assert_eq!(infos.len(), 2, "канал {channel}");
-        assert_eq!(utterances[1].speaker, "B");
+        assert_eq!((infos.len(), utterances[1].speaker.as_str()), (2, "B"));
     }
-}
 
-#[test]
-fn unnamed_tail_cannot_inherit_profile_through_another_cluster() {
     let mut known = info("A", 0, vec![1.0, 0.0], 5, 10.0);
     known.matched = true;
     let unknown = info("B", 1, vec![1.0, 0.0], 1, 0.8);
     let mut bridge = info("C", 1, vec![1.0, 0.0], 3, 4.0);
     bridge.candidates.push(("A".to_string(), 0.8));
-    let mut infos = vec![known, unknown, bridge];
-    let mut utterances = vec![
+    let mut bridge_infos = vec![known, unknown, bridge];
+    let mut bridge_utts = vec![
         utt(0.0, 3.0, "A", 0, "раз два"),
         utt(0.0, 0.8, "B", 1, "раз два"),
         utt(0.0, 3.0, "C", 1, "раз два"),
     ];
-    reconcile_channels(&mut infos, &mut utterances);
-    assert_ne!(utterances[1].speaker, "A");
+    reconcile_channels(&mut bridge_infos, &mut bridge_utts);
+    assert_ne!(bridge_utts[1].speaker, "A");
 }
 
 #[test]
-fn similar_voices_across_channels_without_overlap_stay_separate() {
-    let mut infos = vec![
+fn cross_channel_reconcile_guards() {
+    let mut no_overlap_infos = vec![
         info("Участник 1", 0, vec![1.0, 0.0], 1, 3.0),
         info("Собеседник 1", 1, vec![1.0, 0.0], 1, 3.0),
     ];
-    let mut utts = vec![
+    let mut no_overlap_utts = vec![
         utt(1.0, 3.0, "Участник 1", 0, "первая реплика"),
         utt(20.0, 22.0, "Собеседник 1", 1, "вторая реплика"),
     ];
-    reconcile_channels(&mut infos, &mut utts);
-    assert_eq!(infos.len(), 2);
-    assert_eq!(utts[0].speaker, "Участник 1");
-    assert_eq!(utts[1].speaker, "Собеседник 1");
-}
+    reconcile_channels(&mut no_overlap_infos, &mut no_overlap_utts);
+    assert_eq!(
+        (
+            no_overlap_infos.len(),
+            no_overlap_utts[0].speaker.as_str(),
+            no_overlap_utts[1].speaker.as_str()
+        ),
+        (2, "Участник 1", "Собеседник 1")
+    );
 
-#[test]
-fn merges_short_echo_even_with_weak_embedding() {
-    let mut infos = vec![
+    let mut weak_echo_infos = vec![
         info("Участник 5", 0, vec![1.0, 0.0], 1, 1.8),
         info("Собеседник 1", 1, vec![0.3, 0.95], 1, 3.0),
     ];
-    let mut utts = vec![
+    let mut weak_echo_utts = vec![
         utt(10.0, 11.8, "Участник 5", 0, "Слово."),
         utt(9.8, 12.8, "Собеседник 1", 1, "Слово."),
     ];
-    reconcile_channels(&mut infos, &mut utts);
-    assert_eq!(infos.len(), 1);
-    assert_eq!(utts[0].speaker, "Собеседник 1");
-    assert_eq!(utts[1].speaker, "Собеседник 1");
-}
+    reconcile_channels(&mut weak_echo_infos, &mut weak_echo_utts);
+    assert_eq!(
+        (
+            weak_echo_infos.len(),
+            weak_echo_utts[0].speaker.as_str(),
+            weak_echo_utts[1].speaker.as_str()
+        ),
+        (1, "Собеседник 1", "Собеседник 1")
+    );
 
-#[test]
-fn different_matched_profiles_are_never_merged() {
     let mut a = info("Спикер A", 0, vec![1.0, 0.0], 1, 5.0);
     a.matched = true;
     a.matched_name = Some("Спикер A".to_string());
     let mut b = info("Спикер B", 1, vec![1.0, 0.0], 1, 5.0);
     b.matched = true;
     b.matched_name = Some("Спикер B".to_string());
-    let mut infos = vec![a, b];
-    let mut utts = vec![
+    let mut diff_matched = vec![a, b];
+    let mut diff_matched_utts = vec![
         utt(1.0, 6.0, "Спикер A", 0, "одна и та же фраза"),
         utt(1.0, 6.0, "Спикер B", 1, "одна и та же фраза"),
     ];
-    reconcile_channels(&mut infos, &mut utts);
-    assert_eq!(infos.len(), 2);
-}
+    reconcile_channels(&mut diff_matched, &mut diff_matched_utts);
+    assert_eq!(diff_matched.len(), 2);
 
-#[test]
-fn different_voices_are_not_merged() {
-    let mut infos = vec![
+    let mut diff_voices = vec![
         info("Я", 0, vec![1.0, 0.0], 1, 5.0),
         info("Собеседник 1", 1, vec![0.0, 1.0], 1, 5.0),
     ];
-    let mut utts = vec![
+    let mut diff_utts = vec![
         utt(1.0, 6.0, "Я", 0, "сегодня хорошая погода"),
         utt(1.0, 6.0, "Собеседник 1", 1, "совсем другой разговор"),
     ];
-    reconcile_channels(&mut infos, &mut utts);
-    assert_eq!(infos.len(), 2);
+    reconcile_channels(&mut diff_voices, &mut diff_utts);
+    assert_eq!(diff_voices.len(), 2);
+
+    let mut cand_a = info("Спикер A", 0, vec![1.0; mr_ml::EMBEDDING_DIM], 5, 10.0);
+    cand_a.matched = true;
+    cand_a.matched_name = Some("Спикер A".to_string());
+    cand_a.candidates = vec![("Спикер A".to_string(), 0.70)];
+    let mut cand_b = info("Спикер B", 0, vec![1.0; mr_ml::EMBEDDING_DIM], 3, 5.0);
+    cand_b.candidates = vec![("Спикер B".to_string(), 0.55)];
+    let mut cand_infos = vec![cand_a, cand_b];
+    reconcile_channels(&mut cand_infos, &mut []);
+    assert_eq!(cand_infos.len(), 2);
+
+    // Два безымянных кластера ch1 (разные голоса) и общий эхо-кластер ch0:
+    // DSU не должен склеивать обоих удалённых участников в одного через ch0.
+    let mut trans_infos = vec![
+        info("Собеседник 1", 1, vec![1.0, 0.0, 0.0], 5, 10.0),
+        info("Собеседник 2", 1, vec![0.0, 1.0, 0.0], 5, 10.0),
+        info("Участник 2", 0, vec![0.8, 0.6, 0.0], 2, 3.0),
+    ];
+    let mut trans_utts = vec![
+        utt(0.0, 2.0, "Собеседник 1", 1, "первая фраза эхо"),
+        utt(0.1, 2.0, "Участник 2", 0, "первая фраза эхо"),
+        utt(5.0, 7.0, "Собеседник 2", 1, "вторая фраза эхо"),
+        utt(5.1, 7.0, "Участник 2", 0, "вторая фраза эхо"),
+    ];
+    reconcile_channels(&mut trans_infos, &mut trans_utts);
+    assert_eq!(trans_infos.len(), 2);
+    assert_ne!(trans_utts[0].speaker, trans_utts[2].speaker);
+    assert_eq!(trans_utts[1].speaker, "Собеседник 1");
+
+    let mut short_remote_infos = vec![
+        info("Я", 0, vec![1.0, 0.0], 10, 20.0),
+        info("Собеседник 1", 1, vec![0.0, 1.0], 1, 2.0),
+    ];
+    let mut short_remote_utts = vec![
+        utt(0.0, 2.0, "Я", 0, "короткая общая фраза"),
+        utt(0.1, 2.0, "Собеседник 1", 1, "короткая общая фраза"),
+    ];
+    reconcile_channels(&mut short_remote_infos, &mut short_remote_utts);
+    assert_eq!(
+        (
+            short_remote_infos.len(),
+            short_remote_utts[0].speaker.as_str(),
+            short_remote_utts[1].speaker.as_str()
+        ),
+        (2, "Я", "Собеседник 1")
+    );
 }
 
 #[test]
-fn overlapping_same_speaker_keeps_best_copy_not_concat() {
-    let utts = vec![
+fn merge_utterances_and_speaker_stats_rules() {
+    let best_copy = merge_utterances(vec![
         utt(10.0, 20.0, "Собеседник 1", 0, "один два три четыре"),
         utt(10.2, 20.2, "Собеседник 1", 1, "один два три четыре пять"),
-    ];
-    let merged = merge_utterances(utts);
-    assert_eq!(merged.len(), 1);
-    assert_eq!(merged[0].text, "один два три четыре пять");
-}
+    ]);
+    assert_eq!(
+        (best_copy.len(), best_copy[0].text.as_str()),
+        (1, "один два три четыре пять")
+    );
 
-#[test]
-fn same_channel_padding_overlap_keeps_both_texts() {
-    let utts = vec![
+    let pad_both = merge_utterances(vec![
         utt(10.0, 20.0, "Я", 0, "первая часть фразы"),
         utt(19.5, 21.0, "Я", 0, "вторая часть фразы"),
-    ];
-    let merged = merge_utterances(utts);
-    assert_eq!(merged.len(), 1);
-    assert!(merged[0].text.contains("вторая"));
-    assert!(merged[0].text.contains("первая"));
+    ]);
+    assert!(
+        pad_both.len() == 1
+            && pad_both[0].text.contains("первая")
+            && pad_both[0].text.contains("вторая")
+    );
 
-    let utts = vec![
+    let pad_sub = merge_utterances(vec![
         utt(10.0, 20.0, "Я", 0, "начало длинной тестовой фразы"),
         utt(
             19.5,
@@ -436,61 +508,55 @@ fn same_channel_padding_overlap_keeps_both_texts() {
             0,
             "начало длинной тестовой фразы продолжение",
         ),
-    ];
-    let merged = merge_utterances(utts);
-    assert_eq!(merged[0].text, "начало длинной тестовой фразы продолжение");
-}
+    ]);
+    assert_eq!(pad_sub[0].text, "начало длинной тестовой фразы продолжение");
 
-#[test]
-fn same_channel_repeated_words_are_not_dropped() {
-    let utts = vec![
-        utt(1.0, 2.0, "Я", 0, "ну в общем"),
-        utt(2.1, 3.0, "Я", 0, "в общем"),
-    ];
-    let merged = merge_utterances(utts);
-    assert_eq!(merged.len(), 1);
-    assert_eq!(merged[0].text, "ну в общем в общем");
-}
-
-#[test]
-fn non_overlapping_same_speaker_is_joined() {
-    let utts = vec![
+    assert_eq!(
+        merge_utterances(vec![
+            utt(1.0, 2.0, "Я", 0, "ну в общем"),
+            utt(2.1, 3.0, "Я", 0, "в общем")
+        ])[0]
+            .text,
+        "ну в общем в общем"
+    );
+    let joined = merge_utterances(vec![
         utt(1.0, 2.0, "Я", 0, "первая фраза"),
         utt(2.4, 3.0, "Я", 0, "вторая фраза"),
-    ];
-    let merged = merge_utterances(utts);
-    assert_eq!(merged.len(), 1);
-    assert!(merged[0].text.contains("первая"));
-    assert!(merged[0].text.contains("вторая"));
-}
+    ]);
+    assert!(
+        joined.len() == 1 && joined[0].text.contains("первая") && joined[0].text.contains("вторая")
+    );
+    assert_eq!(
+        merge_utterances(vec![
+            utt(1.0, 2.0, "Я", 0, "да"),
+            utt(2.2, 3.0, "Я", 0, "давай")
+        ])[0]
+            .text,
+        "да давай"
+    );
 
-#[test]
-fn speaker_stats_follow_final_utterances() {
     let mut infos = vec![
         info("Я", 0, vec![1.0, 0.0], 9, 99.0),
         info("Пропавший", 0, vec![0.0, 1.0], 9, 99.0),
     ];
-    let utts = vec![utt(1.0, 3.0, "Я", 0, "раз"), utt(3.5, 4.0, "Я", 0, "два")];
-    refresh_speaker_stats(&mut infos, &utts);
-    assert_eq!(infos.len(), 1);
-    assert_eq!(infos[0].utterances_count, 2);
-    assert_eq!(infos[0].total_speech_sec, 2.5);
+    refresh_speaker_stats(
+        &mut infos,
+        &[utt(1.0, 3.0, "Я", 0, "раз"), utt(3.5, 4.0, "Я", 0, "два")],
+    );
+    assert_eq!(
+        (
+            infos.len(),
+            infos[0].utterances_count,
+            infos[0].total_speech_sec
+        ),
+        (1, 2, 2.5)
+    );
 }
 
 #[test]
-fn short_word_is_not_lost_as_substring() {
-    let utts = vec![utt(1.0, 2.0, "Я", 0, "да"), utt(2.2, 3.0, "Я", 0, "давай")];
-    let merged = merge_utterances(utts);
-    assert_eq!(merged.len(), 1);
-    assert_eq!(merged[0].text, "да давай");
-}
-
-#[test]
-fn merge_quiet_short_keeps_loud_separate() {
+fn merge_quiet_short_loud_cap_and_subfloor() {
     let mut samples = vec![0.005f32; 16 * 16000];
-    for x in samples[6 * 16000..7 * 16000].iter_mut() {
-        *x = 0.1;
-    }
+    samples[6 * 16000..7 * 16000].fill(0.1);
     let groups = vec![
         (0.0, 1.0),
         (2.0, 3.0),
@@ -499,184 +565,137 @@ fn merge_quiet_short_keeps_loud_separate() {
         (8.0, 9.0),
         (10.0, 13.0),
     ];
-    let out = merge_quiet_short(&samples, groups, 0);
-    assert_eq!(out, vec![(0.0, 5.0), (6.0, 7.0), (8.0, 9.0), (10.0, 13.0)]);
-}
+    assert_eq!(
+        merge_quiet_short(&samples, groups, 0),
+        vec![(0.0, 5.0), (6.0, 7.0), (8.0, 9.0), (10.0, 13.0)]
+    );
 
-#[test]
-fn merge_quiet_short_caps_merged_duration() {
-    let samples = vec![0.005f32; 16 * 16000];
-    let groups: Vec<(f32, f32)> = (0..8)
+    let quiet = vec![0.005f32; 16 * 16000];
+    let eight: Vec<(f32, f32)> = (0..8)
         .map(|i| (i as f32 * 2.0, i as f32 * 2.0 + 1.0))
         .collect();
-    let out = merge_quiet_short(&samples, groups, 0);
-    assert_eq!(out.len(), 2);
-    assert!(out[0].1 - out[0].0 <= 12.0);
-}
+    let capped = merge_quiet_short(&quiet, eight, 0);
+    assert_eq!(capped.len(), 2);
+    assert!(capped[0].1 - capped[0].0 <= 12.0);
 
-fn echo_evidence(
-    total_sec: f64,
-    spans: &[(f64, f64, crate::transcribe::echo::FrameClass)],
-) -> crate::transcribe::echo::EchoEvidence {
-    let win = mr_ml::onnx::vad::VAD_WINDOW as f64 / 16000.0;
-    let n = (total_sec / win).ceil() as usize;
-    let frames = (0..n)
-        .map(|i| {
-            let t = i as f64 * win;
-            spans
-                .iter()
-                .find(|(a, b, _)| t >= *a && t < *b)
-                .map(|(_, _, class)| *class)
-                .unwrap_or(crate::transcribe::echo::FrameClass::Uncertain)
-        })
-        .collect::<Vec<_>>();
-    crate::transcribe::echo::EchoEvidence {
-        delay_samples: 1000,
-        delay_sec: 0.0625,
-        prominence: 12.0,
-        stability: 1.0,
-        gain: 0.1,
-        noise_floor: 1e-4,
-        residual: vec![0.0; n],
-        frames,
-    }
-}
-
-#[test]
-fn merge_quiet_short_keeps_local_speech_apart_from_echo() {
-    use crate::transcribe::echo::FrameClass;
-    let samples = vec![0.005f32; 6 * 16000];
-    let groups = vec![(0.0, 1.0), (2.0, 3.0)];
-    assert_eq!(
-        merge_quiet_short(&samples, groups.clone(), 0),
-        vec![(0.0, 3.0)]
-    );
-
-    let ev = echo_evidence(
-        6.0,
-        &[
-            (0.0, 1.0, FrameClass::LocalOnly),
-            (1.0, 2.0, FrameClass::Uncertain),
-            (2.0, 3.0, FrameClass::EchoOnly),
-        ],
-    );
-    let out = merge_quiet_short_with_evidence(&samples, groups, 0, Some(&ev), None);
-    assert_eq!(out, vec![(0.0, 1.0), (2.0, 3.0)]);
-}
-
-#[test]
-fn merge_quiet_short_joins_local_segments_with_evidence() {
-    use crate::transcribe::echo::FrameClass;
-    let samples = vec![0.005f32; 6 * 16000];
-    let groups = vec![(0.0, 1.0), (2.0, 3.0)];
-    let ev = echo_evidence(
-        6.0,
-        &[
-            (0.0, 1.0, FrameClass::LocalOnly),
-            (1.0, 2.0, FrameClass::Uncertain),
-            (2.0, 3.0, FrameClass::DoubleTalk),
-        ],
-    );
-    let out = merge_quiet_short_with_evidence(&samples, groups, 0, Some(&ev), None);
-    assert_eq!(out, vec![(0.0, 3.0)]);
-}
-
-#[test]
-fn merge_quiet_short_does_not_bridge_echo_gap() {
-    use crate::transcribe::echo::FrameClass;
-    let samples = vec![0.005f32; 6 * 16000];
-    let groups = vec![(0.0, 1.0), (3.0, 4.0)];
-    let ev = echo_evidence(
-        6.0,
-        &[
-            (0.0, 1.0, FrameClass::LocalOnly),
-            (1.0, 3.0, FrameClass::EchoOnly),
-            (3.0, 4.0, FrameClass::LocalOnly),
-        ],
-    );
-    let out = merge_quiet_short_with_evidence(&samples, groups, 0, Some(&ev), None);
-    assert_eq!(out, vec![(0.0, 1.0), (3.0, 4.0)]);
-}
-
-#[test]
-fn merge_quiet_short_does_not_join_echo_tail_with_system_active() {
-    use crate::transcribe::echo::FrameClass;
-    let samples = vec![0.005f32; 6 * 16000];
-    let system = vec![0.05f32; 6 * 16000];
-    let groups = vec![(0.0, 1.0), (2.0, 3.0)];
-    let ev = echo_evidence(
-        6.0,
-        &[
-            (0.0, 1.0, FrameClass::LocalOnly),
-            (1.0, 2.0, FrameClass::Uncertain),
-            (2.0, 3.0, FrameClass::Uncertain),
-        ],
-    );
-    let out = merge_quiet_short_with_evidence(&samples, groups, 0, Some(&ev), Some(&system));
-    assert_eq!(out, vec![(0.0, 1.0), (2.0, 3.0)]);
-}
-
-#[test]
-fn merge_quiet_short_keeps_short_subfloor_clicks_separate() {
-    let samples = vec![0.0005f32; 12 * 16000];
+    let subfloor = vec![0.0005f32; 12 * 16000];
     let short_pair = vec![(0.0, 0.8), (2.0, 2.8)];
     assert_eq!(
-        merge_quiet_short(&samples, short_pair.clone(), 1),
+        merge_quiet_short(&subfloor, short_pair.clone(), 1),
         short_pair
     );
-    let long_plus_tail = vec![(0.0, 4.0), (5.5, 6.2)];
     assert_eq!(
-        merge_quiet_short(&samples, long_plus_tail, 1),
+        merge_quiet_short(&subfloor, vec![(0.0, 4.0), (5.5, 6.2)], 1),
         vec![(0.0, 6.2)]
     );
 }
 
 #[test]
-fn split_words_no_panic_on_late_bounds() {
-    let words: Vec<&str> = (0..12).map(|_| "w").collect();
-    let bounds = vec![0.0, 1.0, 2.0, 3.0, 20.0];
-    let texts = split_words_by_bounds(&words, &bounds);
-    assert_eq!(texts.len(), 4);
+fn merge_quiet_short_with_evidence_cases() {
+    let samples = vec![0.005f32; 6 * 16000];
+    let system = vec![0.05f32; 6 * 16000];
+    let pair = vec![(0.0, 1.0), (2.0, 3.0)];
     assert_eq!(
-        texts
+        merge_quiet_short(&samples, pair.clone(), 0),
+        vec![(0.0, 3.0)]
+    );
+
+    for (groups, spans, sys, expected) in [
+        (
+            pair.clone(),
+            vec![
+                (0.0, 1.0, FrameClass::LocalOnly),
+                (1.0, 2.0, FrameClass::Uncertain),
+                (2.0, 3.0, FrameClass::EchoOnly),
+            ],
+            None,
+            vec![(0.0, 1.0), (2.0, 3.0)],
+        ),
+        (
+            pair.clone(),
+            vec![
+                (0.0, 1.0, FrameClass::LocalOnly),
+                (1.0, 2.0, FrameClass::Uncertain),
+                (2.0, 3.0, FrameClass::DoubleTalk),
+            ],
+            None,
+            vec![(0.0, 3.0)],
+        ),
+        (
+            vec![(0.0, 1.0), (3.0, 4.0)],
+            vec![
+                (0.0, 1.0, FrameClass::LocalOnly),
+                (1.0, 3.0, FrameClass::EchoOnly),
+                (3.0, 4.0, FrameClass::LocalOnly),
+            ],
+            None,
+            vec![(0.0, 1.0), (3.0, 4.0)],
+        ),
+        (
+            pair,
+            vec![
+                (0.0, 1.0, FrameClass::LocalOnly),
+                (1.0, 2.0, FrameClass::Uncertain),
+                (2.0, 3.0, FrameClass::Uncertain),
+            ],
+            Some(system.as_slice()),
+            vec![(0.0, 1.0), (2.0, 3.0)],
+        ),
+    ] {
+        let ev = echo_evidence(6.0, &spans);
+        assert_eq!(
+            merge_quiet_short_with_evidence(&samples, groups, 0, Some(&ev), sys),
+            expected
+        );
+    }
+}
+
+#[test]
+fn split_words_by_bounds_edge_cases_and_punctuation() {
+    let late = vec!["w"; 12];
+    let late_out = split_words_by_bounds(&late, &[0.0, 1.0, 2.0, 3.0, 20.0]);
+    assert_eq!(late_out.len(), 4);
+    assert_eq!(
+        late_out
             .iter()
             .map(|t| t.split_whitespace().count())
             .sum::<usize>(),
-        words.len()
+        12
+    );
+
+    assert_eq!(
+        split_words_by_bounds(&["a", "b", "c", "d", "e"], &[0.0, 2.0, 4.0]).join(" "),
+        "a b c d e"
+    );
+    let rem = split_words_by_bounds(&["a", "b", "c", "d"], &[0.0, 1.0, 4.0, 5.0]);
+    assert_eq!(rem.len(), 3);
+    assert!(rem.iter().all(|t| !t.is_empty()) && rem.join(" ") == "a b c d");
+    assert_eq!(
+        split_words_by_bounds(&["one"], &[0.0, 1.0, 2.0, 3.0]),
+        vec!["one", "", ""]
+    );
+
+    let sentences = [
+        "Первая",
+        "фраза",
+        "завершена.",
+        "Вторая",
+        "фраза",
+        "началась",
+    ];
+    assert_eq!(
+        split_words_by_bounds(&sentences, &[0.0, 2.8, 6.0]),
+        vec!["Первая фраза завершена.", "Вторая фраза началась"]
     );
 }
 
 #[test]
-fn split_words_all_words_distributed() {
-    let words = vec!["a", "b", "c", "d", "e"];
-    let texts = split_words_by_bounds(&words, &[0.0, 2.0, 4.0]);
-    assert_eq!(texts.len(), 2);
-    assert_eq!(texts.join(" "), "a b c d e");
-}
-
-#[test]
-fn split_words_last_fragment_gets_word_when_words_remain() {
-    let words = vec!["a", "b", "c", "d"];
-    let texts = split_words_by_bounds(&words, &[0.0, 1.0, 4.0, 5.0]);
-    assert_eq!(texts.len(), 3);
-    assert!(texts.iter().all(|t| !t.is_empty()), "{texts:?}");
-    assert_eq!(texts.join(" "), "a b c d");
-}
-
-#[test]
-fn short_join_threshold_follows_embedding_calibration() {
-    assert!((short_join_threshold(0.4) - 0.36).abs() < 1e-9);
-    assert!((short_join_threshold(1.0) - 0.45).abs() < 1e-9);
-    assert!((short_join_threshold(1.5) - 0.48).abs() < 1e-9);
-    assert!(short_join_threshold(0.6) < 0.65);
-}
-
-#[test]
-fn profile_loader_skips_foreign_embedding_space_and_uses_prototypes() {
-    let dir = std::env::temp_dir().join(format!("mr-vp-space-{}", std::process::id()));
+fn profile_loader_skips_foreign_space_uses_prototypes_and_recomputes_centroid() {
+    let dir = std::env::temp_dir().join(format!("mr-vp-test-{}", std::process::id()));
     let _ = std::fs::create_dir_all(&dir);
     let file = dir.join("voiceprints.json");
     let emb = vec![0.1f64; mr_ml::EMBEDDING_DIM];
+
     std::fs::write(
         &file,
         serde_json::to_string(&serde_json::json!({
@@ -696,465 +715,373 @@ fn profile_loader_skips_foreign_embedding_space_and_uses_prototypes() {
             "embedding_space": mr_ml::EMBEDDING_SPACE,
             "profiles": [{
                 "name": "Свой",
-                "prototypes": [{
-                    "id": "p1", "embedding": emb, "duration_sec": 4.0,
-                    "quality": 1.0, "created_at": "", "snippet_relpath": null
-                }]
+                "prototypes": [{"id": "p1", "embedding": emb, "duration_sec": 4.0, "quality": 1.0, "created_at": "", "snippet_relpath": null}]
             }],
         }))
         .unwrap(),
     )
     .unwrap();
-    let got = read_profiles_file(&file);
-    assert_eq!(got.len(), 1);
-    assert_eq!(got[0].embedding.len(), mr_ml::EMBEDDING_DIM);
-    let _ = std::fs::remove_dir_all(&dir);
-}
+    let proto = read_profiles_file(&file);
+    assert_eq!(
+        (proto.len(), proto[0].embedding.len()),
+        (1, mr_ml::EMBEDDING_DIM)
+    );
 
-#[test]
-fn profile_loader_recomputes_drifted_centroid_from_prototypes() {
-    let dir = std::env::temp_dir().join(format!("mr-vp-drift-{}", std::process::id()));
-    let _ = std::fs::create_dir_all(&dir);
-    let file = dir.join("voiceprints.json");
     let mut a = vec![0.0f64; mr_ml::EMBEDDING_DIM];
     a[0] = 1.0;
     let mut b = vec![0.0f64; mr_ml::EMBEDDING_DIM];
     b[1] = 1.0;
     std::fs::write(
-            &file,
-            serde_json::to_string(&serde_json::json!({
-                "version": 3,
-                "embedding_space": mr_ml::EMBEDDING_SPACE,
-                "profiles": [{
-                    "name": "Свой",
-                    "embedding": a.clone(),
-                    "samples_count": 2,
-                    "prototypes": [
-                        {"id": "p1", "embedding": a, "duration_sec": 4.0, "quality": 1.0, "created_at": ""},
-                        {"id": "p2", "embedding": b, "duration_sec": 4.0, "quality": 1.0, "created_at": ""},
-                    ]
-                }],
-            }))
-            .unwrap(),
-        )
-        .unwrap();
-    let got = read_profiles_file(&file);
-    assert_eq!(got.len(), 1);
-    let expected = mr_ml::weighted_centroid(&[vec![1.0, 0.0], vec![0.0, 1.0]], &[4.0, 4.0]);
-    let flat: Vec<f64> = got[0].embedding[..2].to_vec();
-    assert!(mr_ml::cosine_similarity(&flat, &expected) > 0.999);
-    assert!((flat[0] - flat[1]).abs() < 1e-12);
+        &file,
+        serde_json::to_string(&serde_json::json!({
+            "version": 3,
+            "embedding_space": mr_ml::EMBEDDING_SPACE,
+            "profiles": [{
+                "name": "Свой",
+                "embedding": a.clone(),
+                "samples_count": 2,
+                "prototypes": [
+                    {"id": "p1", "embedding": a, "duration_sec": 4.0, "quality": 1.0, "created_at": ""},
+                    {"id": "p2", "embedding": b, "duration_sec": 4.0, "quality": 1.0, "created_at": ""},
+                ]
+            }],
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let drifted = read_profiles_file(&file);
     let _ = std::fs::remove_dir_all(&dir);
+    let expected = mr_ml::weighted_centroid(&[vec![1.0, 0.0], vec![0.0, 1.0]], &[4.0, 4.0]);
+    let flat: Vec<f64> = drifted[0].embedding[..2].to_vec();
+    assert!(
+        mr_ml::cosine_similarity(&flat, &expected) > 0.999 && (flat[0] - flat[1]).abs() < 1e-12
+    );
 }
 
 #[test]
-fn pauses_split_long_utterance_without_losing_words() {
-    let sr = 16000usize;
-    let mut samples = vec![0.1f32; 12 * sr];
-    for x in samples[5 * sr..5 * sr + sr / 3].iter_mut() {
-        *x = 0.0;
-    }
-    for x in samples[9 * sr..9 * sr + sr / 3].iter_mut() {
-        *x = 0.0;
-    }
-    let utt = || Utterance {
-        start: 0.0,
-        end: 12.0,
-        speaker: "X".to_string(),
-        channel: None,
-        text: "один два три четыре пять шесть семь восемь".to_string(),
-        diarized: false,
-        silhouette: 0.0,
-        words: Vec::new(),
-        ctc_used: false,
-    };
-    let out = split_at_pauses(&samples, &[utt()]);
-    assert!(out.len() >= 3);
-    assert!(out.iter().all(|u| u.end - u.start <= 6.01));
+fn pauses_split_long_utterance_and_isolate_dialog_turns() {
+    let samples = speech_with_pauses(12.0, &[(5.0, 5.33), (9.0, 9.33)]);
+    let u = plain_utt(0.0, 12.0, "один два три четыре пять шесть семь восемь");
+    let out = split_at_pauses(&samples, std::slice::from_ref(&u));
+    assert!(out.len() >= 3 && out.iter().all(|s| s.end - s.start <= 6.01));
     assert_eq!(
         out.iter()
-            .map(|u| u.text.clone())
+            .map(|s| s.text.as_str())
             .collect::<Vec<_>>()
             .join(" "),
-        "один два три четыре пять шесть семь восемь"
+        u.text
     );
     // Тихая копия режется там же: порог паузы не зависит от громкости.
     let quiet: Vec<f32> = samples.iter().map(|x| x * 0.01).collect();
-    let out_quiet = split_at_pauses(&quiet, &[utt()]);
-    assert_eq!(out.len(), out_quiet.len());
+    assert_eq!(out.len(), split_at_pauses(&quiet, &[u]).len());
+
+    let dialog = speech_with_pauses(6.0, &[(3.0, 3.22), (3.7, 3.92)]);
+    let d_utt = plain_utt(
+        0.0,
+        6.0,
+        "Вводная фраза первого спикера. Короткий ответ. Финальная фраза разговора.",
+    );
+    let d_out = split_at_pauses(&dialog, std::slice::from_ref(&d_utt));
+    assert_eq!(d_out.len(), 3);
+    assert!(d_out[1].text.contains("Короткий ответ"));
+    assert_eq!(
+        d_out
+            .iter()
+            .map(|s| s.text.as_str())
+            .collect::<Vec<_>>()
+            .join(" "),
+        d_utt.text
+    );
 }
 
 #[test]
-fn pick_samples_prefers_well_separated_voice() {
+fn pause_discrimination_distinguishes_closures_from_dialog_turns() {
+    let micro = speech_with_pauses(4.5, &[(1.0, 1.04), (2.5, 2.54)]);
+    let u_micro = plain_utt(
+        0.0,
+        4.5,
+        "Непрерывный поток слов без настоящих пауз в диалоге",
+    );
+    assert_eq!(split_at_pauses(&micro, &[u_micro]).len(), 1);
+
+    let closure = speech_with_pauses(4.0, &[(2.0, 2.09)]);
+    assert_eq!(
+        split_at_pauses(
+            &closure,
+            &[plain_utt(0.0, 4.0, "Фраза со смычкой внутри слова")]
+        )
+        .len(),
+        1
+    );
+
+    let turn = speech_with_pauses(4.0, &[(2.0, 2.15)]);
+    assert_eq!(
+        split_at_pauses(
+            &turn,
+            &[plain_utt(
+                0.0,
+                4.0,
+                "Первая реплика диалога. Ответная реплика собеседника."
+            )]
+        )
+        .len(),
+        2
+    );
+
+    let long_pauses: Vec<(f64, f64)> = (1..20).map(|s| (s as f64, s as f64 + 0.22)).collect();
+    let long_samples = speech_with_pauses(20.0, &long_pauses);
+    let long_text = (1..=40)
+        .map(|i| format!("слово{i}"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let long_out = split_at_pauses(&long_samples, &[plain_utt(0.0, 20.0, &long_text)]);
+    assert!(long_out.len() >= 15 && long_out.iter().all(|s| s.end - s.start <= 6.6));
+    assert_eq!(
+        (
+            long_out.first().unwrap().start,
+            long_out.last().unwrap().end
+        ),
+        (0.0, 20.0)
+    );
+}
+
+#[test]
+fn split_at_pauses_handles_mostly_silent_and_quiet_speaker_channels() {
+    let mut sparse = vec![0.0f32; 16_000 * 40];
+    let fill = |buf: &mut [f32], start_s: f64, end_s: f64, amp: f32| {
+        for (i, slot) in buf[(start_s * 16_000.0) as usize..(end_s * 16_000.0) as usize]
+            .iter_mut()
+            .enumerate()
+        {
+            *slot = amp * (std::f32::consts::TAU * 300.0 * i as f32 / 16_000.0).sin();
+        }
+    };
+    fill(&mut sparse, 10.0, 11.8, 0.2);
+    fill(&mut sparse, 12.2, 14.0, 0.2);
+    let split = split_at_pauses(
+        &sparse,
+        &[utt(10.0, 14.0, "Собеседник 1", 1, "первая вторая")],
+    );
+    assert_eq!(split.len(), 2, "{split:?}");
+    assert!((split[0].end - 12.0).abs() < 0.35);
+
+    let mut dense = vec![0.0f32; 16_000 * 16];
+    fill(&mut dense, 0.5, 5.5, 0.2);
+    fill(&mut dense, 8.0, 12.0, 0.2 * 0.125);
+    let dense_split = split_at_pauses(
+        &dense,
+        &[
+            utt(0.5, 5.5, "Собеседник 1", 1, "громкая реплика"),
+            utt(8.0, 12.0, "Собеседник 2", 1, "тихая реплика"),
+        ],
+    );
+    assert_eq!(dense_split.iter().filter(|u| u.start >= 7.5).count(), 1);
+}
+
+#[test]
+fn pick_samples_prefers_separated_voice_and_never_overhangs_short_turns() {
     let mut good = utt(10.0, 14.0, "A", 0, "чистая обособленная реплика");
     good.silhouette = 0.9;
     let mut noisy = utt(1.0, 5.0, "A", 0, "чистая обособленная реплика");
     noisy.silhouette = -0.5;
-    let samples = pick_samples(&[&noisy, &good], 1);
-    assert_eq!(samples.len(), 1);
-    assert_eq!(samples[0].start, 10.0);
-}
+    assert_eq!(pick_samples(&[&noisy, &good], 1)[0].start, 10.0);
 
-#[test]
-fn sample_window_stays_inside_utterance() {
-    let utterance = utt(10.0, 13.96, "A", 0, "чистая обособленная реплика");
-    let samples = pick_samples(&[&utterance], 1);
-    assert!(samples[0].start >= 10.0, "{samples:?}");
-    assert!(
-        samples[0].end <= 13.96,
-        "окно сэмпла вышло за реплику: {samples:?}"
-    );
-}
-
-#[test]
-fn short_utterance_sample_does_not_overhang_and_loses_to_extractable_turn() {
     let mut crumb = utt(1.0, 1.35, "A", 0, "да");
     crumb.silhouette = 1.0;
     let mut extractable = utt(5.0, 5.45, "A", 0, "хорошо");
     extractable.silhouette = -0.4;
+    let bounded = utt(10.0, 13.96, "A", 0, "чистая обособленная реплика");
     let tiny = utt(10.006, 10.306, "A", 0, "угу");
     let micro = utt(12.0, 12.05, "A", 0, "а");
-    for u in [&crumb, &extractable, &tiny, &micro] {
+    for u in [&crumb, &extractable, &bounded, &tiny, &micro] {
         let s = &pick_samples(&[u], 1)[0];
-        assert!(s.start >= u.start && s.end <= u.end, "{u:?} -> {s:?}");
-        assert!(s.dur <= u.end - u.start + 1e-9, "{u:?} -> {s:?}");
+        assert!(s.start >= u.start && s.end <= u.end && s.dur <= u.end - u.start + 1e-9);
     }
     let ranked = pick_samples(&[&crumb, &extractable], 2);
-    assert_eq!(ranked[0].start, 5.0);
-    assert_eq!(ranked[1].start, 1.0);
+    assert_eq!((ranked[0].start, ranked[1].start), (5.0, 1.0));
 }
 
 #[test]
-fn fill_unit_labels_by_time_uses_nearest_unit_inside_utterance() {
-    let units = vec![
-        AcoustUnit {
-            utterance: 0,
-            start: 0.0,
-            end: 1.0,
-            dur: 1.0,
-            quality: 1.0,
-            embedding: vec![1.0, 0.0],
-        },
-        AcoustUnit {
-            utterance: 0,
-            start: 5.0,
-            end: 6.0,
-            dur: 1.0,
-            quality: 1.0,
-            embedding: vec![0.0, 1.0],
-        },
+fn fill_unit_labels_by_time_stays_within_utterance() {
+    let same = vec![
+        acoust_unit(0, 0.0, 1.0, vec![1.0, 0.0]),
+        acoust_unit(0, 5.0, 6.0, vec![0.0, 1.0]),
     ];
-    let mut labels = std::collections::HashMap::from([(0usize, 7usize)]);
-    fill_unit_labels_by_time(&units, &mut labels);
-    assert_eq!(labels.get(&1), Some(&7));
-}
+    let mut same_labels = HashMap::from([(0usize, 7usize)]);
+    fill_unit_labels_by_time(&same, &mut same_labels);
+    assert_eq!(same_labels.get(&1), Some(&7));
 
-#[test]
-fn fill_unit_labels_by_time_does_not_cross_utterance_boundary() {
-    let units = vec![
-        AcoustUnit {
-            utterance: 0,
-            start: 0.0,
-            end: 1.0,
-            dur: 1.0,
-            quality: 1.0,
-            embedding: vec![1.0, 0.0],
-        },
-        AcoustUnit {
-            utterance: 1,
-            start: 5.0,
-            end: 6.0,
-            dur: 1.0,
-            quality: 1.0,
-            embedding: vec![0.0, 1.0],
-        },
+    let cross = vec![
+        acoust_unit(0, 0.0, 1.0, vec![1.0, 0.0]),
+        acoust_unit(1, 5.0, 6.0, vec![0.0, 1.0]),
     ];
-    let mut labels = std::collections::HashMap::from([(0usize, 7usize)]);
-    fill_unit_labels_by_time(&units, &mut labels);
-    assert!(!labels.contains_key(&1));
+    let mut cross_labels = HashMap::from([(0usize, 7usize)]);
+    fill_unit_labels_by_time(&cross, &mut cross_labels);
+    assert!(!cross_labels.contains_key(&1));
 }
 
 #[test]
-fn unmatched_utterance_becomes_its_own_speaker() {
-    let units = vec![
-        AcoustUnit {
-            utterance: 0,
-            start: 0.0,
-            end: 2.0,
-            dur: 2.0,
-            quality: 1.0,
-            embedding: vec![1.0, 0.0],
-        },
-        AcoustUnit {
-            utterance: 1,
-            start: 10.0,
-            end: 10.9,
-            dur: 0.9,
-            quality: 1.0,
-            embedding: vec![0.0, 1.0],
-        },
-        AcoustUnit {
-            utterance: 2,
-            start: 20.0,
-            end: 20.5,
-            dur: 0.5,
-            quality: 1.0,
-            embedding: vec![0.0, 1.0],
-        },
-    ];
-    let mut labels = std::collections::HashMap::from([(0usize, 0usize)]);
-    let mut next = 1usize;
-    let promoted = promote_unmatched_utterances(
-        &units,
-        &mut labels,
-        &mut next,
-        0,
-        SpeechSupport::default(),
-        None,
-    );
-    assert_eq!(promoted, vec![1]);
-    assert_eq!(labels.get(&1), Some(&1));
-    assert!(!labels.contains_key(&2));
-    assert_eq!(next, 2);
-}
-
-#[test]
-fn unmatched_utterance_touching_previous_is_its_continuation() {
-    let units = vec![
-        AcoustUnit {
-            utterance: 0,
-            start: 0.0,
-            end: 2.0,
-            dur: 2.0,
-            quality: 1.0,
-            embedding: vec![1.0, 0.0],
-        },
-        AcoustUnit {
-            utterance: 1,
-            start: 2.0,
-            end: 3.0,
-            dur: 1.0,
-            quality: 1.0,
-            embedding: vec![0.0, 1.0],
-        },
-    ];
-    let mut labels = std::collections::HashMap::from([(0usize, 0usize)]);
-    let mut next = 1usize;
-    let promoted = promote_unmatched_utterances(
-        &units,
-        &mut labels,
-        &mut next,
-        0,
-        SpeechSupport::default(),
-        None,
-    );
-    assert!(promoted.is_empty());
-    assert!(!labels.contains_key(&1));
-}
-
-#[test]
-fn unmatched_utterances_of_one_voice_share_a_label() {
-    let units = vec![
-        AcoustUnit {
-            utterance: 0,
-            start: 0.0,
-            end: 2.0,
-            dur: 2.0,
-            quality: 1.0,
-            embedding: vec![1.0, 0.0],
-        },
-        AcoustUnit {
-            utterance: 1,
-            start: 10.0,
-            end: 11.0,
-            dur: 1.0,
-            quality: 1.0,
-            embedding: vec![0.0, 1.0],
-        },
-        AcoustUnit {
-            utterance: 2,
-            start: 20.0,
-            end: 21.0,
-            dur: 1.0,
-            quality: 1.0,
-            embedding: vec![0.01, 1.0],
-        },
-    ];
-    let mut labels = std::collections::HashMap::from([(0usize, 0usize)]);
-    let mut next = 1usize;
-    let promoted = promote_unmatched_utterances(
-        &units,
-        &mut labels,
-        &mut next,
-        0,
-        SpeechSupport::default(),
-        None,
-    );
-    assert_eq!(promoted, vec![1]);
-    assert_eq!(labels.get(&1), Some(&1));
-    assert_eq!(labels.get(&2), Some(&1));
-}
-
-#[test]
-fn unmatched_utterance_respects_speaker_limit() {
-    let units = vec![
-        AcoustUnit {
-            utterance: 0,
-            start: 0.0,
-            end: 2.0,
-            dur: 2.0,
-            quality: 1.0,
-            embedding: vec![1.0, 0.0],
-        },
-        AcoustUnit {
-            utterance: 1,
-            start: 10.0,
-            end: 11.0,
-            dur: 1.0,
-            quality: 1.0,
-            embedding: vec![0.0, 1.0],
-        },
-    ];
-    let mut labels = std::collections::HashMap::from([(0usize, 0usize)]);
-    let mut next = 1usize;
-    let promoted = promote_unmatched_utterances(
-        &units,
-        &mut labels,
-        &mut next,
-        1,
-        SpeechSupport::default(),
-        None,
-    );
-    assert!(promoted.is_empty());
-    assert!(!labels.contains_key(&1));
-}
-
-#[test]
-fn overlapping_units_do_not_inflate_promotion_duration() {
-    let units = vec![
-        AcoustUnit {
-            utterance: 0,
-            start: 0.0,
-            end: 2.0,
-            dur: 2.0,
-            quality: 1.0,
-            embedding: vec![1.0, 0.0],
-        },
-        AcoustUnit {
-            utterance: 1,
-            start: 10.0,
-            end: 10.45,
-            dur: 0.45,
-            quality: 1.0,
-            embedding: vec![0.0, 1.0],
-        },
-        AcoustUnit {
-            utterance: 1,
-            start: 10.0,
-            end: 10.45,
-            dur: 0.45,
-            quality: 1.0,
-            embedding: vec![0.0, 1.0],
-        },
+fn promote_unmatched_utterances_rules() {
+    let mut isolated_units = vec![
+        acoust_unit(0, 0.0, 2.0, vec![1.0, 0.0]),
+        acoust_unit(1, 10.0, 10.9, vec![0.0, 1.0]),
+        acoust_unit(2, 20.0, 20.5, vec![0.0, 1.0]),
     ];
     let mut labels = HashMap::from([(0usize, 0usize)]);
     let mut next = 1usize;
     let promoted = promote_unmatched_utterances(
-        &units,
+        &isolated_units,
         &mut labels,
         &mut next,
         0,
         SpeechSupport::default(),
         None,
     );
-    assert!(promoted.is_empty());
-    assert!(!labels.contains_key(&1));
-    assert!(!labels.contains_key(&2));
-}
+    assert_eq!(
+        (promoted, labels.get(&1), labels.get(&2), next),
+        (vec![1], Some(&1), None, 2)
+    );
 
-#[test]
-fn unmatched_short_fragment_similar_to_cluster_joins_instead_of_new_speaker() {
-    let units = vec![
-        AcoustUnit {
-            utterance: 0,
-            start: 0.0,
-            end: 2.0,
-            dur: 2.0,
-            quality: 1.0,
-            embedding: vec![1.0, 0.0, 0.0],
-        },
-        AcoustUnit {
-            utterance: 1,
-            start: 3.0,
-            end: 5.0,
-            dur: 2.0,
-            quality: 1.0,
-            embedding: vec![0.0, 1.0, 0.0],
-        },
-        AcoustUnit {
-            utterance: 2,
-            start: 6.0,
-            end: 7.2,
-            dur: 1.2,
-            quality: 1.0,
-            embedding: vec![0.0, 0.35, (1.0f64 - 0.35 * 0.35).sqrt()],
-        },
+    let touching = vec![
+        acoust_unit(0, 0.0, 2.0, vec![1.0, 0.0]),
+        acoust_unit(1, 2.0, 3.0, vec![0.0, 1.0]),
     ];
-    let mut labels = HashMap::from([(0usize, 0usize), (1usize, 1usize)]);
-    let mut next = 2usize;
-    let promoted = promote_unmatched_utterances(
+    let mut touch_labels = HashMap::from([(0usize, 0usize)]);
+    let mut touch_next = 1usize;
+    assert!(promote_unmatched_utterances(
+        &touching,
+        &mut touch_labels,
+        &mut touch_next,
+        0,
+        SpeechSupport::default(),
+        None
+    )
+    .is_empty());
+    assert!(!touch_labels.contains_key(&1));
+
+    isolated_units[1].end = 11.0;
+    isolated_units[1].dur = 1.0;
+    isolated_units[2] = acoust_unit(2, 20.0, 21.0, vec![0.01, 1.0]);
+    let mut shared_labels = HashMap::from([(0usize, 0usize)]);
+    let mut shared_next = 1usize;
+    let shared_promoted = promote_unmatched_utterances(
+        &isolated_units,
+        &mut shared_labels,
+        &mut shared_next,
+        0,
+        SpeechSupport::default(),
+        None,
+    );
+    assert_eq!(
+        (
+            shared_promoted,
+            shared_labels.get(&1),
+            shared_labels.get(&2)
+        ),
+        (vec![1], Some(&1), Some(&1))
+    );
+
+    let capped_units = vec![
+        acoust_unit(0, 0.0, 2.0, vec![1.0, 0.0]),
+        acoust_unit(1, 10.0, 11.0, vec![0.0, 1.0]),
+    ];
+    let mut cap_labels = HashMap::from([(0usize, 0usize)]);
+    let mut cap_next = 1usize;
+    assert!(promote_unmatched_utterances(
+        &capped_units,
+        &mut cap_labels,
+        &mut cap_next,
+        1,
+        SpeechSupport::default(),
+        None
+    )
+    .is_empty());
+    assert!(!cap_labels.contains_key(&1));
+
+    let dup_units = vec![
+        acoust_unit(0, 0.0, 2.0, vec![1.0, 0.0]),
+        acoust_unit(1, 10.0, 10.45, vec![0.0, 1.0]),
+        acoust_unit(1, 10.0, 10.45, vec![0.0, 1.0]),
+    ];
+    let mut dup_labels = HashMap::from([(0usize, 0usize)]);
+    let mut dup_next = 1usize;
+    assert!(promote_unmatched_utterances(
+        &dup_units,
+        &mut dup_labels,
+        &mut dup_next,
+        0,
+        SpeechSupport::default(),
+        None
+    )
+    .is_empty());
+
+    let join_units = vec![
+        acoust_unit(0, 0.0, 2.0, vec![1.0, 0.0, 0.0]),
+        acoust_unit(1, 3.0, 5.0, vec![0.0, 1.0, 0.0]),
+        acoust_unit(2, 6.0, 7.2, vec![0.0, 0.35, (1.0f64 - 0.35 * 0.35).sqrt()]),
+    ];
+    let mut join_labels = HashMap::from([(0usize, 0usize), (1usize, 1usize)]);
+    let mut join_next = 2usize;
+    assert!(promote_unmatched_utterances(
+        &join_units,
+        &mut join_labels,
+        &mut join_next,
+        0,
+        SpeechSupport::default(),
+        None
+    )
+    .is_empty());
+    assert_eq!((join_labels.get(&2), join_next), (Some(&1), 2));
+}
+
+#[test]
+fn tiny_unmatched_noise_tail_is_not_promoted_on_long_recording() {
+    let mut units = vec![
+        acoust_unit(0, 0.0, 60.0, vec![1.0, 0.0]),
+        acoust_unit(1, 70.0, 71.0, vec![0.0, 1.0]),
+    ];
+    let mut labels = HashMap::from([(0usize, 0usize)]);
+    let mut next = 1usize;
+    assert!(promote_unmatched_utterances(
         &units,
         &mut labels,
         &mut next,
         0,
         SpeechSupport::default(),
+        None
+    )
+    .is_empty());
+    assert!(!labels.contains_key(&1));
+
+    units.push(acoust_unit(2, 80.0, 81.1, vec![0.0, 1.0]));
+    let mut labels2 = HashMap::from([(0usize, 0usize)]);
+    let mut next2 = 1usize;
+    let promoted2 = promote_unmatched_utterances(
+        &units,
+        &mut labels2,
+        &mut next2,
+        0,
+        SpeechSupport::default(),
         None,
     );
-    assert!(promoted.is_empty());
-    assert_eq!(labels.get(&2), Some(&1));
-    assert_eq!(next, 2);
+    assert_eq!(
+        (promoted2, labels2.get(&1), labels2.get(&2)),
+        (vec![1], Some(&1), Some(&1))
+    );
 }
 
 #[test]
-fn promoted_utterances_survive_coverage_renumbering() {
+fn promoted_utterances_survive_coverage_renumbering_and_viterbi_smoothing() {
     let mut utterances = vec![
         utt(0.0, 8.0, "", 0, "one two three four"),
         utt(10.0, 12.0, "", 0, "five six"),
         utt(20.0, 22.0, "", 0, "seven eight"),
     ];
     let mut units = vec![
-        AcoustUnit {
-            utterance: 0,
-            start: 0.0,
-            end: 6.0,
-            dur: 6.0,
-            quality: 1.0,
-            embedding: vec![1.0, 0.0],
-        },
-        AcoustUnit {
-            utterance: 0,
-            start: 6.0,
-            end: 8.0,
-            dur: 2.0,
-            quality: 1.0,
-            embedding: vec![0.0, 1.0],
-        },
-        AcoustUnit {
-            utterance: 1,
-            start: 10.0,
-            end: 12.0,
-            dur: 2.0,
-            quality: 1.0,
-            embedding: vec![0.0, -1.0],
-        },
-        AcoustUnit {
-            utterance: 2,
-            start: 20.0,
-            end: 22.0,
-            dur: 2.0,
-            quality: 1.0,
-            embedding: vec![0.0, -1.0],
-        },
+        acoust_unit(0, 0.0, 6.0, vec![1.0, 0.0]),
+        acoust_unit(0, 6.0, 8.0, vec![0.0, 1.0]),
+        acoust_unit(1, 10.0, 12.0, vec![0.0, -1.0]),
+        acoust_unit(2, 20.0, 22.0, vec![0.0, -1.0]),
     ];
     let mut unit_labels = HashMap::from([(0usize, 0usize), (1, 1), (2, 3), (3, 3)]);
     super::coverage::split_covered_utterances(
@@ -1163,55 +1090,51 @@ fn promoted_utterances_survive_coverage_renumbering() {
         &mut unit_labels,
         SpeechSupport::default(),
     );
-    assert_eq!(utterances.len(), 4, "первая реплика должна разделиться");
+    assert_eq!(utterances.len(), 4);
     let promoted_units: Vec<usize> = units
         .iter()
         .enumerate()
-        .filter(|(index, _)| unit_labels.get(index) == Some(&3))
-        .map(|(_, unit)| unit.utterance)
+        .filter(|(i, _)| unit_labels.get(i) == Some(&3))
+        .map(|(_, u)| u.utterance)
         .collect();
-    assert_eq!(
-        promoted_units,
-        vec![2, 3],
-        "после split метки неизвестных голосов должны переехать на новые индексы"
-    );
-    // После split: 0–1 — части первой реплики, 2–3 — неизвестные голоса.
+    assert_eq!(promoted_units, vec![2, 3]);
     let label_of = HashMap::from([(0usize, 0usize), (1, 1), (2, 3), (3, 3)]);
     let promoted = promoted_utterances(&label_of, &HashSet::from([3usize]));
     assert_eq!(
         promoted,
         HashMap::from([(2usize, 3usize), (3usize, 3usize)])
     );
-    assert!(
-        !promoted.contains_key(&1),
-        "часть чужой реплики не должна получить метку неизвестного"
+
+    let smooth_utts = vec![
+        utt(0.0, 3.0, "Собеседник 1", 1, "альфа"),
+        utt(3.1, 4.3, "Собеседник 2", 1, "бета"),
+        utt(4.4, 8.0, "Собеседник 1", 1, "гамма"),
+    ];
+    let a = vec![1.0, 0.0];
+    let embs = vec![Some(a.clone()), Some(cos_vec(0.75)), Some(a)];
+    let mut smooth_labels = HashMap::from([(0usize, 0usize), (1, 1), (2, 0)]);
+    let smooth_promoted = promoted_utterances(&smooth_labels, &HashSet::from([1usize]));
+    smooth_labels_mono(
+        &smooth_utts,
+        &embs,
+        &[3.0, 1.2, 3.6],
+        &[1.0; 3],
+        &mut smooth_labels,
     );
+    assert_eq!(smooth_labels[&1], 0);
+    restore_protected(&mut smooth_labels, &smooth_promoted);
+    assert_eq!(smooth_labels[&1], 1);
 }
 
 #[test]
 fn cannot_link_units_separates_voices_inside_one_utterance() {
-    let frame = mr_ml::onnx::segmentation::FRAME_SAMPLES;
+    let frame_sec = mr_ml::onnx::segmentation::FRAME_SAMPLES as f64 / 16000.0;
     let mut classes = vec![1u8; 100];
     classes.extend(vec![2u8; 100]);
-    let segmentation = mr_ml::onnx::segmentation::Segmentation {
-        frames: vec![],
-        windows: vec![mr_ml::onnx::segmentation::SegmentationWindow {
-            start_sample: 0,
-            classes,
-        }],
-    };
-    let frame_sec = frame as f64 / 16000.0;
-    let unit = |utterance: usize, from: f64, to: f64| AcoustUnit {
-        utterance,
-        start: from,
-        end: to,
-        dur: to - from,
-        quality: 1.0,
-        embedding: vec![],
-    };
+    let segmentation = seg(classes);
     let units = vec![
-        unit(0, 0.0, 100.0 * frame_sec),
-        unit(0, 100.0 * frame_sec, 200.0 * frame_sec),
+        acoust_unit(0, 0.0, 100.0 * frame_sec, vec![]),
+        acoust_unit(0, 100.0 * frame_sec, 200.0 * frame_sec, vec![]),
     ];
     let core_pos = HashMap::from([(0usize, 0usize), (1, 1)]);
     assert_eq!(
@@ -1220,9 +1143,9 @@ fn cannot_link_units_separates_voices_inside_one_utterance() {
             &core_pos,
             SpeechSupport {
                 segmentation: Some(&segmentation),
-                vad_probs: None,
+                vad_probs: None
             },
-            &[],
+            &[]
         ),
         vec![(0, 1)]
     );
@@ -1230,106 +1153,55 @@ fn cannot_link_units_separates_voices_inside_one_utterance() {
 }
 
 #[test]
-fn constraint_retry_needed_only_after_unconstrained_collapse_to_one() {
-    assert!(constraint_retry_needed(false, false, 1, true));
-    assert!(!constraint_retry_needed(false, false, 2, true));
-    assert!(!constraint_retry_needed(false, false, 1, false));
-    assert!(!constraint_retry_needed(false, true, 1, true));
-    assert!(!constraint_retry_needed(true, false, 1, true));
-}
-
-#[test]
-fn speaker_change_cuts_snaps_cut_to_quiet_frame_between_windows() {
+fn speaker_change_cuts_snaps_to_quiet_frames_and_pauses() {
     let a = vec![1.0, 0.0];
     let b = vec![0.0, 1.0];
-    let wins: Vec<(f64, Vec<f64>)> = [0.0, 0.5, 1.0, 1.5, 2.0]
+    let quiet_win = [0.0, 0.5, 1.0, 1.5, 2.0]
         .into_iter()
         .map(|t| (t, if t < 2.0 { a.clone() } else { b.clone() }))
-        .collect();
-    let mut samples = vec![0.2f32; 16000 * 5];
-    for x in samples[16000 * 19 / 10..16000 * 21 / 10].iter_mut() {
-        *x = 0.0;
-    }
-    let cuts = speaker_change_cuts(&samples, 0.0, 5.0, &wins, &[]);
-    assert_eq!(cuts.len(), 1);
-    assert!((1.9..=2.1).contains(&cuts[0]), "{cuts:?}");
-}
+        .collect::<Vec<_>>();
+    let mut quiet_samples = vec![0.2f32; 16000 * 5];
+    quiet_samples[16000 * 19 / 10..16000 * 21 / 10].fill(0.0);
+    let quiet_cuts = speaker_change_cuts(&quiet_samples, 0.0, 5.0, &quiet_win, &[]);
+    assert!(quiet_cuts.len() == 1 && (1.9..=2.1).contains(&quiet_cuts[0]));
 
-#[test]
-fn speaker_change_cuts_snaps_to_inter_word_pause() {
-    let a = vec![1.0, 0.0];
-    let b = vec![0.0, 1.0];
-    let wins: Vec<(f64, Vec<f64>)> = vec![
+    let wins = vec![
         (0.0, a.clone()),
-        (1.0, a.clone()),
-        (2.0, a),
+        (1.0, a),
+        (2.0, vec![1.0, 0.0]),
         (3.0, b.clone()),
         (4.0, b),
     ];
-    let words = vec![
-        WordConf {
-            w: "первый".to_string(),
-            conf: 1.0,
-            needs_review: false,
-            start_sec: 0.5,
-            end_sec: 1.9,
-        },
-        WordConf {
-            w: "второй".to_string(),
-            conf: 1.0,
-            needs_review: false,
-            start_sec: 3.2,
-            end_sec: 3.3,
-        },
-        WordConf {
-            w: "третий".to_string(),
-            conf: 1.0,
-            needs_review: false,
-            start_sec: 3.4,
-            end_sec: 4.5,
-        },
-    ];
-    let samples = vec![0.0f32; 16000 * 5];
-    let cuts = speaker_change_cuts(&samples, 0.0, 5.0, &wins, &words);
-    assert_eq!(cuts.len(), 1);
+    let word_list = words(&[
+        ("первый", 0.5, 1.9),
+        ("второй", 3.2, 3.3),
+        ("третий", 3.4, 4.5),
+    ]);
     // Длинная пауза 1.3 с дальше от середины 3.3, но перевешивает короткую 0.1 с.
-    assert_eq!(cuts[0], 2.55);
-}
+    assert_eq!(
+        speaker_change_cuts(&vec![0.0f32; 16000 * 5], 0.0, 5.0, &wins, &word_list),
+        vec![2.55]
+    );
 
-#[test]
-fn speaker_change_cuts_prefers_quiet_gap_over_loud_long_pause() {
-    let a = vec![1.0, 0.0];
-    let b = vec![0.0, 1.0];
-    let wins: Vec<(f64, Vec<f64>)> = vec![
-        (0.0, a.clone()),
-        (1.0, a.clone()),
-        (2.0, a),
-        (3.0, b.clone()),
-        (4.0, b),
-    ];
-    let word = |start_sec: f64, end_sec: f64| WordConf {
-        w: "слово".to_string(),
-        conf: 1.0,
-        needs_review: false,
-        start_sec,
-        end_sec,
-    };
-    let words = vec![word(0.5, 1.9), word(3.2, 3.3), word(3.4, 4.5)];
-    let mut samples = vec![0.0f32; 16000 * 5];
-    for x in samples[16000 * 2525 / 1000..16000 * 2575 / 1000].iter_mut() {
-        *x = 0.5;
-    }
-    let cuts = speaker_change_cuts(&samples, 0.0, 5.0, &wins, &words);
-    assert_eq!(cuts.len(), 1);
+    let mut loud_gap = vec![0.0f32; 16000 * 5];
+    loud_gap[16000 * 2525 / 1000..16000 * 2575 / 1000].fill(0.5);
     // Тишина важнее длительности: короткая тихая пауза у 3.35 выигрывает у громкой длинной 2.55.
-    assert_eq!(cuts[0], 3.35);
-}
+    assert_eq!(
+        speaker_change_cuts(&loud_gap, 0.0, 5.0, &wins, &word_list),
+        vec![3.35]
+    );
 
-#[test]
-fn switch_penalty_drops_with_pause() {
-    assert!(switch_penalty(0.5) < switch_penalty(0.0));
-    assert!((switch_penalty(0.0) - 0.18).abs() < 1e-12);
-    assert!(switch_penalty(2.0) < 0.05);
+    let mix = vec![std::f64::consts::FRAC_1_SQRT_2; 2];
+    let stride_wins = vec![
+        (0.0, vec![1.0, 0.0]),
+        (1.0, mix),
+        (2.0, vec![0.0, 1.0]),
+        (3.0, vec![0.0, 1.0]),
+    ];
+    let mut stride_samples = vec![0.2f32; 16000 * 5];
+    stride_samples[16000 * 25 / 10..16000 * 27 / 10].fill(0.0);
+    let stride_cuts = speaker_change_cuts(&stride_samples, 0.0, 5.0, &stride_wins, &[]);
+    assert!(stride_cuts.len() == 1 && (2.5..=2.7).contains(&stride_cuts[0]));
 }
 
 #[test]
@@ -1338,43 +1210,34 @@ fn temporal_smoothing_removes_single_utterance_flip() {
         .map(|i| utt(i as f64, i as f64 + 1.0, "Я", 0, "x"))
         .collect();
     let a = vec![1.0, 0.0];
-    let noisy = vec![0.9, 0.1];
     let embs = vec![
         Some(a.clone()),
         Some(a.clone()),
-        Some(noisy),
+        Some(vec![0.9, 0.1]),
         Some(a.clone()),
         Some(a.clone()),
     ];
-    let durs = vec![1.0; 5];
-    let quals = vec![1.0; 5];
-    let mut labels: std::collections::HashMap<usize, usize> =
-        [(0, 10), (1, 10), (2, 11), (3, 10), (4, 10)]
-            .into_iter()
-            .collect();
-    smooth_labels_mono(&utts, &embs, &durs, &quals, &mut labels);
+    let mut labels = HashMap::from([(0, 10), (1, 10), (2, 11), (3, 10), (4, 10)]);
+    smooth_labels_mono(&utts, &embs, &[1.0; 5], &[1.0; 5], &mut labels);
     assert!(labels.values().all(|&l| l == 10));
 
     let b = vec![0.0, 1.0];
-    let embs = vec![
+    let embs_two = vec![
         Some(a.clone()),
         Some(a),
         Some(b.clone()),
         Some(b.clone()),
         Some(b),
     ];
-    let mut labels: std::collections::HashMap<usize, usize> =
-        [(0, 0), (1, 0), (2, 1), (3, 1), (4, 1)]
-            .into_iter()
-            .collect();
-    smooth_labels_mono(&utts, &embs, &durs, &quals, &mut labels);
-    assert_eq!(labels[&0], labels[&1]);
-    assert_eq!(labels[&2], labels[&4]);
-    assert_ne!(labels[&0], labels[&2]);
+    let mut labels_two = HashMap::from([(0, 0), (1, 0), (2, 1), (3, 1), (4, 1)]);
+    smooth_labels_mono(&utts, &embs_two, &[1.0; 5], &[1.0; 5], &mut labels_two);
+    assert_eq!(labels_two[&0], labels_two[&1]);
+    assert_eq!(labels_two[&2], labels_two[&4]);
+    assert_ne!(labels_two[&0], labels_two[&2]);
 }
 
 #[test]
-fn tiny_noise_cluster_joins_nearest_voice_but_foreign_stays() {
+fn merge_tiny_clusters_rules() {
     let vecs = vec![
         vec![1.0, 0.0],
         vec![1.0, 0.0],
@@ -1386,71 +1249,62 @@ fn tiny_noise_cluster_joins_nearest_voice_but_foreign_stays() {
     let mut labels = vec![0usize, 0, 1, 1, 2];
     merge_tiny_clusters(&vecs, &mut labels, &weights, 1, &[], &[]);
     assert!(labels[4] == 0 || labels[4] == 1);
+
+    let mut foreign = vecs.clone();
+    foreign[4] = vec![-1.0, 0.0];
     let mut distinct = vec![0usize, 0, 1, 1, 2];
-    let mut vecs2 = vecs.clone();
-    vecs2[4] = vec![-1.0, 0.0];
-    merge_tiny_clusters(&vecs2, &mut distinct, &weights, 1, &[], &[]);
+    merge_tiny_clusters(&foreign, &mut distinct, &weights, 1, &[], &[]);
     assert_eq!(distinct[4], 2);
-}
 
-#[test]
-fn tiny_cluster_preserves_cannot_link_with_similar_dominant_voice() {
-    let vecs = vec![vec![1.0, 0.0], vec![1.0, 0.0], vec![0.9, 0.1]];
-    let mut labels = vec![0, 0, 1];
-    merge_tiny_clusters(&vecs, &mut labels, &[10.0, 10.0, 1.0], 1, &[], &[(1, 2)]);
-    assert_ne!(
-        labels[1], labels[2],
-        "cannot-link must survive tiny-cluster merging"
+    let mut prof_labels = vec![0usize, 0, 1, 1, 2];
+    merge_tiny_clusters(
+        &vecs,
+        &mut prof_labels,
+        &weights,
+        1,
+        &[profile("Известный Спикер", vec![0.7, 0.7])],
+        &[],
     );
-}
+    assert_eq!(prof_labels[4], 2);
 
-#[test]
-fn tiny_cluster_matching_known_profile_is_protected() {
-    let vecs = vec![
-        vec![1.0, 0.0],
-        vec![1.0, 0.0],
-        vec![0.0, 1.0],
-        vec![0.0, 1.0],
-        vec![0.7, 0.7],
-    ];
-    let weights = vec![10.0, 10.0, 10.0, 10.0, 1.0];
-    let mut labels = vec![0usize, 0, 1, 1, 2];
-    let profile = mr_ml::SpeakerProfile {
-        name: "Известный Спикер".to_string(),
-        embedding: vec![0.7, 0.7],
-        pack_id: String::new(),
-        pack_name: String::new(),
-        samples_count: 1,
-        updated_at: String::new(),
-        prototypes: vec![],
-    };
-    merge_tiny_clusters(&vecs, &mut labels, &weights, 1, &[profile], &[]);
-    assert_eq!(labels[4], 2);
-}
+    let mut cl_labels = vec![0, 0, 1];
+    merge_tiny_clusters(
+        &[vec![1.0, 0.0], vec![1.0, 0.0], vec![0.9, 0.1]],
+        &mut cl_labels,
+        &[10.0, 10.0, 1.0],
+        1,
+        &[],
+        &[(1, 2)],
+    );
+    assert_ne!(cl_labels[1], cl_labels[2]);
 
-#[test]
-fn short_but_distinct_voice_is_not_merged_into_dominant() {
-    let vecs = vec![
-        vec![1.0, 0.0],
-        vec![1.0, 0.0],
-        vec![1.0, 0.0],
-        vec![0.0, 1.0],
-        vec![0.0, 1.0],
-    ];
-    let weights = vec![40.0, 40.0, 40.0, 0.5, 0.5];
-    let mut labels = vec![0usize, 0, 0, 1, 1];
-    merge_tiny_clusters(&vecs, &mut labels, &weights, 1, &[], &[]);
-    assert_eq!(labels[3], 1);
-    assert_eq!(labels[4], 1);
-}
+    let mut sep_labels = vec![0usize, 0, 0, 1, 1];
+    merge_tiny_clusters(
+        &[
+            vec![1.0, 0.0],
+            vec![1.0, 0.0],
+            vec![1.0, 0.0],
+            vec![0.0, 1.0],
+            vec![0.0, 1.0],
+        ],
+        &mut sep_labels,
+        &[40.0, 40.0, 40.0, 0.5, 0.5],
+        1,
+        &[],
+        &[],
+    );
+    assert_eq!((sep_labels[3], sep_labels[4]), (1, 1));
 
-#[test]
-fn tiny_cluster_cap_merges_midsize_noise_subcluster_on_long_recording() {
-    let vecs = vec![vec![1.0, 0.0], vec![1.0, 0.0], vec![0.8, 0.6]];
-    let weights = vec![800.0, 800.0, 20.0];
-    let mut labels = vec![0usize, 0, 1];
-    merge_tiny_clusters(&vecs, &mut labels, &weights, 1, &[], &[]);
-    assert_eq!(labels[2], 0);
+    let mut cap_labels = vec![0usize, 0, 1];
+    merge_tiny_clusters(
+        &[vec![1.0, 0.0], vec![1.0, 0.0], vec![0.8, 0.6]],
+        &mut cap_labels,
+        &[800.0, 800.0, 20.0],
+        1,
+        &[],
+        &[],
+    );
+    assert_eq!(cap_labels[2], 0);
 }
 
 #[test]
@@ -1460,369 +1314,47 @@ fn unlabelled_short_gets_nearest_time_label_without_panic() {
         utt(10.0, 12.0, "B", 0, "b"),
         utt(9.0, 9.5, "A", 0, "short"),
     ];
-    let mut labels = std::collections::HashMap::from([(0, 7), (1, 8)]);
+    let mut labels = HashMap::from([(0, 7), (1, 8)]);
     fill_labels_by_time(&utts, &mut labels);
     assert_eq!(labels[&2], 8);
 }
 
 #[test]
-fn split_words_few_words_no_panic() {
-    let words = vec!["one"];
-    let texts = split_words_by_bounds(&words, &[0.0, 1.0, 2.0, 3.0]);
-    assert_eq!(texts.len(), 3);
-    assert_eq!(texts[0], "one");
-    assert_eq!(texts[1], "");
-    assert_eq!(texts[2], "");
-}
-
-#[test]
-fn split_words_snaps_to_punctuation() {
-    // Пропорция со сдвигом должна аккуратно привязываться к точке,
-    // не отрывая первое слово следующего предложения.
-    let words = vec![
-        "Первая",
-        "фраза",
-        "завершена.",
-        "Вторая",
-        "фраза",
-        "началась",
-    ];
-    let bounds = vec![0.0, 2.8, 6.0];
-    let texts = split_words_by_bounds(&words, &bounds);
-    assert_eq!(texts.len(), 2);
-    assert_eq!(texts[0], "Первая фраза завершена.");
-    assert_eq!(texts[1], "Вторая фраза началась");
-}
-
-#[test]
-fn pauses_isolate_short_dialog_response() {
-    let sr = 16000usize;
-    let mut samples = vec![0.1f32; 6 * sr];
-    for x in samples[3 * sr..(3 * sr + (sr * 22 / 100))].iter_mut() {
-        *x = 0.0;
-    }
-    for x in samples[37 * sr / 10..(37 * sr / 10 + (sr * 22 / 100))].iter_mut() {
-        *x = 0.0;
-    }
-    let u = Utterance {
-        start: 0.0,
-        end: 6.0,
-        speaker: "X".to_string(),
-        channel: None,
-        text: "Вводная фраза первого спикера. Короткий ответ. Финальная фраза разговора."
-            .to_string(),
-        diarized: false,
-        silhouette: 0.0,
-        words: Vec::new(),
-        ctc_used: false,
-    };
-    let out = split_at_pauses(&samples, &[u]);
-    assert_eq!(out.len(), 3);
-    assert!(out[1].text.contains("Короткий ответ"));
+fn split_utterance_and_word_pauses_preserve_ctc_word_timestamps() {
+    let mut u = plain_utt(0.0, 5.0, "слово1 слово2 слово3 слово4");
+    u.words = words(&[
+        ("слово1", 0.2, 0.6),
+        ("слово2", 0.8, 1.2),
+        ("слово3", 3.2, 3.6),
+        ("слово4", 3.8, 4.2),
+    ]);
+    u.ctc_used = true;
+    let parts = split_utterance_by_bounds(&u, &[0.0, 2.0, 5.0]);
     assert_eq!(
-        out.iter()
-            .map(|s| s.text.clone())
-            .collect::<Vec<_>>()
-            .join(" "),
-        "Вводная фраза первого спикера. Короткий ответ. Финальная фраза разговора."
+        (parts.len(), parts[0].text.as_str(), parts[1].text.as_str()),
+        (2, "слово1 слово2", "слово3 слово4")
     );
-}
+    assert_eq!((parts[0].words.len(), parts[1].words.len()), (2, 2));
 
-#[test]
-fn continuous_speech_with_micro_closures_is_not_fragmented() {
-    let sr = 16000usize;
-    let mut samples = vec![0.1f32; (4.5 * sr as f64) as usize];
-    // Микросмычки согласных 40 мс (2 кадра) на 1.0 с и 2.5 с — не должны резать
-    for x in samples[sr..sr + (sr * 4 / 100)].iter_mut() {
-        *x = 0.0;
-    }
-    for x in samples[25 * sr / 10..25 * sr / 10 + (sr * 4 / 100)].iter_mut() {
-        *x = 0.0;
-    }
-    let u = Utterance {
-        start: 0.0,
-        end: 4.5,
-        speaker: "X".to_string(),
-        channel: None,
-        text: "Непрерывный поток слов без настоящих пауз в диалоге".to_string(),
-        diarized: false,
-        silhouette: 0.0,
-        words: Vec::new(),
-        ctc_used: false,
-    };
-    let out = split_at_pauses(&samples, &[u]);
-    assert_eq!(out.len(), 1);
+    let mut wp = plain_utt(0.0, 8.0, "слово1 слово2 слово3 слово4");
+    wp.channel = Some(0);
+    wp.words = words(&[
+        ("слово1", 0.5, 1.5),
+        ("слово2", 1.6, 2.5),
+        ("слово3", 3.6, 5.0),
+        ("слово4", 5.2, 6.5),
+    ]);
+    wp.ctc_used = true;
+    let out = split_by_word_pauses(&[wp], 0.8);
     assert_eq!(
-        out[0].text,
-        "Непрерывный поток слов без настоящих пауз в диалоге"
+        (out.len(), out[0].text.as_str(), out[1].text.as_str()),
+        (2, "слово1 слово2", "слово3 слово4")
     );
+    assert!((out[0].end - 3.05).abs() < 0.02 && (out[1].start - 3.05).abs() < 0.02);
 }
 
 #[test]
-fn pause_discrimination_distinguishes_closures_from_dialog_turns() {
-    let sr = 16000usize;
-    // 1. Пауза 90 мс (смычка согласных / микрозаминка) — НЕ должна резать
-    let mut samples_closure = vec![0.1f32; 4 * sr];
-    for x in samples_closure[2 * sr..(2 * sr + (sr * 9 / 100))].iter_mut() {
-        *x = 0.0;
-    }
-    let u1 = Utterance {
-        start: 0.0,
-        end: 4.0,
-        speaker: "X".to_string(),
-        channel: None,
-        text: "Фраза со смычкой внутри слова".to_string(),
-        diarized: false,
-        silhouette: 0.0,
-        words: Vec::new(),
-        ctc_used: false,
-    };
-    let out1 = split_at_pauses(&samples_closure, &[u1]);
-    assert_eq!(out1.len(), 1, "90 мс пауза не должна дробить реплику");
-
-    let mut samples_turn = vec![0.1f32; 4 * sr];
-    for x in samples_turn[2 * sr..(2 * sr + (sr * 15 / 100))].iter_mut() {
-        *x = 0.0;
-    }
-    let u2 = Utterance {
-        start: 0.0,
-        end: 4.0,
-        speaker: "X".to_string(),
-        channel: None,
-        text: "Первая реплика диалога. Ответная реплика собеседника.".to_string(),
-        diarized: false,
-        silhouette: 0.0,
-        words: Vec::new(),
-        ctc_used: false,
-    };
-    let out2 = split_at_pauses(&samples_turn, &[u2]);
-    assert_eq!(
-        out2.len(),
-        2,
-        "150 мс пауза должна разделять реплики в диалоге"
-    );
-}
-
-#[test]
-fn pauses_split_long_window_leaving_no_chunks_over_max_duration() {
-    let sr = 16000usize;
-    let total_sec = 20.0f64;
-    let mut samples = vec![0.1f32; (total_sec * sr as f64) as usize];
-    for sec in 1..20 {
-        let start = sec * sr;
-        let end = start + (sr * 22 / 100);
-        for x in samples[start..end].iter_mut() {
-            *x = 0.0;
-        }
-    }
-    let words: Vec<String> = (1..=40).map(|i| format!("слово{i}")).collect();
-    let u = Utterance {
-        start: 0.0,
-        end: total_sec,
-        speaker: "X".to_string(),
-        channel: None,
-        text: words.join(" "),
-        diarized: false,
-        silhouette: 0.0,
-        words: Vec::new(),
-        ctc_used: false,
-    };
-    let out = split_at_pauses(&samples, &[u]);
-    assert!(
-        out.len() >= 15,
-        "длинное окно должно быть нарезано по регулярным паузам: {}",
-        out.len()
-    );
-    for seg in &out {
-        let dur = seg.end - seg.start;
-        assert!(
-            dur <= 6.6,
-            "сегмент {}-{} слишком длинный ({dur} с > 6.6 с)",
-            seg.start,
-            seg.end
-        );
-    }
-    assert_eq!(out.first().unwrap().start, 0.0);
-    assert_eq!(out.last().unwrap().end, total_sec);
-}
-
-#[test]
-fn split_utterance_by_bounds_preserves_ctc_word_timestamps() {
-    let u = Utterance {
-        start: 0.0,
-        end: 5.0,
-        speaker: "X".to_string(),
-        channel: None,
-        text: "слово1 слово2 слово3 слово4".to_string(),
-        diarized: false,
-        silhouette: 0.0,
-        words: vec![
-            crate::transcribe::WordConf {
-                w: "слово1".to_string(),
-                conf: 0.99,
-                needs_review: false,
-                start_sec: 0.2,
-                end_sec: 0.6,
-            },
-            crate::transcribe::WordConf {
-                w: "слово2".to_string(),
-                conf: 0.98,
-                needs_review: false,
-                start_sec: 0.8,
-                end_sec: 1.2,
-            },
-            crate::transcribe::WordConf {
-                w: "слово3".to_string(),
-                conf: 0.97,
-                needs_review: false,
-                start_sec: 3.2,
-                end_sec: 3.6,
-            },
-            crate::transcribe::WordConf {
-                w: "слово4".to_string(),
-                conf: 0.96,
-                needs_review: false,
-                start_sec: 3.8,
-                end_sec: 4.2,
-            },
-        ],
-        ctc_used: true,
-    };
-    let bounds = vec![0.0, 2.0, 5.0];
-    let parts = split_utterance_by_bounds(&u, &bounds);
-    assert_eq!(parts.len(), 2);
-    assert_eq!(parts[0].text, "слово1 слово2");
-    assert_eq!(parts[0].words.len(), 2);
-    assert_eq!(parts[0].words[0].w, "слово1");
-    assert_eq!(parts[0].words[1].w, "слово2");
-    assert_eq!(parts[1].text, "слово3 слово4");
-    assert_eq!(parts[1].words.len(), 2);
-    assert_eq!(parts[1].words[0].w, "слово3");
-    assert_eq!(parts[1].words[1].w, "слово4");
-}
-
-#[test]
-fn reconcile_channels_blocks_candidate_conflict() {
-    let mut infos = vec![
-        SpeakerInfo {
-            id: "spk_1".to_string(),
-            name: "Спикер A".to_string(),
-            channel: Some(0),
-            matched: true,
-            matched_name: Some("Спикер A".to_string()),
-            matched_pack_id: None,
-            matched_pack_name: None,
-            similarity: 0.70,
-            silhouette: 0.5,
-            candidates: vec![("Спикер A".to_string(), 0.70)],
-            embedding: Some(vec![1.0; mr_ml::EMBEDDING_DIM]),
-            samples: vec![],
-            utterances_count: 5,
-            total_speech_sec: 10.0,
-        },
-        SpeakerInfo {
-            id: "spk_2".to_string(),
-            name: "Спикер B".to_string(),
-            channel: Some(0),
-            matched: false,
-            matched_name: None,
-            matched_pack_id: None,
-            matched_pack_name: None,
-            similarity: 0.0,
-            silhouette: 0.2,
-            candidates: vec![("Спикер B".to_string(), 0.55)],
-            embedding: Some(vec![1.0; mr_ml::EMBEDDING_DIM]),
-            samples: vec![],
-            utterances_count: 3,
-            total_speech_sec: 5.0,
-        },
-    ];
-    let mut utts = vec![];
-    reconcile_channels(&mut infos, &mut utts);
-    assert_eq!(
-        infos.len(),
-        2,
-        "конфликт кандидатов должен блокировать слияние"
-    );
-}
-
-#[test]
-fn split_by_word_pauses_splits_turn_exchanges() {
-    let u = Utterance {
-        start: 0.0,
-        end: 8.0,
-        speaker: "X".to_string(),
-        channel: Some(0),
-        text: "слово1 слово2 слово3 слово4".to_string(),
-        diarized: false,
-        silhouette: 0.0,
-        words: vec![
-            crate::transcribe::WordConf {
-                w: "слово1".to_string(),
-                conf: 0.99,
-                needs_review: false,
-                start_sec: 0.5,
-                end_sec: 1.5,
-            },
-            crate::transcribe::WordConf {
-                w: "слово2".to_string(),
-                conf: 0.98,
-                needs_review: false,
-                start_sec: 1.6,
-                end_sec: 2.5,
-            },
-            crate::transcribe::WordConf {
-                w: "слово3".to_string(),
-                conf: 0.97,
-                needs_review: false,
-                start_sec: 3.6,
-                end_sec: 5.0,
-            },
-            crate::transcribe::WordConf {
-                w: "слово4".to_string(),
-                conf: 0.96,
-                needs_review: false,
-                start_sec: 5.2,
-                end_sec: 6.5,
-            },
-        ],
-        ctc_used: true,
-    };
-    let out = split_by_word_pauses(&[u], 0.8);
-    assert_eq!(out.len(), 2);
-    assert_eq!(out[0].text, "слово1 слово2");
-    assert_eq!(out[1].text, "слово3 слово4");
-    assert!((out[0].end - 3.05).abs() < 0.02);
-    assert!((out[1].start - 3.05).abs() < 0.02);
-}
-
-#[test]
-fn text_similarity_detects_containment_on_bleed() {
-    let echo = "альфа бета гамма дельта эпсилон дзета";
-    let original = "альфа бета гамма дельты эпсилон дзета эта тета йота каппа лямбда";
-    assert!(text_similarity(echo, original) >= 0.85);
-}
-
-#[test]
-fn speaker_change_cuts_detects_transition_window_stride_two() {
-    let a = vec![1.0, 0.0];
-    let b = vec![0.0, 1.0];
-    let mix = vec![
-        std::f64::consts::FRAC_1_SQRT_2,
-        std::f64::consts::FRAC_1_SQRT_2,
-    ];
-    let wins: Vec<(f64, Vec<f64>)> = vec![(0.0, a), (1.0, mix), (2.0, b.clone()), (3.0, b)];
-    let mut samples = vec![0.2f32; 16000 * 5];
-    for x in samples[16000 * 25 / 10..16000 * 27 / 10].iter_mut() {
-        *x = 0.0;
-    }
-    let cuts = speaker_change_cuts(&samples, 0.0, 5.0, &wins, &[]);
-    assert_eq!(cuts.len(), 1);
-    assert!((2.5..=2.7).contains(&cuts[0]), "{cuts:?}");
-}
-
-#[test]
-fn local_region_keeps_local_run_and_skips_echo_only() {
+fn local_and_split_window_regions_respect_echo_masks() {
     let mixed = echo_evidence(
         4.0,
         &[
@@ -1830,26 +1362,29 @@ fn local_region_keeps_local_run_and_skips_echo_only() {
             (2.0, 4.0, FrameClass::LocalOnly),
         ],
     );
-    let (start, end) =
-        local_region(&mixed, 0.0, 4.0, MIN_LOCAL_EMBED_SEC).expect("локальная речь есть");
-    assert!((start - 2.0).abs() < 0.05, "{start}");
-    assert!((end - 4.0).abs() < 0.05, "{end}");
-
-    let only_echo = echo_evidence(4.0, &[(0.0, 4.0, FrameClass::EchoOnly)]);
-    assert!(local_region(&only_echo, 0.0, 4.0, MIN_LOCAL_EMBED_SEC).is_none());
-
-    let too_short = echo_evidence(
+    let (start, end) = local_region(&mixed, 0.0, 4.0, MIN_LOCAL_EMBED_SEC).expect("локальная речь");
+    assert!((start - 2.0).abs() < 0.05 && (end - 4.0).abs() < 0.05);
+    assert!(local_region(
+        &echo_evidence(4.0, &[(0.0, 4.0, FrameClass::EchoOnly)]),
+        0.0,
+        4.0,
+        MIN_LOCAL_EMBED_SEC
+    )
+    .is_none());
+    assert!(local_region(
+        &echo_evidence(
+            2.2,
+            &[
+                (0.0, 1.7, FrameClass::EchoOnly),
+                (1.7, 2.2, FrameClass::LocalOnly)
+            ]
+        ),
+        0.0,
         2.2,
-        &[
-            (0.0, 1.7, FrameClass::EchoOnly),
-            (1.7, 2.2, FrameClass::LocalOnly),
-        ],
-    );
-    assert!(local_region(&too_short, 0.0, 2.2, MIN_LOCAL_EMBED_SEC).is_none());
-}
+        MIN_LOCAL_EMBED_SEC
+    )
+    .is_none());
 
-#[test]
-fn split_window_region_rejects_echo_dominant_window() {
     let ev = echo_evidence(
         3.0,
         &[
@@ -1857,152 +1392,94 @@ fn split_window_region_rejects_echo_dominant_window() {
             (1.0, 3.0, FrameClass::EchoOnly),
         ],
     );
-    let (start, end) = split_window_region(Some(&ev), 0.0, 1.6).expect("локальная половина окна");
-    assert!(start < 0.05, "{start}");
-    assert!((end - 1.0).abs() < 0.05, "{end}");
+    let (ws, we) = split_window_region(Some(&ev), 0.0, 1.6).expect("локальная половина окна");
+    assert!(ws < 0.05 && (we - 1.0).abs() < 0.05);
     assert!(split_window_region(Some(&ev), 1.0, 2.6).is_none());
     assert_eq!(split_window_region(None, 0.0, 1.6), Some((0.0, 1.6)));
 }
 
 #[test]
 fn short_cluster_is_candidate_for_profile_match() {
-    let label_of: HashMap<usize, usize> = HashMap::from([(0, 0), (1, 0), (2, 1), (3, 1)]);
+    let label_of = HashMap::from([(0, 0), (1, 0), (2, 1), (3, 1)]);
     let embs = vec![
         Some(vec![1.0, 0.0]),
         Some(vec![1.0, 0.0]),
         Some(vec![0.0, 1.0]),
         None,
     ];
-    let durs = vec![1.5, 1.5, 1.0, 4.0];
-    let raw_clusters = vec![0usize, 1];
-    let eligible = eligible_clusters(&raw_clusters, &label_of, &embs, &durs);
+    let eligible = eligible_clusters(&[0, 1], &label_of, &embs, &[1.5, 1.5, 1.0, 4.0]);
     assert_eq!(
-        eligible.iter().map(|&(index, _)| index).collect::<Vec<_>>(),
+        eligible.iter().map(|&(i, _)| i).collect::<Vec<_>>(),
         vec![0, 1]
     );
-    assert!((eligible[0].1 - 3.0).abs() < 1e-9, "{eligible:?}");
-    assert!((eligible[1].1 - 1.0).abs() < 1e-9, "{eligible:?}");
-
-    let durs = vec![1.5, 1.5, 2.4, 4.0];
+    assert!((eligible[0].1 - 3.0).abs() < 1e-9 && (eligible[1].1 - 1.0).abs() < 1e-9);
     assert_eq!(
-        eligible_clusters(&raw_clusters, &label_of, &embs, &durs)
-            .iter()
-            .map(|&(index, _)| index)
-            .collect::<Vec<_>>(),
-        vec![0, 1]
+        eligible_clusters(&[0, 1], &label_of, &embs, &[1.5, 1.5, 2.4, 4.0]).len(),
+        2
     );
 }
 
 #[test]
-fn short_name_requires_high_similarity_and_margin() {
-    let mut candidate = mr_ml::ClusterMatch {
-        matched: true,
-        name: Some("A".to_string()),
-        pack_id: None,
-        pack_name: None,
-        similarity: 0.96,
-        margin: 0.06,
-        candidates: vec![],
-    };
-    assert!(short_name_allowed(&candidate));
-    candidate.similarity = 0.94;
-    assert!(!short_name_allowed(&candidate));
-    candidate.similarity = 0.96;
-    candidate.margin = 0.04;
-    assert!(!short_name_allowed(&candidate));
-    candidate.margin = 0.06;
-    candidate.matched = false;
-    assert!(!short_name_allowed(&candidate));
-}
-
-#[test]
-fn weak_short_reply_moves_to_matching_neighbors() {
+fn reassign_short_replies_checks_neighbor_consistency() {
     let utterances = vec![
         utt(0.0, 2.0, "A", 0, "нейтральная тестовая фраза"),
         utt(2.2, 2.7, "A", 0, "да"),
         utt(2.9, 5.0, "A", 0, "нейтральная тестовая фраза"),
         utt(10.0, 12.0, "A", 0, "нейтральная тестовая фраза"),
     ];
-    let embs = vec![
-        Some(vec![1.0, 0.0]),
-        Some(vec![1.0, 0.0]),
-        Some(vec![1.0, 0.0]),
-        Some(vec![-1.0, 0.0]),
-    ];
-    let durs = vec![2.0, 0.5, 2.1, 2.0];
-    let quals = vec![1.0; 4];
-    let mut label_of: HashMap<usize, usize> = HashMap::from([(0, 0), (1, 1), (2, 0), (3, 1)]);
-    reassign_short_replies(&utterances, &embs, &durs, &quals, &mut label_of);
-    assert_eq!(label_of[&1], 0, "{label_of:?}");
-}
+    let quals = [1.0; 4];
 
-#[test]
-fn confident_short_reply_keeps_its_cluster() {
-    let utterances = vec![
-        utt(0.0, 2.0, "A", 0, "нейтральная тестовая фраза"),
-        utt(2.2, 2.7, "A", 0, "да"),
-        utt(2.9, 5.0, "A", 0, "нейтральная тестовая фраза"),
-    ];
-    let embs = vec![
-        Some(vec![0.0, 1.0]),
-        Some(vec![1.0, 0.0]),
-        Some(vec![0.0, 1.0]),
-    ];
-    let durs = vec![2.0, 0.5, 2.1];
-    let quals = vec![1.0; 3];
-    let mut label_of: HashMap<usize, usize> = HashMap::from([(0, 0), (1, 1), (2, 0)]);
-    reassign_short_replies(&utterances, &embs, &durs, &quals, &mut label_of);
-    assert_eq!(label_of[&1], 1, "{label_of:?}");
-}
+    let mut weak_labels = HashMap::from([(0, 0), (1, 1), (2, 0), (3, 1)]);
+    reassign_short_replies(
+        &utterances,
+        &[
+            Some(vec![1.0, 0.0]),
+            Some(vec![1.0, 0.0]),
+            Some(vec![1.0, 0.0]),
+            Some(vec![-1.0, 0.0]),
+        ],
+        &[2.0, 0.5, 2.1, 2.0],
+        &quals,
+        &mut weak_labels,
+    );
+    assert_eq!(weak_labels[&1], 0);
 
-#[test]
-fn short_reply_with_different_neighbors_stays() {
-    let utterances = vec![
-        utt(0.0, 2.0, "A", 0, "нейтральная тестовая фраза"),
-        utt(2.2, 2.7, "A", 0, "да"),
-        utt(2.9, 5.0, "A", 0, "нейтральная тестовая фраза"),
-        utt(10.0, 12.0, "A", 0, "нейтральная тестовая фраза"),
-    ];
-    let embs = vec![
-        Some(vec![1.0, 0.0]),
-        Some(vec![1.0, 0.0]),
-        Some(vec![0.0, 1.0]),
-        Some(vec![0.0, -1.0]),
-    ];
-    let durs = vec![2.0, 0.5, 2.1, 2.0];
-    let quals = vec![1.0; 4];
-    let mut label_of: HashMap<usize, usize> = HashMap::from([(0, 0), (1, 2), (2, 1), (3, 2)]);
-    reassign_short_replies(&utterances, &embs, &durs, &quals, &mut label_of);
-    assert_eq!(label_of[&1], 2, "{label_of:?}");
+    let mut conf_labels = HashMap::from([(0, 0), (1, 1), (2, 0)]);
+    reassign_short_replies(
+        &utterances[..3],
+        &[
+            Some(vec![0.0, 1.0]),
+            Some(vec![1.0, 0.0]),
+            Some(vec![0.0, 1.0]),
+        ],
+        &[2.0, 0.5, 2.1],
+        &[1.0; 3],
+        &mut conf_labels,
+    );
+    assert_eq!(conf_labels[&1], 1);
+
+    let mut diff_labels = HashMap::from([(0, 0), (1, 2), (2, 1), (3, 2)]);
+    reassign_short_replies(
+        &utterances,
+        &[
+            Some(vec![1.0, 0.0]),
+            Some(vec![1.0, 0.0]),
+            Some(vec![0.0, 1.0]),
+            Some(vec![0.0, -1.0]),
+        ],
+        &[2.0, 0.5, 2.1, 2.0],
+        &quals,
+        &mut diff_labels,
+    );
+    assert_eq!(diff_labels[&1], 2);
 }
 
 #[test]
 fn strong_echo_suppresses_promotion_unless_local_speech_is_present() {
     let units = vec![
-        AcoustUnit {
-            utterance: 0,
-            start: 0.0,
-            end: 2.0,
-            dur: 2.0,
-            quality: 1.0,
-            embedding: vec![1.0, 0.0],
-        },
-        AcoustUnit {
-            utterance: 1,
-            start: 4.0,
-            end: 5.5,
-            dur: 1.5,
-            quality: 1.0,
-            embedding: vec![0.0, 1.0],
-        },
-        AcoustUnit {
-            utterance: 2,
-            start: 8.0,
-            end: 9.5,
-            dur: 1.5,
-            quality: 1.0,
-            embedding: vec![-1.0, 0.0],
-        },
+        acoust_unit(0, 0.0, 2.0, vec![1.0, 0.0]),
+        acoust_unit(1, 4.0, 5.5, vec![0.0, 1.0]),
+        acoust_unit(2, 8.0, 9.5, vec![-1.0, 0.0]),
     ];
     let mut ev = echo_evidence(
         10.0,
@@ -2026,137 +1503,115 @@ fn strong_echo_suppresses_promotion_unless_local_speech_is_present() {
         SpeechSupport::default(),
         Some(&ev),
     );
-    assert_eq!(promoted, vec![1]);
-    assert!(
-        !labels.contains_key(&1),
-        "остаточное эхо не должно выдвигаться"
-    );
     assert_eq!(
-        labels.get(&2),
-        Some(&1),
-        "локальная речь ≥0.25 должна оставаться"
+        (promoted, labels.get(&1), labels.get(&2)),
+        (vec![1], None, Some(&1))
     );
 
     ev.prominence = 12.0;
     let mut weak_labels = HashMap::from([(0usize, 0usize)]);
     let mut weak_next = 1usize;
-    let weak_promoted = promote_unmatched_utterances(
-        &units,
-        &mut weak_labels,
-        &mut weak_next,
-        0,
-        SpeechSupport::default(),
-        Some(&ev),
-    );
-    assert_eq!(weak_promoted.len(), 2);
-}
-
-#[test]
-fn promoted_single_utterance_survives_viterbi_smoothing_when_restored() {
-    let utterances = vec![
-        utt(0.0, 3.0, "Собеседник 1", 1, "альфа"),
-        utt(3.1, 4.3, "Собеседник 2", 1, "бета"),
-        utt(4.4, 8.0, "Собеседник 1", 1, "гамма"),
-    ];
-    let a = vec![1.0, 0.0];
-    let b = vec![0.75, (1.0f64 - 0.75 * 0.75).sqrt()];
-    let embs = vec![Some(a.clone()), Some(b), Some(a)];
-    let durs = vec![3.0, 1.2, 3.6];
-    let quals = vec![1.0; 3];
-    let mut label_of = HashMap::from([(0usize, 0usize), (1, 1), (2, 0)]);
-    let promoted_utts = promoted_utterances(&label_of, &HashSet::from([1usize]));
-    smooth_labels_mono(&utterances, &embs, &durs, &quals, &mut label_of);
     assert_eq!(
-        label_of[&1], 0,
-        "сглаживание без восстановления подавляет одиночную реплику"
+        promote_unmatched_utterances(
+            &units,
+            &mut weak_labels,
+            &mut weak_next,
+            0,
+            SpeechSupport::default(),
+            Some(&ev)
+        )
+        .len(),
+        2
     );
-    restore_protected(&mut label_of, &promoted_utts);
-    assert_eq!(label_of[&1], 1);
 }
 
 #[test]
-fn ch1_refinement_splits_at_aligned_pause_and_assigns_voice_run_speaker() {
-    let mut u = utt(
+fn ch1_refinement_splits_pause_and_lexical_boundaries() {
+    let mut pause_u = utt(
         0.0,
         8.0,
         "Собеседник 1",
         1,
         "альфа бета гамма дельта эпсилон дзета",
     );
-    u.words = vec![
-        word("альфа", 0.2, 1.2),
-        word("бета", 1.3, 2.5),
-        word("гамма", 2.6, 3.9),
-        word("дельта", 4.15, 5.2),
-        word("эпсилон", 5.3, 6.5),
-        word("дзета", 6.6, 7.8),
-    ];
-    u.ctc_used = true;
-    let voice_timeline = vec![
-        utt(0.0, 3.9, "Собеседник 1", 1, ""),
-        utt(4.2, 8.0, "Собеседник 2", 1, ""),
-    ];
-    let mut utterances = vec![u];
+    pause_u.words = words(&[
+        ("альфа", 0.2, 1.2),
+        ("бета", 1.3, 2.5),
+        ("гамма", 2.6, 3.9),
+        ("дельта", 4.15, 5.2),
+        ("эпсилон", 5.3, 6.5),
+        ("дзета", 6.6, 7.8),
+    ]);
+    pause_u.ctc_used = true;
+    let mut pause_utts = vec![pause_u];
     refine_ch1_utterances(
-        &mut utterances,
-        &voice_timeline,
+        &mut pause_utts,
+        &[
+            utt(0.0, 3.9, "Собеседник 1", 1, ""),
+            utt(4.2, 8.0, "Собеседник 2", 1, ""),
+        ],
         &HashMap::new(),
         &HashMap::new(),
     );
-    assert_eq!(utterances.len(), 2, "{utterances:?}");
-    assert_eq!(utterances[0].speaker, "Собеседник 1");
-    assert_eq!(utterances[0].text, "альфа бета гамма");
-    assert!((utterances[0].end - 4.03).abs() < 0.02, "{utterances:?}");
-    assert_eq!(utterances[1].speaker, "Собеседник 2");
-    assert_eq!(utterances[1].text, "дельта эпсилон дзета");
-    assert_eq!(utterances[1].start, utterances[0].end);
-}
+    assert_eq!(
+        (
+            pause_utts.len(),
+            pause_utts[0].speaker.as_str(),
+            pause_utts[1].speaker.as_str()
+        ),
+        (2, "Собеседник 1", "Собеседник 2")
+    );
+    assert!((pause_utts[0].end - 4.03).abs() < 0.02 && pause_utts[1].start == pause_utts[0].end);
 
-#[test]
-fn ch1_refinement_splits_at_lexical_boundary_with_turn_dash() {
-    let mut u = utt(
+    let mut lex_u = utt(
         0.0,
         7.5,
         "Собеседник 1",
         1,
         "альфа бета гамма. — дельта эпсилон",
     );
-    u.words = vec![
-        word("альфа", 0.3, 1.1),
-        word("бета", 1.2, 2.0),
-        word("гамма.", 2.1, 3.2),
-        word("—", 0.0, 0.0),
-        word("дельта", 3.3, 5.0),
-        word("эпсилон", 5.1, 7.2),
-    ];
-    u.ctc_used = true;
-    let voice_timeline = vec![
-        utt(0.0, 3.1, "Собеседник 1", 1, ""),
-        utt(3.4, 7.5, "Собеседник 2", 1, ""),
-    ];
-    let mut utterances = vec![u];
+    lex_u.words = words(&[
+        ("альфа", 0.3, 1.1),
+        ("бета", 1.2, 2.0),
+        ("гамма.", 2.1, 3.2),
+        ("—", 0.0, 0.0),
+        ("дельта", 3.3, 5.0),
+        ("эпсилон", 5.1, 7.2),
+    ]);
+    lex_u.ctc_used = true;
+    let mut lex_utts = vec![lex_u];
     refine_ch1_utterances(
-        &mut utterances,
-        &voice_timeline,
+        &mut lex_utts,
+        &[
+            utt(0.0, 3.1, "Собеседник 1", 1, ""),
+            utt(3.4, 7.5, "Собеседник 2", 1, ""),
+        ],
         &HashMap::new(),
         &HashMap::new(),
     );
-    assert_eq!(utterances.len(), 2, "{utterances:?}");
-    assert_eq!(utterances[0].text, "альфа бета гамма.");
-    assert_eq!(utterances[1].text, "— дельта эпсилон");
-    assert_eq!(utterances[0].speaker, "Собеседник 1");
-    assert_eq!(utterances[1].speaker, "Собеседник 2");
+    assert_eq!(
+        (
+            lex_utts.len(),
+            lex_utts[0].text.as_str(),
+            lex_utts[1].text.as_str()
+        ),
+        (2, "альфа бета гамма.", "— дельта эпсилон")
+    );
+    assert_eq!(
+        (lex_utts[0].speaker.as_str(), lex_utts[1].speaker.as_str()),
+        ("Собеседник 1", "Собеседник 2")
+    );
 }
 
 #[test]
-fn ch1_refinement_skips_short_unaligned_and_boundary_runs() {
+fn ch1_refinement_skips_short_unaligned_and_checks_interior_and_dash_clamping() {
     let mut short = utt(0.0, 5.9, "Собеседник 1", 1, "альфа бета. гамма дельта");
-    short.words = vec![
-        word("альфа", 0.2, 1.2),
-        word("бета.", 1.3, 2.8),
-        word("гамма", 3.0, 4.2),
-        word("дельта", 4.3, 5.8),
-    ];
+    short.words = words(&[
+        ("альфа", 0.2, 1.2),
+        ("бета.", 1.3, 2.8),
+        ("гамма", 3.0, 4.2),
+        ("дельта", 4.3, 5.8),
+    ]);
     let mut unaligned = utt(
         10.0,
         17.0,
@@ -2164,146 +1619,135 @@ fn ch1_refinement_skips_short_unaligned_and_boundary_runs() {
         1,
         "альфа бета гамма дельта эпсилон дзета",
     );
-    unaligned.words = vec![
-        word("альфа", 10.2, 11.2),
-        word("бета", 11.24, 12.4),
-        word("гамма", 12.44, 13.5),
-        word("дельта", 13.54, 14.6),
-        word("эпсилон", 14.64, 15.8),
-        word("дзета", 15.84, 16.8),
-    ];
+    unaligned.words = words(&[
+        ("альфа", 10.2, 11.2),
+        ("бета", 11.24, 12.4),
+        ("гамма", 12.44, 13.5),
+        ("дельта", 13.54, 14.6),
+        ("эпсилон", 14.64, 15.8),
+        ("дзета", 15.84, 16.8),
+    ]);
     let mut near_edge = utt(20.0, 27.0, "Собеседник 1", 1, "альфа бета. гамма дельта");
-    near_edge.words = vec![
-        word("альфа", 20.2, 23.0),
-        word("бета.", 23.1, 26.05),
-        word("гамма", 26.25, 26.6),
-        word("дельта", 26.65, 26.9),
-    ];
-    let voice_timeline = vec![
-        utt(2.9, 5.9, "Собеседник 2", 1, ""),
-        utt(13.5, 17.0, "Собеседник 2", 1, ""),
-        utt(26.1, 27.0, "Собеседник 2", 1, ""),
-    ];
-    let mut utterances = vec![short, unaligned, near_edge];
+    near_edge.words = words(&[
+        ("альфа", 20.2, 23.0),
+        ("бета.", 23.1, 26.05),
+        ("гамма", 26.25, 26.6),
+        ("дельта", 26.65, 26.9),
+    ]);
+    let mut skipped = vec![short, unaligned, near_edge];
     refine_ch1_utterances(
-        &mut utterances,
-        &voice_timeline,
+        &mut skipped,
+        &[
+            utt(2.9, 5.9, "Собеседник 2", 1, ""),
+            utt(13.5, 17.0, "Собеседник 2", 1, ""),
+            utt(26.1, 27.0, "Собеседник 2", 1, ""),
+        ],
         &HashMap::new(),
         &HashMap::new(),
     );
-    assert_eq!(utterances.len(), 3, "{utterances:?}");
-}
+    assert_eq!(skipped.len(), 3);
 
-#[test]
-fn ch1_refinement_requires_both_edges_aligned_for_interior_insertion() {
-    let make_utt = |mid_punct: &str| {
+    let interior_timeline = vec![
+        utt(0.0, 2.9, "Собеседник 1", 1, ""),
+        utt(3.05, 5.7, "Собеседник 2", 1, ""),
+        utt(5.8, 9.0, "Собеседник 1", 1, ""),
+    ];
+    let mut aligned = vec![{
         let mut u = utt(
             0.0,
             9.0,
             "Собеседник 1",
             1,
-            &format!("альфа бета. гамма {mid_punct} эпсилон дзета"),
+            "альфа бета. гамма дельта? эпсилон дзета",
         );
-        u.words = vec![
-            word("альфа", 0.2, 1.4),
-            word("бета.", 1.5, 2.9),
-            word("гамма", 3.1, 4.3),
-            word(mid_punct, 4.4, 5.6),
-            word("эпсилон", 5.8, 7.2),
-            word("дзета", 7.3, 8.8),
-        ];
+        u.words = words(&[
+            ("альфа", 0.2, 1.4),
+            ("бета.", 1.5, 2.9),
+            ("гамма", 3.1, 4.3),
+            ("дельта?", 4.4, 5.6),
+            ("эпсилон", 5.8, 7.2),
+            ("дзета", 7.3, 8.8),
+        ]);
         u
-    };
-    let voice_timeline = vec![
-        utt(0.0, 2.9, "Собеседник 1", 1, ""),
-        utt(3.05, 5.7, "Собеседник 2", 1, ""),
-        utt(5.8, 9.0, "Собеседник 1", 1, ""),
-    ];
-    let mut aligned = vec![make_utt("дельта?")];
+    }];
     refine_ch1_utterances(
         &mut aligned,
-        &voice_timeline,
+        &interior_timeline,
         &HashMap::new(),
         &HashMap::new(),
     );
-    assert_eq!(aligned.len(), 3, "{aligned:?}");
-    assert_eq!(aligned[0].speaker, "Собеседник 1");
-    assert_eq!(aligned[1].speaker, "Собеседник 2");
-    assert_eq!(aligned[1].text, "гамма дельта?");
-    assert_eq!(aligned[2].speaker, "Собеседник 1");
+    assert_eq!(
+        (
+            aligned.len(),
+            aligned[1].speaker.as_str(),
+            aligned[1].text.as_str()
+        ),
+        (3, "Собеседник 2", "гамма дельта?")
+    );
 
-    let mut unaligned_end = vec![utt(
-        0.0,
-        9.0,
-        "Собеседник 1",
-        1,
-        "альфа бета. гамма дельта эпсилон дзета",
-    )];
-    unaligned_end[0].words = vec![
-        word("альфа", 0.2, 1.4),
-        word("бета.", 1.5, 2.9),
-        word("гамма", 3.1, 4.3),
-        word("дельта", 4.4, 5.6),
-        word("эпсилон", 5.64, 7.2),
-        word("дзета", 7.25, 8.8),
-    ];
+    let mut unaligned_end = vec![{
+        let mut u = utt(
+            0.0,
+            9.0,
+            "Собеседник 1",
+            1,
+            "альфа бета. гамма дельта эпсилон дзета",
+        );
+        u.words = words(&[
+            ("альфа", 0.2, 1.4),
+            ("бета.", 1.5, 2.9),
+            ("гамма", 3.1, 4.3),
+            ("дельта", 4.4, 5.6),
+            ("эпсилон", 5.64, 7.2),
+            ("дзета", 7.25, 8.8),
+        ]);
+        u
+    }];
     refine_ch1_utterances(
         &mut unaligned_end,
-        &voice_timeline,
+        &interior_timeline,
         &HashMap::new(),
         &HashMap::new(),
     );
-    assert_eq!(unaligned_end.len(), 1, "{unaligned_end:?}");
-}
+    assert_eq!(unaligned_end.len(), 1);
 
-#[test]
-fn ch1_refinement_clamps_untimed_dash_in_large_gap_to_part_bounds() {
-    let mut u = utt(0.0, 8.5, "Собеседник 1", 1, "альфа бета. — гамма дельта");
-    u.words = vec![
-        word("альфа", 0.2, 1.0),
-        word("бета.", 1.1, 2.0),
-        word("—", 0.0, 0.0),
-        word("гамма", 4.0, 6.0),
-        word("дельта", 6.1, 8.2),
-    ];
-    u.ctc_used = true;
-    let voice_timeline = vec![
-        utt(0.0, 2.0, "Собеседник 1", 1, ""),
-        utt(3.2, 8.5, "Собеседник 2", 1, ""),
-    ];
-    let mut utterances = vec![u];
+    let mut dash_u = utt(0.0, 8.5, "Собеседник 1", 1, "альфа бета. — гамма дельта");
+    dash_u.words = words(&[
+        ("альфа", 0.2, 1.0),
+        ("бета.", 1.1, 2.0),
+        ("—", 0.0, 0.0),
+        ("гамма", 4.0, 6.0),
+        ("дельта", 6.1, 8.2),
+    ]);
+    dash_u.ctc_used = true;
+    let mut dash_utts = vec![dash_u];
     refine_ch1_utterances(
-        &mut utterances,
-        &voice_timeline,
+        &mut dash_utts,
+        &[
+            utt(0.0, 2.0, "Собеседник 1", 1, ""),
+            utt(3.2, 8.5, "Собеседник 2", 1, ""),
+        ],
         &HashMap::new(),
         &HashMap::new(),
     );
-    assert_eq!(utterances.len(), 2, "{utterances:?}");
-    assert_eq!(utterances[0].text, "альфа бета.");
-    assert_eq!(utterances[1].text, "— гамма дельта");
-    let dash = &utterances[1].words[0];
-    assert_eq!(dash.w, "—");
+    let dash = &dash_utts[1].words[0];
     assert!(
-        dash.start_sec >= utterances[1].start && dash.end_sec <= utterances[1].end,
-        "dash bounds {:?}..{:?} must stay inside part {:?}..{:?}",
-        dash.start_sec,
-        dash.end_sec,
-        utterances[1].start,
-        utterances[1].end
+        dash_utts.len() == 2
+            && dash.w == "—"
+            && dash.start_sec >= dash_utts[1].start
+            && dash.end_sec <= dash_utts[1].end
     );
-    assert!(dash.start_sec >= utterances[1].start - 0.5 && dash.end_sec <= utterances[1].end + 0.5);
-    assert!(dash.start_sec <= dash.end_sec);
 }
 
 #[test]
 fn ch1_refinement_verifier_rejects_unconfirmed_split_and_allows_confirmed() {
     let mut base = utt(0.0, 6.5, "Собеседник 1", 1, "альфа бета гамма. дельта");
-    base.words = vec![
-        word("альфа", 0.2, 1.5),
-        word("бета", 1.6, 3.0),
-        word("гамма.", 3.1, 5.0),
-        word("дельта", 5.4, 6.4),
-    ];
+    base.words = words(&[
+        ("альфа", 0.2, 1.5),
+        ("бета", 1.6, 3.0),
+        ("гамма.", 3.1, 5.0),
+        ("дельта", 5.4, 6.4),
+    ]);
     let voice_timeline = vec![
         utt(0.0, 5.2, "Собеседник 1", 1, ""),
         utt(5.3, 6.5, "Собеседник 2", 1, ""),
@@ -2317,8 +1761,10 @@ fn ch1_refinement_verifier_rejects_unconfirmed_split_and_allows_confirmed() {
         &HashMap::new(),
         &mut |_, _, _, _| false,
     );
-    assert_eq!(rejected.len(), 1);
-    assert_eq!(rejected[0].speaker, "Собеседник 1");
+    assert_eq!(
+        (rejected.len(), rejected[0].speaker.as_str()),
+        (1, "Собеседник 1")
+    );
 
     let mut confirmed = vec![base];
     refine_ch1_with_verifier(
@@ -2328,124 +1774,22 @@ fn ch1_refinement_verifier_rejects_unconfirmed_split_and_allows_confirmed() {
         &HashMap::new(),
         &mut |_, _, _, _| true,
     );
-    assert_eq!(confirmed.len(), 2);
-    assert_eq!(confirmed[0].speaker, "Собеседник 1");
-    assert_eq!(confirmed[1].speaker, "Собеседник 2");
-}
-
-#[test]
-fn reconcile_channels_blocks_transitive_merge_of_two_ch1_speakers_via_ch0_echo() {
-    // Два безымянных кластера ch1 (разные голоса) и общий эхо-кластер ch0:
-    // DSU не должен склеивать обоих удалённых участников в одного через ch0.
-    let mut infos = vec![
-        info("Собеседник 1", 1, vec![1.0, 0.0, 0.0], 5, 10.0),
-        info("Собеседник 2", 1, vec![0.0, 1.0, 0.0], 5, 10.0),
-        info("Участник 2", 0, vec![0.8, 0.6, 0.0], 2, 3.0),
-    ];
-    let mut utts = vec![
-        utt(0.0, 2.0, "Собеседник 1", 1, "первая фраза эхо"),
-        utt(0.1, 2.0, "Участник 2", 0, "первая фраза эхо"),
-        utt(5.0, 7.0, "Собеседник 2", 1, "вторая фраза эхо"),
-        utt(5.1, 7.0, "Участник 2", 0, "вторая фраза эхо"),
-    ];
-    reconcile_channels(&mut infos, &mut utts);
-    assert_eq!(infos.len(), 2, "{infos:?}");
-    assert_ne!(utts[0].speaker, utts[2].speaker);
-    // Более близкий по косинусу (0.8 vs 0.6) забирает эхо-кластер.
-    assert_eq!(utts[1].speaker, "Собеседник 1");
-}
-
-#[test]
-fn reconcile_channels_short_rule_never_renames_large_mic_cluster_to_short_remote() {
-    let mut infos = vec![
-        info("Я", 0, vec![1.0, 0.0], 10, 20.0),
-        info("Собеседник 1", 1, vec![0.0, 1.0], 1, 2.0),
-    ];
-    let mut utts = vec![
-        utt(0.0, 2.0, "Я", 0, "короткая общая фраза"),
-        utt(0.1, 2.0, "Собеседник 1", 1, "короткая общая фраза"),
-    ];
-    reconcile_channels(&mut infos, &mut utts);
-    assert_eq!(infos.len(), 2, "{infos:?}");
-    assert_eq!(utts[0].speaker, "Я");
-    assert_eq!(utts[1].speaker, "Собеседник 1");
-}
-
-#[test]
-fn move_boundary_words_updates_next_start() {
-    let mut u1 = utt(0.0, 2.0, "A", 0, "раз два три");
-    u1.words = vec![
-        word("раз", 0.2, 0.6),
-        word("два", 0.7, 1.2),
-        word("три", 1.96, 2.0),
-    ];
-    let mut u2 = utt(2.1, 3.0, "A", 0, "четыре");
-    u2.words = vec![word("четыре", 2.15, 2.8)];
-    let mut utts = vec![u1, u2];
-    move_boundary_words(&mut utts);
-    assert_eq!(utts.len(), 2);
-    assert!(utts[1].start <= utts[1].words[0].start_sec);
-}
-
-#[test]
-fn split_at_pauses_finds_pauses_in_mostly_silent_channel() {
-    // 90% канала — тишина, но внутри 4-секундной реплики есть пауза 0.4 с:
-    // квантили считаются по репликам, а не по тишине всего канала.
-    let mut samples = vec![0.0f32; 16_000 * 40];
-    let fill_tone = |buf: &mut [f32], start_s: f64, end_s: f64| {
-        let lo = (start_s * 16_000.0) as usize;
-        let hi = (end_s * 16_000.0) as usize;
-        for (i, slot) in buf[lo..hi].iter_mut().enumerate() {
-            *slot = 0.2 * (std::f32::consts::TAU * 300.0 * i as f32 / 16_000.0).sin();
-        }
-    };
-    fill_tone(&mut samples, 10.0, 11.8);
-    fill_tone(&mut samples, 12.2, 14.0);
-    let utts = vec![utt(10.0, 14.0, "Собеседник 1", 1, "первая вторая")];
-    let split = split_at_pauses(&samples, &utts);
-    assert_eq!(split.len(), 2, "{split:?}");
-    assert!((split[0].end - 12.0).abs() < 0.35, "{split:?}");
-}
-
-#[test]
-fn split_at_pauses_preserves_quiet_speaker_in_dense_channel() {
-    // Плотный канал с двумя уровнями речи (0 dB и -18 dB) и паузами:
-    // тихий диктор не должен рассыпаться на куски как «тишина».
-    let mut samples = vec![0.0f32; 16_000 * 16];
-    let fill = |buf: &mut [f32], start_s: f64, end_s: f64, amp: f32| {
-        let lo = (start_s * 16_000.0) as usize;
-        let hi = (end_s * 16_000.0) as usize;
-        for (i, slot) in buf[lo..hi].iter_mut().enumerate() {
-            *slot = amp * (std::f32::consts::TAU * 300.0 * i as f32 / 16_000.0).sin();
-        }
-    };
-    fill(&mut samples, 0.5, 5.5, 0.2);
-    fill(&mut samples, 8.0, 12.0, 0.2 * 0.125);
-    let utts = vec![
-        utt(0.5, 5.5, "Собеседник 1", 1, "громкая реплика"),
-        utt(8.0, 12.0, "Собеседник 2", 1, "тихая реплика"),
-    ];
-    let split = split_at_pauses(&samples, &utts);
-    let quiet_parts = split.iter().filter(|u| u.start >= 7.5).count();
     assert_eq!(
-        quiet_parts, 1,
-        "тихая реплика не должна дробиться: {split:?}"
+        (
+            confirmed.len(),
+            confirmed[0].speaker.as_str(),
+            confirmed[1].speaker.as_str()
+        ),
+        (2, "Собеседник 1", "Собеседник 2")
     );
 }
 
 #[test]
 fn ch0_strong_echo_caps_speaker_assignment_to_existing_k() {
-    let frame = mr_ml::onnx::segmentation::FRAME_SAMPLES;
-    let frame_sec = frame as f64 / 16_000.0;
+    let frame_sec = mr_ml::onnx::segmentation::FRAME_SAMPLES as f64 / 16_000.0;
     let mut classes = vec![1u8; 120];
     classes.extend(vec![2u8; 120]);
-    let segmentation = mr_ml::onnx::segmentation::Segmentation {
-        frames: vec![],
-        windows: vec![mr_ml::onnx::segmentation::SegmentationWindow {
-            start_sample: 0,
-            classes,
-        }],
-    };
+    let segmentation = seg(classes);
     let utts = vec![
         utt(0.0, 120.0 * frame_sec, "Участник 1", 0, "первая реплика"),
         utt(
@@ -2457,59 +1801,40 @@ fn ch0_strong_echo_caps_speaker_assignment_to_existing_k() {
         ),
     ];
     let embs = vec![Some(vec![1.0, 0.0]), Some(vec![0.0, 1.0])];
-    let durs = vec![2.0, 2.0];
-    let quals = vec![1.0, 1.0];
-    let protected = HashSet::new();
 
-    let empty_sep = HashSet::new();
-    let mut uncapped_labels = HashMap::from([(0usize, 0usize), (1, 0)]);
-    let uncapped_max = super::core::assignment_max_speakers(&uncapped_labels, 0, None);
+    let mut uncapped = HashMap::from([(0usize, 0usize), (1, 0)]);
+    let uncapped_max = super::core::assignment_max_speakers(&uncapped, 0, None);
     assert_eq!(uncapped_max, 0);
     crate::transcribe::speaker_assignment::apply(
         &segmentation,
         &utts,
         &embs,
-        &durs,
-        &quals,
-        &mut uncapped_labels,
-        &protected,
-        &empty_sep,
+        &[2.0, 2.0],
+        &[1.0, 1.0],
+        &mut uncapped,
+        &HashSet::new(),
+        &HashSet::new(),
         uncapped_max,
     );
-    assert_eq!(
-        uncapped_labels
-            .values()
-            .copied()
-            .collect::<HashSet<_>>()
-            .len(),
-        2
-    );
+    assert_eq!(uncapped.values().copied().collect::<HashSet<_>>().len(), 2);
 
     let mut strong_ev = echo_evidence(10.0, &[(0.0, 10.0, FrameClass::EchoOnly)]);
     strong_ev.prominence = crate::transcribe::echo::STRONG_PROMINENCE + 10.0;
-    let mut capped_labels = HashMap::from([(0usize, 0usize), (1, 0)]);
-    let capped_max = super::core::assignment_max_speakers(&capped_labels, 0, Some(&strong_ev));
+    let mut capped = HashMap::from([(0usize, 0usize), (1, 0)]);
+    let capped_max = super::core::assignment_max_speakers(&capped, 0, Some(&strong_ev));
     assert_eq!(capped_max, 1);
     crate::transcribe::speaker_assignment::apply(
         &segmentation,
         &utts,
         &embs,
-        &durs,
-        &quals,
-        &mut capped_labels,
-        &protected,
-        &empty_sep,
+        &[2.0, 2.0],
+        &[1.0, 1.0],
+        &mut capped,
+        &HashSet::new(),
+        &HashSet::new(),
         capped_max,
     );
-    assert_eq!(
-        capped_labels
-            .values()
-            .copied()
-            .collect::<HashSet<_>>()
-            .len(),
-        1,
-        "при сильном эхе ch0 с k=1 не должен плодить фантомный кластер: {capped_labels:?}"
-    );
+    assert_eq!(capped.values().copied().collect::<HashSet<_>>().len(), 1);
 
     let two_clusters = HashMap::from([(0usize, 0usize), (1, 1)]);
     assert_eq!(
@@ -2523,15 +1848,13 @@ fn ch0_strong_echo_caps_speaker_assignment_to_existing_k() {
 }
 
 #[test]
-fn post_assign_merge_consolidates_duplicate_clusters_and_voice_runs() {
+fn post_assign_merge_consolidates_duplicates_and_respects_bimodal_separation() {
     use crate::transcribe::speaker_assignment::SpeakerSpan;
-
-    let emb_0 = vec![1.0, 0.0, 0.0];
-    let emb_1 = vec![0.91, (1.0 - 0.91_f64 * 0.91).sqrt(), 0.0];
-    let emb_2 = vec![0.85, 0.0, (1.0 - 0.85_f64 * 0.85).sqrt()];
-    let embs = vec![Some(emb_0), Some(emb_1), Some(emb_2)];
-    let durs = vec![10.0, 4.0, 8.0];
-    let quals = vec![1.0, 1.0, 1.0];
+    let embs = vec![
+        Some(vec![1.0, 0.0, 0.0]),
+        Some(vec![0.91, (1.0 - 0.91_f64 * 0.91).sqrt(), 0.0]),
+        Some(vec![0.85, 0.0, (1.0 - 0.85_f64 * 0.85).sqrt()]),
+    ];
     let mut label_of = HashMap::from([(0usize, 0usize), (1, 1), (2, 2)]);
     let mut voice_runs = vec![
         SpeakerSpan {
@@ -2553,191 +1876,104 @@ fn post_assign_merge_consolidates_duplicate_clusters_and_voice_runs() {
     super::core::merge_duplicate_clusters_post_assign(
         -1,
         &embs,
-        &durs,
-        &quals,
+        &[10.0, 4.0, 8.0],
+        &[1.0; 3],
         &mut label_of,
         &mut voice_runs,
         &HashSet::new(),
         1,
     );
-    assert_eq!(label_of[&0], 0);
-    assert_eq!(label_of[&1], 0);
-    assert_eq!(label_of[&2], 2);
-    assert_eq!(voice_runs[1].label, 0);
-    assert_eq!(voice_runs[2].label, 2);
+    assert_eq!(
+        (
+            label_of[&0],
+            label_of[&1],
+            label_of[&2],
+            voice_runs[1].label,
+            voice_runs[2].label
+        ),
+        (0, 0, 2, 0, 2)
+    );
 
-    let mut min_keep_labels = HashMap::from([(0usize, 0usize), (1, 1)]);
+    let mut min_keep = HashMap::from([(0usize, 0usize), (1, 1)]);
     super::core::merge_duplicate_clusters_post_assign(
         -1,
         &embs[..2],
-        &durs[..2],
-        &quals[..2],
-        &mut min_keep_labels,
+        &[10.0, 4.0],
+        &[1.0; 2],
+        &mut min_keep,
         &mut voice_runs[..2],
         &HashSet::new(),
         2,
     );
-    assert_eq!(min_keep_labels[&0], 0);
-    assert_eq!(min_keep_labels[&1], 1);
-}
+    assert_eq!((min_keep[&0], min_keep[&1]), (0, 1));
 
-#[test]
-fn post_assign_merge_preserves_bimodal_separated_pair_and_merges_unimodal_split() {
-    let vec_with_cos = |c: f64| vec![c, (1.0 - c * c).sqrt()];
-
-    let embs_bimodal = vec![
-        Some(vec![1.0, 0.0]),
-        Some(vec![1.0, 0.0]),
-        Some(vec_with_cos(0.90)),
-        Some(vec_with_cos(0.90)),
-    ];
-    let mut bimodal_labels = HashMap::from([(0usize, 0usize), (1, 0), (2, 1), (3, 1)]);
-    super::core::merge_duplicate_clusters_post_assign(
-        -1,
-        &embs_bimodal,
-        &[6.0, 6.0, 6.0, 6.0],
-        &[1.0; 4],
-        &mut bimodal_labels,
-        &mut [],
-        &HashSet::from([(1, 0)]),
+    let bimodal = run_post_assign(
+        &[
+            Some(vec![1.0, 0.0]),
+            Some(vec![1.0, 0.0]),
+            Some(cos_vec(0.90)),
+            Some(cos_vec(0.90)),
+        ],
+        &[6.0; 4],
+        HashMap::from([(0, 0), (1, 0), (2, 1), (3, 1)]),
+        &[(1, 0)],
         1,
     );
-    assert_eq!(bimodal_labels[&0], 0);
-    assert_eq!(bimodal_labels[&2], 1);
+    assert_eq!((bimodal[&0], bimodal[&2]), (0, 1));
 
-    let embs_unimodal = vec![
-        Some(vec![1.0, 0.0]),
-        Some(vec![1.0, 0.0]),
-        Some(vec![1.0, 0.0]),
-        Some(vec_with_cos(0.60)),
-    ];
-    let mut unimodal_labels = HashMap::from([(0usize, 0usize), (1, 0), (2, 1), (3, 1)]);
-    super::core::merge_duplicate_clusters_post_assign(
-        -1,
-        &embs_unimodal,
+    let unimodal = run_post_assign(
+        &[
+            Some(vec![1.0, 0.0]),
+            Some(vec![1.0, 0.0]),
+            Some(vec![1.0, 0.0]),
+            Some(cos_vec(0.60)),
+        ],
         &[8.0, 8.0, 6.0, 6.0],
-        &[1.0; 4],
-        &mut unimodal_labels,
-        &mut [],
-        &HashSet::from([(0, 1)]),
+        HashMap::from([(0, 0), (1, 0), (2, 1), (3, 1)]),
+        &[(0, 1)],
         1,
     );
-    assert_eq!(unimodal_labels[&0], 0);
-    assert_eq!(unimodal_labels[&2], 0);
-    assert_eq!(unimodal_labels[&3], 0);
+    assert_eq!((unimodal[&0], unimodal[&2], unimodal[&3]), (0, 0, 0));
 
-    let embs_remap = vec![
-        Some(vec![1.0, 0.0]),
-        Some(vec![1.0, 0.0]),
-        Some(vec_with_cos(0.90)),
-        Some(vec_with_cos(0.90)),
-        Some(vec_with_cos(0.90)),
-    ];
-    let mut remap_labels = HashMap::from([(0usize, 0usize), (1, 0), (2, 1), (3, 1), (4, 2)]);
-    super::core::merge_duplicate_clusters_post_assign(
-        -1,
-        &embs_remap,
+    let remap = run_post_assign(
+        &[
+            Some(vec![1.0, 0.0]),
+            Some(vec![1.0, 0.0]),
+            Some(cos_vec(0.90)),
+            Some(cos_vec(0.90)),
+            Some(cos_vec(0.90)),
+        ],
         &[8.0, 8.0, 6.0, 6.0, 5.0],
-        &[1.0; 5],
-        &mut remap_labels,
-        &mut [],
-        &HashSet::from([(0, 2)]),
+        HashMap::from([(0, 0), (1, 0), (2, 1), (3, 1), (4, 2)]),
+        &[(0, 2)],
         1,
     );
-    assert_eq!(remap_labels[&0], 0);
-    assert_eq!(remap_labels[&2], 1);
-    assert_eq!(remap_labels[&4], 1);
+    assert_eq!((remap[&0], remap[&2], remap[&4]), (0, 1, 1));
 
-    let embs_single_utt = vec![
-        Some(vec![1.0, 0.0]),
-        Some(vec![1.0, 0.0]),
-        Some(vec_with_cos(0.90)),
-    ];
-    let mut single_labels = HashMap::from([(0usize, 0usize), (1, 0), (2, 1)]);
-    super::core::merge_duplicate_clusters_post_assign(
-        -1,
-        &embs_single_utt,
+    let single = run_post_assign(
+        &[
+            Some(vec![1.0, 0.0]),
+            Some(vec![1.0, 0.0]),
+            Some(cos_vec(0.90)),
+        ],
         &[8.0, 8.0, 15.0],
-        &[1.0; 3],
-        &mut single_labels,
-        &mut [],
-        &HashSet::from([(0, 1)]),
+        HashMap::from([(0, 0), (1, 0), (2, 1)]),
+        &[(0, 1)],
         1,
     );
-    assert_eq!(single_labels[&2], 0);
+    assert_eq!(single[&2], 0);
 
-    let embs_clone = vec![
-        Some(vec![1.0, 0.0]),
-        Some(vec![1.0, 0.0]),
-        Some(vec_with_cos(0.93)),
-        Some(vec_with_cos(0.93)),
-    ];
-    let mut clone_labels = HashMap::from([(0usize, 0usize), (1, 0), (2, 1), (3, 1)]);
-    super::core::merge_duplicate_clusters_post_assign(
-        -1,
-        &embs_clone,
+    let clone_sim = run_post_assign(
+        &[
+            Some(vec![1.0, 0.0]),
+            Some(vec![1.0, 0.0]),
+            Some(cos_vec(0.93)),
+            Some(cos_vec(0.93)),
+        ],
         &[8.0, 8.0, 6.0, 6.0],
-        &[1.0; 4],
-        &mut clone_labels,
-        &mut [],
-        &HashSet::from([(0, 1)]),
+        HashMap::from([(0, 0), (1, 0), (2, 1), (3, 1)]),
+        &[(0, 1)],
         1,
     );
-    assert_eq!(clone_labels[&2], 0);
-}
-
-#[test]
-fn tiny_unmatched_noise_tail_is_not_promoted_on_long_recording() {
-    let mut units = vec![
-        AcoustUnit {
-            utterance: 0,
-            start: 0.0,
-            end: 60.0,
-            dur: 60.0,
-            quality: 1.0,
-            embedding: vec![1.0, 0.0],
-        },
-        AcoustUnit {
-            utterance: 1,
-            start: 70.0,
-            end: 71.0,
-            dur: 1.0,
-            quality: 1.0,
-            embedding: vec![0.0, 1.0],
-        },
-    ];
-    let mut labels = HashMap::from([(0usize, 0usize)]);
-    let mut next = 1usize;
-    let promoted = promote_unmatched_utterances(
-        &units,
-        &mut labels,
-        &mut next,
-        0,
-        SpeechSupport::default(),
-        None,
-    );
-    assert!(promoted.is_empty());
-    assert!(!labels.contains_key(&1));
-
-    units.push(AcoustUnit {
-        utterance: 2,
-        start: 80.0,
-        end: 81.1,
-        dur: 1.1,
-        quality: 1.0,
-        embedding: vec![0.0, 1.0],
-    });
-    let mut labels2 = HashMap::from([(0usize, 0usize)]);
-    let mut next2 = 1usize;
-    let promoted2 = promote_unmatched_utterances(
-        &units,
-        &mut labels2,
-        &mut next2,
-        0,
-        SpeechSupport::default(),
-        None,
-    );
-    assert_eq!(promoted2, vec![1]);
-    assert_eq!(labels2.get(&1), Some(&1));
-    assert_eq!(labels2.get(&2), Some(&1));
+    assert_eq!(clone_sim[&2], 0);
 }

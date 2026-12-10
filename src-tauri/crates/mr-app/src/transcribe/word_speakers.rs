@@ -557,31 +557,17 @@ fn detaching_speaker<'a>(
 
 #[cfg(test)]
 mod tests {
+    use super::super::test_support::{seg, utt as base_utt, word, words};
     use super::*;
-    use crate::transcribe::WordConf;
-
-    fn timed_word(text: &str, start: f64, end: f64) -> WordConf {
-        WordConf {
-            w: text.to_string(),
-            conf: 1.0,
-            needs_review: false,
-            start_sec: start,
-            end_sec: end,
-        }
-    }
 
     fn utt(start: f64, end: f64, speaker: &str, text: &str) -> Utterance {
-        Utterance {
-            start,
-            end,
-            speaker: speaker.to_string(),
-            channel: None,
-            text: text.to_string(),
-            diarized: true,
-            silhouette: 0.5,
-            words: Vec::new(),
-            ctc_used: false,
-        }
+        base_utt(start, end, speaker, None, text)
+    }
+
+    fn voice_run(start: f64, end: f64, speaker: &str) -> Utterance {
+        let mut u = utt(start, end, speaker, "");
+        u.silhouette = 0.0;
+        u
     }
 
     #[test]
@@ -604,16 +590,13 @@ mod tests {
         let source = utt(0.0, 4.0, "unknown", "one two, three four");
         let out = split_utterance_by_word_speakers(&source, &tree);
         assert_eq!(out.len(), 2);
-        assert_eq!(out[0].text, "one two,");
-        assert_eq!(out[0].speaker, "A");
-        assert_eq!(out[1].text, "three four");
-        assert_eq!(out[1].speaker, "B");
         assert_eq!(
-            out.iter()
-                .map(|u| u.text.as_str())
-                .collect::<Vec<_>>()
-                .join(" "),
-            source.text
+            (out[0].text.as_str(), out[0].speaker.as_str()),
+            ("one two,", "A")
+        );
+        assert_eq!(
+            (out[1].text.as_str(), out[1].speaker.as_str()),
+            ("three four", "B")
         );
         assert_eq!(out[0].end, out[1].start);
     }
@@ -631,14 +614,14 @@ mod tests {
             "unknown",
             "первая фраза говорит да продолжение речи",
         );
-        source.words = vec![
-            timed_word("первая", 0.2, 0.7),
-            timed_word("фраза", 0.8, 1.3),
-            timed_word("говорит", 1.4, 1.9),
-            timed_word("да", 4.25, 4.55),
-            timed_word("продолжение", 4.8, 5.5),
-            timed_word("речи", 5.6, 6.0),
-        ];
+        source.words = words(&[
+            ("первая", 0.2, 0.7),
+            ("фраза", 0.8, 1.3),
+            ("говорит", 1.4, 1.9),
+            ("да", 4.25, 4.55),
+            ("продолжение", 4.8, 5.5),
+            ("речи", 5.6, 6.0),
+        ]);
         let out = split_utterance_by_word_speakers(&source, &tree);
         assert!(
             out.iter()
@@ -660,12 +643,12 @@ mod tests {
             "unknown",
             "фраза контроля. Относительно маленький",
         );
-        source.words = vec![
-            timed_word("фраза", 2.6, 3.0),
-            timed_word("контроля.", 3.5, 4.0),
-            timed_word("Относительно", 4.0, 4.36),
-            timed_word("маленький", 4.36, 5.0),
-        ];
+        source.words = words(&[
+            ("фраза", 2.6, 3.0),
+            ("контроля.", 3.5, 4.0),
+            ("Относительно", 4.0, 4.36),
+            ("маленький", 4.36, 5.0),
+        ]);
         let out = split_utterance_by_word_speakers(&source, &tree);
         assert_eq!(out.len(), 1, "{out:?}");
         assert_eq!(out[0].speaker, "A");
@@ -676,92 +659,88 @@ mod tests {
     fn ctc_word_times_override_proportional_bounds() {
         let tree = DiarIntervalTree::new(&[utt(0.0, 2.0, "A", "a"), utt(2.0, 4.0, "B", "b")]);
         let mut source = utt(0.0, 4.0, "unknown", "раз два три");
-        source.words = vec![
-            timed_word("раз", 0.2, 1.8),
-            timed_word("два", 2.2, 2.8),
-            timed_word("три", 3.0, 3.5),
-        ];
+        source.words = words(&[("раз", 0.2, 1.8), ("два", 2.2, 2.8), ("три", 3.0, 3.5)]);
         let out = split_utterance_by_word_speakers(&source, &tree);
         assert_eq!(out.len(), 2);
-        assert_eq!(out[0].text, "раз");
-        assert_eq!(out[0].speaker, "A");
-        assert_eq!(out[1].text, "два три");
-        assert_eq!(out[1].speaker, "B");
+        assert_eq!(
+            (out[0].text.as_str(), out[0].speaker.as_str()),
+            ("раз", "A")
+        );
+        assert_eq!(
+            (out[1].text.as_str(), out[1].speaker.as_str()),
+            ("два три", "B")
+        );
         assert!((out[0].end - 1.8).abs() < 1e-6);
         assert!((out[1].start - 2.2).abs() < 1e-6);
     }
 
     #[test]
-    fn single_word_uses_dominant_speaker() {
+    fn single_word_and_empty_tree_preserve_speaker() {
         let tree = DiarIntervalTree::new(&[utt(0.0, 2.0, "A", "a")]);
-        let source = utt(0.0, 2.0, "", "yes");
-        let out = split_utterance_by_word_speakers(&source, &tree);
-        assert_eq!(out.len(), 1);
-        assert_eq!(out[0].speaker, "A");
-        assert_eq!(out[0].text, "yes");
-        assert!(out[0].diarized);
+        let single = split_utterance_by_word_speakers(&utt(0.0, 2.0, "", "yes"), &tree);
+        assert_eq!(single.len(), 1);
+        assert_eq!(
+            (single[0].speaker.as_str(), single[0].text.as_str()),
+            ("A", "yes")
+        );
+        assert!(single[0].diarized);
+
+        let source = utt(0.0, 4.0, "A", "one two");
+        let preserved = split_utterance_by_word_speakers(&source, &DiarIntervalTree::new(&[]));
+        assert_eq!(preserved.len(), 1);
+        assert_eq!(
+            (preserved[0].text.as_str(), preserved[0].speaker.as_str()),
+            (source.text.as_str(), source.speaker.as_str())
+        );
     }
 
     #[test]
-    fn uneven_words_get_proportional_time_not_equal_steps() {
+    fn uneven_words_and_pause_snap_shape_word_boundaries() {
         let tree = DiarIntervalTree::new(&[utt(0.0, 1.5, "A", "a"), utt(1.5, 4.0, "B", "b")]);
         let source = utt(0.0, 4.0, "unknown", "а длинноеслово");
         let out = split_utterance_by_word_speakers(&source, &tree);
         assert_eq!(out.len(), 2);
-        assert_eq!(out[0].speaker, "A");
-        assert_eq!(out[1].speaker, "B");
+        assert_eq!(
+            (out[0].speaker.as_str(), out[1].speaker.as_str()),
+            ("A", "B")
+        );
         assert!(out[0].end < 1.0, "короткое слово не должно занять 2 с");
         assert_eq!(out[1].end, source.end);
+
+        let snap_tree = DiarIntervalTree::new(&[utt(0.0, 0.5, "A", "a"), utt(0.5, 4.0, "B", "b")]);
+        let snapped = split_utterance_by_word_speakers(&source, &snap_tree);
+        assert_eq!(snapped.len(), 2);
         assert_eq!(
-            out.iter()
-                .map(|u| u.text.as_str())
-                .collect::<Vec<_>>()
-                .join(" "),
-            source.text
+            (snapped[0].speaker.as_str(), snapped[0].text.as_str()),
+            ("A", "а")
         );
+        assert!((snapped[0].end - 0.5).abs() < 0.01, "{}", snapped[0].end);
+        assert_eq!(snapped[1].text, "длинноеслово");
     }
 
     #[test]
-    fn word_boundary_snaps_to_nearby_pause() {
-        let tree = DiarIntervalTree::new(&[utt(0.0, 0.5, "A", "a"), utt(0.5, 4.0, "B", "b")]);
-        let source = utt(0.0, 4.0, "unknown", "а длинноеслово");
-        let out = split_utterance_by_word_speakers(&source, &tree);
-        assert_eq!(out.len(), 2);
-        assert_eq!(out[0].speaker, "A");
-        assert_eq!(out[0].text, "а");
-        assert!((out[0].end - 0.5).abs() < 0.01, "{}", out[0].end);
-        assert_eq!(out[1].text, "длинноеслово");
-    }
-
-    #[test]
-    fn nearby_boundaries_do_not_collapse_word_to_zero() {
+    fn tight_word_boundaries_keep_positive_duration() {
         let long = "x".repeat(96);
-        let tree = DiarIntervalTree::new(&[utt(0.0, 0.3, "A", "a"), utt(0.3, 10.0, "B", "b")]);
-        let source = utt(0.0, 10.0, "unknown", &format!("а б {long}"));
-        let out = split_utterance_by_word_speakers(&source, &tree);
-        assert!(out.iter().all(|u| u.end > u.start));
-        assert_eq!(
-            out.iter()
+        let cases = [
+            (
+                vec![utt(0.0, 0.3, "A", "a"), utt(0.3, 10.0, "B", "b")],
+                utt(0.0, 10.0, "unknown", &format!("а б {long}")),
+            ),
+            (
+                vec![utt(0.0, 0.03, "A", "a"), utt(0.03, 0.06, "B", "b")],
+                utt(0.0, 0.06, "unknown", "а б в г д е"),
+            ),
+        ];
+        for (intervals, source) in cases {
+            let out = split_utterance_by_word_speakers(&source, &DiarIntervalTree::new(&intervals));
+            assert!(out.iter().all(|u| u.end > u.start), "{out:?}");
+            let joined = out
+                .iter()
                 .map(|u| u.text.as_str())
                 .collect::<Vec<_>>()
-                .join(" "),
-            source.text
-        );
-    }
-
-    #[test]
-    fn many_words_in_short_span_keep_positive_duration() {
-        let tree = DiarIntervalTree::new(&[utt(0.0, 0.03, "A", "a"), utt(0.03, 0.06, "B", "b")]);
-        let source = utt(0.0, 0.06, "unknown", "а б в г д е");
-        let out = split_utterance_by_word_speakers(&source, &tree);
-        assert!(out.iter().all(|u| u.end > u.start));
-        assert_eq!(
-            out.iter()
-                .map(|u| u.text.as_str())
-                .collect::<Vec<_>>()
-                .join(" "),
-            source.text
-        );
+                .join(" ");
+            assert_eq!(joined, source.text);
+        }
     }
 
     #[test]
@@ -777,157 +756,114 @@ mod tests {
     }
 
     #[test]
-    fn empty_tree_preserves_source() {
-        let source = utt(0.0, 4.0, "A", "one two");
-        let out = split_utterance_by_word_speakers(&source, &DiarIntervalTree::new(&[]));
-        assert_eq!(out.len(), 1);
-        assert_eq!(out[0].text, source.text);
-        assert_eq!(out[0].speaker, source.speaker);
-    }
-
-    #[test]
     fn partial_ctc_interpolates_missing_and_keeps_boundary_speaker() {
         let tree = DiarIntervalTree::new(&[utt(0.0, 3.0, "A", "a"), utt(3.0, 6.0, "B", "b")]);
         let mut source = utt(0.0, 6.0, "unknown", "первое второе третье четвертое");
+        let mut untimed = word("второе", 0.0, 0.0);
+        untimed.conf = 0.0;
+        untimed.needs_review = true;
         source.words = vec![
-            timed_word("первое", 0.5, 1.2),
-            WordConf {
-                w: "второе".to_string(),
-                conf: 0.0,
-                needs_review: true,
-                start_sec: 0.0,
-                end_sec: 0.0,
-            },
-            timed_word("третье", 2.2, 2.8),
-            timed_word("четвертое", 3.2, 3.8),
+            word("первое", 0.5, 1.2),
+            untimed,
+            word("третье", 2.2, 2.8),
+            word("четвертое", 3.2, 3.8),
         ];
         let out = split_utterance_by_word_speakers(&source, &tree);
         assert_eq!(out.len(), 2);
-        assert_eq!(out[0].text, "первое второе третье");
-        assert_eq!(out[0].speaker, "A");
-        assert_eq!(out[1].text, "четвертое");
-        assert_eq!(out[1].speaker, "B");
-    }
-
-    fn voice_run(start: f64, end: f64, speaker: &str) -> Utterance {
-        Utterance {
-            start,
-            end,
-            speaker: speaker.to_string(),
-            channel: None,
-            text: String::new(),
-            diarized: true,
-            silhouette: 0.0,
-            words: Vec::new(),
-            ctc_used: false,
-        }
+        assert_eq!(
+            (out[0].text.as_str(), out[0].speaker.as_str()),
+            ("первое второе третье", "A")
+        );
+        assert_eq!(
+            (out[1].text.as_str(), out[1].speaker.as_str()),
+            ("четвертое", "B")
+        );
     }
 
     #[test]
     fn overlapped_word_detaches_to_second_voice() {
         let runs = vec![voice_run(0.0, 2.3, "A"), voice_run(2.5, 4.0, "B")];
         let mut source = utt(0.0, 3.0, "A", "раз два три");
-        source.words = vec![
-            timed_word("раз", 0.2, 0.7),
-            timed_word("два", 0.8, 1.3),
-            timed_word("три", 2.2, 2.7),
-        ];
+        source.words = words(&[("раз", 0.2, 0.7), ("два", 0.8, 1.3), ("три", 2.2, 2.7)]);
         let out = detach_overlap_words(vec![source], &runs);
         assert_eq!(out.len(), 2);
-        assert_eq!(out[0].text, "раз два");
-        assert_eq!(out[0].speaker, "A");
-        assert_eq!(out[1].text, "три");
-        assert_eq!(out[1].speaker, "B");
-        assert!((out[1].start - 2.2).abs() < 1e-9);
-        assert!((out[1].end - 2.7).abs() < 1e-9);
+        assert_eq!(
+            (out[0].text.as_str(), out[0].speaker.as_str()),
+            ("раз два", "A")
+        );
+        assert_eq!(
+            (out[1].text.as_str(), out[1].speaker.as_str()),
+            ("три", "B")
+        );
+        assert!((out[1].start - 2.2).abs() < 1e-9 && (out[1].end - 2.7).abs() < 1e-9);
         assert_eq!(out[1].words.len(), 1);
     }
 
     #[test]
-    fn word_inside_own_voice_run_stays() {
-        let runs = vec![voice_run(0.0, 2.0, "A"), voice_run(2.5, 4.0, "B")];
-        let mut source = utt(0.0, 2.0, "A", "раз два");
-        source.words = vec![timed_word("раз", 0.2, 0.7), timed_word("два", 1.2, 1.9)];
-        let out = detach_overlap_words(vec![source], &runs);
-        assert_eq!(out.len(), 1);
-        assert_eq!(out[0].text, "раз два");
-        assert_eq!(out[0].speaker, "A");
-        assert_eq!(out[0].start, 0.0);
-        assert_eq!(out[0].end, 2.0);
-    }
-
-    #[test]
-    fn word_half_covered_by_own_run_stays() {
-        let runs = vec![voice_run(0.0, 2.0, "A"), voice_run(2.0, 4.0, "B")];
-        let mut source = utt(0.0, 2.4, "A", "раз хвост");
-        source.words = vec![timed_word("раз", 0.2, 0.7), timed_word("хвост", 1.6, 2.4)];
-        let out = detach_overlap_words(vec![source], &runs);
-        assert_eq!(out.len(), 1);
-        assert_eq!(out[0].speaker, "A");
-        assert_eq!(out[0].text, "раз хвост");
-    }
-
-    #[test]
-    fn word_in_overlap_zone_without_nearby_other_voice_stays() {
-        let runs = vec![voice_run(0.0, 2.0, "A"), voice_run(4.0, 6.0, "B")];
-        let mut source = utt(0.0, 3.0, "A", "раз три");
-        source.words = vec![timed_word("раз", 0.2, 0.7), timed_word("три", 2.2, 2.7)];
-        let out = detach_overlap_words(vec![source], &runs);
-        assert_eq!(out.len(), 1);
-        assert_eq!(out[0].speaker, "A");
-        assert_eq!(out[0].text, "раз три");
-    }
-
-    #[test]
-    fn word_of_ended_other_voice_run_stays() {
-        let runs = vec![voice_run(0.0, 2.3, "A"), voice_run(2.4, 2.6, "B")];
-        let mut source = utt(0.0, 2.7, "A", "раз три");
-        source.words = vec![timed_word("раз", 0.2, 0.7), timed_word("три", 2.2, 2.7)];
-        let out = detach_overlap_words(vec![source], &runs);
-        assert_eq!(out.len(), 1);
-        assert_eq!(out[0].speaker, "A");
-        assert_eq!(out[0].text, "раз три");
-    }
-
-    #[test]
-    fn word_inside_other_voice_clean_run_stays() {
-        let runs = vec![voice_run(0.0, 2.0, "A"), voice_run(2.0, 4.0, "B")];
-        let mut source = utt(0.0, 3.6, "A", "раз чужая фраза");
-        source.words = vec![
-            timed_word("раз", 0.2, 0.7),
-            timed_word("чужая", 2.1, 2.6),
-            timed_word("фраза", 2.7, 3.2),
+    fn detach_overlap_words_preserves_non_detaching_cases() {
+        let cases = [
+            (
+                "inside_own_run",
+                vec![voice_run(0.0, 2.0, "A"), voice_run(2.5, 4.0, "B")],
+                2.0,
+                words(&[("раз", 0.2, 0.7), ("два", 1.2, 1.9)]),
+            ),
+            (
+                "half_covered_by_own_run",
+                vec![voice_run(0.0, 2.0, "A"), voice_run(2.0, 4.0, "B")],
+                2.4,
+                words(&[("раз", 0.2, 0.7), ("хвост", 1.6, 2.4)]),
+            ),
+            (
+                "no_nearby_other_voice",
+                vec![voice_run(0.0, 2.0, "A"), voice_run(4.0, 6.0, "B")],
+                3.0,
+                words(&[("раз", 0.2, 0.7), ("три", 2.2, 2.7)]),
+            ),
+            (
+                "ended_other_voice_run",
+                vec![voice_run(0.0, 2.3, "A"), voice_run(2.4, 2.6, "B")],
+                2.7,
+                words(&[("раз", 0.2, 0.7), ("три", 2.2, 2.7)]),
+            ),
+            (
+                "inside_other_clean_run",
+                vec![voice_run(0.0, 2.0, "A"), voice_run(2.0, 4.0, "B")],
+                3.6,
+                words(&[("раз", 0.2, 0.7), ("чужая", 2.1, 2.6), ("фраза", 2.7, 3.2)]),
+            ),
+            (
+                "single_voice_run",
+                vec![voice_run(0.0, 2.0, "A")],
+                3.0,
+                words(&[("раз", 0.2, 0.7), ("три", 2.2, 2.7)]),
+            ),
         ];
-        let out = detach_overlap_words(vec![source], &runs);
-        assert_eq!(out.len(), 1);
-        assert_eq!(out[0].speaker, "A");
-        assert_eq!(out[0].text, "раз чужая фраза");
-    }
-
-    #[test]
-    fn single_voice_runs_change_nothing() {
-        let runs = vec![voice_run(0.0, 2.0, "A")];
-        let mut source = utt(0.0, 3.0, "A", "раз три");
-        source.words = vec![timed_word("раз", 0.2, 0.7), timed_word("три", 2.2, 2.7)];
-        let out = detach_overlap_words(vec![source], &runs);
-        assert_eq!(out.len(), 1);
-        assert_eq!(out[0].text, "раз три");
-        assert_eq!(out[0].speaker, "A");
+        for (name, runs, end, list) in cases {
+            let text = list
+                .iter()
+                .map(|w| w.w.as_str())
+                .collect::<Vec<_>>()
+                .join(" ");
+            let mut source = utt(0.0, end, "A", &text);
+            source.words = list;
+            let out = detach_overlap_words(vec![source], &runs);
+            assert_eq!(out.len(), 1, "{name}: {out:?}");
+            assert_eq!(
+                (out[0].speaker.as_str(), out[0].text.as_str()),
+                ("A", text.as_str()),
+                "{name}"
+            );
+            assert_eq!((out[0].start, out[0].end), (0.0, end), "{name}");
+        }
     }
 
     #[test]
     fn segmentation_runs_detach_second_voice_word() {
-        use mr_ml::onnx::segmentation::{Segmentation, SegmentationWindow};
         let mut classes = vec![1u8; 296];
         classes.extend(vec![4u8; 30]);
         classes.extend(vec![2u8; 293]);
-        let segmentation = Segmentation {
-            frames: vec![],
-            windows: vec![SegmentationWindow {
-                start_sample: 0,
-                classes,
-            }],
-        };
+        let segmentation = seg(classes);
         let diar_units = vec![utt(0.0, 5.0, "A", "a"), utt(5.0, 10.0, "B", "b")];
         let embs = vec![Some(vec![1.0, 0.0]), Some(vec![0.0, 1.0])];
         let mut labels: std::collections::HashMap<usize, usize> =
@@ -956,30 +892,28 @@ mod tests {
             .collect();
         assert_eq!(runs.len(), 2);
         let mut source = utt(0.0, 5.7, "A", "раз два три");
-        source.words = vec![
-            timed_word("раз", 0.3, 0.8),
-            timed_word("два", 0.9, 1.4),
-            timed_word("три", 4.9, 5.7),
-        ];
+        source.words = words(&[("раз", 0.3, 0.8), ("два", 0.9, 1.4), ("три", 4.9, 5.7)]);
         let out = detach_overlap_words(vec![source], &runs);
         assert_eq!(out.len(), 2);
-        assert_eq!(out[0].text, "раз два");
-        assert_eq!(out[0].speaker, "A");
-        assert_eq!(out[1].text, "три");
-        assert_eq!(out[1].speaker, "B");
-        assert!((out[1].start - 4.9).abs() < 1e-9);
-        assert!((out[1].end - 5.7).abs() < 1e-9);
+        assert_eq!(
+            (out[0].text.as_str(), out[0].speaker.as_str()),
+            ("раз два", "A")
+        );
+        assert_eq!(
+            (out[1].text.as_str(), out[1].speaker.as_str()),
+            ("три", "B")
+        );
+        assert!((out[1].start - 4.9).abs() < 1e-9 && (out[1].end - 5.7).abs() < 1e-9);
     }
 
     #[test]
     fn outer_bounds_extend_within_cap_and_stop_at_foreign_speaker() {
         let tree = DiarIntervalTree::new(&[utt(0.9, 5.0, "A", "a")]);
         let mut single = utt(0.0, 6.2, "unknown", "раз два");
-        single.words = vec![timed_word("раз", 1.1, 1.8), timed_word("два", 2.0, 5.0)];
+        single.words = words(&[("раз", 1.1, 1.8), ("два", 2.0, 5.0)]);
         let out = split_utterance_by_word_speakers(&single, &tree);
         assert_eq!(out.len(), 1);
-        assert!((out[0].start - 0.6).abs() < 1e-6, "start={}", out[0].start);
-        assert!((out[0].end - 5.5).abs() < 1e-6, "end={}", out[0].end);
+        assert!((out[0].start - 0.6).abs() < 1e-6 && (out[0].end - 5.5).abs() < 1e-6);
 
         let guard_tree = DiarIntervalTree::new(&[
             utt(0.0, 0.85, "B", "b0"),
@@ -988,15 +922,6 @@ mod tests {
         ]);
         let guarded = split_utterance_by_word_speakers(&single, &guard_tree);
         assert_eq!(guarded.len(), 1);
-        assert!(
-            (guarded[0].start - 0.85).abs() < 1e-6,
-            "start={}",
-            guarded[0].start
-        );
-        assert!(
-            (guarded[0].end - 5.15).abs() < 1e-6,
-            "end={}",
-            guarded[0].end
-        );
+        assert!((guarded[0].start - 0.85).abs() < 1e-6 && (guarded[0].end - 5.15).abs() < 1e-6);
     }
 }

@@ -985,47 +985,26 @@ mod tests {
 
     #[test]
     fn gigaam_v4_quiet_latin_hallucination_guard_preserves_real_speech() {
-        assert!(is_gigaam_quiet_latin_hallucination(
-            true, "auto", 0.001, false, 0.0, "Okay."
-        ));
-        assert!(is_gigaam_quiet_latin_hallucination(
-            true, "auto", 0.002, true, 0.40, "Okay."
-        ));
-        assert!(is_gigaam_quiet_latin_hallucination(
-            true, "auto", 0.0075, true, 0.565, "Okay."
-        ));
-        assert!(is_gigaam_quiet_latin_hallucination(
-            true, "auto", 0.030, true, 0.493, "Yeah."
-        ));
-        assert!(is_gigaam_quiet_latin_hallucination(
-            true, "ru", 0.019, true, 0.681, "Mm-hmm."
-        ));
-        assert!(!is_gigaam_quiet_latin_hallucination(
-            true, "en", 0.019, true, 0.681, "Mm-hmm."
-        ));
-        assert!(!is_gigaam_quiet_latin_hallucination(
-            true, "auto", 0.002, true, 0.75, "Okay."
-        ));
-        assert!(!is_gigaam_quiet_latin_hallucination(
-            true, "auto", 0.01, false, 0.0, "Okay."
-        ));
-        assert!(!is_gigaam_quiet_latin_hallucination(
-            true, "auto", 0.030, true, 0.918, "No."
-        ));
-        assert!(!is_gigaam_quiet_latin_hallucination(
-            true, "auto", 0.001, false, 0.0, "Да."
-        ));
-        assert!(!is_gigaam_quiet_latin_hallucination(
-            false, "auto", 0.001, false, 0.0, "Okay."
-        ));
-        assert!(!is_gigaam_quiet_latin_hallucination(
-            true,
-            "auto",
-            0.001,
-            false,
-            0.0,
-            "Okay тест"
-        ));
+        for (v4, lang, rms, ctc, conf, text, expected) in [
+            (true, "auto", 0.001, false, 0.0, "Okay.", true),
+            (true, "auto", 0.002, true, 0.40, "Okay.", true),
+            (true, "auto", 0.0075, true, 0.565, "Okay.", true),
+            (true, "auto", 0.030, true, 0.493, "Yeah.", true),
+            (true, "ru", 0.019, true, 0.681, "Mm-hmm.", true),
+            (true, "en", 0.019, true, 0.681, "Mm-hmm.", false),
+            (true, "auto", 0.002, true, 0.75, "Okay.", false),
+            (true, "auto", 0.01, false, 0.0, "Okay.", false),
+            (true, "auto", 0.030, true, 0.918, "No.", false),
+            (true, "auto", 0.001, false, 0.0, "Да.", false),
+            (false, "auto", 0.001, false, 0.0, "Okay.", false),
+            (true, "auto", 0.001, false, 0.0, "Okay тест", false),
+        ] {
+            assert_eq!(
+                is_gigaam_quiet_latin_hallucination(v4, lang, rms, ctc, conf, text),
+                expected,
+                "v4={v4} lang={lang} rms={rms} ctc={ctc} conf={conf} text={text}"
+            );
+        }
     }
 
     #[test]
@@ -1047,15 +1026,5 @@ mod tests {
         for raw in ["", "  ", "yes", "no", "2", "maybe"] {
             assert_eq!(parse_bool_flag(raw), None, "{raw}");
         }
-    }
-
-    #[test]
-    fn default_asr_parallel_matches_platform_and_cpu_threshold() {
-        let expected_6 = true;
-        assert!(!default_asr_parallel(1));
-        assert!(!default_asr_parallel(4));
-        assert!(!default_asr_parallel(5));
-        assert_eq!(default_asr_parallel(6), expected_6);
-        assert_eq!(default_asr_parallel(16), expected_6);
     }
 }

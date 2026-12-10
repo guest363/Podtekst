@@ -549,16 +549,7 @@ mod tests {
     }
 
     fn evidence(frames: Vec<FrameClass>) -> EchoEvidence {
-        EchoEvidence {
-            delay_samples: DELAY,
-            delay_sec: DELAY as f64 / SAMPLE_RATE as f64,
-            prominence: 12.0,
-            stability: 1.0,
-            gain: 0.1,
-            noise_floor: 1e-4,
-            residual: vec![0.0; frames.len()],
-            frames,
-        }
+        crate::transcribe::test_support::echo_frames(frames, 12.0)
     }
 
     #[test]

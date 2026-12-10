@@ -728,16 +728,7 @@ pub(crate) fn split_long_by_speaker_change(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn word(w: &str, start_sec: f64, end_sec: f64) -> WordConf {
-        WordConf {
-            w: w.to_string(),
-            conf: 0.98,
-            needs_review: false,
-            start_sec,
-            end_sec,
-        }
-    }
+    use crate::transcribe::test_support::{utt as base_utt, word, words};
 
     #[test]
     fn sentence_boundary_and_turn_dash_win_over_closer_mid_phrase_gap() {
@@ -746,22 +737,26 @@ mod tests {
         let wins = vec![(0.0, a.clone()), (1.0, a), (2.0, b.clone()), (3.0, b)];
         let samples = vec![0.01f32; 16000 * 5];
 
-        let sentence_words = vec![
-            word("слово1", 0.3, 2.28),
-            word("слово2?", 2.32, 2.86),
-            word("слово3", 2.94, 4.6),
-        ];
-        let cuts_sentence = speaker_change_cuts(&samples, 0.0, 5.0, &wins, &sentence_words);
-        assert_eq!(cuts_sentence, vec![2.9]);
+        let sentence_words = words(&[
+            ("слово1", 0.3, 2.28),
+            ("слово2?", 2.32, 2.86),
+            ("слово3", 2.94, 4.6),
+        ]);
+        assert_eq!(
+            speaker_change_cuts(&samples, 0.0, 5.0, &wins, &sentence_words),
+            vec![2.9]
+        );
 
-        let dash_words = vec![
-            word("слово1", 0.3, 2.28),
-            word("слово2.", 2.32, 2.86),
-            word("—", 2.90, 2.95),
-            word("слово3", 3.00, 4.6),
-        ];
-        let cuts_dash = speaker_change_cuts(&samples, 0.0, 5.0, &wins, &dash_words);
-        assert_eq!(cuts_dash, vec![2.88]);
+        let dash_words = words(&[
+            ("слово1", 0.3, 2.28),
+            ("слово2.", 2.32, 2.86),
+            ("—", 2.90, 2.95),
+            ("слово3", 3.00, 4.6),
+        ]);
+        assert_eq!(
+            speaker_change_cuts(&samples, 0.0, 5.0, &wins, &dash_words),
+            vec![2.88]
+        );
     }
 
     #[test]
@@ -771,65 +766,53 @@ mod tests {
         let wins = vec![(0.0, a.clone()), (1.0, a), (2.0, b.clone()), (3.0, b)];
         let samples = vec![0.01f32; 16000 * 5];
 
-        let words_untimed = vec![
-            word("слово1", 0.3, 1.8),
-            word("...", 0.0, 0.0),
-            word("—", 0.0, 0.0),
-            word("слово2", 2.0, 2.28),
-            word("слово3", 2.32, 4.6),
-        ];
+        let words_untimed = words(&[
+            ("слово1", 0.3, 1.8),
+            ("...", 0.0, 0.0),
+            ("—", 0.0, 0.0),
+            ("слово2", 2.0, 2.28),
+            ("слово3", 2.32, 4.6),
+        ]);
         let cuts = speaker_change_cuts(&samples, 0.0, 5.0, &wins, &words_untimed);
         assert_eq!(cuts.len(), 1);
-        let utt = Utterance {
-            start: 0.0,
-            end: 5.0,
-            speaker: "X".to_string(),
-            channel: Some(1),
-            text: "слово1 ... — слово2 слово3".to_string(),
-            diarized: false,
-            silhouette: 0.0,
-            words: words_untimed,
-            ctc_used: true,
-        };
-        let parts = split_utterance_by_bounds(&utt, &[0.0, cuts[0], 5.0]);
+        let mut u = utt(0.0, 5.0, words_untimed);
+        u.channel = Some(1);
+        let parts = split_utterance_by_bounds(&u, &[0.0, cuts[0], 5.0]);
         assert_eq!(parts.len(), 2);
         assert_eq!(parts[0].text, "слово1 ...");
         assert_eq!(parts[1].text, "— слово2 слово3");
 
-        let words_prefixed = vec![
-            word("слово1", 0.3, 2.28),
-            word("слово2.", 2.32, 2.86),
-            word("—...", 2.92, 3.05),
-            word("слово3", 3.10, 4.6),
-        ];
-        let cuts_prefixed = speaker_change_cuts(&samples, 0.0, 5.0, &wins, &words_prefixed);
-        assert_eq!(cuts_prefixed, vec![2.89]);
+        let words_prefixed = words(&[
+            ("слово1", 0.3, 2.28),
+            ("слово2.", 2.32, 2.86),
+            ("—...", 2.92, 3.05),
+            ("слово3", 3.10, 4.6),
+        ]);
+        assert_eq!(
+            speaker_change_cuts(&samples, 0.0, 5.0, &wins, &words_prefixed),
+            vec![2.89]
+        );
     }
 
     #[test]
     fn sentence_cut_candidates_snap_to_pause_without_crossing_words() {
         let mut samples = vec![0.2f32; 16000 * 4];
-        for x in samples[16000 * 13 / 10..16000 * 145 / 100].iter_mut() {
-            *x = 0.001;
-        }
-        let u = Utterance {
-            start: 0.0,
-            end: 3.1,
-            speaker: "X".to_string(),
-            channel: None,
-            text: "альфа? бета.".to_string(),
-            diarized: false,
-            silhouette: 0.0,
-            words: vec![word("альфа?", 0.1, 1.45), word("бета.", 1.60, 3.0)],
-            ctc_used: true,
-        };
+        samples[16000 * 13 / 10..16000 * 145 / 100].fill(0.001);
+        let mut u = utt(
+            0.0,
+            3.1,
+            words(&[("альфа?", 0.1, 1.45), ("бета.", 1.60, 3.0)]),
+        );
+        u.channel = None;
         let cuts = sentence_cut_candidates(&samples, &u);
         assert_eq!(cuts.len(), 1);
         assert!((1.25..=1.50).contains(&cuts[0]), "{cuts:?}");
         let parts = split_utterance_by_bounds(&u, &[0.0, cuts[0], 3.1]);
         assert_eq!(parts.len(), 2);
-        assert_eq!(parts[0].text, "альфа?");
-        assert_eq!(parts[1].text, "бета.");
+        assert_eq!(
+            (parts[0].text.as_str(), parts[1].text.as_str()),
+            ("альфа?", "бета.")
+        );
     }
 
     #[test]
@@ -838,9 +821,7 @@ mod tests {
         let mut frames = vec![1u8; frames_per_4s];
         let ov_lo = (11 * 1600) / mr_ml::onnx::segmentation::FRAME_SAMPLES;
         let ov_hi = (19 * 1600) / mr_ml::onnx::segmentation::FRAME_SAMPLES;
-        for f in &mut frames[ov_lo..ov_hi] {
-            *f = 4;
-        }
+        frames[ov_lo..ov_hi].fill(4);
         let seg = Segmentation {
             frames,
             windows: vec![],
@@ -886,27 +867,21 @@ mod tests {
         );
     }
 
-    fn utt(start: f64, end: f64, words: Vec<WordConf>) -> Utterance {
-        let text = if words.is_empty() {
+    fn utt(start: f64, end: f64, list: Vec<WordConf>) -> Utterance {
+        let text = if list.is_empty() {
             format!("utt_{start:.1}_{end:.1}")
         } else {
-            words
-                .iter()
+            list.iter()
                 .map(|w| w.w.as_str())
                 .collect::<Vec<_>>()
                 .join(" ")
         };
-        Utterance {
-            start,
-            end,
-            speaker: "X".to_string(),
-            channel: Some(0),
-            text,
-            diarized: false,
-            silhouette: 0.0,
-            words,
-            ctc_used: true,
-        }
+        let mut u = base_utt(start, end, "X", Some(0), &text);
+        u.diarized = false;
+        u.silhouette = 0.0;
+        u.words = list;
+        u.ctc_used = true;
+        u
     }
 
     struct MockSplitEmbedder {

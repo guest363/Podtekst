@@ -302,19 +302,12 @@ pub(crate) fn refresh_speaker_stats(infos: &mut Vec<SpeakerInfo>, utterances: &[
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::transcribe::test_support::{
+        echo_evidence, speaker_info as base_info, utt as base_utt,
+    };
 
     fn utt(start: f64, end: f64, speaker: &str, ch: i32, text: &str) -> Utterance {
-        Utterance {
-            start,
-            end,
-            speaker: speaker.to_string(),
-            channel: Some(ch),
-            text: text.to_string(),
-            diarized: true,
-            silhouette: 0.5,
-            words: Vec::new(),
-            ctc_used: false,
-        }
+        base_utt(start, end, speaker, Some(ch), text)
     }
 
     #[test]
@@ -369,44 +362,18 @@ mod tests {
     }
 
     fn strong_echo(total_sec: f64, spans: &[(f64, f64, echo::FrameClass)]) -> EchoEvidence {
-        let win = 512.0 / 16_000.0;
-        let n = (total_sec / win).ceil() as usize;
-        let mut frames = vec![echo::FrameClass::Uncertain; n];
-        for (idx, frame) in frames.iter_mut().enumerate() {
-            let t = idx as f64 * win;
-            if let Some(&(_, _, class)) = spans.iter().find(|&&(a, b, _)| t >= a && t < b) {
-                *frame = class;
-            }
-        }
-        EchoEvidence {
-            delay_samples: 1008,
-            delay_sec: 1008.0 / 16_000.0,
-            prominence: echo::STRONG_PROMINENCE + 20.0,
-            stability: 1.0,
-            gain: 0.4,
-            noise_floor: 1e-4,
-            residual: vec![0.0; n],
-            frames,
-        }
+        let mut ev = echo_evidence(total_sec, spans, echo::STRONG_PROMINENCE + 20.0);
+        ev.delay_samples = 1008;
+        ev.delay_sec = 1008.0 / 16_000.0;
+        ev.gain = 0.4;
+        ev
     }
 
     fn speaker_info(name: &str, ch: i32, matched: bool) -> SpeakerInfo {
-        SpeakerInfo {
-            id: format!("spk_{ch}"),
-            name: name.to_string(),
-            channel: Some(ch),
-            matched,
-            matched_name: matched.then(|| name.to_string()),
-            matched_pack_id: None,
-            matched_pack_name: None,
-            similarity: if matched { 0.8 } else { 0.0 },
-            silhouette: 0.5,
-            candidates: Vec::new(),
-            embedding: None,
-            samples: Vec::new(),
-            utterances_count: 1,
-            total_speech_sec: 2.0,
-        }
+        let mut info = base_info(name, Some(ch), matched, None);
+        info.id = format!("spk_{ch}");
+        info.total_speech_sec = 2.0;
+        info
     }
 
     #[test]

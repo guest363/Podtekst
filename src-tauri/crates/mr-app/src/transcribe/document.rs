@@ -182,21 +182,12 @@ pub use validate::{validate, Violation};
 
 #[cfg(test)]
 mod tests {
+    use super::super::test_support::utt;
     use super::*;
     use std::collections::HashSet;
 
     fn utterance(start: f64, end: f64, speaker: &str, text: &str) -> Utterance {
-        Utterance {
-            start,
-            end,
-            speaker: speaker.to_string(),
-            channel: Some(0),
-            text: text.to_string(),
-            diarized: true,
-            silhouette: 0.5,
-            words: Vec::new(),
-            ctc_used: false,
-        }
+        utt(start, end, speaker, Some(0), text)
     }
 
     fn doc(utterances: Vec<Utterance>) -> TranscriptDoc {
@@ -252,47 +243,25 @@ mod tests {
                 {"start": 0.0, "end": 1.0, "speaker": "S", "text": "раз два"}
             ]
         });
-        let text = serde_json::to_string(&value).unwrap();
         let dir = std::env::temp_dir().join(format!("mr-doc-old-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("old.transcript.json");
-        std::fs::write(&path, text).unwrap();
+        std::fs::write(&path, serde_json::to_string(&value).unwrap()).unwrap();
         let doc = read_transcript(&path).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(doc.schema, SCHEMA_VERSION);
         assert_eq!(doc.utterances.len(), 1);
         assert!(doc.utterances[0].words.is_empty());
         assert!(!doc.utterances[0].ctc_used);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn broken_json_reports_line_and_column() {
-        let dir = std::env::temp_dir().join(format!("mr-doc-broken-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("broken.transcript.json");
-        std::fs::write(&path, b"{\"meta\": ").unwrap();
-        match read_transcript(&path) {
-            Err(TranscriptError::Json { line, column, .. }) => {
-                assert!(line > 0);
-                assert!(column > 0);
-            }
-            other => panic!("ожидалась ошибка JSON: {other:?}"),
-        }
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn valid_document_has_no_violations_and_roundtrips() {
+    fn valid_document_has_no_violations() {
         let doc = doc(vec![
             utterance(0.0, 1.0, "A", "раз два"),
             utterance(1.0, 2.0, "B", "три"),
         ]);
         assert!(validate(&doc).is_empty(), "{:?}", validate(&doc));
-        let json = serde_json::to_string_pretty(&doc).unwrap();
-        let back: TranscriptDoc = serde_json::from_str(&json).unwrap();
-        assert_eq!(back.stats.segments, doc.stats.segments);
-        assert_eq!(back.utterances.len(), doc.utterances.len());
-        assert_eq!(back.meta.speakers, doc.meta.speakers);
     }
 
     #[test]

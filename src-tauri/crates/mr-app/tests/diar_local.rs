@@ -346,125 +346,58 @@ fn local_diarization_cases() {
     assert!(failures.is_empty(), "\n{}", failures.join("\n"));
 }
 
-#[test]
-fn der_identical_turns_is_zero() {
-    let reference = vec![Turn {
-        start: 0.0,
-        end: 5.0,
-        speaker: "A".to_string(),
-    }];
-    let hyp = vec![TranscriptUtterance {
-        start: 0.0,
-        end: 5.0,
-        speaker: "Спикер 1".to_string(),
-    }];
-    let der = compute_der(&hyp, &reference, 0.25);
-    assert!(der.der < 1e-9, "{der:?}");
+fn ref_turn(start: f64, end: f64, speaker: &str) -> Turn {
+    Turn {
+        start,
+        end,
+        speaker: speaker.to_string(),
+    }
+}
+
+fn hyp_utt(start: f64, end: f64, speaker: &str) -> TranscriptUtterance {
+    TranscriptUtterance {
+        start,
+        end,
+        speaker: speaker.to_string(),
+    }
 }
 
 #[test]
-fn der_counts_missed_and_false_alarm() {
-    let reference = vec![Turn {
-        start: 0.0,
-        end: 10.0,
-        speaker: "A".to_string(),
-    }];
-    let hyp = vec![
-        TranscriptUtterance {
-            start: 0.0,
-            end: 5.0,
-            speaker: "Спикер 1".to_string(),
-        },
-        TranscriptUtterance {
-            start: 11.0,
-            end: 12.0,
-            speaker: "Спикер 2".to_string(),
-        },
-    ];
-    let der = compute_der(&hyp, &reference, 0.25);
+fn der_counts_missed_false_alarm_and_overlap_union() {
+    let der = compute_der(
+        &[
+            hyp_utt(0.0, 5.0, "Спикер 1"),
+            hyp_utt(11.0, 12.0, "Спикер 2"),
+        ],
+        &[ref_turn(0.0, 10.0, "A")],
+        0.25,
+    );
     assert!((der.missed - 5.0).abs() < 1e-9, "{der:?}");
     assert!((der.false_alarm - 1.0).abs() < 1e-9, "{der:?}");
     assert!((der.der - 0.6).abs() < 1e-9, "{der:?}");
-}
 
-#[test]
-fn der_uses_union_of_overlapping_reference_turns() {
     // Перекрытие 2..5 с: знаменатель — объединение (7 с), а не сумма (10 с).
-    let reference = vec![
-        Turn {
-            start: 0.0,
-            end: 5.0,
-            speaker: "A".to_string(),
-        },
-        Turn {
-            start: 2.0,
-            end: 7.0,
-            speaker: "B".to_string(),
-        },
-    ];
-    let der = compute_der(&[], &reference, 0.0);
-    assert!((der.total_ref - 7.0).abs() < 1e-9, "{der:?}");
-    assert!((der.missed - 7.0).abs() < 1e-9, "{der:?}");
-    assert!((der.der - 1.0).abs() < 1e-9, "{der:?}");
+    let overlap_der = compute_der(
+        &[],
+        &[ref_turn(0.0, 5.0, "A"), ref_turn(2.0, 7.0, "B")],
+        0.0,
+    );
+    assert!(
+        (overlap_der.total_ref - 7.0).abs() < 1e-9,
+        "{overlap_der:?}"
+    );
+    assert!((overlap_der.missed - 7.0).abs() < 1e-9, "{overlap_der:?}");
+    assert!((overlap_der.der - 1.0).abs() < 1e-9, "{overlap_der:?}");
 }
 
 #[test]
-fn der_maps_swapped_labels() {
-    let reference = vec![
-        Turn {
-            start: 0.0,
-            end: 5.0,
-            speaker: "A".to_string(),
-        },
-        Turn {
-            start: 5.0,
-            end: 10.0,
-            speaker: "B".to_string(),
-        },
-    ];
-    let hyp = vec![
-        TranscriptUtterance {
-            start: 0.0,
-            end: 5.0,
-            speaker: "X".to_string(),
-        },
-        TranscriptUtterance {
-            start: 5.0,
-            end: 10.0,
-            speaker: "Y".to_string(),
-        },
-    ];
-    let der = compute_der(&hyp, &reference, 0.25);
-    assert!(der.der < 1e-9, "{der:?}");
-}
+fn der_maps_swapped_labels_while_identity_check_catches_swap() {
+    let reference = vec![ref_turn(0.0, 5.0, "A"), ref_turn(5.0, 10.0, "B")];
+    let distinct = vec![hyp_utt(0.0, 5.0, "X"), hyp_utt(5.0, 10.0, "Y")];
+    assert!(compute_der(&distinct, &reference, 0.25).der < 1e-9);
 
-#[test]
-fn identity_check_rejects_swapped_profiles_even_when_der_is_zero() {
-    let reference = vec![
-        Turn {
-            start: 0.0,
-            end: 3.0,
-            speaker: "A".to_string(),
-        },
-        Turn {
-            start: 3.0,
-            end: 6.0,
-            speaker: "B".to_string(),
-        },
-    ];
-    let hyp = vec![
-        TranscriptUtterance {
-            start: 0.0,
-            end: 3.0,
-            speaker: "B".to_string(),
-        },
-        TranscriptUtterance {
-            start: 3.0,
-            end: 6.0,
-            speaker: "A".to_string(),
-        },
-    ];
-    assert_eq!(compute_der(&hyp, &reference, 0.0).der, 0.0);
-    assert_eq!(wrong_identity_seconds(&hyp, &reference), 6.0);
-    assert_eq!(wrong_identity_seconds(&[], &reference), 6.0);
+    let swapped = vec![hyp_utt(0.0, 5.0, "B"), hyp_utt(5.0, 10.0, "A")];
+    assert_eq!(compute_der(&swapped, &reference, 0.0).der, 0.0);
+    assert_eq!(wrong_identity_seconds(&swapped, &reference), 10.0);
+    assert_eq!(wrong_identity_seconds(&[], &reference), 10.0);
 }

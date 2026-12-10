@@ -429,20 +429,14 @@ fn channel_speaker_bounds(
 
 #[cfg(test)]
 mod tests {
+    use super::super::super::test_support::{speaker_info, utt};
     use super::*;
 
     fn utterance(start: f64, end: f64, text: &str) -> Utterance {
-        Utterance {
-            start,
-            end,
-            speaker: "Собеседник".to_string(),
-            channel: Some(0),
-            text: text.to_string(),
-            diarized: false,
-            silhouette: 0.0,
-            words: Vec::new(),
-            ctc_used: false,
-        }
+        let mut u = utt(start, end, "Собеседник", Some(0), text);
+        u.diarized = false;
+        u.silhouette = 0.0;
+        u
     }
 
     #[test]
@@ -469,58 +463,46 @@ mod tests {
             u.speaker = "Я".to_string();
         }
         let pre = ch0_speech_sec(&utts);
-        utts.clear();
         let mut remaining = utterance(30.0, 31.5, "местная речь");
         remaining.speaker = "Я".to_string();
-        utts.push(remaining);
 
-        let mut infos = vec![SpeakerInfo {
-            id: "spk_0".to_string(),
-            name: "Я".to_string(),
-            channel: Some(0),
-            matched: false,
-            matched_name: None,
-            matched_pack_id: None,
-            matched_pack_name: None,
-            similarity: 0.65,
-            silhouette: 0.4,
-            candidates: vec![("Спикер 1".to_string(), 0.65)],
-            embedding: Some(vec![1.0, 0.0]),
-            samples: Vec::new(),
-            utterances_count: 3,
-            total_speech_sec: 21.5,
-        }];
-        clear_echo_poisoned_cards(&mut infos, &utts, &pre);
+        let mut card = speaker_info("Я", Some(0), false, Some(vec![1.0, 0.0]));
+        card.similarity = 0.65;
+        card.candidates = vec![("Спикер 1".to_string(), 0.65)];
+        let mut infos = vec![card];
+        clear_echo_poisoned_cards(&mut infos, &[remaining], &pre);
         assert!(infos[0].embedding.is_none());
         assert!(infos[0].candidates.is_empty());
         assert_eq!(infos[0].similarity, 0.0);
     }
 
     #[test]
-    fn last_document_utterance_extends_to_source_end() {
-        let mut document = vec![utterance(0.0, 59.8, "хвост")];
-        let source = vec![utterance(0.0, 60.0, "хвост")];
-        extend_last_to_source_end(&mut document, &source);
-        assert!((document[0].end - 60.0).abs() < 1e-9);
-    }
+    fn last_document_utterance_extends_to_source_end_without_jumping_pause() {
+        let mut doc_close = vec![utterance(0.0, 59.8, "хвост")];
+        extend_last_to_source_end(&mut doc_close, &[utterance(0.0, 60.0, "хвост")]);
+        assert!((doc_close[0].end - 60.0).abs() < 1e-9);
 
-    #[test]
-    fn last_document_utterance_does_not_jump_over_a_pause() {
-        let mut document = vec![utterance(0.0, 59.8, "хвост")];
-        let source = vec![utterance(0.0, 60.5, "хвост")];
-        extend_last_to_source_end(&mut document, &source);
-        assert!((document[0].end - 59.8).abs() < 1e-9);
+        let mut doc_gap = vec![utterance(0.0, 59.8, "хвост")];
+        extend_last_to_source_end(&mut doc_gap, &[utterance(0.0, 60.5, "хвост")]);
+        assert!((doc_gap[0].end - 59.8).abs() < 1e-9);
     }
 
     #[test]
     fn stereo_speaker_bounds_reserve_mic_without_splitting_user() {
-        assert_eq!(channel_speaker_bounds(true, true, 0, 3, 3), (0, 3));
-        assert_eq!(channel_speaker_bounds(true, true, 1, 3, 3), (2, 2));
-        assert_eq!(channel_speaker_bounds(true, true, 0, 2, 2), (0, 2));
-        assert_eq!(channel_speaker_bounds(true, true, 1, 2, 2), (1, 1));
-        assert_eq!(channel_speaker_bounds(true, true, 0, 0, 0), (0, 0));
-        assert_eq!(channel_speaker_bounds(true, true, 1, 0, 0), (0, 0));
-        assert_eq!(channel_speaker_bounds(true, false, 1, 3, 3), (3, 3));
-        assert_eq!(channel_speaker_bounds(false, false, 0, 3, 3), (3, 3));
+        for (stereo, active_ch0, ch, min_s, max_s, expected) in [
+            (true, true, 0, 3, 3, (0, 3)),
+            (true, true, 1, 3, 3, (2, 2)),
+            (true, true, 0, 2, 2, (0, 2)),
+            (true, true, 1, 2, 2, (1, 1)),
+            (true, true, 0, 0, 0, (0, 0)),
+            (true, true, 1, 0, 0, (0, 0)),
+            (true, false, 1, 3, 3, (3, 3)),
+            (false, false, 0, 3, 3, (3, 3)),
+        ] {
+            assert_eq!(
+                channel_speaker_bounds(stereo, active_ch0, ch, min_s, max_s),
+                expected
+            );
+        }
     }
 }

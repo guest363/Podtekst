@@ -416,11 +416,6 @@ pub(crate) struct BleedStats {
     pub probe_sec: f64,
 }
 
-#[cfg(test)]
-pub(crate) fn suppress_mic_bleed(mic: &[f32], system: &[f32], vad_probs: &mut [f32]) -> usize {
-    suppress_mic_bleed_with_stats(mic, system, vad_probs).suppressed
-}
-
 /// Ниже этого уровня VAD-вероятность не опускается: если гейт ошибся,
 /// ASR всё равно получает слабую локальную речь.
 pub(crate) const SUPPRESSION_FLOOR: f32 = 0.05;
@@ -578,6 +573,12 @@ mod tests {
             .collect()
     }
 
+    fn delayed_signal(signal: &[f32], delay: usize, gain: f32) -> Vec<f32> {
+        let mut out = vec![0.0f32; delay];
+        out.extend(signal[..signal.len() - delay].iter().map(|x| x * gain));
+        out
+    }
+
     #[test]
     fn nan_correlation_fails_duplicate_gate() {
         assert!(!envelope_gate(f64::NAN, 1.0, 1.0));
@@ -594,41 +595,35 @@ mod tests {
         channel[5_000] = f32::NAN;
         let other = chirp_bursts(len, &spans, 0.3);
         let (chosen, stats) = mixed_stereo_with_stats(&[channel, other]);
-        assert_eq!(
-            chosen, None,
-            "NaN в огибающей отключает корреляционный гейт: {stats:?}"
-        );
+        assert_eq!(chosen, None, "{stats:?}");
     }
 
     #[test]
     fn bleed_from_system_is_gated_in_mic_vad() {
         let len = 16_000 * 4;
-        let spans = [(0.5, 2.0), (2.5, 4.0)];
-        let system = chirp_bursts(len, &spans, 0.2);
+        let system = chirp_bursts(len, &[(0.5, 2.0), (2.5, 4.0)], 0.2);
         let delay = 1000usize;
-        let mut mic = vec![0.0f32; delay];
-        mic.extend(system[..system.len() - delay].iter().map(|x| x * 0.1));
+        let mic = delayed_signal(&system, delay, 0.1);
         let mut probs = vec![1.0f32; len.div_ceil(VAD_FRAME)];
-        let suppressed = suppress_mic_bleed(&mic, &system, &mut probs);
-        assert!(suppressed > 0, "пролезание не найдено");
-        let quiet = 20usize;
-        assert!(probs[quiet] <= 0.20, "дальний спикер остался в микрофоне");
+        let stats = suppress_mic_bleed_with_stats(&mic, &system, &mut probs);
+        assert!(stats.suppressed > 0, "пролезание не найдено");
+        assert!(probs[20] <= 0.20, "дальний спикер остался в микрофоне");
+        assert_eq!(stats.delay, delay);
+        assert!(stats.prominence >= 8.0);
+        assert!(stats.probe_sec > 3.0);
     }
 
     #[test]
     fn double_talk_keeps_mic_speech() {
         let len = 16_000 * 4;
-        let spans = [(0.5, 4.0)];
-        let system = chirp_bursts(len, &spans, 0.2);
-        let delay = 1000usize;
-        let mut mic = vec![0.0f32; delay];
-        mic.extend(system[..system.len() - delay].iter().map(|x| x * 0.1));
+        let system = chirp_bursts(len, &[(0.5, 4.0)], 0.2);
+        let mut mic = delayed_signal(&system, 1000, 0.1);
         let user = bursts(len, &[(1.0, 2.0)], 0.3, 13);
         for (m, u) in mic.iter_mut().zip(user) {
             *m += u;
         }
         let mut probs = vec![1.0f32; len.div_ceil(VAD_FRAME)];
-        suppress_mic_bleed(&mic, &system, &mut probs);
+        suppress_mic_bleed_with_stats(&mic, &system, &mut probs);
         let frame = 16_000 / VAD_FRAME + 2;
         assert!(probs[frame] > 0.0, "реплика пользователя подавлена");
     }
@@ -642,27 +637,11 @@ mod tests {
     }
 
     #[test]
-    fn identical_mixes_are_detected() {
-        let len = 16_000 * 8;
-        let spans = [(0.0, 2.0), (2.5, 4.0), (5.0, 7.5)];
-        let a = bursts(len, &spans, 0.2, 1);
-        let b: Vec<f32> = bursts(len, &spans, 0.35, 2)
-            .iter()
-            .map(|x| x * 0.8)
-            .collect();
-        assert_eq!(mixed_stereo(&[a, b]), Some(1));
-    }
-
-    #[test]
     fn delayed_gained_duplicate_is_detected() {
         let len = 16_000 * 8;
-        let spans = [(0.0, 2.0), (2.5, 4.0), (5.0, 7.5)];
-        let a = bursts(len, &spans, 0.2, 21);
+        let a = bursts(len, &[(0.0, 2.0), (2.5, 4.0), (5.0, 7.5)], 0.2, 21);
         let delay = 6usize;
-        let mut b = vec![0.0f32; len];
-        for i in delay..len {
-            b[i] = a[i - delay] * 1.8;
-        }
+        let b = delayed_signal(&a, delay, 1.8);
         let (chosen, stats) = mixed_stereo_with_stats(&[a, b]);
         assert_eq!(chosen, Some(1));
         assert_eq!(stats.lag.abs(), delay as i64);
@@ -674,7 +653,10 @@ mod tests {
         let len = 16_000 * 8;
         let spans = [(0.0, 2.0), (2.5, 4.0), (5.0, 7.5)];
         let a = bursts(len, &spans, 0.2, 11);
-        let b = bursts(len, &spans, 0.3, 12);
+        let b: Vec<f32> = bursts(len, &spans, 0.35, 12)
+            .iter()
+            .map(|x| x * 0.8)
+            .collect();
         let (chosen, stats) = mixed_stereo_with_stats(&[a, b]);
         assert_eq!(chosen, Some(1));
         assert!(stats.corr >= 0.7 && stats.containment >= 0.85 && stats.jaccard >= 0.75);
@@ -689,95 +671,51 @@ mod tests {
     #[test]
     fn bleed_is_found_after_silent_first_minute() {
         let len = 16_000 * 130;
-        let spans = [(66.0, 69.0), (72.0, 76.0), (100.0, 103.0)];
-        let system = chirp_bursts(len, &spans, 0.2);
-        let delay = 1000usize;
-        let mut mic = vec![0.0f32; delay];
-        mic.extend(system[..system.len() - delay].iter().map(|x| x * 0.1));
+        let system = chirp_bursts(len, &[(66.0, 69.0), (72.0, 76.0), (100.0, 103.0)], 0.2);
+        let mic = delayed_signal(&system, 1000, 0.1);
         let mut probs = vec![1.0f32; len.div_ceil(VAD_FRAME)];
         let stats = suppress_mic_bleed_with_stats(&mic, &system, &mut probs);
         assert!(stats.suppressed > 0, "позднее эхо не найдено");
         let late = 60 * 16_000 / VAD_FRAME;
-        assert!(
-            probs[late..].iter().any(|&p| p <= 0.20),
-            "эхо после первой минуты не подавлено"
-        );
-    }
-
-    #[test]
-    fn bleed_stats_carry_delay_and_prominence() {
-        let len = 16_000 * 4;
-        let spans = [(0.5, 2.0), (2.5, 4.0)];
-        let system = chirp_bursts(len, &spans, 0.2);
-        let delay = 1000usize;
-        let mut mic = vec![0.0f32; delay];
-        mic.extend(system[..system.len() - delay].iter().map(|x| x * 0.1));
-        let mut probs = vec![1.0f32; len.div_ceil(VAD_FRAME)];
-        let stats = suppress_mic_bleed_with_stats(&mic, &system, &mut probs);
-        assert!(stats.suppressed > 0);
-        assert_eq!(stats.delay, delay);
-        assert!(stats.prominence >= 8.0);
-        assert!(stats.probe_sec > 3.0);
+        assert!(probs[late..].iter().any(|&p| p <= 0.20));
     }
 
     #[test]
     fn vad_gate_touches_only_echo_frames() {
-        let evidence = EchoEvidence {
-            delay_samples: 1000,
-            delay_sec: 0.0625,
-            prominence: 12.0,
-            stability: 1.0,
-            gain: 0.1,
-            noise_floor: 1e-4,
-            residual: vec![0.0; 4],
-            frames: vec![
+        let evidence = crate::transcribe::test_support::echo_frames(
+            vec![
                 FrameClass::EchoOnly,
                 FrameClass::DoubleTalk,
                 FrameClass::LocalOnly,
                 FrameClass::Uncertain,
             ],
-        };
+            12.0,
+        );
         let mut probs = vec![1.0f32; 4];
-        let suppressed = apply_vad_gate(&mut probs, &evidence);
-        assert_eq!(suppressed, 1);
+        assert_eq!(apply_vad_gate(&mut probs, &evidence), 1);
         assert_eq!(probs, vec![SUPPRESSION_FLOOR, 1.0, 1.0, 1.0]);
     }
 
     #[test]
-    fn disjoint_speech_is_not_mixed() {
+    fn independent_and_delayed_channels_are_not_mixed() {
         let len = 16_000 * 8;
         let a = bursts(len, &[(0.0, 2.0), (5.0, 6.0)], 0.2, 3);
         let b = bursts(len, &[(2.5, 4.0), (6.5, 8.0)], 0.2, 4);
         assert!(mixed_stereo(&[a, b]).is_none());
-    }
 
-    #[test]
-    fn bleed_with_extra_speech_is_not_a_duplicate() {
-        let len = 16_000 * 8;
-        let a = bursts(len, &[(0.0, 2.0), (4.0, 6.0)], 0.2, 7);
-        let mut b = bursts(len, &[(0.0, 1.0), (2.5, 5.5)], 0.3, 8);
-        for (i, &x) in a.iter().enumerate() {
-            b[i] += x * 0.3;
+        let base = bursts(len, &[(0.0, 2.0), (4.0, 6.0)], 0.2, 7);
+        let mut extra = bursts(len, &[(0.0, 1.0), (2.5, 5.5)], 0.3, 8);
+        for (i, &x) in base.iter().enumerate() {
+            extra[i] += x * 0.3;
         }
-        assert!(mixed_stereo(&[a, b]).is_none());
-    }
+        assert!(mixed_stereo(&[base, extra]).is_none());
 
-    #[test]
-    fn mono_and_three_channels_are_not_mixed() {
-        let len = 16_000 * 8;
-        let a = bursts(len, &[(0.0, 2.0)], 0.2, 5);
-        assert!(mixed_stereo(std::slice::from_ref(&a)).is_none());
-        assert!(mixed_stereo(&[a.clone(), a.clone(), a]).is_none());
-    }
+        let mono = bursts(len, &[(0.0, 2.0)], 0.2, 5);
+        assert!(mixed_stereo(std::slice::from_ref(&mono)).is_none());
+        assert!(mixed_stereo(&[mono.clone(), mono.clone(), mono]).is_none());
 
-    #[test]
-    fn delayed_bleed_is_not_mixed() {
-        let len = 16_000 * 8;
-        let spans = [(0.5, 2.5), (3.0, 5.0), (5.5, 7.5)];
-        let system = chirp_bursts(len, &spans, 0.3);
-        let delay = 900usize;
-        let mut mic = vec![0.0f32; delay];
-        mic.extend(system[..system.len() - delay].iter().map(|x| x * 0.4));
+        let system = chirp_bursts(len, &[(0.5, 2.5), (3.0, 5.0), (5.5, 7.5)], 0.3);
+        let mic = delayed_signal(&system, 900, 0.4);
         assert!(mixed_stereo(&[mic, system]).is_none());
     }
 

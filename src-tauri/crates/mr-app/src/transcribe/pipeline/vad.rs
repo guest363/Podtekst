@@ -453,33 +453,12 @@ fn write_pass(
 
 #[cfg(test)]
 mod tests {
+    use super::super::super::test_support::echo_evidence;
     use super::*;
     use crate::transcribe::echo::FrameClass;
 
-    const WIN: f64 = VAD_WINDOW as f64 / 16_000.0;
-
-    fn evidence(spans: &[(f64, f64, FrameClass)], total_sec: f64) -> EchoEvidence {
-        let n = (total_sec / WIN).ceil() as usize;
-        let frames = (0..n)
-            .map(|i| {
-                let t = i as f64 * WIN;
-                spans
-                    .iter()
-                    .find(|(a, b, _)| t >= *a && t < *b)
-                    .map(|(_, _, class)| *class)
-                    .unwrap_or(FrameClass::Uncertain)
-            })
-            .collect::<Vec<_>>();
-        EchoEvidence {
-            delay_samples: 1000,
-            delay_sec: 1000.0 / 16_000.0,
-            prominence: 12.0,
-            stability: 1.0,
-            gain: 0.1,
-            noise_floor: 1e-4,
-            residual: vec![0.0; n],
-            frames,
-        }
+    fn ev(spans: &[(f64, f64, FrameClass)], total_sec: f64) -> EchoEvidence {
+        echo_evidence(total_sec, spans, 12.0)
     }
 
     #[test]
@@ -498,7 +477,7 @@ mod tests {
 
     #[test]
     fn echo_dominant_segment_is_dropped() {
-        let ev = evidence(
+        let ev = ev(
             &[
                 (0.0, 3.0, FrameClass::EchoOnly),
                 (3.0, 6.0, FrameClass::LocalOnly),
@@ -515,7 +494,7 @@ mod tests {
 
     #[test]
     fn segment_with_local_speech_is_kept() {
-        let ev = evidence(
+        let ev = ev(
             &[
                 (0.0, 2.0, FrameClass::DoubleTalk),
                 (2.0, 5.0, FrameClass::Uncertain),
@@ -528,7 +507,7 @@ mod tests {
 
     #[test]
     fn echo_edges_are_trimmed_from_mixed_segment() {
-        let ev = evidence(
+        let ev = ev(
             &[
                 (0.0, 2.0, FrameClass::EchoOnly),
                 (2.0, 5.0, FrameClass::LocalOnly),
@@ -544,7 +523,7 @@ mod tests {
     #[test]
     fn segment_without_evidence_is_untouched() {
         let segs = vec![(0.0, 1.0), (2.0, 4.0)];
-        let ev = evidence(&[], 4.0);
+        let ev = ev(&[], 4.0);
         assert_eq!(filter_echo_segments(segs.clone(), &ev, 0), segs);
     }
 
