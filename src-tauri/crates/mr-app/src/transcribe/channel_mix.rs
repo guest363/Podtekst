@@ -408,7 +408,6 @@ pub(super) fn window_corr(a: &[f32], b: &[f32], center: usize, other: usize, hal
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) struct BleedStats {
     pub delay: usize,
     pub prominence: f32,

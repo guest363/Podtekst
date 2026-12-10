@@ -289,6 +289,25 @@ pub fn score_speaker_similarity(query: &[f64], profile: &SpeakerProfile) -> f64 
     base
 }
 
+pub fn best_profile_match<'a>(
+    embedding: &[f64],
+    profiles: &'a [SpeakerProfile],
+) -> Option<(&'a SpeakerProfile, f64, f64)> {
+    let (mut best, mut second) = (f64::NEG_INFINITY, f64::NEG_INFINITY);
+    let mut best_profile: Option<&'a SpeakerProfile> = None;
+    for profile in profiles {
+        let score = score_speaker_similarity(embedding, profile);
+        if score > best {
+            second = best;
+            best = score;
+            best_profile = Some(profile);
+        } else if score > second {
+            second = score;
+        }
+    }
+    best_profile.map(|profile| (profile, best, second))
+}
+
 pub fn linear_sum_assignment_max(score: &[Vec<f64>]) -> Vec<(usize, usize)> {
     let n_rows = score.len();
     if n_rows == 0 {
@@ -999,5 +1018,27 @@ mod tests {
         let c2 = l2(vec![0.0, 0.8, -0.6, 0.0]);
         let res = match_voiceprints_matrix(&[c1, c2], &[p1, p2], 0.45, 0.015);
         assert_eq!(res.iter().filter(|r| r.matched).count(), 1);
+    }
+
+    #[test]
+    fn best_profile_match_handles_empty_single_and_multiple() {
+        let q = unit(4, 0);
+        assert!(best_profile_match(&q, &[]).is_none());
+
+        let one = [profile("A", l2(vec![0.8, 0.6, 0.0, 0.0]))];
+        let (p, best, second) = best_profile_match(&q, &one).expect("один профиль");
+        assert_eq!(p.name, "A");
+        assert!((best - 0.8).abs() < 1e-9);
+        assert_eq!(second, f64::NEG_INFINITY);
+
+        let many = [
+            profile("A", l2(vec![0.6, 0.8, 0.0, 0.0])),
+            profile("B", l2(vec![0.9, (1.0f64 - 0.81).sqrt(), 0.0, 0.0])),
+            profile("C", l2(vec![0.75, (1.0f64 - 0.75 * 0.75).sqrt(), 0.0, 0.0])),
+        ];
+        let (p, best, second) = best_profile_match(&q, &many).expect("несколько профилей");
+        assert_eq!(p.name, "B");
+        assert!((best - 0.9).abs() < 1e-9);
+        assert!((second - 0.75).abs() < 1e-9);
     }
 }

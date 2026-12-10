@@ -19,9 +19,6 @@ const SELF_CLUSTER_MIN_DUR: f64 = 1.5;
 const SELF_CLUSTER_MIN_SIM: f64 = 0.45;
 const SELF_CLUSTER_MIN_MARGIN: f64 = 0.12;
 const COOCCUR_CONFLICT_MIN_OVERLAP: f64 = 0.5;
-/// Порог создания нового спикера в окне совпадает с MIN_LOCAL_EMBED_SEC:
-/// короткая реплика без похожего свободного голоса не плодит фантомную карточку.
-const MIN_NEW_SPEAKER_SEC: f64 = 0.8;
 /// При ложном разбиении монолога PyAnnote (нулевое перекрытие в окне) второй
 /// локальный класс акустически явно ближе к уже занятому голосу, чем к свободному.
 // ЗАЧЕМ: порог 0.70 без перекрытий захватывал тихого/похожего второго спикера в ov0;
@@ -263,7 +260,7 @@ pub(super) fn apply(
                 .iter()
                 .map(|&index| durs.get(index).copied().unwrap_or(0.0))
                 .sum();
-            if local_dur >= MIN_NEW_SPEAKER_SEC
+            if local_dur >= super::diarize::MIN_LOCAL_EMBED_SEC
                 && (max_speakers == 0 || globals.len() < max_speakers)
             {
                 globals.insert(next_label, embedding.clone());

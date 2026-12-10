@@ -237,7 +237,12 @@ pub(super) fn run(
             );
         };
         if normalized && samples.len() >= 160_000 && second_vad.is_none() {
-            second_vad = super::super::models::load_vad().ok();
+            match super::super::models::load_vad() {
+                Ok(model) => second_vad = Some(model),
+                Err(e) => {
+                    log::warn!(target: "vad", error = e; "ev=vad.second_fallback");
+                }
+            }
         }
         let (original_probs, original_stats, norm_run) = if let (true, Some(vad2)) =
             (normalized && samples.len() >= 160_000, second_vad.as_mut())

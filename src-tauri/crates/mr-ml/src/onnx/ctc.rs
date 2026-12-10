@@ -9,11 +9,9 @@ use super::features;
 use super::session::{outputs_are_finite, OrtSession};
 use crate::hotwords::{normalize_term, normalize_word, parse_hotwords};
 
-pub use crate::hotwords::{DEFAULT_CONFIDENCE_THRESHOLD, MAX_HOTWORDS, MAX_HOTWORD_CHARS};
+const HOTWORD_BONUS: f32 = 3.0;
 
-pub const HOTWORD_BONUS: f32 = 3.0;
-
-pub fn hotword_bonus() -> f32 {
+fn hotword_bonus() -> f32 {
     static VALUE: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
     *VALUE.get_or_init(|| {
         if std::env::var("MR_HOTWORD_BENCH").as_deref() != Ok("1") {
@@ -33,7 +31,7 @@ fn parse_bonus(raw: &str) -> Option<f32> {
         .filter(|value| value.is_finite() && (0.0..=10.0).contains(value))
 }
 
-pub const BEAM_WIDTH: usize = 8;
+const BEAM_WIDTH: usize = 8;
 const TOP_K: usize = 16;
 
 #[derive(Debug, Clone)]
@@ -577,6 +575,24 @@ pub fn decode_ctc_beam_timed(
     )
 }
 
+fn add_beam_prob(
+    next: &mut HashMap<Vec<i64>, (f32, f32)>,
+    prefix: &[i64],
+    delta_pb: f32,
+    delta_pnb: f32,
+) {
+    if let Some(e) = next.get_mut(prefix) {
+        if delta_pb != f32::NEG_INFINITY {
+            e.0 = log_add(e.0, delta_pb);
+        }
+        if delta_pnb != f32::NEG_INFINITY {
+            e.1 = log_add(e.1, delta_pnb);
+        }
+    } else {
+        next.insert(prefix.to_vec(), (delta_pb, delta_pnb));
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn decode_ctc_beam_with_trie(
     logprobs: &[Vec<f32>],
@@ -598,9 +614,14 @@ fn decode_ctc_beam_with_trie(
     let mut epoch = 0u32;
     let mut beams: Vec<(Vec<i64>, f32, f32)> = vec![(Vec::new(), 0.0, f32::NEG_INFINITY)];
     let mut log_rows: Vec<Vec<f32>> = Vec::with_capacity(logprobs.len());
+    let mut order: Vec<usize> = Vec::new();
+    let mut next: HashMap<Vec<i64>, (f32, f32)> = HashMap::new();
+    let mut cand: Vec<i64> = Vec::new();
+    let mut scored: Vec<(f32, Vec<i64>, f32, f32)> = Vec::new();
     for row in logprobs {
         let lp = to_log_row(row);
-        let mut order: Vec<usize> = (0..lp.len()).collect();
+        order.clear();
+        order.extend(0..lp.len());
         if order.len() > TOP_K {
             order.select_nth_unstable_by(TOP_K, |&a, &b| lp[b].total_cmp(&lp[a]));
             order.truncate(TOP_K);
@@ -608,65 +629,47 @@ fn decode_ctc_beam_with_trie(
         if !order.contains(&blank) {
             order.push(blank);
         }
-        let mut next: HashMap<Vec<i64>, (f32, f32)> = HashMap::new();
         for (prefix, pb, pnb) in &beams {
             let total = log_add(*pb, *pnb);
-            let e = next
-                .entry(prefix.clone())
-                .or_insert((f32::NEG_INFINITY, f32::NEG_INFINITY));
-            e.0 = log_add(e.0, total + lp[blank]);
+            add_beam_prob(&mut next, prefix, total + lp[blank], f32::NEG_INFINITY);
             let last = prefix.last().copied();
             for &c in &order {
                 if c == blank {
                     continue;
                 }
-                if Some(c as i64) == last {
-                    let e = next
-                        .entry(prefix.clone())
-                        .or_insert((f32::NEG_INFINITY, f32::NEG_INFINITY));
-                    e.1 = log_add(e.1, *pnb + lp[c]);
-                    let mut np = prefix.clone();
-                    np.push(c as i64);
-                    let e2 = next
-                        .entry(np)
-                        .or_insert((f32::NEG_INFINITY, f32::NEG_INFINITY));
-                    e2.1 = log_add(e2.1, *pb + lp[c]);
+                let pnb_add = if Some(c as i64) == last {
+                    add_beam_prob(&mut next, prefix, f32::NEG_INFINITY, *pnb + lp[c]);
+                    *pb + lp[c]
                 } else {
-                    let mut np = prefix.clone();
-                    np.push(c as i64);
-                    let e = next
-                        .entry(np)
-                        .or_insert((f32::NEG_INFINITY, f32::NEG_INFINITY));
-                    e.1 = log_add(e.1, total + lp[c]);
-                }
+                    total + lp[c]
+                };
+                cand.clear();
+                cand.extend_from_slice(prefix);
+                cand.push(c as i64);
+                add_beam_prob(&mut next, &cand, f32::NEG_INFINITY, pnb_add);
             }
         }
         // ЗАЧЕМ: при узком beam многотокеновые термины выбиваются до конца слова,
         // поэтому учитываем префиксный trie в ранжировании pruning без искажения pb/pnb.
-        let mut scored: Vec<_> = if let Some(trie) = trie {
-            next.into_iter()
-                .map(|(p, (a, b))| {
-                    epoch = epoch.wrapping_add(1);
-                    if epoch == 0 {
-                        seen_epoch.fill(0);
-                        epoch = 1;
-                    }
-                    let score = log_add(a, b)
-                        + trie.score(&p, boundaries, char_mode, bonus, &mut seen_epoch, epoch);
-                    (score, (p, (a, b)))
-                })
-                .collect()
+        scored.clear();
+        if let Some(trie) = trie {
+            scored.extend(next.drain().map(|(p, (a, b))| {
+                epoch = epoch.wrapping_add(1);
+                if epoch == 0 {
+                    seen_epoch.fill(0);
+                    epoch = 1;
+                }
+                let score = log_add(a, b)
+                    + trie.score(&p, boundaries, char_mode, bonus, &mut seen_epoch, epoch);
+                (score, p, a, b)
+            }));
         } else {
-            next.into_iter()
-                .map(|(p, (a, b))| (log_add(a, b), (p, (a, b))))
-                .collect()
-        };
-        scored.sort_by(|a, b| b.0.total_cmp(&a.0));
+            scored.extend(next.drain().map(|(p, (a, b))| (log_add(a, b), p, a, b)));
+        }
+        scored.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
         scored.truncate(bw);
-        beams = scored
-            .into_iter()
-            .map(|(_, (p, (a, b)))| (p, a, b))
-            .collect();
+        beams.clear();
+        beams.extend(scored.drain(..).map(|(_, p, a, b)| (p, a, b)));
         log_rows.push(lp);
     }
     let mut best_prefix: Vec<i64> = Vec::new();
@@ -1321,6 +1324,7 @@ impl GigaCTC {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::hotwords::DEFAULT_CONFIDENCE_THRESHOLD;
 
     #[test]
     fn bonus_override_accepts_only_bounded_values() {
@@ -1837,5 +1841,47 @@ mod tests {
         let hw = tokenize_term("Ит", &v);
         let boosted = decode_ctc_beam(&frames, &v, blank, 4, &hw, 3.0);
         assert_eq!(boosted.text, "Ит");
+    }
+
+    #[test]
+    fn beam_search_handles_prefix_collisions_repeats_and_determinism() {
+        let v = vec![
+            "<unk>".to_string(),
+            "▁".to_string(),
+            "▁а".to_string(),
+            "б".to_string(),
+            "▁в".to_string(),
+            "<blk>".to_string(),
+        ];
+        let blank = 5;
+        let frames = vec![
+            lp(&[-5.0, -5.0, -0.3, -4.0, -0.4, -2.5]),
+            lp(&[-5.0, -5.0, -0.5, -4.0, -4.0, -0.6]),
+            lp(&[-5.0, -5.0, -4.0, -0.2, -4.0, -2.0]),
+            lp(&[-5.0, -5.0, -4.0, -0.3, -4.0, -1.8]),
+            lp(&[-5.0, -5.0, -4.0, -4.0, -0.2, -2.0]),
+        ];
+        let hw = tokenize_term("аб в", &v);
+        let first = decode_ctc_beam_timed(&frames, &v, blank, 4, &hw, 2.0);
+        for _ in 0..8 {
+            let next = decode_ctc_beam_timed(&frames, &v, blank, 4, &hw, 2.0);
+            assert_eq!(next.0.text, first.0.text);
+            assert_eq!(next.1, first.1);
+            assert_eq!(next.0.words.len(), first.0.words.len());
+            for (a, b) in next.0.words.iter().zip(&first.0.words) {
+                assert_eq!(a.text, b.text);
+                assert_eq!(a.confidence.to_bits(), b.confidence.to_bits());
+            }
+        }
+        assert_eq!(first.0.text, "аб в");
+
+        let tied = vec![lp(&[-5.0, -5.0, -0.5, -4.0, -0.5, -3.0])];
+        let tied_first = decode_ctc_beam(&tied, &v, blank, 1, &[], 0.0);
+        for _ in 0..8 {
+            assert_eq!(
+                decode_ctc_beam(&tied, &v, blank, 1, &[], 0.0).text,
+                tied_first.text
+            );
+        }
     }
 }

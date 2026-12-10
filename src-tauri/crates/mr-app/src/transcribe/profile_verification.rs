@@ -218,19 +218,7 @@ fn match_verified_embedding(
     {
         return result;
     }
-    let (mut best, mut second) = (f64::NEG_INFINITY, f64::NEG_INFINITY);
-    let mut best_profile: Option<&SpeakerProfile> = None;
-    for profile in profiles {
-        let score = score_speaker_similarity(embedding, profile);
-        if score > best {
-            second = best;
-            best = score;
-            best_profile = Some(profile);
-        } else if score > second {
-            second = score;
-        }
-    }
-    let Some(candidate) = best_profile else {
+    let Some((candidate, best, second)) = mr_ml::best_profile_match(embedding, profiles) else {
         return result;
     };
     if best < mr_ml::DEFAULT_MATCH_THRESHOLD
