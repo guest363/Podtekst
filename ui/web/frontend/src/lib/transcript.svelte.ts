@@ -29,6 +29,7 @@ type TranscribeStartResponse = OkResponse & {
   position?: number
 }
 type ModelsResponse = { models?: ModelInfo[] }
+type ModelCancelResponse = OkResponse & { cancelled?: boolean }
 type EngineEvent = {
   type?: string
   file?: string
@@ -39,6 +40,7 @@ type EngineEvent = {
   total?: number
   model_id?: string
   ok?: boolean
+  cancelled?: boolean
   error?: string
   queue?: QueueItem[]
   should_prompt_donate?: boolean
@@ -276,6 +278,29 @@ export const ensureStream = (): void => {
 
 // Итог model-done по id: без него исчезновение прогресса неотличимо от успеха.
 const downloadOutcome: Record<string, boolean> = {}
+// Отмену храним отдельно от boolean-итога, чтобы пакетная очередь не шла к следующей модели.
+const cancelledDownloads = new Set<string>()
+const downloadWaiters = new Map<string, (ok: boolean) => void>()
+
+export const wasDownloadCancelled = (modelId: string): boolean => cancelledDownloads.has(modelId)
+
+export const cancelModelDownload = async (modelId: string): Promise<void> => {
+  try {
+    const r = await fetch('/api/models/cancel', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ model_id: modelId }),
+    })
+    const d = await readJsonSafe<ModelCancelResponse>(r)
+    if (!r.ok || d.ok === false) {
+      toast(`Не удалось отменить скачивание: ${d.error || `HTTP ${r.status}`}`, 'error')
+      return
+    }
+    if (d.cancelled) cancelledDownloads.add(modelId)
+  } catch (e) {
+    toast(`Не удалось отменить скачивание: ${errText(e)}`, 'error')
+  }
+}
 
 const handleEngineEvent = (e: MessageEvent): void => {
   let evt: EngineEvent
@@ -335,13 +360,18 @@ const handleEngineEvent = (e: MessageEvent): void => {
     finishEngine(String(evt.file || engine.file))
   } else if (evt.type === 'model-done') {
     const modelId = String(evt.model_id || '')
+    const cancelled = !evt.ok && (evt.cancelled === true || cancelledDownloads.has(modelId))
+    if (evt.ok) cancelledDownloads.delete(modelId)
+    else if (cancelled) cancelledDownloads.add(modelId)
     downloadOutcome[modelId] = evt.ok === true
     delete engine.downloading[modelId]
     emit('models-changed')
     const title = settings.models.find((m) => m.id === modelId)?.title || modelId
     if (evt.ok) toast(`Модель «${title}» готова`)
+    else if (cancelled) toast('Скачивание отменено')
     else toast(`Ошибка модели: ${evt.error || ''}`, 'error')
     closeStreamIfIdle()
+    downloadWaiters.get(modelId)?.(evt.ok === true)
   } else if (evt.type === 'stats') {
     if (evt.should_prompt_donate) emit('support-changed')
   } else if (evt.type === 'error') {
@@ -469,6 +499,7 @@ export const downloadingCore: DownloadingCoreState = $state({
 
 export const downloadModel = async (m: ModelInfo): Promise<boolean> => {
   delete downloadOutcome[m.id]
+  cancelledDownloads.delete(m.id)
   engine.downloading[m.id] = 0
   ensureStream()
   try {
@@ -481,28 +512,39 @@ export const downloadModel = async (m: ModelInfo): Promise<boolean> => {
     if (!d.ok) throw new Error(d.error || `HTTP ${r.status}`)
   } catch (e) {
     delete engine.downloading[m.id]
+    closeStreamIfIdle()
     toast(`Не удалось запустить скачивание: ${errText(e)}`, 'error')
     return false
   }
 
   return new Promise<boolean>((resolve) => {
     let stall = 0
+    let settled = false
+    let pollTimer: ReturnType<typeof setTimeout> | undefined
     const lastPct = () => engine.downloading[m.id] ?? -1
     let prevPct = lastPct()
-    const settle = (ok: boolean): void => {
+    const settle = (ok: boolean, notify = true): void => {
+      if (settled) return
+      settled = true
+      if (pollTimer !== undefined) clearTimeout(pollTimer)
+      downloadWaiters.delete(m.id)
       delete engine.downloading[m.id]
       delete downloadOutcome[m.id]
-      emit('models-changed')
+      if (notify) emit('models-changed')
       resolve(ok)
+    }
+    downloadWaiters.set(m.id, (ok) => settle(ok, false))
+    if (lastPct() === -1) {
+      settle(downloadOutcome[m.id] === true, false)
+      return
     }
     // Последовательный опрос вместо setInterval: при ответе дольше тика
     // интервалы наслаивались и счётчик «зависания» врал.
     const tick = async (): Promise<void> => {
+      if (settled) return
       if (lastPct() === -1) {
         // Прогресс снят: итог пришёл событием model-done.
-        const ok = downloadOutcome[m.id] === true
-        delete downloadOutcome[m.id]
-        resolve(ok)
+        settle(downloadOutcome[m.id] === true, false)
         return
       }
       if (lastPct() !== prevPct) {
@@ -516,15 +558,16 @@ export const downloadModel = async (m: ModelInfo): Promise<boolean> => {
       }
       try {
         const d = await readJsonSafe<ModelsResponse>(await fetch('/api/models'))
+        if (settled) return
         const cur = (d.models || []).find((x) => x.id === m.id)
         if (cur?.is_installed && !cur.has_update && !cur.needs_reinstall) {
           settle(true)
           return
         }
       } catch {}
-      setTimeout(() => void tick(), 1500)
+      if (!settled) pollTimer = setTimeout(() => void tick(), 1500)
     }
-    setTimeout(() => void tick(), 1500)
+    pollTimer = setTimeout(() => void tick(), 1500)
   })
 }
 
@@ -540,8 +583,9 @@ export const downloadAllCoreModels = async (): Promise<void> => {
         downloadingCore.queued = downloadingCore.queued.filter((id) => id !== m.id)
         continue
       }
-      await downloadModel(m)
+      const ok = await downloadModel(m)
       downloadingCore.queued = downloadingCore.queued.filter((id) => id !== m.id)
+      if (!ok && wasDownloadCancelled(m.id)) break
     }
   } finally {
     downloadingCore.active = false

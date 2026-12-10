@@ -9,13 +9,20 @@ export const escapeHtml = (s: string): string => {
 }
 
 export const inline = (s: string): string => {
-  return escapeHtml(s)
+  const codes: string[] = []
+  // Заглушка `&\d+;` не встречается после escapeHtml и не пересекается с ** и ссылками.
+  const text = escapeHtml(s)
+    .replace(/`([^`]+)`/g, (_m, body: string) => {
+      codes.push(`<code>${body}</code>`)
+      return `&${codes.length - 1};`
+    })
     .replace(/\*\*(.+?)\*\*/g, '<b>$1</b>')
-    .replace(/`([^`]+)`/g, '<code>$1</code>')
     .replace(
       /\[([^\]]+)\]\((https?:[^)]+)\)/g,
-      '<a href="$2" target="_blank" rel="noopener">$1</a>',
+      '<a href="$2" target="_blank" rel="noopener noreferrer">$1</a>',
     )
+  // Колбэк вместо строки не даёт replace трактовать `$` внутри кода как спецшаблон.
+  return text.replace(/&(\d+);/g, (_m, idx: string) => codes[Number(idx)] ?? '')
 }
 
 export const renderMarkdown = (src: string): string => {
@@ -23,6 +30,7 @@ export const renderMarkdown = (src: string): string => {
   const out: string[] = []
   let list: 'ul' | 'ol' | null = null
   let para: string[] = []
+  let code: string[] | null = null
 
   const flushPara = () => {
     if (para.length) {
@@ -36,6 +44,12 @@ export const renderMarkdown = (src: string): string => {
       list = null
     }
   }
+  const flushCode = () => {
+    if (code !== null) {
+      out.push(`<pre><code>${escapeHtml(code.join('\n'))}</code></pre>`)
+      code = null
+    }
+  }
   const openList = (kind: 'ul' | 'ol') => {
     flushPara()
     if (list !== kind) {
@@ -47,6 +61,20 @@ export const renderMarkdown = (src: string): string => {
 
   for (const raw of lines) {
     const line = raw.trim()
+    if (code !== null) {
+      if (/^`{3,}$/.test(line)) {
+        flushCode()
+      } else {
+        code.push(raw)
+      }
+      continue
+    }
+    if (/^`{3,}[^`]*$/.test(line)) {
+      flushPara()
+      flushList()
+      code = []
+      continue
+    }
     if (!line) {
       flushPara()
       flushList()
@@ -81,6 +109,7 @@ export const renderMarkdown = (src: string): string => {
     flushList()
     para.push(line)
   }
+  flushCode()
   flushPara()
   flushList()
   return out.join('')

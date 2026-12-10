@@ -270,12 +270,12 @@ const downloadReranker = async (): Promise<void> => {
           <span class="rec-meta">
             {modelSizeGb} ГБ · локальная LLM (UD-Q4_K_XL)
             {#if model?.license_url}
-              · <a class="summary-link" href={model.license_url} target="_blank" rel="noreferrer">
+              · <a class="summary-link" href={model.license_url} target="_blank" rel="noopener noreferrer">
                 {model.license || 'Лицензия'}
               </a>
             {/if}
             {#if model?.source_url}
-              · <a class="summary-link" href={model.source_url} target="_blank" rel="noreferrer">
+              · <a class="summary-link" href={model.source_url} target="_blank" rel="noopener noreferrer">
                 Источник весов
               </a>
             {/if}
@@ -319,12 +319,12 @@ const downloadReranker = async (): Promise<void> => {
             <span class="rec-meta">
               {rerankerSizeMb} · отбор главного и привязка тезисов к таймкодам
               {#if reranker.license_url}
-                · <a class="summary-link" href={reranker.license_url} target="_blank" rel="noreferrer">
+                · <a class="summary-link" href={reranker.license_url} target="_blank" rel="noopener noreferrer">
                   {reranker.license || 'Лицензия'}
                 </a>
               {/if}
               {#if reranker.source_url}
-                · <a class="summary-link" href={reranker.source_url} target="_blank" rel="noreferrer">
+                · <a class="summary-link" href={reranker.source_url} target="_blank" rel="noopener noreferrer">
                   Источник весов
                 </a>
               {/if}
@@ -372,7 +372,7 @@ const downloadReranker = async (): Promise<void> => {
                 · {gpu.device}{gpu.installed_bytes ? ` (${fmtBytes(gpu.installed_bytes)})` : ''}
               {/if}
               {#if gpu.license_url}
-                · <a class="summary-link" href={gpu.license_url} target="_blank" rel="noreferrer">
+                · <a class="summary-link" href={gpu.license_url} target="_blank" rel="noopener noreferrer">
                   {gpu.license || 'Лицензия'}
                 </a>
               {/if}

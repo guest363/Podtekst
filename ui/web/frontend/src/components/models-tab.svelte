@@ -16,7 +16,12 @@ import {
   summaryState,
 } from '../lib/summary.svelte.ts'
 import { fmtBytes, loadSystem, openTarget, system } from '../lib/system.svelte.ts'
-import { downloadModel, engine } from '../lib/transcript.svelte.ts'
+import {
+  cancelModelDownload,
+  downloadModel,
+  engine,
+  wasDownloadCancelled,
+} from '../lib/transcript.svelte.ts'
 import SummarySettingsTab from './summary-settings-tab.svelte'
 
 type PresetKey = 'min' | 'std' | 'full'
@@ -120,15 +125,20 @@ const installPreset = async (key: PresetKey): Promise<void> => {
   try {
     const queue = presetModels(key).filter(needsDownload)
     let touchedSummary = false
+    let cancelled = false
     for (const m of queue) {
       if (engine.downloading[m.id] !== undefined) continue
       const ok = await downloadModel(m)
+      if (!ok && wasDownloadCancelled(m.id)) {
+        cancelled = true
+        break
+      }
       if (ok && (m.kind === 'summary' || m.kind === 'reranker')) touchedSummary = true
     }
-    if (key !== 'min' && ffmpegNeedsInstall && !ffmpeg.downloading) {
+    if (!cancelled && key !== 'min' && ffmpegNeedsInstall && !ffmpeg.downloading) {
       await downloadFfmpeg(ffmpeg.installed || ffmpeg.pairOk === false)
     }
-    if (key === 'full' && gpuNeedsInstall && !summaryState.gpu?.installing) {
+    if (!cancelled && key === 'full' && gpuNeedsInstall && !summaryState.gpu?.installing) {
       await installSummaryGpu().catch(() => refreshSummaryGpu())
     }
     if (touchedSummary) await loadSummarySettings().catch(() => {})
@@ -214,10 +224,13 @@ if (!system.snapshot) void loadSystem()
     </div>
     <div class="rec-actions">
       {@html badge}
-      {#if !m.is_installed}
+      {#if pct !== undefined}
+        <button class="btn-secondary btn-sm" onclick={() => void cancelModelDownload(m.id)}>
+          Отменить
+        </button>
+      {:else if !m.is_installed}
         <button
           class={isMinModel(m) ? 'btn-primary btn-sm' : 'btn-secondary btn-sm'}
-          disabled={pct !== undefined}
           onclick={() => void downloadModel(m)}
         >
           Скачать
@@ -225,7 +238,6 @@ if (!system.snapshot) void loadSystem()
       {:else if m.has_update || m.needs_reinstall}
         <button
           class="btn-primary btn-sm"
-          disabled={pct !== undefined}
           onclick={() => void downloadModel(m)}
         >
           {m.has_update ? 'Обновить' : 'Переустановить'}
@@ -395,7 +407,7 @@ if (!system.snapshot) void loadSystem()
                 <span class="rec-meta ffmpeg-error">
                   {ffmpeg.error}
                   {#if ffmpeg.manualUrl}
-                    <a href={ffmpeg.manualUrl} target="_blank" rel="noreferrer">
+                    <a href={ffmpeg.manualUrl} target="_blank" rel="noopener noreferrer">
                       Страница загрузки
                     </a>
                   {/if}

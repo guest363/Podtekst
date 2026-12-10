@@ -1,4 +1,5 @@
 <script lang="ts">
+import { onDestroy } from 'svelte'
 import type { OkResponse, Person } from '../lib/api'
 import { readJsonSafe } from '../lib/api'
 import { errText } from '../lib/guards.ts'
@@ -158,6 +159,8 @@ const stopVoice = (): void => {
   voiceAudio = null
   playingProto = ''
 }
+
+onDestroy(stopVoice)
 
 const playVoice = (packId: string, protoId: string): void => {
   if (playingProto === protoId) {

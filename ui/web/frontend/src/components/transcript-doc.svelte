@@ -1,7 +1,7 @@
 <script lang="ts">
 import { tick } from 'svelte'
 import type { SpeakerInfo, Utterance } from '../lib/api'
-import { fmtClockShort, speakerColor, speakerTint } from '../lib/api'
+import { fmtClockShort, speakerColor } from '../lib/api'
 import { errText } from '../lib/guards.ts'
 import { escapeHtml, inline } from '../lib/markdown.ts'
 import { addHotword } from '../lib/settings.svelte.ts'
@@ -127,8 +127,24 @@ const scrollActive = (): void => {
     ?.scrollIntoView({ block: 'center', behavior: 'smooth' })
 }
 
+const FOLLOW_STOP_KEYS = new Set(['ArrowUp', 'ArrowDown', 'PageUp', 'PageDown', 'Home', 'End', ' '])
+
 const disableFollow = (): void => {
   follow = false
+}
+
+const onWindowKeydown = (e: KeyboardEvent): void => {
+  const target = e.target instanceof HTMLElement ? e.target : null
+  if (
+    target &&
+    (target.tagName === 'INPUT' ||
+      target.tagName === 'TEXTAREA' ||
+      target.tagName === 'SELECT' ||
+      target.isContentEditable)
+  ) {
+    return
+  }
+  if (FOLLOW_STOP_KEYS.has(e.key)) disableFollow()
 }
 
 const applyChange = async (change: {
@@ -479,7 +495,7 @@ $effect(() => {
 })
 </script>
 
-<svelte:window onwheel={disableFollow} ontouchstart={disableFollow} onkeydown={disableFollow} />
+<svelte:window onwheel={disableFollow} ontouchstart={disableFollow} onkeydown={onWindowKeydown} />
 
 <div class="transcript-doc" bind:this={doc} {inert}>
   <div class="transcript-doc-header">
@@ -616,7 +632,7 @@ $effect(() => {
         <div
           class="utt utterance {b.search.includes(q) && q ? 'highlight' : ''} {b.index === activeIndex ? 'active' : ''} {evidenceTurnSet.has(b.index) ? 'evidence-linked' : ''} {b.index === focusedEvidenceTurn ? 'evidence-current' : ''} {b.index === playingTurn ? 'evidence-playing' : ''}"
           data-utt={b.index}
-          style={`--spk: ${speakerColor(b.speaker)}; --spk-bg: ${speakerTint(b.speaker)}`}
+          style={`--spk: ${speakerColor(b.speaker)}`}
         >
           <button
             type="button"

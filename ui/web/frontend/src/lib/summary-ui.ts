@@ -239,12 +239,6 @@ export const summaryDate = (iso?: string | null): string => {
   return `${pad(d.getDate())}.${pad(d.getMonth() + 1)}.${d.getFullYear()}, ${pad(d.getHours())}:${pad(d.getMinutes())}`
 }
 
-export const summaryShortDate = (iso?: string | null): string => {
-  const full = summaryDate(iso)
-  const m = full.match(/^(\d{2}\.\d{2})\.\d{4}, (\d{2}:\d{2})$/)
-  return m ? `${m[1]}, ${m[2]}` : full
-}
-
 export const summaryDuration = (ms?: number | null): string => {
   const sec = Math.max(0, Math.round((Number(ms) || 0) / 1000))
   if (sec < 60) return `${sec} с`

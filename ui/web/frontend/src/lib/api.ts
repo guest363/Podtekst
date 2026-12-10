@@ -637,26 +637,16 @@ export const fetchTranscriptMetrics = async (
   path: string,
   signal?: AbortSignal,
 ): Promise<SpeechMetrics> => {
-  const controller = new AbortController()
-  const timer = setTimeout(
-    () => controller.abort(new DOMException('timeout', 'TimeoutError')),
+  const res = await fetchWithTimeout(
+    `/api/transcript/metrics?file=${encPath(path)}&record=1`,
+    { signal },
     METRICS_TIMEOUT_MS,
   )
-  const abort = (): void => controller.abort()
-  signal?.addEventListener('abort', abort)
-  try {
-    const res = await fetch(`/api/transcript/metrics?file=${encPath(path)}&record=1`, {
-      signal: controller.signal,
-    })
-    if (!res.ok) {
-      const detail = await readJsonSafe<{ error?: string }>(res).catch(() => null)
-      throw httpStatusError(res.status, detail?.error || `HTTP ${res.status}`)
-    }
-    return readJsonSafe<SpeechMetrics>(res)
-  } finally {
-    clearTimeout(timer)
-    signal?.removeEventListener('abort', abort)
+  if (!res.ok) {
+    const detail = await readJsonSafe<{ error?: string }>(res).catch(() => null)
+    throw httpStatusError(res.status, detail?.error || `HTTP ${res.status}`)
   }
+  return readJsonSafe<SpeechMetrics>(res)
 }
 
 export const resetMetricsBaseline = async (): Promise<void> => {
@@ -827,10 +817,6 @@ const speakerIndex = (name: string): number => {
 
 export const speakerColor = (name: string): string => {
   return SPEAKER_PALETTE[speakerIndex(name)]
-}
-
-export const speakerTint = (_name: string): string => {
-  return '#ffffff'
 }
 
 export const pluralSpeakers = (n: number): string => {

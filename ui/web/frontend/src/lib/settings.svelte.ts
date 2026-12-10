@@ -358,16 +358,26 @@ const applyFfmpegStatus = (f: Record<string, unknown> | undefined): void => {
   ffmpeg.pairOk = typeof f.pair_ok === 'boolean' ? f.pair_ok : null
 }
 
-export const loadFfmpeg = async (): Promise<void> => {
+const FFMPEG_POLL_MS = 1000
+const FFMPEG_MAX_FAILS = 10
+const FFMPEG_MAX_STALL_POLLS = 300
+const FFMPEG_TIMEOUT_ERROR = 'Превышено время ожидания установки ffmpeg'
+
+export const loadFfmpeg = async (): Promise<boolean> => {
   try {
-    const st = await readJsonSafe<StatusResponse>(await fetch('/api/status'))
+    const r = await fetch('/api/status')
+    if (!r.ok) return false
+    const st = await readJsonSafe<StatusResponse>(r)
     applyFfmpegStatus(st.ffmpeg)
+    return true
   } catch {
     /* статус недоступен — карточка просто не покажется */
+    return false
   }
 }
 
-let ffmpegPoll: ReturnType<typeof setInterval> | undefined
+let ffmpegPoll: ReturnType<typeof setTimeout> | undefined
+let ffmpegPolling = false
 
 export const downloadFfmpeg = async (force = false): Promise<void> => {
   try {
@@ -387,17 +397,53 @@ export const downloadFfmpeg = async (force = false): Promise<void> => {
   }
   ffmpeg.downloading = true
   ffmpeg.error = null
-  if (ffmpegPoll) return
-  ffmpegPoll = setInterval(() => {
-    void (async () => {
-      await loadFfmpeg()
-      if (!ffmpeg.downloading && ffmpegPoll) {
-        clearInterval(ffmpegPoll)
-        ffmpegPoll = undefined
-        if (ffmpeg.available && !ffmpeg.error) toast('ffmpeg готов к работе')
+  if (ffmpegPolling) return
+  ffmpegPolling = true
+  let failCount = 0
+  let stallPolls = 0
+  let prevPct = ffmpeg.pct
+
+  const stopPoll = (): void => {
+    if (ffmpegPoll !== undefined) clearTimeout(ffmpegPoll)
+    ffmpegPoll = undefined
+    ffmpegPolling = false
+  }
+
+  const failTimeout = (): void => {
+    stopPoll()
+    ffmpeg.downloading = false
+    ffmpeg.error = FFMPEG_TIMEOUT_ERROR
+    toast(FFMPEG_TIMEOUT_ERROR, 'error')
+  }
+
+  // Последовательный опрос после ответа не даёт запросам копиться при лагах бэкенда.
+  const tick = async (): Promise<void> => {
+    const ok = await loadFfmpeg()
+    if (!ok) {
+      if (++failCount >= FFMPEG_MAX_FAILS || ++stallPolls >= FFMPEG_MAX_STALL_POLLS) {
+        failTimeout()
+        return
       }
-    })()
-  }, 1000)
+      ffmpegPoll = setTimeout(() => void tick(), FFMPEG_POLL_MS)
+      return
+    }
+    failCount = 0
+    if (!ffmpeg.downloading) {
+      stopPoll()
+      if (ffmpeg.available && !ffmpeg.error) toast('ffmpeg готов к работе')
+      return
+    }
+    if (ffmpeg.pct !== prevPct) {
+      prevPct = ffmpeg.pct
+      stallPolls = 0
+    } else if (++stallPolls >= FFMPEG_MAX_STALL_POLLS) {
+      failTimeout()
+      return
+    }
+    ffmpegPoll = setTimeout(() => void tick(), FFMPEG_POLL_MS)
+  }
+
+  ffmpegPoll = setTimeout(() => void tick(), FFMPEG_POLL_MS)
 }
 
 export const loadVoicePacks = async (): Promise<void> => {
