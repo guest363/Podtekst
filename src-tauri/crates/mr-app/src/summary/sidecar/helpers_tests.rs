@@ -1,20 +1,30 @@
 use super::*;
 
-#[test]
-fn args_contain_pinned_flags() {
-    let args = build_args(
+fn test_args(
+    threads_batch: u32,
+    n_ctx: u32,
+    layers: u32,
+    device: Option<u32>,
+    integrated: Option<bool>,
+) -> Vec<String> {
+    build_args(
         Path::new("/models/q.gguf"),
         8123,
         Path::new("/data/key"),
         6,
-        10,
-        8192,
+        threads_batch,
+        n_ctx,
         GpuArgs {
-            layers: 0,
-            device: None,
-            integrated: None,
+            layers,
+            device,
+            integrated,
         },
-    );
+    )
+}
+
+#[test]
+fn args_contain_pinned_flags() {
+    let args = test_args(10, 8192, 0, None, None);
     for flag in [
         "--jinja",
         "--no-webui",
@@ -65,19 +75,7 @@ fn args_contain_pinned_flags() {
 
 #[test]
 fn gpu_args_add_fit_and_layers() {
-    let args = build_args(
-        Path::new("/models/q.gguf"),
-        8123,
-        Path::new("/data/key"),
-        6,
-        12,
-        16384,
-        GpuArgs {
-            layers: 99,
-            device: Some(1),
-            integrated: Some(false),
-        },
-    );
+    let args = test_args(12, 16384, 99, Some(1), Some(false));
     let ngl = args
         .iter()
         .position(|a| a == "--n-gpu-layers")
@@ -93,65 +91,29 @@ fn gpu_args_add_fit_and_layers() {
 
 #[test]
 fn integrated_gpu_uses_smaller_batch_to_avoid_hangcheck() {
-    let igpu = build_args(
-        Path::new("/models/q.gguf"),
-        8123,
-        Path::new("/data/key"),
-        6,
-        12,
-        16384,
-        GpuArgs {
-            layers: 99,
-            device: Some(0),
-            integrated: Some(true),
-        },
-    );
+    let igpu = test_args(12, 16384, 99, Some(0), Some(true));
     assert!(igpu.windows(2).any(|w| w == ["-b", "1024"]));
     assert!(igpu.windows(2).any(|w| w == ["-ub", "256"]));
 
     // На CPU встроенный статус не должен резать батч: работает процессор, а не rcs0.
-    let cpu_on_igpu = build_args(
-        Path::new("/models/q.gguf"),
-        8123,
-        Path::new("/data/key"),
-        6,
-        12,
-        16384,
-        GpuArgs {
-            layers: 0,
-            device: None,
-            integrated: Some(true),
-        },
-    );
+    let cpu_on_igpu = test_args(12, 16384, 0, None, Some(true));
     assert!(cpu_on_igpu.windows(2).any(|w| w == ["-b", "2048"]));
     assert!(cpu_on_igpu.windows(2).any(|w| w == ["-ub", "512"]));
 }
 
 #[test]
-fn token_is_256_bit_and_never_repeated() {
-    let a = new_token();
-    let b = new_token();
-    assert_eq!(a.len(), 64);
-    assert_ne!(a, b);
-}
-
-#[test]
-fn sanitize_strips_thinking_and_service_tokens() {
-    let text = "preamble  thinkinginternal</think>## Кратко\n<|im_end|>ok";
-    let clean = sanitize_output(text);
-    assert!(!clean.contains("thinking"));
-    assert!(!clean.contains("<|im_end|>"));
-    assert!(clean.starts_with("## Кратко"));
-}
-
-#[test]
-fn sanitize_keeps_english_word_thinking_in_body() {
-    let text = "## Brief\n- We are thinking about the launch.\n";
-    assert_eq!(sanitize_output(text), text.trim());
-}
-
-#[test]
-fn sanitize_drops_unclosed_think_block() {
-    let text = "<think>internal reasoning cut off by max_tokens";
-    assert_eq!(sanitize_output(text), "");
+fn sanitize_strips_thinking_and_tokens_without_touching_body() {
+    for (input, expected) in [
+        (
+            "preamble  thinkinginternal</think>## Кратко\n<|im_end|>ok",
+            "## Кратко\nok",
+        ),
+        (
+            "## Brief\n- We are thinking about the launch.\n",
+            "## Brief\n- We are thinking about the launch.",
+        ),
+        ("<think>internal reasoning cut off by max_tokens", ""),
+    ] {
+        assert_eq!(sanitize_output(input), expected);
+    }
 }

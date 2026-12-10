@@ -1148,35 +1148,60 @@ pub(crate) mod shutdown {
 }
 
 #[cfg(test)]
+fn raw_bytes(samples: &[f32]) -> Vec<u8> {
+    samples.iter().flat_map(|s| s.to_le_bytes()).collect()
+}
+
+#[cfg(test)]
+struct RecTempDir(PathBuf);
+
+#[cfg(test)]
+impl RecTempDir {
+    fn new(tag: &str) -> Self {
+        let dir = std::env::temp_dir().join(format!("mr-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        Self(dir)
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+#[cfg(test)]
+impl Drop for RecTempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+#[cfg(test)]
 mod checkpoint_tests {
     use super::*;
 
-    fn raw_bytes(samples: &[f32]) -> Vec<u8> {
-        samples
-            .iter()
-            .flat_map(|sample| sample.to_le_bytes())
-            .collect()
+    fn stereo_16k_spec() -> hound::WavSpec {
+        hound::WavSpec {
+            channels: 2,
+            sample_rate: 16000,
+            bits_per_sample: 16,
+            sample_format: hound::SampleFormat::Int,
+        }
     }
 
     #[test]
     fn checkpoint_flush_keeps_wav_readable() {
         use std::io::Write as _;
 
-        let dir = std::env::temp_dir().join(format!("mr-checkpoint-{}", std::process::id()));
-        let _ = std::fs::create_dir_all(&dir);
+        let tmp = RecTempDir::new("checkpoint");
+        let dir = tmp.path();
         let mic_path = dir.join("mic.f32");
         let sys_path = dir.join("sys.f32");
         let wav_path = dir.join("recording.wav");
         std::fs::write(&mic_path, raw_bytes(&[0.5, -0.5])).unwrap();
         std::fs::write(&sys_path, raw_bytes(&[0.25, -0.25])).unwrap();
-        let spec = hound::WavSpec {
-            channels: 2,
-            sample_rate: 16000,
-            bits_per_sample: 16,
-            sample_format: hound::SampleFormat::Int,
-        };
         let mut checkpoint = CheckpointWriter {
-            writer: hound::WavWriter::create(&wav_path, spec).unwrap(),
+            writer: hound::WavWriter::create(&wav_path, stereo_16k_spec()).unwrap(),
             mic_path: mic_path.clone(),
             sys_path: Some(sys_path.clone()),
             mic_offset: 0,
@@ -1188,8 +1213,7 @@ mod checkpoint_tests {
         checkpoint.append_and_flush().unwrap();
         {
             let mut reader = hound::WavReader::open(&wav_path).unwrap();
-            assert_eq!(reader.duration(), 2);
-            assert_eq!(reader.spec().channels, 2);
+            assert_eq!((reader.duration(), reader.spec().channels), (2, 2));
             let samples = reader
                 .samples::<i16>()
                 .collect::<Result<Vec<_>, _>>()
@@ -1198,53 +1222,47 @@ mod checkpoint_tests {
         }
 
         for (path, sample) in [(&mic_path, 0.75_f32), (&sys_path, 0.5_f32)] {
-            let mut file = std::fs::OpenOptions::new().append(true).open(path).unwrap();
-            file.write_all(&sample.to_le_bytes()).unwrap();
+            std::fs::OpenOptions::new()
+                .append(true)
+                .open(path)
+                .unwrap()
+                .write_all(&sample.to_le_bytes())
+                .unwrap();
         }
         checkpoint.append_and_flush().unwrap();
-        {
-            let mut reader = hound::WavReader::open(&wav_path).unwrap();
-            assert_eq!(reader.duration(), 3);
-            assert_eq!(reader.samples::<i16>().count(), 6);
-        }
-        drop(checkpoint);
-        let _ = std::fs::remove_dir_all(&dir);
+        let mut reader = hound::WavReader::open(&wav_path).unwrap();
+        assert_eq!((reader.duration(), reader.samples::<i16>().count()), (3, 6));
     }
 
     #[test]
     fn lifecycle_keeps_state_lock_free_during_work() {
         let state = Arc::new(Mutex::new(RecordingState::default()));
         let probe = state.clone();
-        let free = lifecycle(&state, |_st| probe.try_lock().is_ok());
-        assert!(free, "мьютекс состояния занят на время финализации");
+        assert!(
+            lifecycle(&state, |_st| probe.try_lock().is_ok()),
+            "мьютекс состояния занят на время финализации"
+        );
         assert!(state.lock().is_ok(), "состояние должно вернуться в мьютекс");
     }
 
     #[test]
     fn recovers_tail_of_killed_recording() {
-        let dir = std::env::temp_dir().join(format!("mr-recover-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let tmp = RecTempDir::new("recover");
+        let dir = tmp.path();
         let mic = dir.join(".take.mic.f32");
         let sys = dir.join(".take.sys.f32");
         std::fs::write(&mic, raw_bytes(&[0.5, -0.5, 0.25])).unwrap();
         std::fs::write(&sys, raw_bytes(&[0.1, -0.1])).unwrap();
         // Чекпоинт успел записать только первый сэмпл — сырьё полнее.
-        let spec = hound::WavSpec {
-            channels: 2,
-            sample_rate: 16000,
-            bits_per_sample: 16,
-            sample_format: hound::SampleFormat::Int,
-        };
         {
-            let mut stale = hound::WavWriter::create(dir.join("take.wav"), spec).unwrap();
+            let mut stale =
+                hound::WavWriter::create(dir.join("take.wav"), stereo_16k_spec()).unwrap();
             stale.write_sample(0i16).unwrap();
             stale.write_sample(0i16).unwrap();
             stale.finalize().unwrap();
         }
 
-        let recovered = recover_interrupted(&dir, Duration::ZERO);
-        assert_eq!(recovered, 1);
+        assert_eq!(recover_interrupted(dir, Duration::ZERO), 1);
         assert!(
             !mic.exists() && !sys.exists(),
             "сырьё удаляется после успеха"
@@ -1255,21 +1273,16 @@ mod checkpoint_tests {
         let samples: Vec<i16> = reader.samples::<i16>().collect::<Result<_, _>>().unwrap();
         // Три кадра: микрофон длиннее, системный канал добит нулями.
         assert_eq!(samples.len(), 6, "кадры: {samples:?}");
-        assert_eq!(samples[0], pcm(0.5));
-        assert_eq!(samples[5], 0);
-        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!((samples[0], samples[5]), (pcm(0.5), 0));
     }
 
     #[test]
     fn fresh_raw_files_are_not_recovered() {
-        let dir = std::env::temp_dir().join(format!("mr-recover-fresh-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let mic = dir.join(".live.mic.f32");
+        let tmp = RecTempDir::new("recover-fresh");
+        let mic = tmp.path().join(".live.mic.f32");
         std::fs::write(&mic, raw_bytes(&[0.5])).unwrap();
-        assert_eq!(recover_interrupted(&dir, Duration::from_secs(15)), 0);
+        assert_eq!(recover_interrupted(tmp.path(), Duration::from_secs(15)), 0);
         assert!(mic.exists(), "свежее сырьё может принадлежать живой записи");
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 
@@ -1279,44 +1292,35 @@ mod tests {
 
     #[test]
     fn unique_media_path_covers_free_suffixes_extensionless_and_fallback() {
-        let dir = std::env::temp_dir().join(format!("mr-unique-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let tmp = RecTempDir::new("unique");
+        let dir = tmp.path();
 
-        let free = unique_media_path(&dir, "clip.wav");
+        let free = unique_media_path(dir, "clip.wav");
         assert_eq!(free, dir.join("clip.wav"));
         std::fs::write(&free, b"").unwrap();
 
-        let second = unique_media_path(&dir, "clip.wav");
+        let second = unique_media_path(dir, "clip.wav");
         assert_eq!(second, dir.join("clip (2).wav"));
         std::fs::write(&second, b"").unwrap();
+        assert_eq!(unique_media_path(dir, "clip.wav"), dir.join("clip (3).wav"));
 
-        let third = unique_media_path(&dir, "clip.wav");
-        assert_eq!(third, dir.join("clip (3).wav"));
-
-        let no_ext = dir.join("take");
-        std::fs::write(&no_ext, b"").unwrap();
-        assert_eq!(unique_media_path(&dir, "take"), dir.join("take (2)"));
+        std::fs::write(dir.join("take"), b"").unwrap();
+        assert_eq!(unique_media_path(dir, "take"), dir.join("take (2)"));
 
         for i in 3..1000 {
             std::fs::write(dir.join(format!("clip ({i}).wav")), b"").unwrap();
         }
-        let fallback_a = unique_media_path(&dir, "clip.wav");
-        assert_ne!(fallback_a, free);
-        assert!(!fallback_a.exists());
+        let fallback_a = unique_media_path(dir, "clip.wav");
+        assert!(fallback_a != free && !fallback_a.exists());
         std::fs::write(&fallback_a, b"").unwrap();
-        let fallback_b = unique_media_path(&dir, "clip.wav");
-        assert_ne!(fallback_b, fallback_a);
-        assert!(!fallback_b.exists());
-
-        let _ = std::fs::remove_dir_all(&dir);
+        let fallback_b = unique_media_path(dir, "clip.wav");
+        assert!(fallback_b != fallback_a && !fallback_b.exists());
     }
 
     #[test]
     fn finalize_read_error_preserves_raw_files_and_recovers_immediately() {
-        let dir = std::env::temp_dir().join(format!("mr-finalize-rec-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let tmp = RecTempDir::new("finalize-rec");
+        let dir = tmp.path();
 
         let mic_empty = dir.join(".empty.mic.f32");
         std::fs::write(&mic_empty, b"").unwrap();
@@ -1343,36 +1347,23 @@ mod tests {
         );
 
         let out_ok = dir.join("rec.wav");
-        let mic_raw = dir.join(".rec.mic.f32");
-        let sys_raw = dir.join(".rec.sys.f32");
-        std::fs::write(
-            &mic_raw,
-            [0.5f32, -0.5]
-                .iter()
-                .flat_map(|s| s.to_le_bytes())
-                .collect::<Vec<u8>>(),
-        )
-        .unwrap();
-        std::fs::write(
-            &sys_raw,
-            [0.25f32]
-                .iter()
-                .flat_map(|s| s.to_le_bytes())
-                .collect::<Vec<u8>>(),
-        )
-        .unwrap();
+        let (mic_raw, sys_raw) = (dir.join(".rec.mic.f32"), dir.join(".rec.sys.f32"));
+        std::fs::write(&mic_raw, raw_bytes(&[0.5, -0.5])).unwrap();
+        std::fs::write(&sys_raw, raw_bytes(&[0.25])).unwrap();
         let warn =
             recover_after_finalize_failure(&out_ok, "split", Some(false), "disk full").unwrap();
-        assert!(warn.contains("disk full"));
-        assert!(out_ok.is_file());
-        assert!(!mic_raw.exists() && !sys_raw.exists());
+        assert!(
+            warn.contains("disk full")
+                && out_ok.is_file()
+                && !mic_raw.exists()
+                && !sys_raw.exists()
+        );
 
         let mix_out = dir.join("mix.wav");
-        let mix_mic = dir.join(".mix.mic.f32");
-        let mix_sys = dir.join(".mix.sys.f32");
+        let (mix_mic, mix_sys) = (dir.join(".mix.mic.f32"), dir.join(".mix.sys.f32"));
         std::fs::write(&mix_out, b"checkpoint").unwrap();
-        std::fs::write(&mix_mic, 0.5f32.to_le_bytes()).unwrap();
-        std::fs::write(&mix_sys, 0.25f32.to_le_bytes()).unwrap();
+        std::fs::write(&mix_mic, raw_bytes(&[0.5])).unwrap();
+        std::fs::write(&mix_sys, raw_bytes(&[0.25])).unwrap();
         let (msg, remove_owned) =
             recover_after_finalize_failure(&mix_out, "mix", Some(false), "io err").unwrap_err();
         assert!(msg.contains("сырые дорожки сохранены"));
@@ -1382,24 +1373,23 @@ mod tests {
         );
         assert!(mix_mic.exists() && mix_sys.exists());
 
-        let missing_out = dir.join("absent.wav");
         let (_, remove_absent) =
-            recover_after_finalize_failure(&missing_out, "split", Some(true), "io err")
+            recover_after_finalize_failure(&dir.join("absent.wav"), "split", Some(true), "io err")
                 .unwrap_err();
         assert!(remove_absent);
 
         let clean_mic = dir.join(".clean.mic.f32");
-        std::fs::write(&clean_mic, 0.25f32.to_le_bytes()).unwrap();
+        std::fs::write(&clean_mic, raw_bytes(&[0.25])).unwrap();
         let clean_out = dir.join("clean.wav");
         finalize_tracks(Some(&clean_mic), None, 0.0, &clean_out, "mix").unwrap();
-        assert!(clean_out.is_file());
-        assert!(!dir.join(".clean.tmp.wav").exists());
-        assert!(!dir.join("clean.tmp.wav").exists());
+        assert!(
+            clean_out.is_file()
+                && !dir.join(".clean.tmp.wav").exists()
+                && !dir.join("clean.tmp.wav").exists()
+        );
 
         let broken_dir = dir.join("broken_only");
         std::fs::create_dir_all(broken_dir.join(".broken.mic.f32")).unwrap();
         assert_eq!(recover_interrupted(&broken_dir, Duration::ZERO), 0);
-
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

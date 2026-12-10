@@ -318,23 +318,6 @@ mod tests {
     use super::*;
     use std::path::Path;
 
-    struct EnvRestore(Option<std::ffi::OsString>);
-    impl Drop for EnvRestore {
-        fn drop(&mut self) {
-            match self.0.take() {
-                Some(v) => std::env::set_var("MEETING_RECORDER_DATA_DIR", v),
-                None => std::env::remove_var("MEETING_RECORDER_DATA_DIR"),
-            }
-        }
-    }
-
-    fn temp_dir(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("mr-config-{name}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
-    }
-
     fn age_file(path: &Path, age: std::time::Duration) {
         let past = std::time::SystemTime::now() - age;
         std::fs::File::options()
@@ -347,47 +330,32 @@ mod tests {
 
     #[test]
     fn corrupt_config_is_not_overwritten() {
-        let _guard = crate::TEST_ENV_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let dir = temp_dir("corrupt");
-        let _restore = EnvRestore(std::env::var_os("MEETING_RECORDER_DATA_DIR"));
-        std::env::set_var("MEETING_RECORDER_DATA_DIR", &dir);
-        let path = dir.join("config.json");
+        let env = crate::TempDataDir::new("config-corrupt");
+        let path = env.path().join("config.json");
         std::fs::write(&path, b"{ broken").unwrap();
 
         update_config(|cfg| cfg["transcribed_count"] = json!(1));
 
         assert_eq!(std::fs::read(&path).unwrap(), b"{ broken");
-        assert!(dir.join("config.json.bak").exists(), "нет резервной копии");
+        assert!(
+            env.path().join("config.json.bak").exists(),
+            "нет резервной копии"
+        );
 
         // Исправленный файл снова обновляется, прежние ключи сохраняются.
         std::fs::write(&path, br#"{"save_dir":"/tmp/x"}"#).unwrap();
         update_config(|cfg| cfg["record_mode"] = json!("mix"));
         let saved: serde_json::Value =
             serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-        assert_eq!(saved["save_dir"], "/tmp/x");
-        assert_eq!(saved["record_mode"], "mix");
-
-        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(
+            (saved["save_dir"].as_str(), saved["record_mode"].as_str()),
+            (Some("/tmp/x"), Some("mix"))
+        );
     }
 
     #[test]
     fn cleanup_stale_files_removes_old_temp_files_and_pack_staging() {
-        let _guard = crate::TEST_ENV_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let dir = temp_dir("stale");
-        let _restore = EnvRestore(std::env::var_os("MEETING_RECORDER_DATA_DIR"));
-        std::env::set_var("MEETING_RECORDER_DATA_DIR", &dir);
-
-        let save = dir.join("Recordings");
-        std::fs::create_dir_all(&save).unwrap();
-        std::fs::write(
-            dir.join("config.json"),
-            serde_json::to_vec(&json!({"save_dir": save})).unwrap(),
-        )
-        .unwrap();
+        let (env, save) = crate::TempDataDir::new("config-stale").with_save_dir("Recordings");
 
         let old_age = std::time::Duration::from_secs(60);
         let stale_files = [
@@ -400,13 +368,15 @@ mod tests {
             std::fs::write(p, b"stale").unwrap();
             age_file(p, old_age);
         }
+        let active_take = save.join(".active_take.mic.f32");
+        std::fs::write(&active_take, b"active").unwrap();
         let fresh_tmp = save.join(".fresh.tmp.wav");
         std::fs::write(&fresh_tmp, b"fresh").unwrap();
         let foreign_part = save.join("browser.part");
         std::fs::write(&foreign_part, b"keep").unwrap();
         age_file(&foreign_part, old_age);
 
-        let packs_dir = packs::packs_root_dir(&dir);
+        let packs_dir = packs::packs_root_dir(env.path());
         let stale_import = packs_dir.join(".import-123.zip");
         std::fs::write(&stale_import, b"zip").unwrap();
         age_file(&stale_import, old_age);
@@ -434,6 +404,7 @@ mod tests {
         for p in &stale_files {
             assert!(!p.exists(), "устаревший файл остался: {p:?}");
         }
+        assert!(active_take.exists(), "активный файл не должен удаляться");
         assert!(fresh_tmp.exists(), "свежий tmp удалён раньше срока");
         assert!(foreign_part.exists(), "чужой .part не должен удаляться");
         assert!(!stale_import.exists(), "устаревший .import остался");
@@ -441,7 +412,5 @@ mod tests {
         assert!(fresh_staging.exists(), "свежий .staging удалён");
         #[cfg(unix)]
         assert!(!stale_staging.exists(), "устаревший .staging остался");
-
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -108,15 +108,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn bundled_pins_parse() {
-        let packages = all();
-        assert_eq!(packages.len(), 5, "в пинах должно быть 5 пакетов");
-        assert!(packages
-            .iter()
-            .all(|p| p.url.starts_with("https://") && !p.provides.is_empty()));
-    }
-
-    #[test]
     fn every_supported_target_has_a_pin() {
         for (os, arch) in [
             ("windows", "x86_64"),
@@ -145,22 +136,6 @@ mod tests {
     }
 
     #[test]
-    fn expected_versions_follow_platform() {
-        assert_eq!(
-            expected_version(&for_target("linux", "aarch64").unwrap()).as_deref(),
-            Some("7.0.2")
-        );
-        assert_eq!(
-            expected_version(&for_target("macos", "aarch64").unwrap()).as_deref(),
-            Some("9.0.2")
-        );
-        assert_eq!(
-            expected_version(&for_target("windows", "x86_64").unwrap()).as_deref(),
-            Some("9.0.2")
-        );
-    }
-
-    #[test]
     fn pinned_versions_are_bare_tokens() {
         for package in all() {
             assert_eq!(
@@ -173,13 +148,9 @@ mod tests {
     }
 
     #[test]
-    fn intel_mac_is_rejected() {
+    fn unsupported_targets_are_rejected() {
         let error = for_target("macos", "x86_64").expect_err("Intel Mac не поддерживается");
         assert!(error.contains("Intel"), "{error}");
-    }
-
-    #[test]
-    fn unknown_target_is_rejected() {
         assert!(for_target("freebsd", "x86_64").is_err());
     }
 

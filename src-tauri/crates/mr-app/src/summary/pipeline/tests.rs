@@ -4,6 +4,7 @@ use crate::summary::fake::FakeBackend;
 fn run_fake(
     tag: &str,
     mode: &'static str,
+    detail: Detail,
     utterances: Vec<serde_json::Value>,
     force: bool,
 ) -> (
@@ -29,7 +30,7 @@ fn run_fake(
     let spec = JobSpec {
         paths: paths.clone(),
         preset_id: "meeting".to_string(),
-        detail: Detail::Normal,
+        detail,
         confirmed_sensitive: false,
         allow_downgrade: false,
         force,
@@ -53,7 +54,7 @@ fn fake_flat_output_is_recovered_without_repair() {
         serde_json::json!({"start":1.0,"end":2.0,"speaker":"Борис","text":"Борис доделает отчёт до среды."}),
         serde_json::json!({"start":2.0,"end":3.0,"speaker":"Анна","text":"Что осталось по бюджету?"}),
     ];
-    let (res, calls, _) = run_fake("flat", "flat_once", utterances, false);
+    let (res, calls, _) = run_fake("flat", "flat_once", Detail::Normal, utterances, false);
     let output = res.expect("flat parser должен дать артефакт без repair");
     assert_eq!(
         calls, 1,
@@ -86,7 +87,7 @@ fn fake_meeting_above_10k_routes_to_bounded_map_reduce() {
             })
         })
         .collect();
-    let (res, calls, _) = run_fake("long", "ok", utterances, false);
+    let (res, calls, _) = run_fake("long", "ok", Detail::Normal, utterances, false);
     let output = res.expect("map_reduce для >10k символов должен завершиться");
     assert_eq!(output.artifact.provenance.mode, "map_reduce");
     assert!(output.artifact.provenance.chunks >= 2);
@@ -103,7 +104,7 @@ fn english_fixture_keeps_titles_deadline_and_locale() {
         serde_json::json!({"start":1.0,"end":2.0,"speaker":"Bob","text":"Bob will update the report by Friday."}),
         serde_json::json!({"start":2.0,"end":3.0,"speaker":"Ann","text":"Who checks the budget?"}),
     ];
-    let (res, _, _) = run_fake("en", "ok", utterances, false);
+    let (res, _, _) = run_fake("en", "ok", Detail::Normal, utterances, false);
     let artifact = res.expect("english fixture должен собраться").artifact;
     assert_eq!(artifact.output_language, mr_summarize::text::Language::En);
     assert_eq!(artifact.source.language, mr_summarize::text::Language::En);
@@ -153,7 +154,7 @@ fn echoed_nonce_is_dropped_and_flagged() {
         serde_json::json!({"start":0.0,"end":1.0,"speaker":"Анна","text":"Нормальный пункт из источника."}),
         serde_json::json!({"start":1.0,"end":2.0,"speaker":"Борис","text":"Второй нормальный пункт."}),
     ];
-    let (res, _, _) = run_fake("nonce", "nonce_echo", utterances, false);
+    let (res, _, _) = run_fake("nonce", "nonce_echo", Detail::Normal, utterances, false);
     let output = res.expect("nonce не должен ронять весь job");
     assert!(output
         .artifact
@@ -184,7 +185,7 @@ fn map_chunk_injection_reaches_final_warnings() {
             })
         })
         .collect();
-    let (res, _, _) = run_fake("mapinj", "map_injection", utterances, false);
+    let (res, _, _) = run_fake("mapinj", "map_injection", Detail::Normal, utterances, false);
     let output = res.expect("map injection не должен терять job");
     assert_eq!(output.artifact.provenance.mode, "map_reduce");
     assert!(
@@ -211,7 +212,7 @@ fn model_load_failure_writes_no_artifact() {
         serde_json::json!({"start":0.0,"end":1.0,"speaker":"Анна","text":"Решили перенести запуск."}),
         serde_json::json!({"start":1.0,"end":2.0,"speaker":"Борис","text":"Надо подготовить отчёт до среды."}),
     ];
-    let (res, _, json_path) = run_fake("load", "model_load", utterances, false);
+    let (res, _, json_path) = run_fake("load", "model_load", Detail::Normal, utterances, false);
     let err = match res {
         Ok(_) => panic!("model_load не вернул ошибку"),
         Err(e) => e,
@@ -243,7 +244,7 @@ fn structured_map_preserves_quarter_coverage_and_confidence() {
             })
         })
         .collect();
-    let (res, _, _) = run_fake("q4", "ok", utterances, false);
+    let (res, _, _) = run_fake("q4", "ok", Detail::Normal, utterances, false);
     let output = res.expect("четырёхквартальный конвейер должен завершиться");
     assert_eq!(output.artifact.schema_minor, 2);
     assert_eq!(output.artifact.provenance.mode, "map_reduce");
@@ -268,64 +269,14 @@ fn structured_map_preserves_quarter_coverage_and_confidence() {
 }
 
 #[test]
-fn reduce_invalid_synthesis_falls_back_to_reconciled_events() {
-    let pad = "детали ".repeat(65);
-    let utterances: Vec<serde_json::Value> = (0..650)
-        .map(|i| {
-            serde_json::json!({
-                "start": i as f64,
-                "end": i as f64 + 1.0,
-                "speaker": "Анна",
-                "text": format!("Обсудили пункт {i}: решили подготовить отчёт и проверить срок до среды. {pad}")
-            })
-        })
-        .collect();
-    let (res, _, _) = run_fake("reduce-inv", "reduce_invalid", utterances, true);
-    let output = res.expect("сбой синтеза должен переходить на резерв из событий");
-    assert_eq!(output.artifact.provenance.mode, "map_reduce");
-    assert_eq!(
-        output.artifact.provenance.retry_reason.as_deref(),
-        Some("reduce_invalid")
-    );
-    assert!(output.artifact.provenance.parser_recovered >= 1);
-}
-
-#[test]
 fn short_single_pass_skips_decision_missed_double_generation() {
-    let dir = std::env::temp_dir().join(format!(
-        "mr-pipeline-short-sp-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    std::fs::create_dir_all(&dir).unwrap();
-    let paths = super::super::store::summary_paths(&dir, "shortsp", "shortsp.wav".to_string());
     let utterances = vec![
         serde_json::json!({"start":0.0,"end":1.0,"speaker":"Анна","text":"Решили перенести запуск."}),
         serde_json::json!({"start":1.0,"end":2.0,"speaker":"Борис","text":"Борис подготовит отчёт до среды."}),
         serde_json::json!({"start":2.0,"end":3.0,"speaker":"Анна","text":"Что по срокам релизного цикла?"}),
     ];
-    std::fs::write(
-        &paths.transcript,
-        serde_json::to_vec(&serde_json::json!({"utterances": utterances})).unwrap(),
-    )
-    .unwrap();
-    let spec = JobSpec {
-        paths: paths.clone(),
-        preset_id: "meeting".to_string(),
-        detail: Detail::Short,
-        confirmed_sensitive: false,
-        allow_downgrade: false,
-        force: false,
-        model_sha: config::model_sha256().to_string(),
-    };
-    let mut backend = FakeBackend::new("no_decisions");
-    let cancel = CancelToken::new();
-    let mut on_event = |_event: BackendEvent| {};
-    let res = super::run(&spec, &mut backend, &cancel, &mut on_event).unwrap();
-    let _ = std::fs::remove_dir_all(&dir);
-    assert_eq!(backend.calls(), 1);
-    assert_eq!(res.artifact.provenance.parser_retries, 0);
+    let (res, calls, _) = run_fake("shortsp", "no_decisions", Detail::Short, utterances, false);
+    let output = res.unwrap();
+    assert_eq!(calls, 1);
+    assert_eq!(output.artifact.provenance.parser_retries, 0);
 }

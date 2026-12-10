@@ -587,14 +587,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn screen_support_is_checked_without_panic() {
-        // Значение зависит от платформы; важен инвариант: повторный вызов не падает
-        // и не переспрашивает службу чаще, чем разрешает кэш.
-        let _ = is_screen_capture_supported();
-        let _ = is_screen_capture_supported();
-    }
-
-    #[test]
     fn failed_support_probe_is_retried_after_cache_window() {
         static CACHE: Mutex<(Option<bool>, Option<Instant>)> = Mutex::new((None, None));
         static FAILS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -633,24 +625,8 @@ mod tests {
 
     #[test]
     fn failed_mux_keeps_raw_screen_video_next_to_audio() {
-        struct EnvRestore(Option<std::ffi::OsString>);
-        impl Drop for EnvRestore {
-            fn drop(&mut self) {
-                match self.0.take() {
-                    Some(v) => std::env::set_var("MEETING_RECORDER_DATA_DIR", v),
-                    None => std::env::remove_var("MEETING_RECORDER_DATA_DIR"),
-                }
-            }
-        }
-
-        let _guard = crate::TEST_ENV_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let dir = std::env::temp_dir().join(format!("mr-screen-keep-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let _restore = EnvRestore(std::env::var_os("MEETING_RECORDER_DATA_DIR"));
-        std::env::set_var("MEETING_RECORDER_DATA_DIR", &dir);
+        let env = crate::TempDataDir::new("screen-keep");
+        let dir = env.path();
 
         let audio = dir.join("meeting.wav");
         std::fs::write(&audio, b"wav").unwrap();
@@ -668,8 +644,6 @@ mod tests {
             crate::media_registry::load_registry().is_owned(&kept),
             "сохранённое видео должно отмечаться как owned"
         );
-
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

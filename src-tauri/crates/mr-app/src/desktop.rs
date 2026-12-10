@@ -234,44 +234,36 @@ pub fn notify_icon(title: &str, body: &str, icon: &str) {
 mod tests {
     use super::*;
 
-    fn check_autostart_roundtrip() -> Result<()> {
-        assert!(!is_autostart_enabled());
-        #[cfg(target_os = "windows")]
-        {
-            // .lnk на Windows создаёт установщик, вручную — не поддерживается
-            assert!(install_autostart("/fake/podtekst.exe").is_err());
-            Ok(())
-        }
-        #[cfg(not(target_os = "windows"))]
-        {
-            install_autostart("/fake/podtekst")?;
-            assert!(is_autostart_enabled());
-            let content = std::fs::read_to_string(autostart_file_path()).unwrap();
-            assert!(content.contains("--tray"));
-            assert!(uninstall_autostart()?);
-            assert!(!is_autostart_enabled());
-            Ok(())
-        }
-    }
-
     #[test]
     fn desktop_entry_roundtrip_in_temp_home() {
-        // Изолируем HOME, чтобы не трогать реальный автозапуск пользователя
-        let tmp = std::env::temp_dir().join(format!("mr-desktop-{}", std::process::id()));
-        std::fs::create_dir_all(&tmp).unwrap();
-        let prev_home = std::env::var("HOME").ok();
-        let prev_xdg = std::env::var("XDG_CONFIG_HOME").ok();
-        std::env::set_var("HOME", &tmp);
-        std::env::remove_var("XDG_CONFIG_HOME");
-        let res = check_autostart_roundtrip();
-        if let Some(h) = prev_home {
-            std::env::set_var("HOME", h);
+        // Изолируем HOME под замком окружения, чтобы не гоняться с соседними тестами.
+        let mut env = crate::TempDataDir::new("desktop");
+        let home = env.path().to_path_buf();
+        env.set_var("HOME", &home);
+        env.set_var("USERPROFILE", &home);
+        env.remove_var("XDG_CONFIG_HOME");
+
+        assert!(!is_autostart_enabled());
+        #[cfg(target_os = "windows")]
+        assert!(install_autostart("/fake/podtekst.exe").is_err());
+        #[cfg(not(target_os = "windows"))]
+        {
+            install_autostart("/fake path/podtekst").unwrap();
+            assert!(is_autostart_enabled());
+            let content = std::fs::read_to_string(autostart_file_path()).unwrap();
+            #[cfg(not(target_os = "macos"))]
+            assert!(
+                content.contains("Exec=\"/fake path/podtekst\" --tray"),
+                "{content}"
+            );
+            #[cfg(target_os = "macos")]
+            assert!(
+                content.contains("<string>/fake path/podtekst</string><string>--tray</string>"),
+                "{content}"
+            );
+            assert!(uninstall_autostart().unwrap());
+            assert!(!is_autostart_enabled());
         }
-        if let Some(x) = prev_xdg {
-            std::env::set_var("XDG_CONFIG_HOME", x);
-        }
-        let _ = std::fs::remove_dir_all(&tmp);
-        res.unwrap();
     }
 
     #[test]

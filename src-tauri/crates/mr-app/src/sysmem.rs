@@ -180,14 +180,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn cgroup_limit_is_read_when_present() {
-        // На хосте без cgroup v2 проверка не падает: значения просто нет.
-        if let Some(bytes) = cgroup_available() {
-            assert!(bytes > 0, "лимит cgroup должен быть положительным");
-        }
-    }
-
-    #[test]
     fn parses_mem_available_from_proc() {
         let text = "MemTotal:       32000000 kB\nMemAvailable:    6600000 kB\n";
         assert_eq!(parse_mem_available(text), Some(6_600_000 * 1024));

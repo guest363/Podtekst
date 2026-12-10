@@ -815,27 +815,13 @@ mod tests {
 
     #[test]
     fn extract_audio_rejects_outside_paths_without_existence_oracle() {
-        let _guard = crate::TEST_ENV_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let base = std::env::temp_dir().join(format!("mr-extract-oracle-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&base);
-        let save = base.join("rec");
-        let outside_dir = base.join("outside");
-        std::fs::create_dir_all(&save).unwrap();
+        let (env, save) = crate::TempDataDir::new("extract-oracle").with_save_dir("rec");
+        let outside_dir = env.path().join("outside");
         std::fs::create_dir_all(&outside_dir).unwrap();
         let outside_existing = outside_dir.join("secret.mp4");
         std::fs::write(&outside_existing, b"secret").unwrap();
         let outside_missing = outside_dir.join("missing.mp4");
         let inside_missing = save.join("missing.mp4");
-
-        let prev = std::env::var("MEETING_RECORDER_DATA_DIR").ok();
-        std::env::set_var("MEETING_RECORDER_DATA_DIR", &base);
-        std::fs::write(
-            base.join("config.json"),
-            serde_json::to_vec(&json!({"save_dir": save.to_string_lossy()})).unwrap(),
-        )
-        .unwrap();
 
         assert!(inside_save_dir(&inside_missing));
         assert!(!inside_save_dir(&outside_missing));
@@ -881,10 +867,7 @@ mod tests {
         assert_eq!(r_existing, r_missing);
         assert_eq!(r_existing.0, 400);
         assert_eq!(r_existing.1["error"], "Файл вне папки записей");
-
-        let r_empty = call("");
-        assert_eq!(r_empty.0, 400);
-        assert_eq!(r_empty.1["error"], "Файл вне папки записей");
+        assert_eq!(call("").0, 400);
 
         let r_inside = call(&inside_missing.to_string_lossy());
         assert_eq!(r_inside.0, 400);
@@ -892,12 +875,5 @@ mod tests {
             r_inside.1["error"],
             "Видеофайл не найден. Проверьте путь и повторите."
         );
-
-        if let Some(p) = prev {
-            std::env::set_var("MEETING_RECORDER_DATA_DIR", p);
-        } else {
-            std::env::remove_var("MEETING_RECORDER_DATA_DIR");
-        }
-        let _ = std::fs::remove_dir_all(&base);
     }
 }

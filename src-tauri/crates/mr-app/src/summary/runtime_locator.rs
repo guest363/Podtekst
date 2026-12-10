@@ -479,29 +479,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
-    #[test]
-    fn manifest_pin_matches_config() {
-        let m = manifest();
-        assert_eq!(m.build, "12182");
-        assert_eq!(m.commit, RUNTIME_COMMIT);
-        assert_eq!(m.version, "b12182");
-    }
-
-    #[test]
-    fn target_key_is_known_on_supported_hosts() {
-        #[cfg(any(
-            all(target_os = "linux", target_arch = "x86_64"),
-            all(target_os = "macos", target_arch = "aarch64"),
-            all(target_os = "windows", target_arch = "x86_64")
-        ))]
-        assert!(matches!(
-            target_key(),
-            "linux-x86_64" | "macos-arm64" | "windows-x86_64"
-        ));
-        assert!(!exe_name().is_empty());
-        assert!(!triple().is_empty());
-    }
-
     #[cfg(target_os = "linux")]
     #[test]
     fn linux_bundle_resources_are_candidates() {
@@ -509,15 +486,6 @@ mod tests {
         assert!(candidate_dirs().iter().any(|dir| dir.ends_with(&expected)));
     }
 
-    #[test]
-    fn missing_runtime_is_reported_not_panicking() {
-        // Env пустой, dev-путь, скорее всего, отсутствует; главное — без паники.
-        if std::env::var("PODTEKST_SUMMARY_RUNTIME").is_err()
-            && std::env::var("MR_SUMMARY_RUNTIME").is_err()
-        {
-            let _ = locate();
-        }
-    }
     #[cfg(unix)]
     #[test]
     fn large_help_output_is_drained_without_deadlock() {

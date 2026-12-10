@@ -247,15 +247,13 @@ mod tests {
         assert_eq!(parse_linux_starttime("broken"), None);
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn current_process_has_start_time() {
-        #[cfg(target_os = "linux")]
-        {
-            let pid = std::process::id();
-            let first = start_time(pid).expect("starttime текущего процесса");
-            let second = start_time(pid).expect("starttime текущего процесса");
-            assert_eq!(first, second);
-        }
+        let pid = std::process::id();
+        let first = start_time(pid).expect("starttime текущего процесса");
+        let second = start_time(pid).expect("starttime текущего процесса");
+        assert_eq!(first, second);
     }
 
     #[test]

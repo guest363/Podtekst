@@ -199,6 +199,24 @@ mod tests {
     use super::*;
     use std::net::TcpListener;
 
+    struct TokenReset;
+    impl Drop for TokenReset {
+        fn drop(&mut self) {
+            *IPC_TOKEN.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        }
+    }
+
+    fn spawn_ipc_once(state: &Arc<Mutex<RecordingState>>) -> (u16, std::thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let st = state.clone();
+        let srv = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            handle_ipc_client(stream, st);
+        });
+        (port, srv)
+    }
+
     fn send_raw(port: u16, msg: &[u8]) -> String {
         let mut s = TcpStream::connect(format!("127.0.0.1:{port}")).unwrap();
         s.write_all(msg).unwrap();
@@ -210,21 +228,15 @@ mod tests {
 
     #[test]
     fn valid_token_runs_ping_and_token_file_is_private() {
-        let _guard = crate::TEST_ENV_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let dir = std::env::temp_dir().join(format!("mr-ipc-ok-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let prev = std::env::var("MEETING_RECORDER_DATA_DIR").ok();
-        std::env::set_var("MEETING_RECORDER_DATA_DIR", &dir);
+        let env = crate::TempDataDir::new("ipc-ok");
+        let _reset = TokenReset;
 
         let token = init_ipc_token().expect("токен IPC должен записаться");
         assert_eq!(token.len(), 32);
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let mode = std::fs::metadata(dir.join("ipc.token"))
+            let mode = std::fs::metadata(env.path().join("ipc.token"))
                 .unwrap()
                 .permissions()
                 .mode()
@@ -232,43 +244,17 @@ mod tests {
             assert_eq!(mode, 0o600);
         }
 
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
         let state = Arc::new(Mutex::new(RecordingState::default()));
-        let st = state.clone();
-        let srv = std::thread::spawn(move || {
-            let (stream, _) = listener.accept().unwrap();
-            handle_ipc_client(stream, st);
-        });
+        let (port, srv) = spawn_ipc_once(&state);
         assert_eq!(send_ipc_to(port, "PING").as_deref(), Some("OK"));
         srv.join().unwrap();
-
-        *IPC_TOKEN.lock().unwrap_or_else(|e| e.into_inner()) = None;
-        if let Some(p) = prev {
-            std::env::set_var("MEETING_RECORDER_DATA_DIR", p);
-        } else {
-            std::env::remove_var("MEETING_RECORDER_DATA_DIR");
-        }
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn missing_or_wrong_token_returns_unauthorized_without_mutating_state() {
-        let _guard = crate::TEST_ENV_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let dir = std::env::temp_dir().join(format!("mr-ipc-unauth-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let prev_dir = std::env::var("MEETING_RECORDER_DATA_DIR").ok();
-        let prev_fake = std::env::var("MR_FAKE_CAPTURE").ok();
-        std::env::set_var("MEETING_RECORDER_DATA_DIR", &dir);
-        std::env::set_var("MR_FAKE_CAPTURE", "1");
-        std::fs::write(
-            dir.join("config.json"),
-            serde_json::to_vec(&serde_json::json!({"save_dir": dir.join("rec")})).unwrap(),
-        )
-        .unwrap();
+        let (mut env, _) = crate::TempDataDir::new("ipc-unauth").with_save_dir("rec");
+        env.set_var("MR_FAKE_CAPTURE", "1");
+        let _reset = TokenReset;
 
         let token = init_ipc_token().expect("токен IPC");
         let state = Arc::new(Mutex::new(RecordingState::default()));
@@ -284,13 +270,7 @@ mod tests {
         ];
 
         for payload in payloads {
-            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-            let port = listener.local_addr().unwrap().port();
-            let st = state.clone();
-            let srv = std::thread::spawn(move || {
-                let (stream, _) = listener.accept().unwrap();
-                handle_ipc_client(stream, st);
-            });
+            let (port, srv) = spawn_ipc_once(&state);
             let resp = send_raw(port, payload);
             srv.join().unwrap();
             assert_eq!(resp, "UNAUTHORIZED\n");
@@ -300,29 +280,12 @@ mod tests {
         }
 
         // Несовпавший токен на диске не считается валидным ответом клиента.
-        std::fs::write(dir.join("ipc.token"), "stale-token").unwrap();
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let st = state.clone();
-        let srv = std::thread::spawn(move || {
-            let (stream, _) = listener.accept().unwrap();
-            handle_ipc_client(stream, st);
-        });
+        std::fs::write(env.path().join("ipc.token"), "stale-token").unwrap();
+        let (port, srv) = spawn_ipc_once(&state);
         assert!(send_ipc_to(port, "PING").is_none());
         srv.join().unwrap();
 
-        std::fs::remove_file(dir.join("ipc.token")).unwrap();
+        std::fs::remove_file(env.path().join("ipc.token")).unwrap();
         assert!(send_ipc_to(port, "PING").is_none());
-
-        *IPC_TOKEN.lock().unwrap_or_else(|e| e.into_inner()) = None;
-        match prev_fake {
-            Some(v) => std::env::set_var("MR_FAKE_CAPTURE", v),
-            None => std::env::remove_var("MR_FAKE_CAPTURE"),
-        }
-        match prev_dir {
-            Some(v) => std::env::set_var("MEETING_RECORDER_DATA_DIR", v),
-            None => std::env::remove_var("MEETING_RECORDER_DATA_DIR"),
-        }
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

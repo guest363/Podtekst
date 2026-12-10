@@ -231,21 +231,12 @@ mod tests {
     }
 
     #[test]
-    fn baseline_needs_five_previous_meetings() {
+    fn baseline_uses_previous_five_excluding_current() {
         let mut samples = Vec::new();
         for index in 0..5 {
             record_sample(&mut samples, &format!("m{index}"), 100.0);
         }
         assert_eq!(previous(&samples, "m5").len(), 5);
-        assert_eq!(median(&previous(&samples, "m5")), Some(100.0));
-    }
-
-    #[test]
-    fn baseline_excludes_current_recording() {
-        let mut samples = Vec::new();
-        for index in 0..5 {
-            record_sample(&mut samples, &format!("m{index}"), 100.0);
-        }
         record_sample(&mut samples, "m5", 200.0);
         assert_eq!(median(&previous(&samples, "m5")), Some(100.0));
     }

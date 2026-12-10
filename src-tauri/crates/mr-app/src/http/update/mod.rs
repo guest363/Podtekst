@@ -312,16 +312,17 @@ pub(crate) fn set_app(app: tauri::AppHandle) {
 mod tests {
     use super::*;
 
+    struct CacheReset;
+    impl Drop for CacheReset {
+        fn drop(&mut self) {
+            *cache().lock().unwrap() = None;
+        }
+    }
+
     #[test]
     fn cache_hit_does_not_write_config_json() {
-        let _guard = crate::TEST_ENV_LOCK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let dir = std::env::temp_dir().join(format!("mr-upd-cache-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let prev = std::env::var("MEETING_RECORDER_DATA_DIR").ok();
-        std::env::set_var("MEETING_RECORDER_DATA_DIR", &dir);
+        let env = crate::TempDataDir::new("upd-cache");
+        let _reset = CacheReset;
         *cache().lock().unwrap() = None;
 
         let fake = json!({
@@ -337,7 +338,7 @@ mod tests {
         });
         let got = resolve_latest(false, || Ok(fake)).unwrap();
         assert_eq!(got["latest"], "9.9.9");
-        let cfg_path = dir.join("config.json");
+        let cfg_path = env.path().join("config.json");
         assert!(
             cfg_path.exists(),
             "первый запрос обязан сохранить last_update_check"
@@ -356,25 +357,18 @@ mod tests {
             let mut raw = Vec::new();
             s.read_to_end(&mut raw).unwrap();
             let text = String::from_utf8_lossy(&raw).into_owned();
-            let bstart = text.find("\r\n\r\n").map(|i| i + 4).unwrap();
+            let bstart = text.find("\r\n\r\n").unwrap() + 4;
             serde_json::from_slice::<Value>(&raw[bstart..]).unwrap()
         });
-        let req = server.recv().unwrap();
-        handle_update_check(req, false);
+        handle_update_check(server.recv().unwrap(), false);
         let resp = client.join().unwrap();
-        assert_eq!(resp["ok"], true);
-        assert_eq!(resp["latest"], "9.9.9");
+        assert_eq!(
+            (resp["ok"].as_bool(), resp["latest"].as_str()),
+            (Some(true), Some("9.9.9"))
+        );
         assert!(
             !cfg_path.exists(),
             "попадание в кэш не должно перезаписывать config.json"
         );
-
-        *cache().lock().unwrap() = None;
-        if let Some(p) = prev {
-            std::env::set_var("MEETING_RECORDER_DATA_DIR", p);
-        } else {
-            std::env::remove_var("MEETING_RECORDER_DATA_DIR");
-        }
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }
