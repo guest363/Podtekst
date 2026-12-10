@@ -12,6 +12,7 @@
 """
 
 import argparse
+import contextlib
 import json
 import os
 import shutil
@@ -29,6 +30,33 @@ from playwright.sync_api import sync_playwright
 
 ROOT = Path(__file__).resolve().parents[1]
 MANIFEST = ROOT / "src-tauri/crates/mr-models/models-manifest.json"
+
+TRANSCRIPTS = {
+    "meeting": [
+        "Коллеги, начинаем рабочую встречу и проверяем план на неделю.",
+        "Первым делом обсудим подготовку отчёта и сроки его сдачи.",
+        "Предлагаю перенести запуск на следующую неделю и проверить результат.",
+        "Тогда зафиксируем решение, назначим ответственного и запишем задачи.",
+    ],
+    "newer": [
+        "Проверяем совместимость старого формата итогов с новой версией.",
+        "Нужно сохранить прежний артефакт и собрать его заново только по команде.",
+        "После проверки сравним разделы и убедимся, что данные не потерялись.",
+    ],
+    "short": [
+        "Короткая заметка для проверки предупреждения.",
+        "Текста мало, но его достаточно для сборки итогов.",
+    ],
+    "legal": [
+        "Разбираем проект договора и проверяем сроки исполнения обязательств.",
+        "Нужно уточнить подсудность и подготовить письменные возражения.",
+        "Стороны согласовали порядок обмена документами по электронной почте.",
+    ],
+    "english": [
+        "We review the quarterly plan and the remaining work.",
+        "The report must be prepared before the next meeting.",
+    ],
+}
 
 
 def free_port() -> int:
@@ -55,15 +83,12 @@ def get_json(port: int, path: str) -> object:
         return json.loads(response.read().decode("utf-8"))
 
 
-def make_wav(path: Path, seconds: float = 2.0) -> None:
-    with wave.open(str(path), "wb") as out:
+def make_recording(directory: Path, stem: str, texts: list[str], seconds: float = 2.0) -> None:
+    with wave.open(str(directory / f"{stem}.wav"), "wb") as out:
         out.setnchannels(1)
         out.setsampwidth(2)
         out.setframerate(16000)
         out.writeframes(b"\0\0" * int(16000 * seconds))
-
-
-def make_transcript(directory: Path, stem: str, texts: list[str]) -> None:
     utterances = [
         {
             "start": round(index * 4.0, 1),
@@ -76,179 +101,90 @@ def make_transcript(directory: Path, stem: str, texts: list[str]) -> None:
     ]
     data = {
         "meta": {
-            "title": stem,
-            "audio": f"{stem}.wav",
-            "duration_sec": round(len(texts) * 4.0, 1),
-            "engine": "synthetic",
-            "speaker_method": "synthetic",
-            "speakers": ["Спикер 1", "Спикер 2"],
-            "speakers_info": [],
+            "title": stem, "audio": f"{stem}.wav", "duration_sec": round(len(texts) * 4.0, 1),
+            "engine": "synthetic", "speaker_method": "synthetic",
+            "speakers": ["Спикер 1", "Спикер 2"], "speakers_info": [],
         },
         "stats": {"utterances": len(utterances)},
         "utterances": utterances,
     }
-    json_path = directory / f"{stem}.transcript.json"
-    json_path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    (directory / f"{stem}.transcript.json").write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
     md = "\n\n".join(f"**{item['speaker']}:** {item['text']}" for item in utterances)
     (directory / f"{stem}.md").write_text(md + "\n", encoding="utf-8")
+
+
+def write_summary_config(data: Path, preset: str | None = None, classifier: str = "heuristic") -> None:
+    (data / "summary-config.json").write_text(
+        json.dumps({"auto_suggest": True, "default_preset": preset, "detail": "normal", "classifier": classifier, "enabled": True}),
+        encoding="utf-8",
+    )
+
+
+def summary_model_target(data: Path) -> tuple[Path, int]:
+    manifest = json.loads(MANIFEST.read_text(encoding="utf-8"))
+    model = next(item for item in manifest["models"] if item.get("kind") == "summary")
+    file_info = model["files"][0]
+    target = data / "models" / model["id"] / file_info["filename"]
+    target.parent.mkdir(parents=True, exist_ok=True)
+    return target, file_info["size_bytes"]
 
 
 def prepare_data(base: Path, fake: bool) -> tuple[Path, Path | None]:
     data = base / "data"
     recordings = data / "recordings"
     recordings.mkdir(parents=True)
-    (data / "config.json").write_text(
-        json.dumps({"save_dir": str(recordings)}), encoding="utf-8"
-    )
-
-    main_texts = [
-        "Коллеги, начинаем рабочую встречу и проверяем план на неделю.",
-        "Первым делом обсудим подготовку отчёта и сроки его сдачи.",
-        "Предлагаю перенести запуск на следующую неделю и проверить результат.",
-        "Тогда зафиксируем решение, назначим ответственного и запишем задачи.",
-    ]
-    newer_texts = [
-        "Проверяем совместимость старого формата итогов с новой версией.",
-        "Нужно сохранить прежний артефакт и собрать его заново только по команде.",
-        "После проверки сравним разделы и убедимся, что данные не потерялись.",
-    ]
-    for stem, texts in (("meeting", main_texts), ("newer", newer_texts)):
-        make_wav(recordings / f"{stem}.wav")
-        make_transcript(recordings, stem, texts)
-    make_wav(recordings / "short.wav")
-    make_transcript(
-        recordings,
-        "short",
-        [
-            "Короткая заметка для проверки предупреждения.",
-            "Текста мало, но его достаточно для сборки итогов.",
-        ],
-    )
-    make_wav(recordings / "legal.wav")
-    make_transcript(
-        recordings,
-        "legal",
-        [
-            "Разбираем проект договора и проверяем сроки исполнения обязательств.",
-            "Нужно уточнить подсудность и подготовить письменные возражения.",
-            "Стороны согласовали порядок обмена документами по электронной почте.",
-        ],
-    )
-    make_wav(recordings / "english.wav")
-    make_transcript(
-        recordings,
-        "english",
-        [
-            "We review the quarterly plan and the remaining work.",
-            "The report must be prepared before the next meeting.",
-        ],
-    )
+    (data / "config.json").write_text(json.dumps({"save_dir": str(recordings)}), encoding="utf-8")
+    for stem, texts in TRANSCRIPTS.items():
+        make_recording(recordings, stem, texts)
 
     # Новее мажор: UI обязан показать явную кнопку downgrade, не трогая файл.
     for stem in ("newer", "legal"):
         (recordings / f"{stem}.summary.json").write_text(
-            json.dumps(
-                {
-                    "schema": "podtekst.summary/v2",
-                    "schema_minor": 0,
-                    "sections": [{"id": "future", "title": "Будущее", "items": []}],
-                },
-                ensure_ascii=False,
-            ),
+            json.dumps({"schema": "podtekst.summary/v2", "schema_minor": 0, "sections": [{"id": "future", "title": "Будущее", "items": []}]}, ensure_ascii=False),
             encoding="utf-8",
         )
         (recordings / f"{stem}.summary.md").write_text("# Будущий формат\n", encoding="utf-8")
 
-    # Английский артефакт: task-фолбэки и метаданные должны приходить из API,
-    # а не собираться в UI.
-    golden = json.loads(
-        (ROOT / "ui/web/frontend/src/lib/fixtures/summary-artifact.golden.json").read_text(
-            encoding="utf-8"
-        )
-    )
-    golden["id"] = "11111111-2222-4333-8444-555555555555"
-    golden["generated_at"] = "2026-11-08T10:00:00Z"
-    golden["source"]["rev"] = "stale-english-rev"
-    golden["source"]["language"] = "en"
-    golden["output_language"] = "en"
+    # Английский артефакт: task-фолбэки и метаданные должны приходить из API, а не собираться в UI.
+    golden = json.loads((ROOT / "ui/web/frontend/src/lib/fixtures/summary-artifact.golden.json").read_text(encoding="utf-8"))
+    golden.update({
+        "id": "11111111-2222-4333-8444-555555555555",
+        "generated_at": "2026-11-08T10:00:00Z",
+        "output_language": "en",
+    })
+    golden["source"].update({"rev": "stale-english-rev", "language": "en"})
     golden["preset"]["label"] = "Meeting"
-    golden["summary"]["sections"] = [
-        {
-            "id": "tasks",
-            "title": "Tasks",
-            "role": "task",
-            "items": [
-                {
-                    "text": "Prepare the report.",
-                    "role": "task",
-                    "task": {
-                        "assignee": None,
-                        "deadline": None,
-                        "deadline_ref": None,
-                        "deadline_source": "model",
-                    },
-                    "refs": [],
-                }
-            ],
-        }
-    ]
-    golden["summary"]["items_total"] = 1
-    golden["summary"]["warnings"] = []
-    (recordings / "english.summary.json").write_text(
-        json.dumps(golden, ensure_ascii=False, indent=2), encoding="utf-8"
-    )
+    golden["summary"] = {
+        "sections": [{
+            "id": "tasks", "title": "Tasks", "role": "task",
+            "items": [{
+                "text": "Prepare the report.", "role": "task", "refs": [],
+                "task": {"assignee": None, "deadline": None, "deadline_ref": None, "deadline_source": "model"},
+            }],
+        }],
+        "items_total": 1,
+        "warnings": [],
+    }
+    (recordings / "english.summary.json").write_text(json.dumps(golden, ensure_ascii=False, indent=2), encoding="utf-8")
     (recordings / "english.summary.md").write_text("# Tasks\n\n- Prepare the report.\n", encoding="utf-8")
 
     model_path = None
     if fake:
-        manifest = json.loads(MANIFEST.read_text(encoding="utf-8"))
-        model = next(item for item in manifest["models"] if item.get("kind") == "summary")
-        file_info = model["files"][0]
-        model_path = data / "models" / model["id"] / file_info["filename"]
-        model_path.parent.mkdir(parents=True)
+        model_path, size_bytes = summary_model_target(data)
         with open(model_path, "wb") as handle:
-            handle.truncate(file_info["size_bytes"])
-        (data / "summary-config.json").write_text(
-            json.dumps(
-                {
-                    "auto_suggest": True,
-                    "default_preset": None,
-                    "detail": "normal",
-                    "classifier": "heuristic",
-                    "enabled": True,
-                }
-            ),
-            encoding="utf-8",
-        )
+            handle.truncate(size_bytes)
+        write_summary_config(data)
     else:
         # Реальному режиму нужна установленная модель: --real + MR_SUMMARY_MODEL.
         source = os.environ.get("MR_SUMMARY_MODEL") or os.environ.get("PODTEKST_SUMMARY_MODEL")
         if source and Path(source).is_file():
-            manifest = json.loads(MANIFEST.read_text(encoding="utf-8"))
-            model = next(item for item in manifest["models"] if item.get("kind") == "summary")
-            file_info = model["files"][0]
-            target = data / "models" / model["id"] / file_info["filename"]
-            target.parent.mkdir(parents=True)
+            target, _ = summary_model_target(data)
             target.symlink_to(Path(source))
     return data, model_path
 
 
-def set_summary_default(data: Path, preset: str, classifier: str) -> None:
-    path = data / "summary-config.json"
-    config = json.loads(path.read_text(encoding="utf-8")) if path.is_file() else {}
-    config.update(
-        {
-            "auto_suggest": True,
-            "default_preset": preset,
-            "detail": "normal",
-            "classifier": classifier,
-            "enabled": True,
-        }
-    )
-    path.write_text(json.dumps(config), encoding="utf-8")
-
-
-def start_app(binary: Path, data: Path, enabled: bool, fake: bool, model: Path | None):
+@contextlib.contextmanager
+def running_app(binary: Path, data: Path, enabled: bool, fake: bool, model: Path | None):
     port = free_port()
     env = os.environ.copy()
     env["MEETING_RECORDER_DATA_DIR"] = str(data)
@@ -263,34 +199,28 @@ def start_app(binary: Path, data: Path, enabled: bool, fake: bool, model: Path |
     log_file = open(log_path, "wb")
     process = subprocess.Popen(
         [str(binary), "--web", "--no-browser", "--port", str(port)],
-        cwd=str(ROOT),
-        env=env,
-        stdout=log_file,
-        stderr=subprocess.STDOUT,
+        cwd=str(ROOT), env=env, stdout=log_file, stderr=subprocess.STDOUT,
     )
     try:
-        wait_http(port)
-    except Exception:
+        try:
+            wait_http(port)
+        except Exception:
+            output = log_path.read_text(errors="replace") if log_path.is_file() else ""
+            raise RuntimeError(f"app failed to start:\n{output[-4000:]}")
+        yield port, f"http://127.0.0.1:{port}"
+    finally:
         process.terminate()
+        try:
+            process.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait(timeout=5)
         log_file.close()
-        output = log_path.read_text(errors="replace") if log_path.is_file() else ""
-        raise RuntimeError(f"app failed to start:\n{output[-4000:]}")
-    return process, port
-
-
-def stop_app(process: subprocess.Popen) -> None:
-    process.terminate()
-    try:
-        process.wait(timeout=10)
-    except subprocess.TimeoutExpired:
-        process.kill()
-        process.wait(timeout=5)
 
 
 def recording_path(port: int, name: str) -> str:
     data = get_json(port, "/api/recordings")
-    items = data.get("items") or data.get("recordings") or []
-    for item in items:
+    for item in data.get("items") or data.get("recordings") or []:
         if item.get("name") == name:
             path = item.get("path")
             assert path and path.startswith("/"), f"expected absolute path, got {path!r}"
@@ -298,28 +228,19 @@ def recording_path(port: int, name: str) -> str:
     raise AssertionError(f"{name} not found in /api/recordings")
 
 
-def new_page(browser, base: str):
+def new_page(browser):
     context = browser.new_context(viewport={"width": 1280, "height": 900})
-    context.add_init_script(
-        "localStorage.setItem('mr_intro_seen','1');"
-        "localStorage.setItem('mr_speakers_open','false')"
-    )
+    context.add_init_script("localStorage.setItem('mr_intro_seen','1');localStorage.setItem('mr_speakers_open','false')")
     page = context.new_page()
-    errors = []
+    errors, bodies = [], {}
     page.on("console", lambda msg: errors.append(msg.text) if msg.type == "error" else None)
-    return context, page, errors
+    page.on("request", lambda req: bodies.__setitem__("generate", json.loads(req.post_data or "{}")) if "/api/summary/generate" in req.url else None)
+    return context, page, errors, bodies
 
 
-def test_absolute_path(browser, base: str, port: int, slow: bool) -> None:
+def check_absolute_path(browser, base: str, port: int, slow: bool) -> None:
     absolute = recording_path(port, "meeting.wav")
-    bodies = {}
-    context, page, errors = new_page(browser, base)
-    page.on(
-        "request",
-        lambda req: bodies.__setitem__("generate", json.loads(req.post_data or "{}"))
-        if "/api/summary/generate" in req.url
-        else None,
-    )
+    context, page, errors, bodies = new_page(browser)
     page.goto(f"{base}/#/transcript?path={quote(absolute)}&video=0")
     page.wait_for_selector(".summary-block", timeout=20000)
     page.locator(".summary-actions .btn-primary").first.click()
@@ -335,15 +256,14 @@ def test_absolute_path(browser, base: str, port: int, slow: bool) -> None:
     assert "Готово" in text and "Сгенерировано" in text
     assert page.locator(".summary-result h3").count() >= 1
     body = bodies.get("generate")
-    assert body and body.get("file") == absolute, body
-    assert body.get("allow_downgrade") is not True
+    assert body and body.get("file") == absolute and body.get("allow_downgrade") is not True, body
     context.close()
     assert not errors, errors[:3]
 
 
-def test_short_source(browser, base: str, port: int) -> None:
+def check_short_source(browser, base: str, port: int) -> None:
     absolute = recording_path(port, "short.wav")
-    context, page, errors = new_page(browser, base)
+    context, page, errors, _ = new_page(browser)
     page.goto(f"{base}/#/transcript?path={quote(absolute)}&video=0")
     page.wait_for_selector(".summary-block", timeout=20000)
     assert "мало текста" in page.locator(".summary-block").inner_text()
@@ -351,38 +271,36 @@ def test_short_source(browser, base: str, port: int) -> None:
     assert not errors, errors[:3]
 
 
-def test_newer_major(browser, base: str, port: int, recordings: Path) -> None:
-    absolute = recording_path(port, "newer.wav")
-    artifact = recordings / "newer.summary.json"
+def check_downgrade(browser, base: str, port: int, recordings: Path, stem: str, sensitive: bool = False) -> None:
+    absolute = recording_path(port, f"{stem}.wav")
+    artifact = recordings / f"{stem}.summary.json"
     before = artifact.read_text(encoding="utf-8")
-    bodies = {}
-    context, page, errors = new_page(browser, base)
-    page.on(
-        "request",
-        lambda req: bodies.__setitem__("generate", json.loads(req.post_data or "{}"))
-        if "/api/summary/generate" in req.url
-        else None,
-    )
+    context, page, errors, bodies = new_page(browser)
     page.goto(f"{base}/#/transcript?path={quote(absolute)}&video=0")
     page.wait_for_selector(".summary-block", timeout=20000)
     page.wait_for_selector("text=более новом формате", timeout=10000)
-    text = page.locator(".summary-block").inner_text()
-    assert "более новом формате" in text
     assert artifact.read_text(encoding="utf-8") == before, "artifact changed before downgrade"
     page.get_by_role("button", name="Собрать в старом формате").click()
+    if sensitive:
+        page.wait_for_selector(".summary-confirm", timeout=10000)
+        assert "чувствительным" in page.locator(".summary-confirm-title").inner_text()
+        assert bodies.get("generate") is None, "generate started before sensitive confirmation"
+        page.locator(".summary-confirm .btn-primary").click()
     page.wait_for_selector(".summary-result", timeout=90000)
     body = bodies.get("generate")
     assert body and body.get("file") == absolute, body
     assert body.get("force") is True and body.get("allow_downgrade") is True, body
+    if sensitive:
+        assert body.get("preset_id") == stem and body.get("confirm_sensitive") is True, body
     assert json.loads(artifact.read_text(encoding="utf-8")).get("schema") == "podtekst.summary/v1"
-    assert list(recordings.glob("newer.summary.json.newer.*")), "no .newer backup"
+    assert list(recordings.glob(f"{stem}.summary.json.newer.*")), "no .newer backup"
     context.close()
     assert not errors, errors[:3]
 
 
-def test_english_task_fallback(browser, base: str, port: int) -> None:
+def check_english_task_fallback(browser, base: str, port: int) -> None:
     absolute = recording_path(port, "english.wav")
-    context, page, errors = new_page(browser, base)
+    context, page, errors, _ = new_page(browser)
     page.goto(f"{base}/#/transcript?path={quote(absolute)}&video=0")
     page.wait_for_selector(".summary-block", timeout=20000)
     page.get_by_role("button", name="Открыть").click()
@@ -396,49 +314,11 @@ def test_english_task_fallback(browser, base: str, port: int) -> None:
     assert not errors, errors[:3]
 
 
-def test_sensitive_downgrade(browser, base: str, port: int, recordings: Path) -> None:
-    absolute = recording_path(port, "legal.wav")
-    artifact = recordings / "legal.summary.json"
-    before = artifact.read_text(encoding="utf-8")
-    bodies = {}
-    context, page, errors = new_page(browser, base)
-    page.on(
-        "request",
-        lambda req: bodies.__setitem__("generate", json.loads(req.post_data or "{}"))
-        if "/api/summary/generate" in req.url
-        else None,
-    )
-    page.goto(f"{base}/#/transcript?path={quote(absolute)}&video=0")
-    page.wait_for_selector(".summary-block", timeout=20000)
-    assert "более новом формате" in page.locator(".summary-block").inner_text()
-    assert artifact.read_text(encoding="utf-8") == before, "artifact changed before downgrade"
-    page.get_by_role("button", name="Собрать в старом формате").click()
-    page.wait_for_selector(".summary-confirm", timeout=10000)
-    assert "чувствительным" in page.locator(".summary-confirm-title").inner_text()
-    assert bodies.get("generate") is None, "generate started before sensitive confirmation"
-    page.locator(".summary-confirm .btn-primary").click()
-    page.wait_for_selector(".summary-result", timeout=90000)
-    body = bodies.get("generate")
-    assert body and body.get("file") == absolute, body
-    assert body.get("preset_id") == "legal", body
-    assert body.get("confirm_sensitive") is True, body
-    assert body.get("force") is True and body.get("allow_downgrade") is True, body
-    assert json.loads(artifact.read_text(encoding="utf-8")).get("schema") == "podtekst.summary/v1"
-    assert list(recordings.glob("legal.summary.json.newer.*")), "no .newer backup"
-    context.close()
-    assert not errors, errors[:3]
-
-
-def test_disabled(browser, base: str, port: int) -> None:
+def check_disabled(browser, base: str, port: int) -> None:
     absolute = recording_path(port, "meeting.wav")
     summary_requests = []
-    context, page, errors = new_page(browser, base)
-    page.on(
-        "request",
-        lambda req: summary_requests.append(req.url)
-        if "/api/summary?" in req.url
-        else None,
-    )
+    context, page, errors, _ = new_page(browser)
+    page.on("request", lambda req: summary_requests.append(req.url) if "/api/summary?" in req.url else None)
     page.goto(f"{base}/#/transcript?path={quote(absolute)}&video=0")
     page.wait_for_selector(".transcript-doc", timeout=20000)
     page.wait_for_timeout(1500)
@@ -461,14 +341,11 @@ def main() -> int:
     parser.add_argument("--keep", action="store_true", help="Keep the temporary data directory")
     args = parser.parse_args()
 
-    binary = args.binary or (
-        ROOT / ("src-tauri/target/release/podtekst" if args.real else "src-tauri/target/debug/podtekst")
-    )
+    binary = args.binary or (ROOT / ("src-tauri/target/release/podtekst" if args.real else "src-tauri/target/debug/podtekst"))
     if not binary.is_file():
         print(f"missing binary: {binary}", file=sys.stderr)
         return 2
-    static = ROOT / "ui/web/static/js/app.js"
-    if not static.is_file():
+    if not (ROOT / "ui/web/static/js/app.js").is_file():
         print("missing built frontend: run `yarn build` in ui/web/frontend", file=sys.stderr)
         return 2
 
@@ -476,50 +353,27 @@ def main() -> int:
     fake = not args.real
     data, model = prepare_data(base_dir, fake)
     recordings = data / "recordings"
-    processes = []
     try:
-        process, port = start_app(binary, data, True, fake, model)
-        processes.append(process)
         with sync_playwright() as playwright:
             browser = playwright.chromium.launch(headless=True)
-            base = f"http://127.0.0.1:{port}"
             try:
-                test_absolute_path(browser, base, port, slow=fake)
-                test_short_source(browser, base, port)
-                test_newer_major(browser, base, port, recordings)
-                test_english_task_fallback(browser, base, port)
-            finally:
-                browser.close()
-        stop_app(process)
-        processes.remove(process)
+                with running_app(binary, data, True, fake, model) as (port, base):
+                    check_absolute_path(browser, base, port, slow=fake)
+                    check_short_source(browser, base, port)
+                    check_downgrade(browser, base, port, recordings, "newer")
+                    check_english_task_fallback(browser, base, port)
 
-        set_summary_default(data, "legal", "manual_only")
-        process, port = start_app(binary, data, True, fake, model)
-        processes.append(process)
-        with sync_playwright() as playwright:
-            browser = playwright.chromium.launch(headless=True)
-            base = f"http://127.0.0.1:{port}"
-            try:
-                test_sensitive_downgrade(browser, base, port, recordings)
-            finally:
-                browser.close()
-        stop_app(process)
-        processes.remove(process)
+                write_summary_config(data, "legal", "manual_only")
+                with running_app(binary, data, True, fake, model) as (port, base):
+                    check_downgrade(browser, base, port, recordings, "legal", sensitive=True)
 
-        process, port = start_app(binary, data, False, fake, model)
-        processes.append(process)
-        with sync_playwright() as playwright:
-            browser = playwright.chromium.launch(headless=True)
-            base = f"http://127.0.0.1:{port}"
-            try:
-                test_disabled(browser, base, port)
+                with running_app(binary, data, False, fake, model) as (port, base):
+                    check_disabled(browser, base, port)
             finally:
                 browser.close()
         print("summary e2e: ok")
         return 0
     finally:
-        for process in processes:
-            stop_app(process)
         if not args.keep:
             shutil.rmtree(base_dir, ignore_errors=True)
         else:
