@@ -468,15 +468,19 @@ impl Drop for DownloadCancelGuard {
     }
 }
 
-pub(crate) fn register_model_download(model_id: &str) -> DownloadCancelGuard {
-    let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    if let Ok(mut guard) = active_model_downloads().lock() {
-        guard.insert(model_id.to_string(), std::sync::Arc::clone(&flag));
+pub(crate) fn try_register_model_download(model_id: &str) -> Option<DownloadCancelGuard> {
+    let mut active = active_model_downloads()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if active.contains_key(model_id) {
+        return None;
     }
-    DownloadCancelGuard {
+    let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    active.insert(model_id.to_string(), std::sync::Arc::clone(&flag));
+    Some(DownloadCancelGuard {
         model_id: model_id.to_string(),
         flag,
-    }
+    })
 }
 
 pub(crate) fn finish_model_download(model_id: &str, kind: &str, res: mr_models::Result<()>) {
@@ -516,7 +520,7 @@ pub(crate) fn finish_model_download(model_id: &str, kind: &str, res: mr_models::
         }
     }
     #[cfg(not(feature = "onnx"))]
-    let _ = res;
+    let _ = (model_id, res);
 }
 
 pub(super) fn handle_models_cancel(request: tiny_http::Request, body: serde_json::Value) {
@@ -579,6 +583,21 @@ pub(super) fn handle_models_update(request: tiny_http::Request, body: serde_json
         );
         return;
     }
+    // Регистрация до check_space и start_model_download: дубль по той же модели
+    // сразу получает 409 и не перезаписывает активный DownloadCancelGuard.
+    let Some(guard) = try_register_model_download(&model_id) else {
+        json_response(
+            request,
+            json!({
+                "ok": false,
+                "error": "Скачивание этой модели уже идёт",
+                "error_code": "busy_download",
+                "retryable": true,
+            }),
+            409,
+        );
+        return;
+    };
     let total: u64 = entry.files.iter().map(|f| f.size_bytes).sum();
     let models_root = mr_models::models_dir(&app_data_dir());
     if let Err(mr_models::ModelsError::NoSpace {
@@ -615,8 +634,6 @@ pub(super) fn handle_models_update(request: tiny_http::Request, body: serde_json
         "type": "stage", "stage": "model-download", "pct": 1,
         "message": format!("Скачивание {model_id}…"), "model_id": model_id,
     }));
-    // Регистрируем флаг до ответа 200, чтобы немедленный /api/models/cancel не промахнулся.
-    let guard = register_model_download(&model_id);
     std::thread::spawn(move || {
         let app_data = app_data_dir();
         let manifest = mr_models::load_bundled_manifest();

@@ -1628,8 +1628,8 @@ mod live_api_tests {
             (200, Some(true), Some(false))
         );
 
-        let g1 = http::transcribe_api::register_model_download("model-a");
-        let g2 = http::transcribe_api::register_model_download("model-b");
+        let g1 = http::transcribe_api::try_register_model_download("model-a").unwrap();
+        let g2 = http::transcribe_api::try_register_model_download("model-b").unwrap();
 
         let (st, v) = json(http(
             port,
@@ -1693,6 +1693,103 @@ mod live_api_tests {
             (st, v["ok"].as_bool(), v["cancelled"].as_bool()),
             (200, Some(true), Some(false))
         );
+
+        if let Some(p) = prev {
+            std::env::set_var("MEETING_RECORDER_DATA_DIR", p);
+        } else {
+            std::env::remove_var("MEETING_RECORDER_DATA_DIR");
+        }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn models_update_rejects_duplicate_download_until_guard_dropped() {
+        let _guard = super::TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let base = std::env::temp_dir().join(format!(
+            "mr-models-dup-{}-{}",
+            std::process::id(),
+            now_secs()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let prev = std::env::var("MEETING_RECORDER_DATA_DIR").ok();
+        std::env::set_var("MEETING_RECORDER_DATA_DIR", &base);
+        std::fs::write(
+            base.join("config.json"),
+            serde_json::to_vec(&json!({"save_dir": base.to_string_lossy()})).unwrap(),
+        )
+        .unwrap();
+
+        let port = free_port();
+        let state = Arc::new(Mutex::new(recording::RecordingState::default()));
+        std::thread::spawn(move || run_http_server(state, port));
+
+        let g1 = http::transcribe_api::try_register_model_download("vad-silero-v6")
+            .expect("первая регистрация модели должна выдавать guard");
+        assert!(
+            http::transcribe_api::try_register_model_download("vad-silero-v6").is_none(),
+            "повторная регистрация активной модели должна возвращать None"
+        );
+        let g_other = http::transcribe_api::try_register_model_download("asr-gigaam-v4-rnnt-int8")
+            .expect("другая модель не должна блокироваться");
+        drop(g_other);
+
+        #[cfg(feature = "onnx")]
+        let (_, cursor, running_before) = crate::transcribe::take_new_events(usize::MAX);
+
+        let (st, v) = json(http(
+            port,
+            "POST",
+            "/api/models/update",
+            &[("Content-Type", "application/json")],
+            json!({"model_id": "vad-silero-v6"}).to_string().as_bytes(),
+        ));
+        assert_eq!(
+            (
+                st,
+                v["ok"].as_bool(),
+                v["error_code"].as_str(),
+                v["retryable"].as_bool(),
+                v["error"].as_str(),
+            ),
+            (
+                409,
+                Some(false),
+                Some("busy_download"),
+                Some(true),
+                Some("Скачивание этой модели уже идёт"),
+            )
+        );
+
+        #[cfg(feature = "onnx")]
+        {
+            let (events, _, running_after) = crate::transcribe::take_new_events(cursor);
+            assert!(
+                events.is_empty(),
+                "отклонённый 409 не должен слать SSE: {events:?}"
+            );
+            assert_eq!(running_after, running_before);
+        }
+
+        let (st, v) = json(http(
+            port,
+            "POST",
+            "/api/models/cancel",
+            &[("Content-Type", "application/json")],
+            json!({"model_id": "vad-silero-v6"}).to_string().as_bytes(),
+        ));
+        assert_eq!(
+            (st, v["ok"].as_bool(), v["cancelled"].as_bool()),
+            (200, Some(true), Some(true))
+        );
+        assert!(g1.is_cancelled());
+
+        drop(g1);
+        let g2 = http::transcribe_api::try_register_model_download("vad-silero-v6")
+            .expect("после drop повторная регистрация должна снова выдавать guard");
+        drop(g2);
 
         if let Some(p) = prev {
             std::env::set_var("MEETING_RECORDER_DATA_DIR", p);
