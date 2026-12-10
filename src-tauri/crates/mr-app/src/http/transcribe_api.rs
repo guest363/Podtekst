@@ -437,6 +437,115 @@ fn install_blocker() -> Option<(&'static str, &'static str)> {
     None
 }
 
+type CancelMap = std::collections::HashMap<String, std::sync::Arc<std::sync::atomic::AtomicBool>>;
+
+fn active_model_downloads() -> &'static std::sync::Mutex<CancelMap> {
+    static ACTIVE: std::sync::OnceLock<std::sync::Mutex<CancelMap>> = std::sync::OnceLock::new();
+    ACTIVE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+pub(crate) struct DownloadCancelGuard {
+    model_id: String,
+    flag: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl DownloadCancelGuard {
+    pub(crate) fn is_cancelled(&self) -> bool {
+        self.flag.load(std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
+impl Drop for DownloadCancelGuard {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = active_model_downloads().lock() {
+            if guard
+                .get(&self.model_id)
+                .is_some_and(|cur| std::sync::Arc::ptr_eq(cur, &self.flag))
+            {
+                guard.remove(&self.model_id);
+            }
+        }
+    }
+}
+
+pub(crate) fn register_model_download(model_id: &str) -> DownloadCancelGuard {
+    let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    if let Ok(mut guard) = active_model_downloads().lock() {
+        guard.insert(model_id.to_string(), std::sync::Arc::clone(&flag));
+    }
+    DownloadCancelGuard {
+        model_id: model_id.to_string(),
+        flag,
+    }
+}
+
+pub(crate) fn finish_model_download(model_id: &str, kind: &str, res: mr_models::Result<()>) {
+    if res.is_ok() {
+        // Модели итогов и реранкера не вытесняют ASR-кэш: иначе расшифровка
+        // после их загрузки сбрасывала бы готовность диктовки.
+        if kind == "summary" || kind == "reranker" {
+            crate::summary::invalidate_model_cache();
+        } else {
+            #[cfg(feature = "onnx")]
+            crate::transcribe::invalidate_models_cache();
+        }
+    }
+    #[cfg(feature = "onnx")]
+    match res {
+        Ok(()) => {
+            crate::transcribe::emit_model_event(
+                serde_json::json!({"type": "model-done", "ok": true, "model_id": model_id}),
+            );
+            crate::transcribe::finish_model_events();
+        }
+        Err(mr_models::ModelsError::Cancelled) => {
+            crate::transcribe::emit_model_event(serde_json::json!({
+                "type": "model-done",
+                "ok": false,
+                "cancelled": true,
+                "model_id": model_id,
+                "error": "Скачивание отменено",
+            }));
+            crate::transcribe::finish_model_events();
+        }
+        Err(e) => {
+            crate::transcribe::emit_model_event(
+                serde_json::json!({"type": "model-done", "ok": false, "model_id": model_id, "error": e.to_string()}),
+            );
+            crate::transcribe::finish_model_events();
+        }
+    }
+    #[cfg(not(feature = "onnx"))]
+    let _ = res;
+}
+
+pub(super) fn handle_models_cancel(request: tiny_http::Request, body: serde_json::Value) {
+    let model_id = body
+        .get("model_id")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim();
+    let cancelled = active_model_downloads()
+        .lock()
+        .map(|guard| {
+            if model_id.is_empty() {
+                let mut any = false;
+                for flag in guard.values() {
+                    flag.store(true, std::sync::atomic::Ordering::Relaxed);
+                    any = true;
+                }
+                any
+            } else if let Some(flag) = guard.get(model_id) {
+                flag.store(true, std::sync::atomic::Ordering::Relaxed);
+                true
+            } else {
+                false
+            }
+        })
+        .unwrap_or(false);
+    json_response(request, json!({"ok": true, "cancelled": cancelled}), 200);
+}
+
 pub(super) fn handle_models_update(request: tiny_http::Request, body: serde_json::Value) {
     let model_id = body
         .get("model_id")
@@ -506,46 +615,28 @@ pub(super) fn handle_models_update(request: tiny_http::Request, body: serde_json
         "type": "stage", "stage": "model-download", "pct": 1,
         "message": format!("Скачивание {model_id}…"), "model_id": model_id,
     }));
+    // Регистрируем флаг до ответа 200, чтобы немедленный /api/models/cancel не промахнулся.
+    let guard = register_model_download(&model_id);
     std::thread::spawn(move || {
         let app_data = app_data_dir();
         let manifest = mr_models::load_bundled_manifest();
-        let res = mr_models::download_or_update_model(&app_data, &manifest, &model_id, &|ev| {
-            #[cfg(not(feature = "onnx"))]
-            let _ = &ev;
-            #[cfg(feature = "onnx")]
-            crate::transcribe::emit_model_event(serde_json::json!({
-                "type": "progress", "stage": "model-download", "pct": ev.pct,
-                "model_id": model_id, "downloaded_bytes": ev.downloaded_bytes,
-                "total_bytes": ev.total_bytes, "message": ev.message,
-            }));
-        });
-        if res.is_ok() {
-            // Модели итогов и реранкера не вытесняют ASR-кэш: иначе расшифровка
-            // после их загрузки сбрасывала бы готовность диктовки.
-            if kind == "summary" || kind == "reranker" {
-                crate::summary::invalidate_model_cache();
-            } else {
+        let res = mr_models::download_or_update_model_cancellable(
+            &app_data,
+            &manifest,
+            &model_id,
+            &|| guard.is_cancelled(),
+            &|ev| {
+                #[cfg(not(feature = "onnx"))]
+                let _ = &ev;
                 #[cfg(feature = "onnx")]
-                crate::transcribe::invalidate_models_cache();
-            }
-        }
-        #[cfg(feature = "onnx")]
-        match res {
-            Ok(()) => {
-                crate::transcribe::emit_model_event(
-                    serde_json::json!({"type": "model-done", "ok": true, "model_id": model_id}),
-                );
-                crate::transcribe::finish_model_events();
-            }
-            Err(e) => {
-                crate::transcribe::emit_model_event(
-                    serde_json::json!({"type": "model-done", "ok": false, "model_id": model_id, "error": e.to_string()}),
-                );
-                crate::transcribe::finish_model_events();
-            }
-        }
-        #[cfg(not(feature = "onnx"))]
-        let _ = res;
+                crate::transcribe::emit_model_event(serde_json::json!({
+                    "type": "progress", "stage": "model-download", "pct": ev.pct,
+                    "model_id": model_id, "downloaded_bytes": ev.downloaded_bytes,
+                    "total_bytes": ev.total_bytes, "message": ev.message,
+                }));
+            },
+        );
+        finish_model_download(&model_id, &kind, res);
     });
     json_response(
         request,
