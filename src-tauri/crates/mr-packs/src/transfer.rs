@@ -575,9 +575,6 @@ fn merge_voiceprints(target_dir: &Path, new_vp: &Value, embedding_space: &str) -
 mod tests {
     use super::*;
     use crate::testutil::tmp_app;
-    use std::sync::Mutex;
-
-    static LOCK: Mutex<()> = Mutex::new(());
 
     fn write_zip(path: &Path, entries: &[(&str, &[u8])]) {
         let file = std::fs::File::create(path).unwrap();
@@ -592,7 +589,6 @@ mod tests {
 
     #[test]
     fn export_import_roundtrip() {
-        let _l = LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let (_g, app) = tmp_app("roundtrip");
         let pack = crate::create_pack(&app, "Тестовая команда", "roundtrip").unwrap();
         assert!(!pack.id.is_empty());
@@ -611,7 +607,6 @@ mod tests {
 
     #[test]
     fn merge_people_keeps_existing_on_bad_import() {
-        let _l = LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let (_g, app) = tmp_app("merge");
         let target = crate::packs_root_dir(&app).join("default");
         std::fs::create_dir_all(&target).unwrap();
@@ -624,7 +619,6 @@ mod tests {
 
     #[test]
     fn merge_voiceprints_survives_non_object_existing() {
-        let _l = LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let (_g, app) = tmp_app("vp");
         let target = crate::packs_root_dir(&app).join("default");
         std::fs::create_dir_all(&target).unwrap();
@@ -642,7 +636,6 @@ mod tests {
 
     #[test]
     fn merge_voiceprints_keeps_existing_profile_on_collision() {
-        let _l = LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let (_g, app) = tmp_app("vp-merge");
         let target = crate::packs_root_dir(&app).join("default");
         std::fs::create_dir_all(&target).unwrap();
@@ -672,7 +665,6 @@ mod tests {
 
     #[test]
     fn merge_voiceprints_errors_on_corrupted_existing() {
-        let _l = LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let (_g, app) = tmp_app("corrupt-vp");
         let target = crate::packs_root_dir(&app).join("default");
         std::fs::create_dir_all(&target).unwrap();
@@ -686,7 +678,6 @@ mod tests {
 
     #[test]
     fn merge_people_errors_on_corrupted_existing() {
-        let _l = LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let (_g, app) = tmp_app("corrupt-people");
         let target = crate::packs_root_dir(&app).join("default");
         std::fs::create_dir_all(&target).unwrap();
@@ -696,7 +687,6 @@ mod tests {
 
     #[test]
     fn export_errors_on_corrupted_people_json() {
-        let _l = LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let (_g, app) = tmp_app("export-corrupt");
         crate::ensure_default_pack(&app).unwrap();
         let dir = crate::packs_root_dir(&app).join("default");
@@ -707,7 +697,6 @@ mod tests {
 
     #[test]
     fn corrupted_people_json_in_archive_blocks_import() {
-        let _l = LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let (_g, app) = tmp_app("import-corrupt-people");
         let src = app.join("bad.voicepack.zip");
         write_zip(&src, &[("people.json", b"{ broken")]);
@@ -717,7 +706,6 @@ mod tests {
 
     #[test]
     fn zip_slip_entries_never_escape_target() {
-        let _l = LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let (_g, app) = tmp_app("zip-slip");
         let src = app.join("evil.voicepack.zip");
         write_zip(
@@ -744,7 +732,6 @@ mod tests {
 
     #[test]
     fn oversized_zip_entry_is_rejected() {
-        let _l = LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let (_g, app) = tmp_app("zip-bomb");
         let src = app.join("bomb.zip");
         let zeros = [0u8; 32];
@@ -763,7 +750,6 @@ mod tests {
 
     #[test]
     fn import_preserves_incoming_embedding_space() {
-        let _l = LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let (_g, app) = tmp_app("import-space");
         let src = app.join("pack.json");
         std::fs::write(
@@ -803,7 +789,6 @@ mod tests {
 
     #[test]
     fn failed_import_leaves_no_visible_pack_or_staging() {
-        let _l = LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let (_g, app) = tmp_app("import-atomic-fail");
         let src = app.join("broken.voicepack.zip");
         write_zip(
@@ -829,7 +814,6 @@ mod tests {
 
     #[test]
     fn zip_export_is_atomic_and_cleans_up_tmp() {
-        let _l = LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let (_g, app) = tmp_app("zip-atomic-export");
         ensure_default_pack(&app).unwrap();
 

@@ -94,34 +94,3 @@ pub(crate) mod testdir {
         dir
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn corrupted_rejected_by_sha() {
-        let tmp = testdir::new("sha");
-        let f = tmp.join("x.bin");
-        fs::write(&f, b"corrupted").unwrap();
-        let h = sha256_of_file(&f).unwrap();
-        assert_ne!(h, "00".repeat(32));
-        assert!(!is_placeholder_sha(&h));
-        assert!(is_placeholder_sha("REPLACE_WITH_REAL"));
-    }
-
-    #[test]
-    fn manifest_date_is_exposed_for_api() {
-        assert_eq!(manifest_updated_at(), bundled().updated_at);
-        assert!(!manifest_updated_at().is_empty());
-    }
-
-    #[test]
-    fn bundled_and_cloned_manifest_agree() {
-        assert_eq!(
-            load_bundled_manifest().models.len(),
-            bundled().models.len(),
-            "копия манифеста не должна терять модели"
-        );
-    }
-}

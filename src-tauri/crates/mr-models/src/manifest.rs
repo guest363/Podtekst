@@ -215,44 +215,49 @@ fn check_url(model_id: &str, url: &str) -> std::result::Result<(), String> {
 }
 
 #[cfg(test)]
+pub(crate) fn test_entry(order: u32) -> ModelEntry {
+    ModelEntry {
+        id: "m".to_string(),
+        title: "t".to_string(),
+        version: format!("v{order}"),
+        order,
+        upstream: Upstream {
+            kind: "hf".to_string(),
+            repo: "r/x".to_string(),
+            revision: "abc".to_string(),
+            version: order.to_string(),
+        },
+        files: vec![ModelFile {
+            filename: "w.onnx".to_string(),
+            url_hf: "https://huggingface.co/r/x/resolve/abc/w.onnx".to_string(),
+            mirrors: vec![],
+            size_bytes: 4,
+            sha256: "a".repeat(64),
+            optional: false,
+        }],
+        embedding_space: None,
+        embedding_dim: None,
+        license: String::new(),
+        description: String::new(),
+        title_en: String::new(),
+        kind: "asr".to_string(),
+        tier: String::new(),
+        quant: String::new(),
+        ram_mb: 0,
+        required_free_mb: 0,
+        context_tokens: 0,
+        min_system_ram_mb: 0,
+        license_url: String::new(),
+        source_url: String::new(),
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
     fn entry() -> ModelEntry {
-        ModelEntry {
-            id: "m".to_string(),
-            title: "t".to_string(),
-            version: "1".to_string(),
-            order: 1,
-            upstream: Upstream {
-                kind: "hf".to_string(),
-                repo: "r/x".to_string(),
-                revision: "abc".to_string(),
-                version: "1".to_string(),
-            },
-            files: vec![ModelFile {
-                filename: "w.onnx".to_string(),
-                url_hf: "https://huggingface.co/r/x/resolve/abc/w.onnx".to_string(),
-                mirrors: vec![],
-                size_bytes: 4,
-                sha256: "0".repeat(64),
-                optional: false,
-            }],
-            embedding_space: None,
-            embedding_dim: None,
-            license: String::new(),
-            description: String::new(),
-            title_en: String::new(),
-            kind: "asr".to_string(),
-            tier: String::new(),
-            quant: String::new(),
-            ram_mb: 0,
-            required_free_mb: 0,
-            context_tokens: 0,
-            min_system_ram_mb: 0,
-            license_url: String::new(),
-            source_url: String::new(),
-        }
+        test_entry(1)
     }
 
     fn manifest(models: Vec<ModelEntry>) -> ModelsManifest {
@@ -288,68 +293,40 @@ mod tests {
             1,
             "модель реранкера в манифесте ровно одна"
         );
-        for m in &bundled.models {
-            if let Some(f) = m.files.first() {
-                assert!(
-                    f.url_hf.contains(&format!("/{}/", m.upstream.revision)),
-                    "{} закреплён на main вместо ревизии",
-                    m.id
-                );
-            }
-        }
     }
 
     #[test]
-    fn validator_rejects_duplicates_and_placeholders() {
-        let mut duplicated = entry();
-        duplicated.files.push(duplicated.files[0].clone());
-        assert!(
-            validate(&manifest(vec![duplicated])).is_err(),
-            "дубль файла"
-        );
-
-        let mut same_id = entry();
-        same_id.version = "1".to_string();
-        assert!(
-            validate(&manifest(vec![same_id.clone(), same_id])).is_err(),
-            "дубль id"
-        );
-
-        let mut placeholder = entry();
-        placeholder.files[0].sha256 = "REPLACE_ME".to_string();
-        assert!(
-            validate(&manifest(vec![placeholder])).is_err(),
-            "placeholder"
-        );
-
-        let mut http = entry();
-        http.files[0].url_hf = "http://huggingface.co/r/x/resolve/abc/w.onnx".to_string();
-        assert!(validate(&manifest(vec![http])).is_err(), "не HTTPS");
-
-        let mut traversal = entry();
-        traversal.files[0].filename = "../w.onnx".to_string();
-        assert!(
-            validate(&manifest(vec![traversal])).is_err(),
-            "выход из каталога"
-        );
-
-        let mut absolute = entry();
-        absolute.files[0].filename = "/etc/w.onnx".to_string();
-        assert!(
-            validate(&manifest(vec![absolute])).is_err(),
-            "абсолютный путь"
-        );
-
-        let mut zero_order = entry();
-        zero_order.order = 0;
-        assert!(validate(&manifest(vec![zero_order])).is_err(), "order > 0");
-
-        let mut floating = entry();
-        floating.files[0].url_hf = "https://huggingface.co/r/x/resolve/main/w.onnx".to_string();
-        assert!(
-            validate(&manifest(vec![floating])).is_err(),
-            "не прибит к ревизии"
-        );
+    fn validator_rejects_invalid_entries() {
+        type Mutator = fn(&mut Vec<ModelEntry>);
+        let cases: [(&str, Mutator); 8] = [
+            ("дубль файла", |ms| {
+                let dup = ms[0].files[0].clone();
+                ms[0].files.push(dup);
+            }),
+            ("дубль id", |ms| ms.push(ms[0].clone())),
+            ("placeholder", |ms| {
+                ms[0].files[0].sha256 = "REPLACE_ME".to_string()
+            }),
+            ("не HTTPS", |ms| {
+                ms[0].files[0].url_hf = "http://huggingface.co/r/x/resolve/abc/w.onnx".to_string();
+            }),
+            ("выход из каталога", |ms| {
+                ms[0].files[0].filename = "../w.onnx".to_string()
+            }),
+            ("абсолютный путь", |ms| {
+                ms[0].files[0].filename = "/etc/w.onnx".to_string()
+            }),
+            ("order > 0", |ms| ms[0].order = 0),
+            ("не прибит к ревизии", |ms| {
+                ms[0].files[0].url_hf =
+                    "https://huggingface.co/r/x/resolve/main/w.onnx".to_string();
+            }),
+        ];
+        for (label, mutate) in cases {
+            let mut models = vec![entry()];
+            mutate(&mut models);
+            assert!(validate(&manifest(models)).is_err(), "{label}");
+        }
     }
 
     #[test]

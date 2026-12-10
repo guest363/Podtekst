@@ -345,67 +345,56 @@ mod tests {
     }
 
     #[test]
-    fn resume_truncates_part_when_server_ignores_range_with_200() {
-        let tmp = testdir::new("resume-200");
-        let part = tmp.join("a.bin.part");
-        fs::write(&part, b"stale-prefix").unwrap();
-        let (url, server) = serve_sequence(vec![(
+    fn resume_handles_unexpected_range_responses() {
+        let ok = (
             "HTTP/1.1 200 OK\r\nContent-Length: 10\r\nConnection: close\r\n\r\n".to_string(),
             b"0123456789".to_vec(),
-        )]);
-        download_with_resume(&url, &part, 10, &|| false, &|_| {}).unwrap();
-        assert_eq!(fs::read(&part).unwrap(), b"0123456789");
-        let reqs = server.join().unwrap();
-        assert_eq!(reqs.len(), 1);
-        assert!(has_range_header(&reqs[0], Some(12)));
-    }
-
-    #[test]
-    fn resume_restarts_from_zero_on_mismatched_content_range() {
-        let tmp = testdir::new("resume-mismatch");
-        let part = tmp.join("a.bin.part");
-        fs::write(&part, b"prefix").unwrap();
-        let (url, server) = serve_sequence(vec![
+        );
+        let cases = [
+            ("resume-200", b"stale-prefix".as_slice(), vec![ok.clone()]),
             (
-                "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 2-9/10\r\nContent-Length: 8\r\nConnection: close\r\n\r\n"
-                    .to_string(),
-                b"23456789".to_vec(),
+                "resume-mismatch",
+                b"prefix".as_slice(),
+                vec![
+                    (
+                        "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 2-9/10\r\nContent-Length: 8\r\nConnection: close\r\n\r\n"
+                            .to_string(),
+                        b"23456789".to_vec(),
+                    ),
+                    ok.clone(),
+                ],
             ),
             (
-                "HTTP/1.1 200 OK\r\nContent-Length: 10\r\nConnection: close\r\n\r\n".to_string(),
-                b"0123456789".to_vec(),
+                "resume-416",
+                b"oversized-part-data".as_slice(),
+                vec![
+                    (
+                        "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */10\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                            .to_string(),
+                        Vec::new(),
+                    ),
+                    ok,
+                ],
             ),
-        ]);
-        download_with_resume(&url, &part, 10, &|| false, &|_| {}).unwrap();
-        assert_eq!(fs::read(&part).unwrap(), b"0123456789");
-        let reqs = server.join().unwrap();
-        assert_eq!(reqs.len(), 2);
-        assert!(has_range_header(&reqs[0], Some(6)));
-        assert!(!has_range_header(&reqs[1], None));
-    }
-
-    #[test]
-    fn resume_restarts_from_zero_on_416() {
-        let tmp = testdir::new("resume-416");
-        let part = tmp.join("a.bin.part");
-        fs::write(&part, b"oversized-part-data").unwrap();
-        let (url, server) = serve_sequence(vec![
-            (
-                "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */10\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-                    .to_string(),
-                Vec::new(),
-            ),
-            (
-                "HTTP/1.1 200 OK\r\nContent-Length: 10\r\nConnection: close\r\n\r\n".to_string(),
-                b"0123456789".to_vec(),
-            ),
-        ]);
-        download_with_resume(&url, &part, 10, &|| false, &|_| {}).unwrap();
-        assert_eq!(fs::read(&part).unwrap(), b"0123456789");
-        let reqs = server.join().unwrap();
-        assert_eq!(reqs.len(), 2);
-        assert!(has_range_header(&reqs[0], Some(19)));
-        assert!(!has_range_header(&reqs[1], None));
+        ];
+        for (tag, prefix, responses) in cases {
+            let expected_reqs = responses.len();
+            let tmp = testdir::new(tag);
+            let part = tmp.join("a.bin.part");
+            fs::write(&part, prefix).unwrap();
+            let (url, server) = serve_sequence(responses);
+            download_with_resume(&url, &part, 10, &|| false, &|_| {}).unwrap();
+            assert_eq!(fs::read(&part).unwrap(), b"0123456789", "{tag}");
+            let reqs = server.join().unwrap();
+            assert_eq!(reqs.len(), expected_reqs, "{tag}");
+            assert!(
+                has_range_header(&reqs[0], Some(prefix.len() as u64)),
+                "{tag}"
+            );
+            if expected_reqs > 1 {
+                assert!(!has_range_header(&reqs[1], None), "{tag}");
+            }
+        }
     }
 
     #[test]

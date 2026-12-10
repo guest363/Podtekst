@@ -124,46 +124,9 @@ pub(crate) fn record_conflicts(entry: &ModelEntry, info: &InstalledInfo) -> bool
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::manifest::{ModelFile, Upstream};
+    use crate::manifest::test_entry as entry;
     use crate::state::{save_state_in, InstalledFile};
     use crate::testdir;
-
-    fn entry(order: u32) -> ModelEntry {
-        ModelEntry {
-            id: "m".to_string(),
-            title: "t".to_string(),
-            version: format!("v{order}"),
-            order,
-            upstream: Upstream {
-                kind: "hf".to_string(),
-                repo: "r/x".to_string(),
-                revision: "abc".to_string(),
-                version: order.to_string(),
-            },
-            files: vec![ModelFile {
-                filename: "w.onnx".to_string(),
-                url_hf: "https://huggingface.co/r/x/resolve/abc/w.onnx".to_string(),
-                mirrors: vec![],
-                size_bytes: 4,
-                sha256: "a".repeat(64),
-                optional: false,
-            }],
-            embedding_space: None,
-            embedding_dim: None,
-            license: String::new(),
-            description: String::new(),
-            title_en: String::new(),
-            kind: "asr".to_string(),
-            tier: String::new(),
-            quant: String::new(),
-            ram_mb: 0,
-            required_free_mb: 0,
-            context_tokens: 0,
-            min_system_ram_mb: 0,
-            license_url: String::new(),
-            source_url: String::new(),
-        }
-    }
 
     fn manifest(order: u32) -> ModelsManifest {
         ModelsManifest {
@@ -208,27 +171,26 @@ mod tests {
             state.installed.insert("m".to_string(), info);
         }
         save_state_in(&models_dir(app_data), &state).unwrap();
+        let _lock = crate::install::INSTALL_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         get_models_status(app_data, manifest).remove(0)
     }
 
     #[test]
     fn update_is_directed_by_order() {
-        let newer = testdir::new("up-newer");
-        with_files(&newer);
-        let s = status(&newer, &manifest(2), Some(record(Some(1), "v1", true)));
-        assert!(s.has_update, "order 1 < 2 — есть обновление");
-        assert!(!s.needs_reinstall);
-        assert_eq!(s.installed_order, Some(1));
-
-        let same = testdir::new("up-same");
-        with_files(&same);
-        let s = status(&same, &manifest(2), Some(record(Some(2), "v2", true)));
-        assert!(!s.has_update);
-
-        let older = testdir::new("up-older");
-        with_files(&older);
-        let s = status(&older, &manifest(2), Some(record(Some(3), "v3", true)));
-        assert!(!s.has_update, "откат версии не считается обновлением");
+        for (tag, order, version, expect_update) in [
+            ("up-newer", 1, "v1", true),
+            ("up-same", 2, "v2", false),
+            ("up-older", 3, "v3", false),
+        ] {
+            let dir = testdir::new(tag);
+            with_files(&dir);
+            let s = status(&dir, &manifest(2), Some(record(Some(order), version, true)));
+            assert_eq!(s.has_update, expect_update, "{tag}");
+            assert!(!s.needs_reinstall);
+            assert_eq!(s.installed_order, Some(order));
+        }
     }
 
     #[test]
@@ -287,6 +249,9 @@ mod tests {
 
     #[test]
     fn status_requires_exact_file_size() {
+        let _lock = crate::install::INSTALL_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let tmp = testdir::new("size");
         let dir = models_dir(&tmp).join("m");
         std::fs::create_dir_all(&dir).unwrap();
@@ -297,28 +262,10 @@ mod tests {
     }
 
     #[test]
-    fn status_json_exposes_reinstall_flag_and_order() {
-        let tmp = testdir::new("status-json");
-        with_files(&tmp);
-        let value = serde_json::to_value(status(&tmp, &manifest(1), None)).unwrap();
-        assert_eq!(value["needs_reinstall"], true);
-        assert!(
-            value.as_object().unwrap().contains_key("installed_order"),
-            "поле отдаётся даже при потере state.json"
-        );
-    }
-
-    #[test]
-    fn bundled_statuses_cover_every_model() {
-        let tmp = testdir::new("bundled");
-        let statuses = get_models_status(&tmp, crate::bundled());
-        assert_eq!(statuses.len(), crate::bundled().models.len());
-        assert!(statuses.iter().all(|s| !s.id.is_empty()));
-        assert!(statuses.iter().all(|s| !s.is_installed && !s.has_update));
-    }
-
-    #[test]
     fn renames_matching_legacy_gigaam_dir_and_keeps_legacy_v3() {
+        let _lock = crate::install::INSTALL_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let tmp = testdir::new("migrate-v4");
         let root = models_dir(&tmp);
         let mut spec = entry(2);

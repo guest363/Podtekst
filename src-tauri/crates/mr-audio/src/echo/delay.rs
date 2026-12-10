@@ -1,8 +1,6 @@
 use super::fft::{self, Cx};
 
 const FRAME: usize = 1 << 14;
-#[cfg(test)]
-pub(crate) const MIN_WINDOW_SAMPLES: usize = FRAME;
 
 pub fn estimate(mic: &[f32], reference: &[f32], max_delay: usize) -> Option<(usize, f32)> {
     let n = mic.len().min(reference.len());
@@ -132,7 +130,6 @@ mod tests {
             (delay_found as i64 - delay as i64).abs() <= 2,
             "задержка {delay_found} вместо {delay}"
         );
-        println!("echo prom={prom}");
         assert!(prom > 10.0, "проминентность {prom}");
     }
 
@@ -148,19 +145,19 @@ mod tests {
             mic.push((seed >> 11) as f32 / (1u64 << 53) as f32 * 2.0 - 1.0);
         }
         if let Some((_, prom)) = estimate(&mic, &reference, 8000) {
-            println!("noecho prom={prom}");
             assert!(prom < 6.5, "проминентность {prom}");
         }
     }
 
     #[test]
-    fn narrowband_hum_is_rejected() {
-        let reference = chirp(FRAME * 2, 220.0, 225.0);
-        let mut mic = vec![0.0f32; 1600];
-        mic.extend(reference[..reference.len() - 1600].iter().copied());
-        if let Some((_, prom)) = estimate(&mic, &reference, 8000) {
-            println!("narrowband prom={prom}");
-            assert!(prom < 6.5, "проминентность {prom}");
+    fn narrowband_hums_are_rejected() {
+        for (f0, f1) in [(220.0, 225.0), (1000.0, 1005.0)] {
+            let reference = chirp(FRAME * 2, f0, f1);
+            let mut mic = vec![0.0f32; 1600];
+            mic.extend(reference[..reference.len() - 1600].iter().copied());
+            if let Some((_, prom)) = estimate(&mic, &reference, 8000) {
+                assert!(prom < 6.5, "{f0}..{f1}: проминентность {prom}");
+            }
         }
     }
 
@@ -196,15 +193,5 @@ mod tests {
             "задержка {delay_found} вместо {delay}"
         );
         assert!(prom > 10.0, "проминентность {prom}");
-    }
-
-    #[test]
-    fn in_band_narrowband_hum_is_rejected() {
-        let reference = chirp(FRAME * 2, 1000.0, 1005.0);
-        let mut mic = vec![0.0f32; 1600];
-        mic.extend(reference[..reference.len() - 1600].iter().copied());
-        if let Some((_, prom)) = estimate(&mic, &reference, 8000) {
-            assert!(prom < 6.5, "проминентность {prom}");
-        }
     }
 }

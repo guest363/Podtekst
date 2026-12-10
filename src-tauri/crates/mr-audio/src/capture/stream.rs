@@ -308,24 +308,20 @@ mod tests {
     }
 
     #[test]
-    fn streaming_resampler_48k_to_16k_keeps_duration_and_level() {
-        let mut resampler = StreamingResampler::new(48_000, 16_000).expect("48k→16k");
-        let mut out = Vec::new();
-        for _ in 0..100 {
-            out.extend(resampler.push(&vec![0.5f32; 480]));
+    fn streaming_resampler_keeps_duration_and_level() {
+        for (rate, chunk_len, level) in [(48_000, 480, 0.5f32), (44_100, 441, 0.25f32)] {
+            let mut resampler = StreamingResampler::new(rate, 16_000).unwrap();
+            let mut out = Vec::new();
+            for _ in 0..100 {
+                out.extend(resampler.push(&vec![level; chunk_len]));
+            }
+            assert!(
+                (out.len() as i64 - 16_000).abs() <= 3,
+                "{rate}: {}",
+                out.len()
+            );
+            assert!(out.iter().all(|x| (*x - level).abs() < 1e-6), "{rate}");
         }
-        assert!((out.len() as i64 - 16_000).abs() <= 3, "{}", out.len());
-        assert!(out.iter().all(|x| (*x - 0.5).abs() < 1e-6));
-    }
-
-    #[test]
-    fn streaming_resampler_44k1_to_16k_keeps_duration() {
-        let mut resampler = StreamingResampler::new(44_100, 16_000).expect("44.1k→16k");
-        let mut out = Vec::new();
-        for _ in 0..100 {
-            out.extend(resampler.push(&vec![0.25f32; 441]));
-        }
-        assert!((out.len() as i64 - 16_000).abs() <= 3, "{}", out.len());
     }
 
     #[test]

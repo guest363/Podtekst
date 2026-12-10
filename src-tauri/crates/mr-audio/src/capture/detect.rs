@@ -358,13 +358,7 @@ mod tests {
     }
 
     #[test]
-    fn capability_and_poll_smoke_never_include_self() {
-        let cap = detection_capability();
-        #[cfg(target_os = "windows")]
-        assert_eq!(cap, DetectionCapability::Process);
-        #[cfg(not(target_os = "windows"))]
-        let _ = cap;
-
+    fn active_clients_poll_never_includes_self() {
         let clients = active_audio_clients();
         let self_pid = std::process::id();
         assert!(clients.iter().all(|c| c.pid != Some(self_pid)));

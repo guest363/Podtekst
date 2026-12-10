@@ -18,6 +18,7 @@ fn quiet_speech_reaches_target_without_amplifying_pauses() {
     let stats = agc_rms_16k(&mut samples);
     let speech_rms = rms(&samples[32_000..64_000]);
     assert!((0.085..0.11).contains(&speech_rms), "{speech_rms}");
+    assert!(rms(&samples[16_000..19_200]) >= 0.075);
     assert!(rms(&samples[..8_000]) < 0.0001);
     assert!(rms(&samples[88_000..]) < 0.0001);
     assert!(stats.gain_p95 > 10.0);
@@ -45,12 +46,14 @@ fn level_frontend_is_bounded_and_accepts_silence() {
 }
 
 #[test]
-fn steady_background_is_not_promoted_to_speech() {
-    let mut samples = signal(0.001, 3);
-    let before = rms(&samples);
-    let stats = agc_rms_16k(&mut samples);
-    assert!(rms(&samples) <= before * 1.01);
-    assert_eq!(stats.amplified_fraction, 0.0);
+fn steady_noise_is_not_promoted_to_speech() {
+    for secs in [3, 35] {
+        let mut samples = signal(0.001, secs);
+        let before = rms(&samples);
+        let stats = agc_rms_16k(&mut samples);
+        assert!(rms(&samples) <= before * 1.01, "{secs}s");
+        assert_eq!(stats.amplified_fraction, 0.0, "{secs}s");
+    }
 }
 
 #[test]
@@ -65,16 +68,6 @@ fn speech_envelope_survives_level_alignment() {
     let quiet = rms(&samples[80_000..88_000]);
     let loud = rms(&samples[96_000..104_000]);
     assert!((3.6..4.4).contains(&(loud / quiet)), "{}", loud / quiet);
-}
-
-#[test]
-fn quiet_onset_reaches_target_without_waiting_for_steady_state() {
-    let mut samples = signal(0.0001, 1);
-    samples.extend(signal(0.01, 4));
-    samples.extend(signal(0.0001, 1));
-    agc_rms_16k(&mut samples);
-    let onset_rms = rms(&samples[16_000..19_200]);
-    assert!(onset_rms >= 0.075, "first 200ms RMS: {onset_rms}");
 }
 
 #[test]
@@ -113,13 +106,4 @@ fn quiet_tail_after_loud_opening_is_amplified_by_windowed_agc() {
     assert!((0.06..0.13).contains(&tail_speech), "tail={tail_speech}");
     assert!(rms(&samples[49 * 16_000..]) < 0.0015);
     assert!(stats.gain_p95 > 5.0, "gain_p95={}", stats.gain_p95);
-}
-
-#[test]
-fn long_steady_noise_is_not_promoted_to_speech() {
-    let mut samples = signal(0.001, 35);
-    let before = rms(&samples);
-    let stats = agc_rms_16k(&mut samples);
-    assert!(rms(&samples) <= before * 1.01);
-    assert_eq!(stats.amplified_fraction, 0.0);
 }

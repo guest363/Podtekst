@@ -246,25 +246,14 @@ pub fn get_pack_manifest(app_data: &Path, pack_id: &str) -> Result<PackManifest>
 mod tests {
     use super::*;
     use crate::testutil::tmp_app;
-    use std::sync::Mutex;
-
-    static LOCK: Mutex<()> = Mutex::new(());
-
-    #[test]
-    fn clean_startup_creates_default() {
-        let _l = LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let (_g, app) = tmp_app("default");
-        let packs = list_packs(&app).unwrap();
-        assert!(packs.iter().any(|p| p.id == "default"));
-    }
 
     #[test]
     fn toggle_and_delete() {
-        let _l = LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let (_g, app) = tmp_app("toggle");
         let pack = create_pack(&app, "Временный", "").unwrap();
         assert!(set_pack_enabled(&app, &pack.id, false).unwrap());
         let infos = list_packs(&app).unwrap();
+        assert!(infos.iter().any(|p| p.id == "default"));
         let found = infos.iter().find(|p| p.id == pack.id).unwrap();
         assert!(!found.enabled);
         assert!(delete_pack(&app, &pack.id).unwrap());
@@ -273,7 +262,6 @@ mod tests {
 
     #[test]
     fn traversal_rejected() {
-        let _l = LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let (_g, app) = tmp_app("traversal");
         for bad in ["../evil", "a/b", "a\\b", "..", "", "C:evil", "pack:stream"] {
             assert!(set_pack_enabled(&app, bad, true).is_err(), "{bad:?}");
@@ -283,7 +271,6 @@ mod tests {
 
     #[test]
     fn corrupted_manifest_is_error_not_silent_reset() {
-        let _l = LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let (_g, app) = tmp_app("corrupt");
         let pack = create_pack(&app, "Имя пакета", "описание").unwrap();
         let dir = packs_root_dir(&app).join(&pack.id);
@@ -298,7 +285,6 @@ mod tests {
 
     #[test]
     fn active_packs_light_path_skips_disabled() {
-        let _l = LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let (_g, app) = tmp_app("active");
         let off = create_pack(&app, "Выключенный", "").unwrap();
         assert!(set_pack_enabled(&app, &off.id, false).unwrap());
@@ -309,7 +295,6 @@ mod tests {
 
     #[test]
     fn created_pack_writes_v3_voiceprints() {
-        let _l = LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let (_g, app) = tmp_app("v3");
         let pack = create_pack(&app, "Пакет", "").unwrap();
         let v: serde_json::Value = serde_json::from_str(
@@ -336,7 +321,6 @@ mod tests {
 
     #[test]
     fn list_packs_skips_corrupted_manifest() {
-        let _l = LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let (_g, app) = tmp_app("skip-corrupt");
         let good = create_pack(&app, "Хороший", "").unwrap();
         let bad = create_pack(&app, "Плохой", "").unwrap();
@@ -352,7 +336,6 @@ mod tests {
 
     #[test]
     fn hidden_dot_dirs_are_skipped_by_list_and_active() {
-        let _l = LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let (_g, app) = tmp_app("skip-dot");
         let hidden = packs_root_dir(&app).join(".staging-123");
         fs::create_dir_all(&hidden).unwrap();
