@@ -199,20 +199,30 @@ pub fn safe_snippet_path(pack_dir: &Path, rel: &str) -> Option<PathBuf> {
 pub(crate) fn write_json_atomic<T: serde::Serialize>(path: &Path, value: &T) -> Result<()> {
     use std::sync::atomic::{AtomicU64, Ordering};
     static SEQ: AtomicU64 = AtomicU64::new(0);
-    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
     fs::create_dir_all(parent)?;
     // Уникальное имя: общий `.tmp` перемешал бы байты двух записей и оставил половину JSON.
     let name = path.file_name().unwrap_or_default().to_string_lossy();
     let seq = SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp = parent.join(format!(".{name}.{}.{seq}.tmp", std::process::id()));
     let text = serde_json::to_string_pretty(value)?;
-    {
-        let mut f = fs::File::create(&tmp)?;
-        f.write_all(text.as_bytes())?;
-        // sync_all до rename: после переименования данные обязаны уже быть на диске.
-        f.sync_all()?;
+    let write_and_rename = || -> Result<()> {
+        {
+            let mut f = fs::File::create(&tmp)?;
+            f.write_all(text.as_bytes())?;
+            // sync_all до rename: после переименования данные обязаны уже быть на диске.
+            f.sync_all()?;
+        }
+        fs::rename(&tmp, path)?;
+        Ok(())
+    };
+    if let Err(err) = write_and_rename() {
+        let _ = fs::remove_file(&tmp);
+        return Err(err);
     }
-    fs::rename(&tmp, path)?;
     Ok(())
 }
 
@@ -282,5 +292,23 @@ mod tests {
         let value: serde_json::Value = serde_json::from_str(&text)
             .expect("после параллельных записей файл должен быть валидным JSON");
         assert!(value.as_array().is_some_and(|items| items.len() == 1));
+        let has_tmp = fs::read_dir(&app)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .any(|e| e.file_name().to_string_lossy().ends_with(".tmp"));
+        assert!(!has_tmp, "после записи не должно оставаться .tmp");
+    }
+
+    #[test]
+    fn write_json_atomic_cleans_up_tmp_on_failure() {
+        let (_g, app) = tmp_app("atomic-json-fail");
+        let dir_target = app.join("people.json");
+        fs::create_dir_all(&dir_target).unwrap();
+        assert!(write_json_atomic(&dir_target, &serde_json::json!([])).is_err());
+        let has_tmp = fs::read_dir(&app)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .any(|e| e.file_name().to_string_lossy().ends_with(".tmp"));
+        assert!(!has_tmp, "ошибка rename не должна оставлять .tmp");
     }
 }

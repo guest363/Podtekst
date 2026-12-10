@@ -21,19 +21,23 @@ pub(super) struct Package {
 
 #[derive(Deserialize)]
 struct PinFile {
-    #[allow(dead_code)]
     schema: u32,
     packages: Vec<Package>,
 }
 
+fn parse_pins(raw: &str) -> Result<Vec<Package>, String> {
+    let file = serde_json::from_str::<PinFile>(raw)
+        .map_err(|e| format!("components-pins.json не разбирается: {e}"))?;
+    if file.schema != 1 {
+        return Err(format!("неподдерживаемая схема пинов: {}", file.schema));
+    }
+    validate(&file.packages)?;
+    Ok(file.packages)
+}
+
 fn parsed() -> &'static Result<Vec<Package>, String> {
     static PINS: OnceLock<Result<Vec<Package>, String>> = OnceLock::new();
-    PINS.get_or_init(|| {
-        let file = serde_json::from_str::<PinFile>(PINS_JSON)
-            .map_err(|e| format!("components-pins.json не разбирается: {e}"))?;
-        validate(&file.packages)?;
-        Ok(file.packages)
-    })
+    PINS.get_or_init(|| parse_pins(PINS_JSON))
 }
 
 pub(super) fn all() -> &'static [Package] {
@@ -205,5 +209,12 @@ mod tests {
             validate(&broken).is_err(),
             "неизвестная ось должна отклоняться"
         );
+    }
+
+    #[test]
+    fn unsupported_schema_is_rejected() {
+        let raw = r#"{"schema":2,"packages":[]}"#;
+        let err = parse_pins(raw).expect_err("неподдерживаемая схема должна отклоняться");
+        assert!(err.contains('2'), "{err}");
     }
 }

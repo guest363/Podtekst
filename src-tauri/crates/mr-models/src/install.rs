@@ -59,7 +59,7 @@ fn begin_install(root: &Path) -> Result<(std::sync::MutexGuard<'static, ()>, Ins
 
 /// Скачивать набор нужно с запасом на второй экземпляр: старый каталог живёт
 /// до успешной публикации нового.
-pub fn required_space(total_bytes: u64) -> u64 {
+pub(crate) fn required_space(total_bytes: u64) -> u64 {
     total_bytes
         .saturating_mul(2)
         .saturating_add(SPACE_RESERVE_BYTES)
@@ -84,7 +84,7 @@ pub fn check_space(root: &Path, total_bytes: u64) -> Result<()> {
 /// Вызывается один раз при первом обращении к статусу (UI спрашивает его сразу
 /// после старта) и перед каждой установкой: посреди работающей установки
 /// восстановление уничтожило бы staging, поэтому его пропускают.
-pub fn recover_interrupted(root: &Path) -> Result<()> {
+pub(crate) fn recover_interrupted(root: &Path) -> Result<()> {
     let Ok(entries) = fs::read_dir(root) else {
         return Ok(());
     };
@@ -230,11 +230,24 @@ pub fn download_or_update_model(
     model_id: &str,
     on_progress: &dyn Fn(ProgressEvent),
 ) -> Result<()> {
+    download_or_update_model_cancellable(app_data, manifest, model_id, &|| false, on_progress)
+}
+
+pub fn download_or_update_model_cancellable(
+    app_data: &Path,
+    manifest: &ModelsManifest,
+    model_id: &str,
+    should_abort: &dyn Fn() -> bool,
+    on_progress: &dyn Fn(ProgressEvent),
+) -> Result<()> {
     let spec = manifest
         .models
         .iter()
         .find(|m| m.id == model_id)
         .ok_or_else(|| ModelsError::NotFound(model_id.to_string()))?;
+    if should_abort() {
+        return Err(ModelsError::Cancelled);
+    }
     // Путь строим из id манифеста: даже при коллизии входа инвариант не зависит от порядка.
     let root = models_dir(app_data);
     let _install = begin_install(&root)?;
@@ -249,7 +262,13 @@ pub fn download_or_update_model(
     let tmp = tmp_dir(&root.join(&spec.id));
     fs::create_dir_all(&tmp)?;
     for file in &spec.files {
-        fetch_file(&tmp, &staging, file, on_progress)?;
+        if should_abort() {
+            return Err(ModelsError::Cancelled);
+        }
+        fetch_file(&tmp, &staging, file, should_abort, on_progress)?;
+    }
+    if should_abort() {
+        return Err(ModelsError::Cancelled);
     }
     publish(&root, &staging, &spec.id)?;
     let info = installed_info(spec);
@@ -288,8 +307,12 @@ fn fetch_file(
     tmp: &Path,
     staging: &Path,
     file: &ModelFile,
+    should_abort: &dyn Fn() -> bool,
     on_progress: &dyn Fn(ProgressEvent),
 ) -> Result<()> {
+    if should_abort() {
+        return Err(ModelsError::Cancelled);
+    }
     let target = staging.join(&file.filename);
     if target.is_file() && file_matches(&target, file.size_bytes, &file.sha256) {
         return Ok(());
@@ -306,7 +329,10 @@ fn fetch_file(
         .chain(file.mirrors.iter())
         .filter(|u| !u.is_empty())
     {
-        match download_with_resume(url, &part, file.size_bytes, &|| false, on_progress) {
+        if should_abort() {
+            return Err(ModelsError::Cancelled);
+        }
+        match download_with_resume(url, &part, file.size_bytes, should_abort, on_progress) {
             Ok(()) => match verify_file(&part, file) {
                 Ok(()) => {
                     // Windows не переименовывает поверх существующего файла.
@@ -319,6 +345,7 @@ fn fetch_file(
                     last = Some(error);
                 }
             },
+            Err(ModelsError::Cancelled) => return Err(ModelsError::Cancelled),
             Err(error) => last = Some(error),
         }
     }
@@ -334,7 +361,10 @@ fn verify_file(path: &Path, file: &ModelFile) -> Result<()> {
         )));
     }
     if is_placeholder_sha(&file.sha256) {
-        return Ok(());
+        return Err(ModelsError::Other(format!(
+            "{}: отсутствует контрольная сумма SHA-256",
+            file.filename
+        )));
     }
     let actual = sha256_of_file(path)?;
     if !actual.eq_ignore_ascii_case(&file.sha256) {
@@ -527,7 +557,7 @@ mod tests {
             sha256: crate::hex::encode(Sha256::digest(&body)),
             optional: false,
         };
-        fetch_file(&model.join(".tmp"), &staging, &file, &|_| {}).expect("докачка");
+        fetch_file(&model.join(".tmp"), &staging, &file, &|| false, &|_| {}).expect("докачка");
         assert_eq!(fs::read(staging.join("a.onnx")).unwrap(), body);
         assert!(!model.join(".tmp/a.onnx.part").exists());
         assert!(server.join().unwrap().is_some(), "запрос Range");
@@ -584,18 +614,120 @@ mod tests {
     }
 
     #[test]
-    fn verify_file_rejects_truncated_download() {
+    fn verify_file_rejects_truncated_and_placeholder_sha() {
         let tmp = testdir::new("verify");
+        let path = tmp.join("a.onnx");
+        fs::write(&path, b"12345678").unwrap();
+        let valid_sha = sha256_of_file(&path).unwrap();
+
         let mut file = model_file("a.onnx");
         file.size_bytes = 8;
         file.sha256 = String::new();
-        let path = tmp.join("a.onnx");
+        assert!(verify_file(&path, &file).is_err(), "пустой sha отклонён");
+        file.sha256 = "REPLACE_ME".to_string();
+        assert!(verify_file(&path, &file).is_err(), "заглушка sha отклонена");
+
+        file.sha256 = valid_sha;
         fs::write(&path, b"123").unwrap();
         assert!(verify_file(&path, &file).is_err(), "недокачанный файл");
         fs::write(&path, b"12345678").unwrap();
-        assert!(
-            verify_file(&path, &file).is_ok_and(|_| true),
-            "размер сошёлся, sha — заглушка"
+        verify_file(&path, &file).expect("размер и sha сошлись");
+    }
+
+    #[test]
+    fn cancelled_download_stops_without_touching_mirrors() {
+        use std::io::Write;
+        use std::net::TcpListener;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let make_manifest = |primary_url: String, mirror_url: String| {
+            let mut file = model_file("a.onnx");
+            file.url_hf = primary_url;
+            file.mirrors = vec![mirror_url];
+            file.size_bytes = 20;
+            ModelsManifest {
+                manifest_version: 2,
+                updated_at: String::new(),
+                models: vec![ModelEntry {
+                    id: "m".to_string(),
+                    title: "t".to_string(),
+                    version: "1".to_string(),
+                    order: 1,
+                    upstream: crate::manifest::Upstream::default(),
+                    files: vec![file],
+                    embedding_space: None,
+                    embedding_dim: None,
+                    license: String::new(),
+                    description: String::new(),
+                    title_en: String::new(),
+                    kind: "asr".to_string(),
+                    tier: String::new(),
+                    quant: String::new(),
+                    ram_mb: 0,
+                    required_free_mb: 0,
+                    context_tokens: 0,
+                    min_system_ram_mb: 0,
+                    license_url: String::new(),
+                    source_url: String::new(),
+                }],
+            }
+        };
+
+        let primary = TcpListener::bind("127.0.0.1:0").unwrap();
+        primary.set_nonblocking(true).unwrap();
+        let mirror = TcpListener::bind("127.0.0.1:0").unwrap();
+        mirror.set_nonblocking(true).unwrap();
+        let manifest = make_manifest(
+            format!("http://{}/a.onnx", primary.local_addr().unwrap()),
+            format!("http://{}/a.onnx", mirror.local_addr().unwrap()),
         );
+        let tmp1 = testdir::new("cancel-pre");
+        let err = download_or_update_model_cancellable(&tmp1, &manifest, "m", &|| true, &|_| {})
+            .unwrap_err();
+        assert!(matches!(err, ModelsError::Cancelled), "{err}");
+        assert_eq!(
+            primary.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+        assert_eq!(
+            mirror.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+
+        let primary2 = TcpListener::bind("127.0.0.1:0").unwrap();
+        let primary2_url = format!("http://{}/a.onnx", primary2.local_addr().unwrap());
+        let mirror2 = TcpListener::bind("127.0.0.1:0").unwrap();
+        mirror2.set_nonblocking(true).unwrap();
+        let server = std::thread::spawn(move || {
+            use std::io::Read;
+            let (mut stream, _) = primary2.accept().unwrap();
+            let mut req = [0u8; 1024];
+            let _ = stream.read(&mut req);
+            let _ = stream.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Length: 20\r\nConnection: close\r\n\r\n0123456789",
+            );
+        });
+        let manifest2 = make_manifest(
+            primary2_url,
+            format!("http://{}/a.onnx", mirror2.local_addr().unwrap()),
+        );
+        let tmp2 = testdir::new("cancel-mid");
+        let aborted = AtomicBool::new(false);
+        let err = download_or_update_model_cancellable(
+            &tmp2,
+            &manifest2,
+            "m",
+            &|| aborted.load(Ordering::SeqCst),
+            &|_| {
+                aborted.store(true, Ordering::SeqCst);
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(err, ModelsError::Cancelled), "{err}");
+        assert_eq!(
+            mirror2.accept().unwrap_err().kind(),
+            std::io::ErrorKind::WouldBlock
+        );
+        server.join().unwrap();
     }
 }
