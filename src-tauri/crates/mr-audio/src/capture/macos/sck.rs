@@ -197,6 +197,18 @@ struct SckCapture {
 
 impl SckCapture {
     fn open(path: &Path, rate: u32, level: &Arc<LevelMeter>) -> std::result::Result<Self, String> {
+        Self::open_with(path, rate, level, open_stream)
+    }
+
+    fn open_with<F>(
+        path: &Path,
+        rate: u32,
+        level: &Arc<LevelMeter>,
+        opener: F,
+    ) -> std::result::Result<Self, String>
+    where
+        F: FnOnce(&Arc<Mutex<AudioSink>>, u32) -> std::result::Result<SckStream, String>,
+    {
         let writer = RawWriter::create(path)
             .map_err(|e| format!("системный звук macOS: не создан файл записи ({e})"))?;
         let sink = Arc::new(Mutex::new(AudioSink {
@@ -211,7 +223,14 @@ impl SckCapture {
             last_end_pts: None,
             write_failed: false,
         }));
-        let SckStream { stream, failed } = open_stream(&sink, CAPTURE_RATE)?;
+        let SckStream { stream, failed } = match opener(&sink, CAPTURE_RATE) {
+            Ok(sck) => sck,
+            Err(e) => {
+                drop(sink);
+                let _ = std::fs::remove_file(path);
+                return Err(e);
+            }
+        };
         Ok(Self {
             stream,
             failed,
@@ -310,8 +329,25 @@ pub fn start_stream(path: &Path, rate: u32) -> Result<CaptureStream> {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
     #[test]
     fn capture_rate_is_sck_native() {
-        assert_eq!(super::CAPTURE_RATE, 48_000);
+        assert_eq!(CAPTURE_RATE, 48_000);
+    }
+
+    #[test]
+    fn failed_open_removes_empty_raw_file() {
+        let dir = std::env::temp_dir().join(format!("mr-sck-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let raw = dir.join("sys.f32");
+        let level = LevelMeter::new();
+        let res = SckCapture::open_with(&raw, 16_000, &level, |_, _| Err("denied".into()));
+        assert!(res.is_err());
+        assert!(
+            !raw.exists(),
+            "пустой файл должен удаляться при ошибке открытия SCK"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

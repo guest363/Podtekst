@@ -9,6 +9,11 @@ set -u
 # Один эвристический шаблон на self-test и на --check (P1): «что делает код»,
 # разделители, английские глаголы. Комментарий — `//`, `/*`, `#` (Python/YAML/TOML).
 what_pattern="^(.*\+.*)?(//|/\*+|(^|[^[:alnum:]_])#([^!]|$))[[:space:]]*([-=_*]{3,}|TODO\b|FIXME\b|[a-zA-Z]+ing\b|check\b|parse\b|returns?\b|calculate\b|get\b|set\b|handle\b|loop\b|helper\b|init(ialize)?\b|update\b|проверяем|проверка\b|проверить|получаем|получение|возвращает|возвращаем|созда[её]м|создание|инициализир|обрабатыва|обработка|добавляем|вызываем|функция\b|метод\b|хелпер\b)"
+# Комментарии: // и /* для Rust/TS/CSS, # для Python/YAML/TOML/shell.
+# Shebang и `#!`-строки исключаем: это не комментарии.
+comment_re='(//|/\*|(^|[^[:alnum:]_])#([^!]|$))'
+exclude_re='^[[:space:]]*\+[[:space:]]*#!'
+url_re='[a-zA-Z][a-zA-Z0-9+.-]*://[^[:space:]"'\'')>]*'
 
 if [ "${1:-}" = "--test" ]; then
   bad_samples=(
@@ -49,6 +54,21 @@ if [ "${1:-}" = "--test" ]; then
       exit 1
     fi
   done
+  url_only='+ let u = "https://example.com/path#frag";'
+  if printf '%s\n' "$url_only" | sed -E "s|$url_re||g" | grep -qE "$comment_re"; then
+    echo "p11-diff self-test FAIL: URL без комментария попал под фильтр" >&2
+    exit 1
+  fi
+  url_plus_bad='+ let u = "https://example.com/a"; // TODO: fix'
+  if ! printf '%s\n' "$url_plus_bad" | sed -E "s|$url_re||g" | grep -E "$comment_re" | grep -qiE "$what_pattern"; then
+    echo "p11-diff self-test FAIL: плохой комментарий после URL не пойман" >&2
+    exit 1
+  fi
+  url_plus_good='+ // Источник порога: https://example.com/spec'
+  if printf '%s\n' "$url_plus_good" | sed -E "s|$url_re||g" | grep -E "$comment_re" | grep -qiE "$what_pattern"; then
+    echo "p11-diff self-test FAIL: ложное срабатывание на хорошем комментарии с URL" >&2
+    exit 1
+  fi
   echo "p11-diff: self-test OK"
   exit 0
 fi
@@ -95,14 +115,10 @@ case "$ref" in
     ;;
 esac
 
-# Комментарии: // и /* для Rust/TS/CSS, # для Python/YAML/TOML/shell.
-# Shebang и `#!`-строки исключаем: это не комментарии.
-comment_re='(//|/\*|(^|[^[:alnum:]_])#([^!]|$))'
-exclude_re='^[[:space:]]*\+[[:space:]]*#!'
-
 changed="$(git diff --unified=0 "$ref" -- . ':!ui/web/static' ':!scripts/p11-diff.sh' ':!*.md' || exit 2)"
+# Срезаем URL до поиска `//`/`#`, чтобы строка с адресом и комментарием не ускользала.
 tracked_comments="$(printf '%s\n' "$changed" | grep "^+" | grep -v "^+++" \
-  | grep -vE "$exclude_re" | grep -E "$comment_re" | grep -v "://" || true)"
+  | grep -vE "$exclude_re" | sed -E "s|$url_re||g" | grep -E "$comment_re" || true)"
 
 # Новые (untracked) файлы в diff не попадают: ровно их агент и создаёт.
 untracked="$(git ls-files --others --exclude-standard)"
@@ -113,8 +129,8 @@ if [ "$untracked_scan" -eq 1 ] && [ -n "$untracked" ]; then
       ui/web/static/*|scripts/p11-diff.sh|*.md) continue ;;
     esac
     [ -f "$file" ] || continue
-    grep -nE "$comment_re" "$file" 2>/dev/null | grep -vE '^[0-9]+:[[:space:]]*#!' \
-      | grep -v '://' | sed "s|^|+$file:|" || true
+    grep -n '^' "$file" 2>/dev/null | grep -vE '^[0-9]+:[[:space:]]*#!' \
+      | sed -E "s|$url_re||g" | grep -E "$comment_re" | sed "s|^|+$file:|" || true
   done)"
 fi
 

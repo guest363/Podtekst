@@ -267,3 +267,80 @@ pub fn agc_rms_16k(samples: &mut [f32]) -> AgcStats {
     agc_apply_16k(samples, &plan);
     stats
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn high_pass_attenuates_dc_and_preserves_1khz() {
+        let mut dc_filter = HighPassFilter::new(80.0, 16_000.0);
+        let dc_tail: Vec<f32> = (0..16_000)
+            .map(|_| dc_filter.push(1.0))
+            .skip(12_000)
+            .collect();
+        let dc_peak = dc_tail.iter().fold(0.0f32, |acc, &x| acc.max(x.abs()));
+        assert!(dc_peak < 1e-3, "DC не подавлен: {dc_peak}");
+
+        let mut tone_filter = HighPassFilter::new(80.0, 16_000.0);
+        let tone_tail: Vec<f32> = (0..16_000)
+            .map(|i| {
+                let s = (std::f32::consts::TAU * 1_000.0 * i as f32 / 16_000.0).sin();
+                tone_filter.push(s)
+            })
+            .skip(12_000)
+            .collect();
+        let tone_peak = tone_tail.iter().fold(0.0f32, |acc, &x| acc.max(x.abs()));
+        assert!(tone_peak > 0.99, "тон 1 кГц ослаблен: {tone_peak}");
+    }
+
+    #[test]
+    fn window_gain_envelopes_all_positions() {
+        let plan = AgcPlan {
+            noise_floor: 0.0,
+            speech_rms: 0.02,
+            desired: vec![5.0; 7],
+            active: vec![false, true, false, true, true, true, false],
+        };
+        assert!((window_gain(&plan, 0, 2, 5) - 1.0).abs() < 1e-6);
+
+        assert!((window_gain(&plan, 1, 0, 5) - 1.0).abs() < 1e-6);
+        assert!((window_gain(&plan, 1, 2, 5) - 5.0).abs() < 1e-6);
+        assert!((window_gain(&plan, 1, 4, 5) - 1.0).abs() < 1e-6);
+
+        assert!((window_gain(&plan, 3, 0, 5) - 1.0).abs() < 1e-6);
+        assert!((window_gain(&plan, 3, 2, 5) - 3.0).abs() < 1e-6);
+        assert!((window_gain(&plan, 3, 4, 5) - 5.0).abs() < 1e-6);
+
+        assert!((window_gain(&plan, 4, 0, 5) - 5.0).abs() < 1e-6);
+        assert!((window_gain(&plan, 4, 2, 5) - 5.0).abs() < 1e-6);
+        assert!((window_gain(&plan, 4, 4, 5) - 5.0).abs() < 1e-6);
+
+        assert!((window_gain(&plan, 5, 0, 5) - 5.0).abs() < 1e-6);
+        assert!((window_gain(&plan, 5, 2, 5) - 3.0).abs() < 1e-6);
+        assert!((window_gain(&plan, 5, 4, 5) - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn agc_plan_merges_short_tail_block() {
+        let mut short_tail = vec![0.001f32; 30];
+        short_tail.extend(vec![0.1f32; 170]);
+        short_tail.extend(vec![0.02f32; 10]);
+        let merged = agc_plan(&short_tail);
+        assert!(
+            (merged.desired[209] - 1.0).abs() < 1e-6,
+            "{:?}",
+            merged.desired[209]
+        );
+
+        let mut full_tail = vec![0.001f32; 30];
+        full_tail.extend(vec![0.1f32; 170]);
+        full_tail.extend(vec![0.02f32; 60]);
+        let split = agc_plan(&full_tail);
+        assert!(
+            (split.desired[259] - 5.0).abs() < 1e-6,
+            "{:?}",
+            split.desired[259]
+        );
+    }
+}

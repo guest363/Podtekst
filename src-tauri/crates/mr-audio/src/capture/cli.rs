@@ -22,14 +22,18 @@ pub fn recorder_binary() -> Option<&'static str> {
 }
 
 fn spawn_recorder(device: &str, raw: &Path, rate: u32, log: &Path) -> Result<Child> {
-    if let Some(parent) = raw.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
     let bin = recorder_binary().ok_or_else(|| {
         AudioError::NoDevice(
             "не найден pw-record/parec и нет системной библиотеки PulseAudio".to_string(),
         )
     })?;
+    spawn_with_bin(bin, device, raw, rate, log)
+}
+
+fn spawn_with_bin(bin: &str, device: &str, raw: &Path, rate: u32, log: &Path) -> Result<Child> {
+    if let Some(parent) = raw.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
     let mut cmd = Command::new(bin);
     if bin == "pw-record" {
         cmd.args([
@@ -57,10 +61,26 @@ fn spawn_recorder(device: &str, raw: &Path, rate: u32, log: &Path) -> Result<Chi
     }
     // stderr в файл, а не в null: причина смерти рекордера нужна в ошибке,
     // но пайп без чтения заблокировал бы процесс на заполнении буфера.
-    let log_file = std::fs::File::create(log)?;
+    let log_file = match std::fs::File::create(log) {
+        Ok(file) => file,
+        Err(e) => {
+            drop(cmd);
+            let _ = std::fs::remove_file(raw);
+            return Err(e.into());
+        }
+    };
     cmd.stdin(Stdio::null()).stderr(Stdio::from(log_file));
-    cmd.spawn()
-        .map_err(|e| AudioError::Record(format!("не стартовал захват {device}: {e}")))
+    match cmd.spawn() {
+        Ok(child) => Ok(child),
+        Err(e) => {
+            drop(cmd);
+            let _ = std::fs::remove_file(raw);
+            let _ = std::fs::remove_file(log);
+            Err(AudioError::Record(format!(
+                "не стартовал захват {device}: {e}"
+            )))
+        }
+    }
 }
 
 /// Последние байты stderr внешнего рекордера для сообщения об ошибке.
@@ -114,6 +134,7 @@ pub fn start(device: &str, path: &Path, rate: u32) -> Result<CaptureStream> {
                 eprintln!("Не удалось создать файл записи: {e}");
                 recorder.kill_and_wait();
                 let _ = std::fs::remove_file(&raw_for_thread);
+                let _ = std::fs::remove_file(&log_for_thread);
                 return;
             }
         };
@@ -142,6 +163,7 @@ pub fn start(device: &str, path: &Path, rate: u32) -> Result<CaptureStream> {
     });
     if stream.is_err() {
         let _ = std::fs::remove_file(&raw);
+        let _ = std::fs::remove_file(&log);
     }
     stream
 }
@@ -283,6 +305,24 @@ mod tests {
         assert_eq!(samples.len(), 2, "{samples:?}");
         assert!((samples[0] - 4096.0 / 32768.0).abs() < 1e-6, "{samples:?}");
         assert!((samples[1] - 12320.0 / 32768.0).abs() < 1e-6, "{samples:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn failed_spawn_removes_created_raw_and_log_files() {
+        let dir = tmp_dir("spawn-cleanup");
+        let raw = dir.join("mic.s16");
+        let log = dir.join("mic.s16.stderr");
+        let res = spawn_with_bin("/nonexistent/parec-bin", "dev", &raw, 16_000, &log);
+        assert!(res.is_err());
+        assert!(
+            !raw.exists(),
+            "пустой raw-файл должен удаляться при сбое spawn"
+        );
+        assert!(
+            !log.exists(),
+            "пустой log-файл должен удаляться при сбое spawn"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

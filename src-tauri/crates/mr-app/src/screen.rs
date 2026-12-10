@@ -577,7 +577,9 @@ fn keep_raw_video(video_path: &Path, audio_path: &Path) -> Option<PathBuf> {
         .map(|ext| ext.to_string_lossy().to_string())
         .unwrap_or_else(|| "mp4".to_string());
     let dest = crate::recording::unique_media_path(dir, &format!("{stem}.screen.{ext}"));
-    std::fs::rename(video_path, &dest).ok().map(|()| dest)
+    std::fs::rename(video_path, &dest).ok()?;
+    crate::media_registry::mark_owned(&dest);
+    Some(dest)
 }
 
 #[cfg(test)]
@@ -631,9 +633,25 @@ mod tests {
 
     #[test]
     fn failed_mux_keeps_raw_screen_video_next_to_audio() {
+        struct EnvRestore(Option<std::ffi::OsString>);
+        impl Drop for EnvRestore {
+            fn drop(&mut self) {
+                match self.0.take() {
+                    Some(v) => std::env::set_var("MEETING_RECORDER_DATA_DIR", v),
+                    None => std::env::remove_var("MEETING_RECORDER_DATA_DIR"),
+                }
+            }
+        }
+
+        let _guard = crate::TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let dir = std::env::temp_dir().join(format!("mr-screen-keep-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
+        let _restore = EnvRestore(std::env::var_os("MEETING_RECORDER_DATA_DIR"));
+        std::env::set_var("MEETING_RECORDER_DATA_DIR", &dir);
+
         let audio = dir.join("meeting.wav");
         std::fs::write(&audio, b"wav").unwrap();
         let video = dir.join(".mr_screen_1.mp4");
@@ -646,6 +664,10 @@ mod tests {
         );
         assert!(kept.is_file());
         assert!(!video.exists(), "сырой файл переехал, а не остался в temp");
+        assert!(
+            crate::media_registry::load_registry().is_owned(&kept),
+            "сохранённое видео должно отмечаться как owned"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

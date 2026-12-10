@@ -475,7 +475,7 @@ fn mark_missing_verifier(mut item: SummaryItem, language: Language) -> SummaryIt
 
 /// Защищает сопоставление вердиктов от сдвига `id` и `assignee` при неполном,
 /// дублированном или сбойном ответе батча: при сбое батча > 1 перепроверяет по одному.
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 pub(super) fn collect_batch_verdicts(
     verifier: &mut dyn ClaimVerifier,
     batch: &[VerifyCandidate],

@@ -263,30 +263,52 @@ pub(crate) fn static_dir() -> PathBuf {
     PathBuf::from("ui/web/static")
 }
 
+fn is_stale(entry: &std::fs::DirEntry, max_age: std::time::Duration) -> bool {
+    entry
+        .metadata()
+        .ok()
+        .and_then(|meta| meta.modified().ok())
+        .is_none_or(|mtime| mtime.elapsed().unwrap_or_default() >= max_age)
+}
+
 pub(crate) fn cleanup_stale_files() {
     let dir = save_dir();
+    let max_age = std::time::Duration::from_secs(15);
     // Сначала восстанавливаем хвост прерванной записи из сырья, и только
     // после успеха сырьё удаляется внутри recover_interrupted.
-    let recovered = crate::recording::recover_interrupted(&dir, std::time::Duration::from_secs(15));
+    let recovered = crate::recording::recover_interrupted(&dir, max_age);
     if recovered > 0 {
         crate::note!("Восстановлено прерванных записей: {recovered}");
     }
-    let Ok(rd) = std::fs::read_dir(&dir) else {
-        return;
-    };
-    for e in rd.flatten() {
-        let name = e.file_name().to_string_lossy().to_string();
-        // Только собственные недокачанные загрузки (`.<имя>.<наносекунды>.part`):
-        // чужие `*.part` в общей папке не трогаем.
-        if name.starts_with('.') && name.ends_with(".part") {
-            if let Ok(meta) = e.metadata() {
-                if let Ok(mtime) = meta.modified() {
-                    if mtime.elapsed().unwrap_or_default() < std::time::Duration::from_secs(15) {
-                        continue;
-                    }
-                }
+    if let Ok(rd) = std::fs::read_dir(&dir) {
+        for e in rd.flatten() {
+            let name = e.file_name().to_string_lossy().to_string();
+            // Только собственные временные файлы: чужие `*.part` в общей папке не трогаем.
+            let is_tmp = (name.starts_with('.')
+                && (name.ends_with(".part")
+                    || name.ends_with(".tmp.wav")
+                    || name.ends_with(".recover.wav")))
+                || name.ends_with(".tmp.wav");
+            if is_tmp && is_stale(&e, max_age) {
+                let _ = std::fs::remove_file(e.path());
             }
-            let _ = std::fs::remove_file(e.path());
+        }
+    }
+    let packs_dir = packs::packs_root_dir(&app_data_dir());
+    if let Ok(rd) = std::fs::read_dir(&packs_dir) {
+        for e in rd.flatten() {
+            let name = e.file_name().to_string_lossy().to_string();
+            if name.starts_with(".import-")
+                && !e.file_type().is_ok_and(|t| t.is_dir())
+                && is_stale(&e, max_age)
+            {
+                let _ = std::fs::remove_file(e.path());
+            } else if name.starts_with(".staging-")
+                && e.file_type().is_ok_and(|t| t.is_dir())
+                && is_stale(&e, max_age)
+            {
+                let _ = std::fs::remove_dir_all(e.path());
+            }
         }
     }
 }
@@ -294,6 +316,17 @@ pub(crate) fn cleanup_stale_files() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::Path;
+
+    struct EnvRestore(Option<std::ffi::OsString>);
+    impl Drop for EnvRestore {
+        fn drop(&mut self) {
+            match self.0.take() {
+                Some(v) => std::env::set_var("MEETING_RECORDER_DATA_DIR", v),
+                None => std::env::remove_var("MEETING_RECORDER_DATA_DIR"),
+            }
+        }
+    }
 
     fn temp_dir(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("mr-config-{name}-{}", std::process::id()));
@@ -302,12 +335,23 @@ mod tests {
         dir
     }
 
+    fn age_file(path: &Path, age: std::time::Duration) {
+        let past = std::time::SystemTime::now() - age;
+        std::fs::File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(past)
+            .unwrap();
+    }
+
     #[test]
     fn corrupt_config_is_not_overwritten() {
         let _guard = crate::TEST_ENV_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let dir = temp_dir("corrupt");
+        let _restore = EnvRestore(std::env::var_os("MEETING_RECORDER_DATA_DIR"));
         std::env::set_var("MEETING_RECORDER_DATA_DIR", &dir);
         let path = dir.join("config.json");
         std::fs::write(&path, b"{ broken").unwrap();
@@ -325,7 +369,79 @@ mod tests {
         assert_eq!(saved["save_dir"], "/tmp/x");
         assert_eq!(saved["record_mode"], "mix");
 
-        std::env::remove_var("MEETING_RECORDER_DATA_DIR");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cleanup_stale_files_removes_old_temp_files_and_pack_staging() {
+        let _guard = crate::TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = temp_dir("stale");
+        let _restore = EnvRestore(std::env::var_os("MEETING_RECORDER_DATA_DIR"));
+        std::env::set_var("MEETING_RECORDER_DATA_DIR", &dir);
+
+        let save = dir.join("Recordings");
+        std::fs::create_dir_all(&save).unwrap();
+        std::fs::write(
+            dir.join("config.json"),
+            serde_json::to_vec(&json!({"save_dir": save})).unwrap(),
+        )
+        .unwrap();
+
+        let old_age = std::time::Duration::from_secs(60);
+        let stale_files = [
+            save.join(".dl.part"),
+            save.join(".take.tmp.wav"),
+            save.join(".take.recover.wav"),
+            save.join("legacy.tmp.wav"),
+        ];
+        for p in &stale_files {
+            std::fs::write(p, b"stale").unwrap();
+            age_file(p, old_age);
+        }
+        let fresh_tmp = save.join(".fresh.tmp.wav");
+        std::fs::write(&fresh_tmp, b"fresh").unwrap();
+        let foreign_part = save.join("browser.part");
+        std::fs::write(&foreign_part, b"keep").unwrap();
+        age_file(&foreign_part, old_age);
+
+        let packs_dir = packs::packs_root_dir(&dir);
+        let stale_import = packs_dir.join(".import-123.zip");
+        std::fs::write(&stale_import, b"zip").unwrap();
+        age_file(&stale_import, old_age);
+        let fresh_import = packs_dir.join(".import-fresh.zip");
+        std::fs::write(&fresh_import, b"zip").unwrap();
+
+        let fresh_staging = packs_dir.join(".staging-fresh");
+        std::fs::create_dir_all(&fresh_staging).unwrap();
+        std::fs::write(fresh_staging.join("manifest.json"), b"{}").unwrap();
+
+        #[cfg(unix)]
+        let stale_staging = {
+            let p = packs_dir.join(".staging-old");
+            std::fs::create_dir_all(&p).unwrap();
+            std::fs::write(p.join("manifest.json"), b"{}").unwrap();
+            std::fs::File::open(&p)
+                .unwrap()
+                .set_modified(std::time::SystemTime::now() - old_age)
+                .unwrap();
+            p
+        };
+
+        cleanup_stale_files();
+
+        for p in &stale_files {
+            assert!(!p.exists(), "устаревший файл остался: {p:?}");
+        }
+        assert!(fresh_tmp.exists(), "свежий tmp удалён раньше срока");
+        assert!(foreign_part.exists(), "чужой .part не должен удаляться");
+        assert!(!stale_import.exists(), "устаревший .import остался");
+        assert!(fresh_import.exists(), "свежий .import удалён");
+        assert!(fresh_staging.exists(), "свежий .staging удалён");
+        #[cfg(unix)]
+        assert!(!stale_staging.exists(), "устаревший .staging остался");
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

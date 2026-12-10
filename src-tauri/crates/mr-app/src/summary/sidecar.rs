@@ -27,6 +27,26 @@ const STREAM_CEILING: usize = 4 * 1024 * 1024;
 const STREAM_BYTES_PER_TOKEN: usize = 512;
 const STREAM_PREFILL_BYTES: usize = 64 * 1024;
 
+struct TokenGuard(Option<PathBuf>);
+
+impl TokenGuard {
+    fn path(&self) -> &Path {
+        self.0.as_deref().expect("token guard active")
+    }
+
+    fn disarm(mut self) -> PathBuf {
+        self.0.take().expect("token guard active")
+    }
+}
+
+impl Drop for TokenGuard {
+    fn drop(&mut self) {
+        if let Some(path) = self.0.take() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
 struct SidecarState {
     child: Child,
     port: u16,
@@ -275,10 +295,11 @@ impl SidecarBackend {
         let token = new_token();
         let token_path = api_key_path();
         write_token(&token_path, &token)?;
+        let token_guard = TokenGuard(Some(token_path));
         let args = build_args(
             &req.model_path,
             port,
-            &token_path,
+            token_guard.path(),
             req.threads,
             self.threads_batch,
             n_ctx,
@@ -307,20 +328,17 @@ impl SidecarBackend {
         if let Err(e) = wait_health(&mut child, port, &token, cancel) {
             let _ = child.kill();
             let _ = child.wait();
-            let _ = std::fs::remove_file(&token_path);
             return Err(e);
         }
         if !props_ok(port, &token, &req.model_path, n_ctx) {
             let _ = child.kill();
             let _ = child.wait();
-            let _ = std::fs::remove_file(&token_path);
             return Err(BackendError::Load("props mismatch".to_string()));
         }
         self.load_ms += load_started.elapsed().as_millis() as u64;
         if let Err(error) = super::memory::check_peak(pid, n_ctx) {
             let _ = child.kill();
             let _ = child.wait();
-            let _ = std::fs::remove_file(&token_path);
             crate::note!("summary: post-load peak {} MiB", error_peak(&error));
             return Err(BackendError::Oom);
         }
@@ -339,7 +357,7 @@ impl SidecarBackend {
             gpu_device: self.gpu_device,
             gpu_backend: self.gpu_backend.clone(),
             token,
-            token_path,
+            token_path: token_guard.disarm(),
         });
         drop(cell);
         self.probed = Some((port, req.model_path.clone(), n_ctx));
@@ -448,7 +466,7 @@ fn completion_body(req: &GenerateRequest, include_grammar: bool) -> serde_json::
     body
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg(test)]
 fn read_stream<R: BufRead>(
     reader: R,
     max_tokens: u32,
@@ -807,3 +825,62 @@ pub(super) fn test_state_pid() -> Option<u32> {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod guard_tests {
+    use super::*;
+
+    struct EnvRestore(Option<std::ffi::OsString>);
+    impl Drop for EnvRestore {
+        fn drop(&mut self) {
+            match self.0.take() {
+                Some(v) => std::env::set_var("MEETING_RECORDER_DATA_DIR", v),
+                None => std::env::remove_var("MEETING_RECORDER_DATA_DIR"),
+            }
+        }
+    }
+
+    #[test]
+    fn spawn_failure_removes_token_file() {
+        let _guard = crate::TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!("mr-sidecar-guard-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let _restore = EnvRestore(std::env::var_os("MEETING_RECORDER_DATA_DIR"));
+        std::env::set_var("MEETING_RECORDER_DATA_DIR", &dir);
+
+        let rt = RuntimeInfo {
+            exe: dir.join("missing-llama-server"),
+            dir: dir.clone(),
+            version: "1".to_string(),
+            commit: "test".to_string(),
+        };
+        let mut backend = SidecarBackend::new(&rt, "sha".to_string(), 2, 0, None, None, None, None);
+        let req = GenerateRequest {
+            model_path: dir.join("model.gguf"),
+            system: String::new(),
+            prompt: String::new(),
+            max_tokens: 16,
+            n_ctx: 8192,
+            threads: 2,
+            temperature: 0.2,
+            top_p: 0.9,
+            repeat_penalty: 1.0,
+            presence_penalty: None,
+            seed: 1,
+            stop: vec![],
+            grammar: None,
+        };
+        let err = backend
+            .ensure_loaded_once(&req, &CancelToken::new())
+            .unwrap_err();
+        assert!(matches!(err, BackendError::Load(_)));
+        assert!(
+            !api_key_path().exists(),
+            "токен должен удаляться при сбое spawn"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
