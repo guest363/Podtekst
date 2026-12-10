@@ -86,31 +86,35 @@ fn skipped_version() -> Option<String> {
         .map(str::to_string)
 }
 
+fn resolve_latest(
+    force_requested: bool,
+    fetch: impl FnOnce() -> Result<Value, source::UpdateError>,
+) -> Result<Value, source::UpdateError> {
+    let force = force_requested && force_allowed();
+    let cached_entry = cache().lock().ok().and_then(|g| g.as_ref().cloned());
+    let cached = match cached_entry {
+        Some(_) if force => None,
+        // Троттлинг force: отдаём прошлый результат, даже если кэш просрочен.
+        Some((_, v)) if force_requested => Some(v),
+        Some((at, v)) if at.elapsed() < CACHE_TTL => Some(v),
+        _ => None,
+    };
+    match cached {
+        Some(v) => Ok(v),
+        None => fetch().inspect(|v| {
+            if let Ok(mut g) = cache().lock() {
+                *g = Some((Instant::now(), v.clone()));
+            }
+            save_last_check(v);
+        }),
+    }
+}
+
 pub(crate) fn handle_update_check(request: tiny_http::Request, force: bool) {
     let current = env!("CARGO_PKG_VERSION");
-    let requested_force = force;
-    let force = force && force_allowed();
-    let cached_entry = cache().lock().ok().and_then(|g| g.as_ref().cloned());
-    let latest = {
-        let cached = match cached_entry {
-            Some(_) if force => None,
-            // Троттлинг force: отдаём прошлый результат, даже если кэш просрочен.
-            Some((_, v)) if requested_force => Some(v),
-            Some((at, v)) if at.elapsed() < CACHE_TTL => Some(v),
-            _ => None,
-        };
-        match cached {
-            Some(v) => Ok(v),
-            None => fetch_latest().inspect(|v| {
-                if let Ok(mut g) = cache().lock() {
-                    *g = Some((Instant::now(), v.clone()));
-                }
-            }),
-        }
-    };
+    let latest = resolve_latest(force, fetch_latest);
     match latest {
         Ok(info) => {
-            save_last_check(&info);
             let latest = info.get("latest").and_then(|x| x.as_str()).unwrap_or("");
             let skipped = skipped_version();
             json_response(
@@ -302,4 +306,75 @@ pub(crate) fn available_for_status() -> bool {
 #[cfg(feature = "tauri-ui")]
 pub(crate) fn set_app(app: tauri::AppHandle) {
     self_update::set_app(app);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cache_hit_does_not_write_config_json() {
+        let _guard = crate::TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!("mr-upd-cache-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let prev = std::env::var("MEETING_RECORDER_DATA_DIR").ok();
+        std::env::set_var("MEETING_RECORDER_DATA_DIR", &dir);
+        *cache().lock().unwrap() = None;
+
+        let fake = json!({
+            "latest": "9.9.9",
+            "tag": "v9.9.9",
+            "url": "https://example.invalid/v9.9.9",
+            "name": "v9.9.9",
+            "date": null,
+            "notes": "",
+            "notes_truncated": false,
+            "size_bytes": null,
+            "source": "latest_json"
+        });
+        let got = resolve_latest(false, || Ok(fake)).unwrap();
+        assert_eq!(got["latest"], "9.9.9");
+        let cfg_path = dir.join("config.json");
+        assert!(
+            cfg_path.exists(),
+            "первый запрос обязан сохранить last_update_check"
+        );
+        std::fs::remove_file(&cfg_path).unwrap();
+
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let port = server.server_addr().to_ip().unwrap().port();
+        let client = std::thread::spawn(move || {
+            use std::io::{Read, Write};
+            let mut s = std::net::TcpStream::connect(format!("127.0.0.1:{port}")).unwrap();
+            s.write_all(
+                b"GET /api/update/check HTTP/1.0\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
+            )
+            .unwrap();
+            let mut raw = Vec::new();
+            s.read_to_end(&mut raw).unwrap();
+            let text = String::from_utf8_lossy(&raw).into_owned();
+            let bstart = text.find("\r\n\r\n").map(|i| i + 4).unwrap();
+            serde_json::from_slice::<Value>(&raw[bstart..]).unwrap()
+        });
+        let req = server.recv().unwrap();
+        handle_update_check(req, false);
+        let resp = client.join().unwrap();
+        assert_eq!(resp["ok"], true);
+        assert_eq!(resp["latest"], "9.9.9");
+        assert!(
+            !cfg_path.exists(),
+            "попадание в кэш не должно перезаписывать config.json"
+        );
+
+        *cache().lock().unwrap() = None;
+        if let Some(p) = prev {
+            std::env::set_var("MEETING_RECORDER_DATA_DIR", p);
+        } else {
+            std::env::remove_var("MEETING_RECORDER_DATA_DIR");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

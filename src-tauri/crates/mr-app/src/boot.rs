@@ -267,6 +267,9 @@ pub fn run_cli() {
     let ipc_listener = TcpListener::bind(format!("127.0.0.1:{IPC_PORT}"));
     match ipc_listener {
         Ok(l) => {
+            if let Err(e) = ipc::init_ipc_token() {
+                crate::note!("Не удалось записать токен IPC: {e}");
+            }
             ipc::mark_active();
             let st = state.clone();
             std::thread::spawn(move || {

@@ -34,7 +34,7 @@ use self::people::{
     handle_people_add, handle_people_move, handle_voiceprint_delete,
     handle_voiceprint_learn_sample, handle_voiceprint_sample_delete, handle_voiceprint_save,
     load_all_voiceprints, load_external_people, lock_people, read_people_list, remove_person,
-    save_external_people, serve_voiceprint_detail, update_people,
+    same_name, save_external_people, serve_voiceprint_detail, update_people,
 };
 use self::system_api::{handle_system, handle_system_check, handle_system_open};
 use self::transcribe_api::{
@@ -315,16 +315,22 @@ fn handle_voicepacks_import(mut request: tiny_http::Request) {
         );
         return;
     };
+    struct TempFileGuard(std::path::PathBuf);
+    impl Drop for TempFileGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    let part = mr_packs::packs_root_dir(&app_data_dir()).join(format!(
+    let part = TempFileGuard(mr_packs::packs_root_dir(&app_data_dir()).join(format!(
         ".import-{}-{:?}-{nanos}.{ext}",
         std::process::id(),
         std::thread::current().id()
-    ));
-    let mut out = match std::fs::File::create(&part) {
+    )));
+    let mut out = match std::fs::File::create(&part.0) {
         Ok(f) => f,
         Err(e) => {
             json_response(
@@ -344,8 +350,6 @@ fn handle_voicepacks_import(mut request: tiny_http::Request) {
             Ok(n) => {
                 total += n as u64;
                 if total > MAX_PACK {
-                    drop(out);
-                    let _ = std::fs::remove_file(&part);
                     json_response(
                         request,
                         json!({"ok": false, "error": "Пакет больше 256 МБ"}),
@@ -354,7 +358,6 @@ fn handle_voicepacks_import(mut request: tiny_http::Request) {
                     return;
                 }
                 if std::io::Write::write_all(&mut out, &buf[..n]).is_err() {
-                    let _ = std::fs::remove_file(&part);
                     json_response(
                         request,
                         json!({"ok": false, "error": "Не удалось записать файл"}),
@@ -364,7 +367,6 @@ fn handle_voicepacks_import(mut request: tiny_http::Request) {
                 }
             }
             Err(e) => {
-                let _ = std::fs::remove_file(&part);
                 json_response(
                     request,
                     json!({"ok": false, "error": format!("Ошибка чтения: {e}")}),
@@ -375,18 +377,18 @@ fn handle_voicepacks_import(mut request: tiny_http::Request) {
         }
     }
     drop(out);
-    match packs::import_pack_with_space(
+    let res = packs::import_pack_with_space(
         &app_data_dir(),
-        &part,
+        &part.0,
         false,
         crate::voiceprints::EMBEDDING_SPACE,
-    ) {
+    );
+    drop(part);
+    match res {
         Ok(info) => {
-            let _ = std::fs::remove_file(&part);
             json_response(request, json!({"ok": true, "pack": info}), 200);
         }
         Err(e) => {
-            let _ = std::fs::remove_file(&part);
             json_response(
                 request,
                 json!({"ok": false, "error": format!("Не удалось импортировать пакет: {e}")}),
@@ -451,19 +453,20 @@ pub(crate) fn run_http_server(state: Arc<Mutex<RecordingState>>, port: u16) -> b
     people::sync_voiceprint_people();
     println!("→ Rust-ядро слушает http://127.0.0.1:{port}");
     for request in server.incoming_requests() {
+        // Ограничение параллельных потоков до spawn: медленные SSE-клиенты
+        // не должны исчерпать память и потоки процесса.
+        let Some(slot) = request_slot() else {
+            let resp =
+                tiny_http::Response::from_string("Service Unavailable").with_status_code(503);
+            let _ = request.respond(resp);
+            continue;
+        };
         // Каждый запрос — в своём потоке: SSE-стрим расшифровки, загрузка
         // гигабайтного файла и медленный клиент больше не замораживают
         // весь API (включая /api/status, который поллит UI).
         let state = state.clone();
         std::thread::spawn(move || {
-            // Ограничение параллельных потоков: медленные SSE-клиенты не должны
-            // исчерпать память и потоки процесса.
-            let Some(_slot) = request_slot() else {
-                let resp =
-                    tiny_http::Response::from_string("Service Unavailable").with_status_code(503);
-                let _ = request.respond(resp);
-                return;
-            };
+            let _slot = slot;
             let mut request = request;
             let url = request.url().to_string();
             let method = request.method().clone();
@@ -711,13 +714,36 @@ pub(crate) fn run_http_server(state: Arc<Mutex<RecordingState>>, port: u16) -> b
                     }
                 }
                 (tiny_http::Method::Get, "/api/people") => {
-                    let mut people: Vec<serde_json::Value> = vec![];
-                    let mut seen = std::collections::HashSet::new();
-                    let packs_list = packs::list_packs(&app_data_dir()).unwrap_or_default();
-                    for pack in &packs_list {
-                        let pf = pack.path.join("people.json");
-                        for mut p in read_people_list(&pf).unwrap_or_default() {
-                            let name = p
+                    let payload = {
+                        let _people = lock_people();
+                        let mut people: Vec<serde_json::Value> = vec![];
+                        let mut seen = std::collections::HashSet::new();
+                        let packs_list = packs::list_packs(&app_data_dir()).unwrap_or_default();
+                        for pack in &packs_list {
+                            let pf = pack.path.join("people.json");
+                            for mut p in read_people_list(&pf).unwrap_or_default() {
+                                let name = p
+                                    .get("name")
+                                    .and_then(|x| x.as_str())
+                                    .unwrap_or("")
+                                    .trim()
+                                    .to_string();
+                                if name.is_empty() || !seen.insert(name.to_lowercase()) {
+                                    continue;
+                                }
+                                p["pack_id"] = serde_json::json!(pack.id);
+                                p["pack_name"] = serde_json::json!(pack.name);
+                                p["pack_enabled"] = serde_json::json!(pack.enabled);
+                                p["domain"] = serde_json::json!(pack.id);
+                                if p.get("is_external").is_none() {
+                                    p["is_external"] = serde_json::json!(false);
+                                }
+                                people.push(p);
+                            }
+                        }
+                        let mut external = load_external_people();
+                        for ext in &external {
+                            let name = ext
                                 .get("name")
                                 .and_then(|x| x.as_str())
                                 .unwrap_or("")
@@ -726,88 +752,77 @@ pub(crate) fn run_http_server(state: Arc<Mutex<RecordingState>>, port: u16) -> b
                             if name.is_empty() || !seen.insert(name.to_lowercase()) {
                                 continue;
                             }
-                            p["pack_id"] = serde_json::json!(pack.id);
-                            p["pack_name"] = serde_json::json!(pack.name);
-                            p["pack_enabled"] = serde_json::json!(pack.enabled);
-                            p["domain"] = serde_json::json!(pack.id);
-                            if p.get("is_external").is_none() {
-                                p["is_external"] = serde_json::json!(false);
-                            }
-                            people.push(p);
+                            people.push(json!({
+                                "name": ext.get("name"),
+                                "role": ext.get("role").and_then(|x| x.as_str()).unwrap_or("Гость"),
+                                "pack_id": "default",
+                                "pack_name": "Основной профиль",
+                                "pack_enabled": true,
+                                "domain": "default",
+                                "is_external": true
+                            }));
                         }
-                    }
-                    for ext in load_external_people() {
-                        let name = ext
-                            .get("name")
-                            .and_then(|x| x.as_str())
-                            .unwrap_or("")
-                            .trim()
-                            .to_string();
-                        if name.is_empty() || !seen.insert(name.to_lowercase()) {
-                            continue;
-                        }
-                        people.push(json!({
-                            "name": ext.get("name"),
-                            "role": ext.get("role").and_then(|x| x.as_str()).unwrap_or("Гость"),
-                            "pack_id": "default",
-                            "pack_name": "Основной профиль",
-                            "pack_enabled": true,
-                            "domain": "default",
-                            "is_external": true
-                        }));
-                    }
-                    let vp_list = load_all_voiceprints();
-                    let mut ext_to_sync = Vec::new();
-                    for vp in &vp_list {
-                        let name = vp
-                            .get("name")
-                            .and_then(|x| x.as_str())
-                            .unwrap_or("")
-                            .trim()
-                            .to_string();
-                        if name.is_empty() || !seen.insert(name.to_lowercase()) {
-                            continue;
-                        }
-                        let pack_id = vp
-                            .get("pack_id")
-                            .and_then(|x| x.as_str())
-                            .unwrap_or("default");
-                        let pack_name = vp
-                            .get("pack_name")
-                            .and_then(|x| x.as_str())
-                            .unwrap_or("Основной профиль");
-                        let item = json!({
-                            "name": name,
-                            "role": "Участник",
-                            "pack_id": pack_id,
-                            "pack_name": pack_name,
-                            "pack_enabled": true,
-                            "domain": pack_id,
-                            "is_external": true
-                        });
-                        people.push(item.clone());
-                        ext_to_sync.push(item);
-                    }
-                    if !ext_to_sync.is_empty() {
-                        let mut ext = load_external_people();
-                        for item in ext_to_sync {
-                            ext.push(item);
-                        }
-                        save_external_people(&ext);
-                    }
-                    let vp_names: Vec<String> = vp_list
-                        .iter()
-                        .filter_map(|p| {
-                            p.get("name")
+                        let vp_list = load_all_voiceprints();
+                        let mut ext_to_sync = Vec::new();
+                        for vp in &vp_list {
+                            let name = vp
+                                .get("name")
                                 .and_then(|x| x.as_str())
-                                .map(|s| s.to_string())
-                        })
-                        .collect();
-                    json_response(
-                        request,
-                        json!({"people": people, "external": load_external_people(), "voiceprints": vp_names, "packs": packs_list}),
-                        200,
-                    );
+                                .unwrap_or("")
+                                .trim()
+                                .to_string();
+                            if name.is_empty() || !seen.insert(name.to_lowercase()) {
+                                continue;
+                            }
+                            let pack_id = vp
+                                .get("pack_id")
+                                .and_then(|x| x.as_str())
+                                .unwrap_or("default");
+                            let pack_name = vp
+                                .get("pack_name")
+                                .and_then(|x| x.as_str())
+                                .unwrap_or("Основной профиль");
+                            let item = json!({
+                                "name": name,
+                                "role": "Участник",
+                                "pack_id": pack_id,
+                                "pack_name": pack_name,
+                                "pack_enabled": true,
+                                "domain": pack_id,
+                                "is_external": true
+                            });
+                            people.push(item.clone());
+                            ext_to_sync.push(item);
+                        }
+                        if !ext_to_sync.is_empty() {
+                            let mut changed = false;
+                            for item in ext_to_sync {
+                                let name = item.get("name").and_then(|x| x.as_str()).unwrap_or("");
+                                if !external.iter().any(|p| {
+                                    same_name(
+                                        p.get("name").and_then(|x| x.as_str()).unwrap_or(""),
+                                        name,
+                                    )
+                                }) {
+                                    external.push(item);
+                                    changed = true;
+                                }
+                            }
+                            if changed {
+                                save_external_people(&external);
+                            }
+                        }
+                        let vp_names: Vec<String> = vp_list
+                            .iter()
+                            .filter_map(|p| {
+                                p.get("name")
+                                    .and_then(|x| x.as_str())
+                                    .map(|s| s.to_string())
+                            })
+                            .collect();
+                        json!({"people": people, "external": external, "voiceprints": vp_names, "packs": packs_list})
+                    };
+                    json_response(request, payload, 200);
                 }
                 (tiny_http::Method::Get, "/api/voiceprints") => {
                     let summary: Vec<serde_json::Value> = load_all_voiceprints().iter().map(|p| json!({
