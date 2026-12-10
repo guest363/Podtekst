@@ -329,6 +329,7 @@ fn channel_rms(samples: &[f32], start: f64, end: f64) -> f32 {
 
 #[cfg(test)]
 mod tests {
+    use super::super::test_support::{echo_frames, utt, words};
     use super::*;
     use crate::transcribe::echo::FrameClass;
 
@@ -345,44 +346,24 @@ mod tests {
                 *value = *rest;
             }
         }
-        EchoEvidence {
-            delay_samples: 0,
-            delay_sec: 0.0,
-            prominence: 12.0,
-            stability: 1.0,
-            gain: 0.1,
-            noise_floor: 1e-4,
-            frames,
-            residual,
-        }
+        let mut ev = echo_frames(frames, 12.0);
+        ev.delay_samples = 0;
+        ev.delay_sec = 0.0;
+        ev.residual = residual;
+        ev
     }
 
-    fn word(text: &str, start: f64, end: f64) -> WordConf {
-        WordConf {
-            w: text.to_string(),
-            conf: 0.9,
-            needs_review: false,
-            start_sec: start,
-            end_sec: end,
-        }
-    }
-
-    fn utterance(start: f64, end: f64, channel: i32, words: Vec<WordConf>) -> Utterance {
-        Utterance {
-            start,
-            end,
-            speaker: "Спикер".to_string(),
-            channel: Some(channel),
-            text: words
-                .iter()
-                .map(|w| w.w.as_str())
-                .collect::<Vec<_>>()
-                .join(" "),
-            diarized: false,
-            silhouette: 0.0,
-            words,
-            ctc_used: false,
-        }
+    fn utterance(start: f64, end: f64, channel: i32, list: Vec<WordConf>) -> Utterance {
+        let text = list
+            .iter()
+            .map(|w| w.w.as_str())
+            .collect::<Vec<_>>()
+            .join(" ");
+        let mut u = utt(start, end, "Спикер", Some(channel), &text);
+        u.diarized = false;
+        u.silhouette = 0.0;
+        u.words = list;
+        u
     }
 
     fn samples() -> HashMap<usize, Vec<f32>> {
@@ -406,23 +387,19 @@ mod tests {
                 0.0,
                 2.0,
                 0,
-                vec![
-                    word("Альфа", 0.0, 0.5),
-                    word("Бета", 0.6, 1.2),
-                    word("Гамма", 1.3, 1.9),
-                ],
+                words(&[("Альфа", 0.0, 0.5), ("Бета", 0.6, 1.2), ("Гамма", 1.3, 1.9)]),
             ),
             utterance(
                 0.0,
                 2.0,
                 1,
-                vec![word("альфа", 0.0, 0.5), word("гамма", 1.3, 1.9)],
+                words(&[("альфа", 0.0, 0.5), ("гамма", 1.3, 1.9)]),
             ),
         ]
     }
 
     #[test]
-    fn echo_words_are_removed_and_local_word_kept() {
+    fn echo_words_are_removed_while_local_and_system_words_stay() {
         let mut utts = mixed_utterances();
         let changed = dedupe_words(&mut utts, &samples(), &mixed_evidence(), None);
         assert_eq!(changed, 1, "{utts:?}");
@@ -432,6 +409,10 @@ mod tests {
         assert_eq!(mic.text, "Бета");
         assert!((mic.start - 0.6).abs() < 1e-9 && (mic.end - 1.2).abs() < 1e-9);
         assert_eq!(mic.words.len(), 1, "{mic:?}");
+        let system = &utts[1];
+        assert_eq!(system.channel, Some(1));
+        assert_eq!(system.words.len(), 2, "{system:?}");
+        assert_eq!(system.text, "альфа гамма");
     }
 
     #[test]
@@ -441,17 +422,19 @@ mod tests {
                 0.0,
                 2.0,
                 0,
-                vec![word("альфа", 0.0, 0.5), word("гамма", 1.3, 1.9)],
+                words(&[("альфа", 0.0, 0.5), ("гамма", 1.3, 1.9)]),
             ),
             utterance(
                 0.0,
                 2.0,
                 1,
-                vec![word("альфа", 0.0, 0.5), word("гамма", 1.3, 1.9)],
+                words(&[("альфа", 0.0, 0.5), ("гамма", 1.3, 1.9)]),
             ),
         ];
-        let changed = dedupe_words(&mut utts, &samples(), &mixed_evidence(), None);
-        assert_eq!(changed, 1);
+        assert_eq!(
+            dedupe_words(&mut utts, &samples(), &mixed_evidence(), None),
+            1
+        );
         assert_eq!(utts.len(), 1, "{utts:?}");
         assert_eq!(utts[0].channel, Some(1));
     }
@@ -473,25 +456,25 @@ mod tests {
                 0.0,
                 2.0,
                 0,
-                vec![
-                    word("альфа", 0.0, 0.3),
-                    word("альфа", 0.35, 0.55),
-                    word("Бета", 0.65, 0.85),
-                    word("Дельта", 0.9, 1.1),
-                    word("гамма", 1.45, 1.7),
-                    word("гамма", 1.75, 1.95),
-                ],
+                words(&[
+                    ("альфа", 0.0, 0.3),
+                    ("альфа", 0.35, 0.55),
+                    ("Бета", 0.65, 0.85),
+                    ("Дельта", 0.9, 1.1),
+                    ("гамма", 1.45, 1.7),
+                    ("гамма", 1.75, 1.95),
+                ]),
             ),
             utterance(
                 0.0,
                 2.0,
                 1,
-                vec![
-                    word("альфа", 0.0, 0.3),
-                    word("альфа", 0.35, 0.55),
-                    word("гамма", 1.45, 1.7),
-                    word("гамма", 1.75, 1.95),
-                ],
+                words(&[
+                    ("альфа", 0.0, 0.3),
+                    ("альфа", 0.35, 0.55),
+                    ("гамма", 1.45, 1.7),
+                    ("гамма", 1.75, 1.95),
+                ]),
             ),
         ];
         let changed = dedupe_words(&mut utts, &samples(), &ev, None);
@@ -501,87 +484,71 @@ mod tests {
     }
 
     #[test]
-    fn double_talk_with_residual_keeps_local_word() {
+    fn double_talk_drops_matching_echo_and_keeps_distinct_local_word() {
         let ev = evidence(&[(0.0, 2.0, FrameClass::DoubleTalk, 0.024)], 2.0);
-        let mut utts = vec![
-            utterance(0.0, 1.0, 0, vec![word("дельта", 0.0, 0.5)]),
-            utterance(0.0, 1.0, 1, vec![word("альфа", 0.0, 0.5)]),
+        let mut distinct = vec![
+            utterance(0.0, 1.0, 0, words(&[("дельта", 0.0, 0.5)])),
+            utterance(0.0, 1.0, 1, words(&[("альфа", 0.0, 0.5)])),
         ];
-        let changed = dedupe_words(&mut utts, &samples(), &ev, None);
-        assert_eq!(changed, 0, "{utts:?}");
-        assert_eq!(utts.len(), 2);
-        assert_eq!(utts[0].text, "дельта");
-    }
+        assert_eq!(dedupe_words(&mut distinct, &samples(), &ev, None), 0);
+        assert_eq!(distinct.len(), 2);
+        assert_eq!(distinct[0].text, "дельта");
 
-    #[test]
-    fn matching_word_in_double_talk_is_echo() {
-        let ev = evidence(&[(0.0, 2.0, FrameClass::DoubleTalk, 0.024)], 2.0);
-        let mut utts = vec![
-            utterance(0.0, 1.0, 0, vec![word("альфа", 0.0, 0.5)]),
-            utterance(0.0, 1.0, 1, vec![word("альфа", 0.0, 0.5)]),
+        let mut matching = vec![
+            utterance(0.0, 1.0, 0, words(&[("альфа", 0.0, 0.5)])),
+            utterance(0.0, 1.0, 1, words(&[("альфа", 0.0, 0.5)])),
         ];
-        let changed = dedupe_words(&mut utts, &samples(), &ev, None);
-        assert_eq!(changed, 1, "{utts:?}");
-        assert_eq!(utts.len(), 1, "{utts:?}");
-        assert_eq!(utts[0].channel, Some(1));
+        assert_eq!(dedupe_words(&mut matching, &samples(), &ev, None), 1);
+        assert_eq!(matching.len(), 1);
+        assert_eq!(matching[0].channel, Some(1));
     }
 
     #[test]
     fn short_echo_residue_of_long_utterance_is_dropped() {
         let ev = evidence(&[(0.0, 2.0, FrameClass::EchoOnly, 0.0)], 2.0);
         let spans = ["альфа", "гамма", "дельта", "эпсилон"];
-        let mut mic: Vec<WordConf> = spans
+        let seq: Vec<_> = spans
             .iter()
             .enumerate()
-            .map(|(i, w)| word(w, i as f64 * 0.4, i as f64 * 0.4 + 0.35))
+            .map(|(i, &w)| (w, i as f64 * 0.4, i as f64 * 0.4 + 0.35))
             .collect();
-        mic.push(word("лишнее", 1.7, 1.9));
-        let system: Vec<WordConf> = spans
-            .iter()
-            .enumerate()
-            .map(|(i, w)| word(w, i as f64 * 0.4, i as f64 * 0.4 + 0.35))
-            .collect();
-        let mut utts = vec![utterance(0.0, 2.0, 0, mic), utterance(0.0, 2.0, 1, system)];
-        let changed = dedupe_words(&mut utts, &samples(), &ev, None);
-        assert_eq!(changed, 1, "{utts:?}");
+        let mut mic = words(&seq);
+        mic.extend(words(&[("лишнее", 1.7, 1.9)]));
+        let mut utts = vec![
+            utterance(0.0, 2.0, 0, mic),
+            utterance(0.0, 2.0, 1, words(&seq)),
+        ];
+        assert_eq!(dedupe_words(&mut utts, &samples(), &ev, None), 1);
         assert_eq!(utts.len(), 1, "{utts:?}");
         assert_eq!(utts[0].channel, Some(1));
     }
 
     #[test]
-    fn utterance_without_word_timing_is_untouched() {
-        let mut untimed = utterance(0.0, 2.0, 0, vec![word("альфа", 0.0, 0.0)]);
+    fn missing_word_timing_or_mic_samples_are_untouched() {
+        let mut untimed = utterance(0.0, 2.0, 0, words(&[("альфа", 0.0, 0.0)]));
         untimed.text = "альфа".to_string();
         let mut utts = vec![
             untimed,
-            utterance(0.0, 2.0, 1, vec![word("альфа", 0.0, 0.5)]),
+            utterance(0.0, 2.0, 1, words(&[("альфа", 0.0, 0.5)])),
         ];
-        let changed = dedupe_words(&mut utts, &samples(), &mixed_evidence(), None);
-        assert_eq!(changed, 0, "{utts:?}");
+        assert_eq!(
+            dedupe_words(&mut utts, &samples(), &mixed_evidence(), None),
+            0
+        );
         assert_eq!(utts[0].words.len(), 1);
         assert_eq!(utts[0].text, "альфа");
-    }
 
-    #[test]
-    fn system_channel_words_are_untouched() {
-        let mut utts = mixed_utterances();
-        let changed = dedupe_words(&mut utts, &samples(), &mixed_evidence(), None);
-        assert_eq!(changed, 1);
-        let system = utts
-            .iter()
-            .find(|u| u.channel == Some(1))
-            .expect("ch1 на месте");
-        assert_eq!(system.words.len(), 2, "{system:?}");
-        assert_eq!(system.text, "альфа гамма");
-    }
-
-    #[test]
-    fn missing_mic_samples_change_nothing() {
-        let mut utts = mixed_utterances();
-        let empty = HashMap::new();
-        let changed = dedupe_words(&mut utts, &empty, &mixed_evidence(), None);
-        assert_eq!(changed, 0);
-        assert_eq!(utts[0].words.len(), 3);
+        let mut no_samples_utts = mixed_utterances();
+        assert_eq!(
+            dedupe_words(
+                &mut no_samples_utts,
+                &HashMap::new(),
+                &mixed_evidence(),
+                None
+            ),
+            0
+        );
+        assert_eq!(no_samples_utts[0].words.len(), 3);
     }
 
     #[test]
@@ -592,17 +559,12 @@ mod tests {
                 0.0,
                 2.0,
                 0,
-                vec![
-                    word("—", 0.1, 0.3),
-                    word("—", 0.4, 0.6),
-                    word("—", 0.7, 0.9),
-                ],
+                words(&[("—", 0.1, 0.3), ("—", 0.4, 0.6), ("—", 0.7, 0.9)]),
             ),
-            utterance(0.0, 2.0, 1, vec![word("альфа", 0.0, 0.5)]),
+            utterance(0.0, 2.0, 1, words(&[("альфа", 0.0, 0.5)])),
         ];
-        let changed = dedupe_words(&mut utts, &samples(), &ev, None);
-        assert_eq!(changed, 1, "{utts:?}");
-        assert_eq!(utts.len(), 1, "{utts:?}");
+        assert_eq!(dedupe_words(&mut utts, &samples(), &ev, None), 1);
+        assert_eq!(utts.len(), 1);
         assert_eq!(utts[0].channel, Some(1));
 
         let mut mixed_punct = vec![
@@ -610,32 +572,31 @@ mod tests {
                 0.0,
                 2.0,
                 0,
-                vec![
-                    word("альфа", 0.0, 0.3),
-                    word("альфа", 0.35, 0.55),
-                    word("альфа", 0.6, 0.8),
-                    word("альфа", 0.85, 1.05),
-                    word("лишнее", 1.1, 1.3),
-                    word("—", 1.35, 1.45),
-                    word("—", 1.5, 1.6),
-                    word("—", 1.65, 1.75),
-                ],
+                words(&[
+                    ("альфа", 0.0, 0.3),
+                    ("альфа", 0.35, 0.55),
+                    ("альфа", 0.6, 0.8),
+                    ("альфа", 0.85, 1.05),
+                    ("лишнее", 1.1, 1.3),
+                    ("—", 1.35, 1.45),
+                    ("—", 1.5, 1.6),
+                    ("—", 1.65, 1.75),
+                ]),
             ),
             utterance(
                 0.0,
                 2.0,
                 1,
-                vec![
-                    word("альфа", 0.0, 0.3),
-                    word("альфа", 0.35, 0.55),
-                    word("альфа", 0.6, 0.8),
-                    word("альфа", 0.85, 1.05),
-                ],
+                words(&[
+                    ("альфа", 0.0, 0.3),
+                    ("альфа", 0.35, 0.55),
+                    ("альфа", 0.6, 0.8),
+                    ("альфа", 0.85, 1.05),
+                ]),
             ),
         ];
-        let changed = dedupe_words(&mut mixed_punct, &samples(), &ev, None);
-        assert_eq!(changed, 1, "{mixed_punct:?}");
-        assert_eq!(mixed_punct.len(), 1, "{mixed_punct:?}");
+        assert_eq!(dedupe_words(&mut mixed_punct, &samples(), &ev, None), 1);
+        assert_eq!(mixed_punct.len(), 1);
         assert_eq!(mixed_punct[0].channel, Some(1));
     }
 
@@ -651,12 +612,11 @@ mod tests {
                 (1usize, vec![0.15f32; 16_000 * 2]),
             ]);
             let mut utts = vec![
-                utterance(0.2, 1.0, 0, vec![word("бета", 0.3, 0.8)]),
-                utterance(0.0, 2.0, 1, vec![word("альфа", 0.0, 0.5)]),
+                utterance(0.2, 1.0, 0, words(&[("бета", 0.3, 0.8)])),
+                utterance(0.0, 2.0, 1, words(&[("альфа", 0.0, 0.5)])),
             ];
-            let changed = dedupe_words(&mut utts, &audio, &ev, None);
-            assert_eq!(changed, 1, "{class:?}: {utts:?}");
-            assert_eq!(utts.len(), 1, "{class:?}: {utts:?}");
+            assert_eq!(dedupe_words(&mut utts, &audio, &ev, None), 1, "{class:?}");
+            assert_eq!(utts.len(), 1, "{class:?}");
             assert_eq!(utts[0].channel, Some(1));
         }
 
@@ -669,15 +629,15 @@ mod tests {
             (1usize, vec![0.002f32; 16_000 * 2]),
         ]);
         let mut floor_utts = vec![
-            utterance(0.2, 1.0, 0, vec![word("бета", 0.3, 0.34)]),
-            utterance(0.0, 2.0, 1, vec![word("альфа", 0.0, 0.5)]),
+            utterance(0.2, 1.0, 0, words(&[("бета", 0.3, 0.34)])),
+            utterance(0.0, 2.0, 1, words(&[("альфа", 0.0, 0.5)])),
         ];
         assert_eq!(dedupe_words(&mut floor_utts, &floor_audio, &ev, None), 1);
         assert_eq!(floor_utts.len(), 1);
 
         let mut without_sys = vec![
-            utterance(0.2, 1.0, 0, vec![word("бета", 0.3, 0.8)]),
-            utterance(0.0, 2.0, 1, vec![word("альфа", 0.0, 0.5)]),
+            utterance(0.2, 1.0, 0, words(&[("бета", 0.3, 0.8)])),
+            utterance(0.0, 2.0, 1, words(&[("альфа", 0.0, 0.5)])),
         ];
         let mic_only = HashMap::from([(0usize, vec![0.06f32; 16_000 * 2])]);
         assert_eq!(dedupe_words(&mut without_sys, &mic_only, &ev, None), 0);
@@ -700,58 +660,50 @@ mod tests {
             (1usize, vec![0.20f32; 16_000 * 2]),
         ]);
         let mut utts = vec![
-            utterance(0.0, 1.0, 0, vec![word("бета", 0.0, 1.0)]),
-            utterance(0.0, 1.0, 1, vec![word("альфа", 0.0, 0.5)]),
+            utterance(0.0, 1.0, 0, words(&[("бета", 0.0, 1.0)])),
+            utterance(0.0, 1.0, 1, words(&[("альфа", 0.0, 0.5)])),
         ];
-        let changed = dedupe_words(&mut utts, &audio, &ev, None);
-        assert_eq!(changed, 0, "{utts:?}");
+        assert_eq!(dedupe_words(&mut utts, &audio, &ev, None), 0);
         assert_eq!(utts.len(), 2);
         assert_eq!(utts[0].text, "бета");
     }
 
     #[test]
     fn untimed_boundary_tokens_do_not_reset_kept_utterance_bounds() {
-        let mut utts = vec![
-            utterance(
-                0.0,
-                2.0,
-                0,
-                vec![
-                    word("—", 0.0, 0.0),
-                    word("альфа", 0.1, 0.45),
-                    word("Бета", 0.6, 0.9),
-                    word("Дельта", 0.95, 1.2),
-                    word("…", 0.0, 0.0),
-                ],
+        for (mic_words, expected_text) in [
+            (
+                words(&[
+                    ("—", 0.0, 0.0),
+                    ("альфа", 0.1, 0.45),
+                    ("Бета", 0.6, 0.9),
+                    ("Дельта", 0.95, 1.2),
+                    ("…", 0.0, 0.0),
+                ]),
+                "— Бета Дельта …",
             ),
-            utterance(0.0, 2.0, 1, vec![word("альфа", 0.1, 0.45)]),
-        ];
-        let changed = dedupe_words(&mut utts, &samples(), &mixed_evidence(), None);
-        assert_eq!(changed, 1, "{utts:?}");
-        assert_eq!(utts.len(), 2, "{utts:?}");
-        assert_eq!(utts[0].text, "— Бета Дельта …");
-        assert!((utts[0].start - 0.6).abs() < 1e-9, "{:?}", utts[0]);
-        assert!((utts[0].end - 1.2).abs() < 1e-9, "{:?}", utts[0]);
-
-        let mut single_timed = vec![
-            utterance(
-                0.0,
-                2.0,
-                0,
-                vec![
-                    word("—", 0.0, 0.0),
-                    word("альфа", 0.1, 0.45),
-                    word("Бета", 0.6, 1.2),
-                    word("…", 0.0, 0.0),
-                ],
+            (
+                words(&[
+                    ("—", 0.0, 0.0),
+                    ("альфа", 0.1, 0.45),
+                    ("Бета", 0.6, 1.2),
+                    ("…", 0.0, 0.0),
+                ]),
+                "— Бета …",
             ),
-            utterance(0.0, 2.0, 1, vec![word("альфа", 0.1, 0.45)]),
-        ];
-        let changed_single = dedupe_words(&mut single_timed, &samples(), &mixed_evidence(), None);
-        assert_eq!(changed_single, 1, "{single_timed:?}");
-        assert_eq!(single_timed[0].text, "— Бета …");
-        assert!((single_timed[0].start - 0.6).abs() < 1e-9);
-        assert!((single_timed[0].end - 1.2).abs() < 1e-9);
+        ] {
+            let mut utts = vec![
+                utterance(0.0, 2.0, 0, mic_words),
+                utterance(0.0, 2.0, 1, words(&[("альфа", 0.1, 0.45)])),
+            ];
+            assert_eq!(
+                dedupe_words(&mut utts, &samples(), &mixed_evidence(), None),
+                1
+            );
+            assert_eq!(utts.len(), 2);
+            assert_eq!(utts[0].text, expected_text);
+            assert!((utts[0].start - 0.6).abs() < 1e-9, "{:?}", utts[0]);
+            assert!((utts[0].end - 1.2).abs() < 1e-9, "{:?}", utts[0]);
+        }
     }
 
     #[test]
@@ -760,12 +712,11 @@ mod tests {
         ev.delay_samples = 1008;
         ev.delay_sec = 1008.0 / 16_000.0;
         let mut utts = vec![
-            utterance(1.02, 1.25, 0, vec![word("альфа", 1.02, 1.25)]),
-            utterance(0.5, 1.0, 1, vec![word("альфа", 0.92, 1.0)]),
+            utterance(1.02, 1.25, 0, words(&[("альфа", 1.02, 1.25)])),
+            utterance(0.5, 1.0, 1, words(&[("альфа", 0.92, 1.0)])),
         ];
-        let changed = dedupe_words(&mut utts, &samples(), &ev, None);
-        assert_eq!(changed, 1, "{utts:?}");
-        assert_eq!(utts.len(), 1, "{utts:?}");
+        assert_eq!(dedupe_words(&mut utts, &samples(), &ev, None), 1);
+        assert_eq!(utts.len(), 1);
         assert_eq!(utts[0].channel, Some(1));
     }
 
@@ -782,9 +733,7 @@ mod tests {
         ev.noise_floor = 0.001;
         ev.gain = 0.15;
         let mut mic = vec![0.0015f32; 16_000 * 2];
-        for s in &mut mic[16_000..] {
-            *s = 0.2;
-        }
+        mic[16_000..].fill(0.2);
         let audio = HashMap::from([(0usize, mic), (1usize, vec![0.15f32; 16_000 * 2])]);
         let mut blip = utterance(0.2, 0.8, 0, Vec::new());
         blip.text = "шум".to_string();
@@ -793,11 +742,10 @@ mod tests {
         let mut utts = vec![
             blip,
             local,
-            utterance(0.0, 2.0, 1, vec![word("альфа", 0.0, 2.0)]),
+            utterance(0.0, 2.0, 1, words(&[("альфа", 0.0, 2.0)])),
         ];
-        let changed = dedupe_words(&mut utts, &audio, &ev, None);
-        assert_eq!(changed, 1, "{utts:?}");
-        assert_eq!(utts.len(), 2, "{utts:?}");
+        assert_eq!(dedupe_words(&mut utts, &audio, &ev, None), 1);
+        assert_eq!(utts.len(), 2);
         assert_eq!(utts[0].channel, Some(0));
         assert_eq!(utts[0].text, "местная");
     }
@@ -812,32 +760,18 @@ mod tests {
             2.0,
         );
         crumb_ev.prominence = 50.0;
+        let ch1_crumb = words(&[("альфа", 0.0, 0.3), ("бета", 0.4, 0.7), ("гамма", 0.8, 1.2)]);
+        let mut mic_crumb = ch1_crumb.clone();
+        mic_crumb.extend(words(&[("крошка", 1.54, 1.70)]));
         let mut crumb_utts = vec![
-            utterance(
-                0.0,
-                1.7,
-                0,
-                vec![
-                    word("альфа", 0.0, 0.3),
-                    word("бета", 0.4, 0.7),
-                    word("гамма", 0.8, 1.2),
-                    word("крошка", 1.54, 1.70),
-                ],
-            ),
-            utterance(
-                0.0,
-                2.0,
-                1,
-                vec![
-                    word("альфа", 0.0, 0.3),
-                    word("бета", 0.4, 0.7),
-                    word("гамма", 0.8, 1.2),
-                ],
-            ),
+            utterance(0.0, 1.7, 0, mic_crumb),
+            utterance(0.0, 2.0, 1, ch1_crumb),
         ];
-        let changed_crumb = dedupe_words(&mut crumb_utts, &samples(), &crumb_ev, None);
-        assert_eq!(changed_crumb, 1, "{crumb_utts:?}");
-        assert_eq!(crumb_utts.len(), 1, "{crumb_utts:?}");
+        assert_eq!(
+            dedupe_words(&mut crumb_utts, &samples(), &crumb_ev, None),
+            1
+        );
+        assert_eq!(crumb_utts.len(), 1);
         assert_eq!(crumb_utts[0].channel, Some(1));
 
         let mut rescue_ev = evidence(
@@ -849,34 +783,23 @@ mod tests {
             2.0,
         );
         rescue_ev.prominence = 50.0;
+        let ch1_rescue = words(&[
+            ("альфа", 0.0, 0.25),
+            ("бета", 0.3, 0.55),
+            ("гамма", 0.6, 0.85),
+            ("дельта", 0.9, 1.15),
+        ]);
+        let mut mic_rescue = ch1_rescue.clone();
+        mic_rescue.extend(words(&[("местное", 1.20, 1.96)]));
         let mut rescue_utts = vec![
-            utterance(
-                0.0,
-                1.96,
-                0,
-                vec![
-                    word("альфа", 0.0, 0.25),
-                    word("бета", 0.3, 0.55),
-                    word("гамма", 0.6, 0.85),
-                    word("дельта", 0.9, 1.15),
-                    word("местное", 1.20, 1.96),
-                ],
-            ),
-            utterance(
-                0.0,
-                2.0,
-                1,
-                vec![
-                    word("альфа", 0.0, 0.25),
-                    word("бета", 0.3, 0.55),
-                    word("гамма", 0.6, 0.85),
-                    word("дельта", 0.9, 1.15),
-                ],
-            ),
+            utterance(0.0, 1.96, 0, mic_rescue),
+            utterance(0.0, 2.0, 1, ch1_rescue),
         ];
-        let changed_rescue = dedupe_words(&mut rescue_utts, &samples(), &rescue_ev, None);
-        assert_eq!(changed_rescue, 1, "{rescue_utts:?}");
-        assert_eq!(rescue_utts.len(), 2, "{rescue_utts:?}");
+        assert_eq!(
+            dedupe_words(&mut rescue_utts, &samples(), &rescue_ev, None),
+            1
+        );
+        assert_eq!(rescue_utts.len(), 2);
         assert_eq!(rescue_utts[0].channel, Some(0));
         assert_eq!(rescue_utts[0].text, "местное");
     }

@@ -1,6 +1,7 @@
 use super::*;
+use crate::transcribe::test_support::{seg as segmentation, seg_windows};
 use mr_ml::cluster::agglomerative_weighted;
-use mr_ml::onnx::segmentation::{Segmentation, SegmentationWindow};
+use mr_ml::onnx::segmentation::Segmentation;
 use mr_ml::onnx::vad::VAD_WINDOW;
 
 fn time(frame: usize) -> f64 {
@@ -15,16 +16,6 @@ fn unit(utterance: usize, start: f64, end: f64) -> AcoustUnit {
         dur: end - start,
         quality: 1.0,
         embedding: vec![1.0, 0.0],
-    }
-}
-
-fn segmentation(classes: Vec<u8>) -> Segmentation {
-    Segmentation {
-        frames: vec![],
-        windows: vec![SegmentationWindow {
-            start_sample: 0,
-            classes,
-        }],
     }
 }
 
@@ -129,19 +120,7 @@ fn different_turns_with_identical_embeddings_stay_apart_even_with_fixed_k_one() 
 
 #[test]
 fn local_ids_from_different_windows_do_not_imply_different_speakers() {
-    let segmentation = Segmentation {
-        frames: vec![],
-        windows: vec![
-            SegmentationWindow {
-                start_sample: 0,
-                classes: vec![1; 100],
-            },
-            SegmentationWindow {
-                start_sample: 160_000,
-                classes: vec![2; 100],
-            },
-        ],
-    };
+    let segmentation = seg_windows(vec![(0, vec![1; 100]), (160_000, vec![2; 100])]);
     let units = [unit(0, time(0), time(100)), unit(1, 10.0, 10.0 + time(100))];
     assert!(links(&segmentation, &units).is_empty());
 }

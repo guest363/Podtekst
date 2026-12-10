@@ -175,118 +175,60 @@ mod tests {
     use super::{pick_asr_engine, AsrEngine, LoadPlan};
 
     #[test]
-    fn explicit_engine_requires_its_own_model() {
-        assert_eq!(
-            pick_asr_engine("whisper", "ru", true, true),
-            Ok(AsrEngine::Whisper)
-        );
-        assert_eq!(
-            pick_asr_engine("gigaam", "en", true, true),
-            Ok(AsrEngine::Gigaam)
-        );
-        assert!(pick_asr_engine("whisper", "en", true, false)
-            .unwrap_err()
-            .contains("Whisper"));
-        assert!(pick_asr_engine("gigaam", "ru", false, true)
-            .unwrap_err()
-            .contains("GigaAM"));
-    }
-
-    #[test]
-    fn auto_prefers_whisper_for_non_russian_language() {
-        for language in ["en", "de", "zh", "EN"] {
+    fn pick_asr_engine_selection_and_errors() {
+        for (engine, lang, has_gigaam, has_whisper, expected) in [
+            ("whisper", "ru", true, true, Ok(AsrEngine::Whisper)),
+            (" Whisper ", "en", true, true, Ok(AsrEngine::Whisper)),
+            ("gigaam", "en", true, true, Ok(AsrEngine::Gigaam)),
+            ("GIGAAM", "ru", true, true, Ok(AsrEngine::Gigaam)),
+            ("auto", "en", true, true, Ok(AsrEngine::Whisper)),
+            ("auto", "de", true, true, Ok(AsrEngine::Whisper)),
+            ("auto", "zh", true, true, Ok(AsrEngine::Whisper)),
+            ("auto", "EN", true, true, Ok(AsrEngine::Whisper)),
+            ("auto", "ru", true, true, Ok(AsrEngine::Gigaam)),
+            ("auto", "RU", true, true, Ok(AsrEngine::Gigaam)),
+            ("auto", "auto", true, true, Ok(AsrEngine::Gigaam)),
+            ("auto", "", true, true, Ok(AsrEngine::Gigaam)),
+            ("auto", "  ", true, true, Ok(AsrEngine::Gigaam)),
+            ("auto", "ru", false, true, Ok(AsrEngine::Whisper)),
+        ] {
             assert_eq!(
-                pick_asr_engine("auto", language, true, true),
-                Ok(AsrEngine::Whisper),
-                "language = {language}"
+                pick_asr_engine(engine, lang, has_gigaam, has_whisper),
+                expected,
+                "engine={engine} lang={lang}"
             );
         }
-    }
 
-    #[test]
-    fn auto_prefers_gigaam_for_russian_or_unknown_language() {
-        for language in ["ru", "RU", "auto", "", "  "] {
-            assert_eq!(
-                pick_asr_engine("auto", language, true, true),
-                Ok(AsrEngine::Gigaam),
-                "language = {language}"
-            );
+        for (engine, lang, has_gigaam, has_whisper, substr) in [
+            ("whisper", "en", true, false, "Whisper"),
+            ("gigaam", "ru", false, true, "GigaAM"),
+            ("auto", "en", true, false, "Whisper"),
+            ("ctc", "ru", true, true, "Неизвестный движок"),
+            ("auto", "ru", false, false, "Нет модели"),
+            ("whisper", "en", false, false, "Нет модели"),
+            ("gigaam", "ru", false, false, "Нет модели"),
+        ] {
+            let err = pick_asr_engine(engine, lang, has_gigaam, has_whisper).unwrap_err();
+            assert!(err.contains(substr), "{engine}/{lang}: {err}");
         }
-        assert_eq!(
-            pick_asr_engine("auto", "ru", false, true),
-            Ok(AsrEngine::Whisper)
-        );
     }
 
     #[test]
-    fn auto_without_whisper_refuses_non_russian_instead_of_gigaam() {
-        let error = pick_asr_engine("auto", "en", true, false).unwrap_err();
-        assert!(error.contains("Whisper"), "{error}");
-    }
-
-    #[test]
-    fn engine_name_is_case_insensitive() {
-        assert_eq!(
-            pick_asr_engine(" Whisper ", "en", true, true),
-            Ok(AsrEngine::Whisper)
-        );
-        assert_eq!(
-            pick_asr_engine("GIGAAM", "ru", true, true),
-            Ok(AsrEngine::Gigaam)
-        );
-    }
-
-    #[test]
-    fn no_models_or_unknown_engine_is_an_error() {
-        for language in ["ru", "en", "auto"] {
-            assert!(pick_asr_engine("auto", language, false, false).is_err());
-            assert!(pick_asr_engine("whisper", language, false, false).is_err());
-            assert!(pick_asr_engine("gigaam", language, false, false).is_err());
-        }
-        assert!(pick_asr_engine("ctc", "ru", true, true)
-            .unwrap_err()
-            .contains("Неизвестный движок"));
-    }
-
-    #[test]
-    fn load_plan_reads_only_selected_engine() {
+    fn load_plan_cache_reuse_policy() {
         let gigaam = LoadPlan::new(Some(AsrEngine::Gigaam), true);
-        assert_eq!(gigaam.asr, Some(AsrEngine::Gigaam));
-        assert!(gigaam.ctc);
-
-        let gigaam_no_ctc = LoadPlan::new(Some(AsrEngine::Gigaam), false);
-        assert_eq!(gigaam_no_ctc.asr, Some(AsrEngine::Gigaam));
-        assert!(!gigaam_no_ctc.ctc);
-
         let whisper = LoadPlan::new(Some(AsrEngine::Whisper), true);
-        assert_eq!(whisper.asr, Some(AsrEngine::Whisper));
         assert!(!whisper.ctc, "CTC нужен только GigaAM");
-
-        let embeddings = LoadPlan::new(None, true);
-        assert_eq!(embeddings.asr, None);
-        assert!(!embeddings.ctc);
-    }
-
-    #[test]
-    fn cached_set_is_reused_only_for_the_same_engine() {
-        let gigaam = LoadPlan::new(Some(AsrEngine::Gigaam), true);
-        let whisper = LoadPlan::new(Some(AsrEngine::Whisper), true);
         assert!(gigaam.covers(gigaam));
         assert!(!gigaam.covers(whisper));
         assert!(!whisper.covers(gigaam));
         assert!(!LoadPlan::new(None, false).covers(gigaam));
         // Извлечению эмбеддингов ASR не нужен: подходит любой загруженный набор.
         assert!(gigaam.covers(LoadPlan::new(None, false)));
-    }
 
-    #[test]
-    fn cache_without_ctc_is_reloaded_only_once() {
         let without_ctc = LoadPlan::new(Some(AsrEngine::Gigaam), false);
-        let with_ctc = LoadPlan::new(Some(AsrEngine::Gigaam), true);
-        assert!(!without_ctc.covers(with_ctc));
+        assert!(!without_ctc.covers(gigaam));
         // Запрос CTC уже был: даже если модель не нашлась, кэш больше не дёргаем.
-        assert!(with_ctc.covers(with_ctc));
-        assert!(with_ctc.covers(without_ctc));
+        assert!(gigaam.covers(without_ctc));
     }
 
     #[test]

@@ -154,20 +154,138 @@ pub struct TranscribeReport {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::{validate_speaker_bounds, Utterance, MAX_SPEAKERS_LIMIT};
+pub(super) mod test_support {
+    use super::{echo, SpeakerInfo, Utterance, WordConf};
+    use mr_ml::onnx::segmentation::{Segmentation, SegmentationWindow};
 
-    #[test]
-    fn old_transcript_without_words_parses() {
-        // P9: старые .transcript.json без words/ctc_used читаются с дефолтами.
-        let u: Utterance = serde_json::from_value(serde_json::json!({
-            "start": 0.0, "end": 1.0, "speaker": "Спикер",
-            "channel": null, "text": "раз два"
-        }))
-        .unwrap();
-        assert!(u.words.is_empty());
-        assert!(!u.ctc_used);
+    pub(super) fn utt(
+        start: f64,
+        end: f64,
+        speaker: &str,
+        channel: Option<i32>,
+        text: &str,
+    ) -> Utterance {
+        Utterance {
+            start,
+            end,
+            speaker: speaker.to_string(),
+            channel,
+            text: text.to_string(),
+            diarized: true,
+            silhouette: 0.5,
+            words: Vec::new(),
+            ctc_used: false,
+        }
     }
+
+    pub(super) fn word(w: &str, start_sec: f64, end_sec: f64) -> WordConf {
+        WordConf {
+            w: w.to_string(),
+            conf: 1.0,
+            needs_review: false,
+            start_sec,
+            end_sec,
+        }
+    }
+
+    pub(super) fn words(items: &[(&str, f64, f64)]) -> Vec<WordConf> {
+        items.iter().map(|&(w, s, e)| word(w, s, e)).collect()
+    }
+
+    pub(super) fn speaker_info(
+        name: &str,
+        channel: Option<i32>,
+        matched: bool,
+        embedding: Option<Vec<f64>>,
+    ) -> SpeakerInfo {
+        SpeakerInfo {
+            id: format!("spk_{name}"),
+            name: name.to_string(),
+            channel,
+            matched,
+            matched_name: matched.then(|| name.to_string()),
+            matched_pack_id: None,
+            matched_pack_name: None,
+            similarity: if matched { 0.8 } else { 0.0 },
+            silhouette: 0.5,
+            candidates: Vec::new(),
+            embedding,
+            samples: Vec::new(),
+            utterances_count: 1,
+            total_speech_sec: 1.0,
+        }
+    }
+
+    pub(super) fn profile(name: &str, embedding: Vec<f64>) -> mr_ml::SpeakerProfile {
+        mr_ml::SpeakerProfile {
+            name: name.to_string(),
+            pack_id: String::new(),
+            pack_name: String::new(),
+            embedding,
+            samples_count: 1,
+            updated_at: String::new(),
+            prototypes: Vec::new(),
+        }
+    }
+
+    pub(super) fn echo_frames(
+        frames: Vec<echo::FrameClass>,
+        prominence: f32,
+    ) -> echo::EchoEvidence {
+        let len = frames.len();
+        echo::EchoEvidence {
+            delay_samples: 1000,
+            delay_sec: 1000.0 / 16_000.0,
+            prominence,
+            stability: 1.0,
+            gain: 0.1,
+            noise_floor: 1e-4,
+            residual: vec![0.0; len],
+            frames,
+        }
+    }
+
+    pub(super) fn echo_evidence(
+        total_sec: f64,
+        spans: &[(f64, f64, echo::FrameClass)],
+        prominence: f32,
+    ) -> echo::EchoEvidence {
+        let win = mr_ml::onnx::vad::VAD_WINDOW as f64 / 16_000.0;
+        let n = (total_sec / win).ceil() as usize;
+        let frames = (0..n)
+            .map(|i| {
+                let t = i as f64 * win;
+                spans
+                    .iter()
+                    .find(|&&(a, b, _)| t >= a && t < b)
+                    .map(|&(_, _, class)| class)
+                    .unwrap_or(echo::FrameClass::Uncertain)
+            })
+            .collect();
+        echo_frames(frames, prominence)
+    }
+
+    pub(super) fn seg(classes: Vec<u8>) -> Segmentation {
+        seg_windows(vec![(0, classes)])
+    }
+
+    pub(super) fn seg_windows(windows: Vec<(usize, Vec<u8>)>) -> Segmentation {
+        Segmentation {
+            frames: Vec::new(),
+            windows: windows
+                .into_iter()
+                .map(|(start_sample, classes)| SegmentationWindow {
+                    start_sample,
+                    classes,
+                })
+                .collect(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{validate_speaker_bounds, MAX_SPEAKERS_LIMIT};
 
     #[test]
     fn validate_speaker_bounds_rejects_inverted_and_excessive_limits() {

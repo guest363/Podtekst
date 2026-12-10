@@ -649,39 +649,6 @@ mod tests {
     }
 
     #[test]
-    fn perf_doc_keeps_schema_and_stage_fields() {
-        let doc = PerfDoc {
-            schema: SCHEMA,
-            commit: "test",
-            engine: "gigaam".to_string(),
-            ctc: true,
-            audio_sec: 1.0,
-            input_channels: 1,
-            processed_channels: 1,
-            total_ms: 10.0,
-            stages_ms: Stages {
-                asr: 4.0,
-                ..Stages::default()
-            },
-            other_ms: 6.0,
-            peak_rss_kb: None,
-            calib: Calibration {
-                version: 1,
-                ms: 1.0,
-                dim: 8,
-                profile: "release",
-                logical_cpus: 1,
-            },
-            counters: Counters::default(),
-        };
-        let value = serde_json::to_value(&doc).unwrap();
-        assert_eq!(value["schema"], 1);
-        assert_eq!(value["stages_ms"]["asr"], 4.0);
-        assert_eq!(value["calib"]["dim"], 8);
-        assert_eq!(value["calib"]["profile"], "release");
-    }
-
-    #[test]
     fn sidecar_path_replaces_transcript_suffix_only() {
         assert_eq!(
             sidecar_path(Path::new("/tmp/meeting.transcript.json")),

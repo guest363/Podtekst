@@ -1,5 +1,10 @@
 use super::*;
+use crate::transcribe::test_support::{seg, utt as base_utt, words};
 use mr_ml::onnx::segmentation::Segmentation;
+
+fn utt(start: f64, end: f64, text: &str) -> Utterance {
+    base_utt(start, end, "", Some(0), text)
+}
 
 fn reject_small_clusters(
     units: &[AcoustUnit],
@@ -54,10 +59,7 @@ fn rejects_far_outlier_without_merging_supported_speakers() {
         &[],
         None,
     );
-    assert_ne!(
-        labels.labels[0], labels.labels[1],
-        "supported speakers must stay distinct"
-    );
+    assert_ne!(labels.labels[0], labels.labels[1]);
     assert_eq!(
         labels
             .labels
@@ -65,53 +67,42 @@ fn rejects_far_outlier_without_merging_supported_speakers() {
             .copied()
             .collect::<std::collections::HashSet<_>>()
             .len(),
-        2,
-        "one unsupported outlier must not increase the speaker count"
+        2
     );
 }
 
 #[test]
-fn rejects_cluster_under_share_minimum_even_when_distinct() {
-    let units = vec![unit(0, 0.0, 70.0, 0), unit(1, 70.0, 72.1, 1)];
-    let labels = reject_small_clusters(&units, &[0, 1], vec![0, 1], &[4.0, 2.1], &[], None);
-    assert_eq!(
-        labels.core_units,
-        vec![0],
-        "2.1s minority must leave core below 3%"
-    );
-}
-
-#[test]
-fn keeps_short_but_sustained_speaker_above_share_minimum() {
-    let units = vec![unit(0, 0.0, 60.0, 0), unit(1, 60.0, 62.5, 1)];
-    let labels = reject_small_clusters(&units, &[0, 1], vec![0, 1], &[4.0, 2.5], &[], None);
-    assert_eq!(
-        labels.core_units,
-        vec![0, 1],
-        "2.5s speaker above 3% and 2.0s must survive"
-    );
-}
-
-#[test]
-fn rejects_cluster_under_absolute_minimum_even_above_share_minimum() {
-    let units = vec![unit(0, 0.0, 8.0, 0), unit(1, 8.0, 9.2, 1)];
-    let labels = reject_small_clusters(&units, &[0, 1], vec![0, 1], &[4.0, 1.2], &[], None);
-    assert_eq!(
-        labels.core_units,
-        vec![0],
-        "1.2s minority cannot validate k=2"
-    );
+fn reject_small_clusters_enforces_share_duration_and_min_speakers() {
+    for (major_end, minor_end, minor_weight, speakers, expected_core) in [
+        (70.0, 72.1, 2.1, 1..=8, vec![0]),
+        (60.0, 62.5, 2.5, 1..=8, vec![0, 1]),
+        (8.0, 9.2, 1.2, 1..=8, vec![0]),
+        (28.5, 30.5, 2.0, 1..=8, vec![0, 1]),
+        (10.0, 11.0, 1.0, 2..=8, vec![0, 1]),
+    ] {
+        let units = vec![unit(0, 0.0, major_end, 0), unit(1, major_end, minor_end, 1)];
+        let res = super::reject_small_clusters(
+            &units,
+            &[0, 1],
+            vec![0, 1],
+            &[4.0, minor_weight],
+            &[],
+            SpeechSupport::default(),
+            speakers,
+        );
+        assert_eq!(res.core_units, expected_core, "{major_end}..{minor_end}");
+    }
 }
 
 #[test]
 fn splits_quarter_coverage_preserving_word_timestamps_and_text() {
-    let mut u = super::super::tests::utt(0.0, 8.0, "", 0, "one two three four");
-    u.words = vec![
-        super::super::tests::word("one", 0.0, 1.0),
-        super::super::tests::word("two", 2.0, 3.0),
-        super::super::tests::word("three", 4.0, 5.0),
-        super::super::tests::word("four", 6.0, 7.0),
-    ];
+    let mut u = utt(0.0, 8.0, "one two three four");
+    u.words = words(&[
+        ("one", 0.0, 1.0),
+        ("two", 2.0, 3.0),
+        ("three", 4.0, 5.0),
+        ("four", 6.0, 7.0),
+    ]);
     u.ctc_used = true;
     let original_words = u.words.clone();
     let mut utterances = vec![u];
@@ -123,11 +114,7 @@ fn splits_quarter_coverage_preserving_word_timestamps_and_text() {
         &mut labels,
         SpeechSupport::default(),
     );
-    assert_eq!(
-        utterances.len(),
-        2,
-        "25% minority must survive majority assignment"
-    );
+    assert_eq!(utterances.len(), 2);
     assert_eq!((utterances[0].end, utterances[1].start), (6.0, 6.0));
     assert_eq!(
         utterances
@@ -137,16 +124,17 @@ fn splits_quarter_coverage_preserving_word_timestamps_and_text() {
             .join(" "),
         "one two three four"
     );
-    let words: Vec<_> = utterances.iter().flat_map(|u| u.words.iter()).collect();
-    for (got, want) in words.iter().zip(&original_words) {
+    let got_words: Vec<_> = utterances.iter().flat_map(|u| u.words.iter()).collect();
+    for (got, want) in got_words.iter().zip(&original_words) {
         assert_eq!(
             (got.w.as_str(), got.start_sec, got.end_sec),
             (want.w.as_str(), want.start_sec, want.end_sec)
         );
     }
-    assert_eq!(words.len(), original_words.len());
+    assert_eq!(got_words.len(), original_words.len());
     assert_eq!(units[1].utterance, 1);
 }
+
 #[test]
 fn overlapping_windows_with_different_labels_do_not_double_count() {
     let units = vec![
@@ -158,104 +146,59 @@ fn overlapping_windows_with_different_labels_do_not_double_count() {
     let labels = HashMap::from([(0, 0), (1, 0), (2, 1), (3, 1)]);
     let durations = label_durations(&units, &labels, SpeechSupport::default());
     let total: f64 = durations.values().sum();
-    assert!(
-        (total - 4.5).abs() < 1e-6,
-        "перекрытия разных меток считаются один раз: {durations:?}"
-    );
+    assert!((total - 4.5).abs() < 1e-6, "{durations:?}");
     assert!(durations[&(0, 0)] > 0.0 && durations[&(0, 1)] > 0.0);
 }
 
 #[test]
-fn duplicate_windows_do_not_inflate_minority_coverage() {
-    let u = super::super::tests::utt(0.0, 8.0, "", 0, "one two three four");
-    let mut utterances = vec![u];
-    let mut units = vec![
+fn duplicate_windows_and_sub_second_minority_do_not_split() {
+    let mut dup_utts = vec![utt(0.0, 8.0, "one two three four")];
+    let mut dup_units = vec![
         unit(0, 0.0, 7.0, 0),
         unit(0, 7.0, 8.0, 1),
         unit(0, 7.0, 8.0, 1),
         unit(0, 7.0, 8.0, 1),
     ];
-    let mut labels = HashMap::from([(0, 0), (1, 1), (2, 1), (3, 1)]);
+    let mut dup_labels = HashMap::from([(0, 0), (1, 1), (2, 1), (3, 1)]);
     split_covered_utterances(
-        &mut utterances,
-        &mut units,
-        &mut labels,
+        &mut dup_utts,
+        &mut dup_units,
+        &mut dup_labels,
         SpeechSupport::default(),
     );
-    assert_eq!(utterances.len(), 1, "repeated 1s is only 12.5% coverage");
-    let coverage = label_durations(&units, &labels, SpeechSupport::default());
-    assert_eq!(coverage[&(0, 1)], 1.0);
-}
-
-#[test]
-fn quarter_coverage_under_one_second_does_not_split() {
-    let mut utterances = vec![super::super::tests::utt(0.0, 3.0, "", 0, "one two")];
-    let mut units = vec![unit(0, 0.0, 2.2, 0), unit(0, 2.2, 3.0, 1)];
-    let mut labels = HashMap::from([(0, 0), (1, 1)]);
-    split_covered_utterances(
-        &mut utterances,
-        &mut units,
-        &mut labels,
-        SpeechSupport::default(),
-    );
-    assert_eq!(utterances.len(), 1);
-}
-
-#[test]
-fn close_embeddings_block_cut_between_differently_labeled_runs() {
-    let mut utterances = vec![super::super::tests::utt(
-        0.0,
-        8.0,
-        "",
-        0,
-        "one two three four",
-    )];
-    let mut units = vec![unit(0, 0.0, 6.0, 0), unit(0, 6.0, 8.0, 1)];
-    units[1].embedding = vec![0.9, (1.0 - 0.9_f64.powi(2)).sqrt()];
-    let mut labels = HashMap::from([(0, 0), (1, 1)]);
-    split_covered_utterances(
-        &mut utterances,
-        &mut units,
-        &mut labels,
-        SpeechSupport::default(),
-    );
+    assert_eq!(dup_utts.len(), 1);
     assert_eq!(
-        utterances.len(),
-        1,
-        "run centroid cosine 0.9 is the same voice despite different labels"
+        label_durations(&dup_units, &dup_labels, SpeechSupport::default())[&(0, 1)],
+        1.0
     );
-}
 
-#[test]
-fn distant_embeddings_keep_cut_between_runs() {
-    let mut utterances = vec![super::super::tests::utt(
-        0.0,
-        8.0,
-        "",
-        0,
-        "one two three four",
-    )];
-    let mut units = vec![unit(0, 0.0, 6.0, 0), unit(0, 6.0, 8.0, 1)];
-    units[1].embedding = vec![0.2, (1.0 - 0.2_f64.powi(2)).sqrt()];
-    let mut labels = HashMap::from([(0, 0), (1, 1)]);
+    let mut short_utts = vec![utt(0.0, 3.0, "one two")];
+    let mut short_units = vec![unit(0, 0.0, 2.2, 0), unit(0, 2.2, 3.0, 1)];
+    let mut short_labels = HashMap::from([(0, 0), (1, 1)]);
     split_covered_utterances(
-        &mut utterances,
-        &mut units,
-        &mut labels,
+        &mut short_utts,
+        &mut short_units,
+        &mut short_labels,
         SpeechSupport::default(),
     );
-    assert_eq!(
-        utterances.len(),
-        2,
-        "run centroid cosine 0.2 is a real speaker change"
-    );
+    assert_eq!(short_utts.len(), 1);
 }
 
 #[test]
-fn valid_cluster_at_both_minima_survives() {
-    let units = vec![unit(0, 0.0, 28.5, 0), unit(1, 28.5, 30.5, 1)];
-    let labels = reject_small_clusters(&units, &[0, 1], vec![0, 1], &[4.0, 2.0], &[], None);
-    assert_ne!(labels.labels[0], labels.labels[1]);
+fn coverage_split_respects_embedding_distance_between_runs() {
+    for (cos, expected_len) in [(0.9_f64, 1usize), (0.2, 2)] {
+        let mut utterances = vec![utt(0.0, 8.0, "one two three four")];
+        let mut units = vec![unit(0, 0.0, 6.0, 0), unit(0, 6.0, 8.0, 1)];
+        units[1].embedding = vec![cos, (1.0 - cos * cos).sqrt()];
+        let mut labels = HashMap::from([(0, 0), (1, 1)]);
+        split_covered_utterances(
+            &mut utterances,
+            &mut units,
+            &mut labels,
+            SpeechSupport::default(),
+        );
+        assert_eq!(utterances.len(), expected_len, "cos={cos}");
+    }
 }
 
 #[test]
@@ -264,9 +207,10 @@ fn rejection_preserves_cannot_link() {
     let labels = reject_small_clusters(&units, &[0, 1], vec![0, 1], &[4.0, 2.9], &[(0, 1)], None);
     assert_ne!(labels.labels[0], labels.labels[1]);
 }
+
 #[test]
 fn splits_textless_vad_turns_for_diarization() {
-    let mut utterances = vec![super::super::tests::utt(0.0, 8.0, "", 0, "")];
+    let mut utterances = vec![utt(0.0, 8.0, "")];
     let mut units = vec![unit(0, 0.0, 6.0, 0), unit(0, 6.0, 8.0, 1)];
     let mut labels = HashMap::from([(0, 0), (1, 1)]);
     split_covered_utterances(
@@ -282,6 +226,7 @@ fn splits_textless_vad_turns_for_diarization() {
         .all(|u| u.text.is_empty() && u.words.is_empty()));
     assert_eq!(units[1].utterance, 1);
 }
+
 struct SplitTurns {
     utterances: Vec<Utterance>,
     embs: Vec<Option<Vec<f64>>>,
@@ -291,7 +236,7 @@ struct SplitTurns {
 }
 
 fn split_three_turns() -> SplitTurns {
-    let mut utterances = vec![super::super::tests::utt(0.0, 8.0, "", 0, "")];
+    let mut utterances = vec![utt(0.0, 8.0, "")];
     let mut units = vec![
         unit(0, 0.0, 3.0, 0),
         unit(0, 3.0, 5.0, 1),
@@ -305,14 +250,13 @@ fn split_three_turns() -> SplitTurns {
         SpeechSupport::default(),
     );
     assert_eq!(utterances.len(), 3);
-    let embs = vec![
-        Some(vec![1.0, 0.0]),
-        Some(vec![0.65, (1.0_f64 - 0.65_f64.powi(2)).sqrt()]),
-        Some(vec![1.0, 0.0]),
-    ];
     SplitTurns {
         utterances,
-        embs,
+        embs: vec![
+            Some(vec![1.0, 0.0]),
+            Some(vec![0.65, (1.0_f64 - 0.65_f64.powi(2)).sqrt()]),
+            Some(vec![1.0, 0.0]),
+        ],
         durs: vec![3.0, 2.0, 3.0],
         labels: HashMap::from([(0, 0), (1, 1), (2, 0)]),
         protected,
@@ -320,54 +264,33 @@ fn split_three_turns() -> SplitTurns {
 }
 
 #[test]
-fn significant_coverage_survives_mono_smoothing() {
-    let SplitTurns {
-        utterances,
-        embs,
-        durs,
-        mut labels,
-        protected,
-    } = split_three_turns();
-    super::super::smooth_labels_mono(&utterances, &embs, &durs, &[1.0; 3], &mut labels);
-    restore_protected(&mut labels, &protected);
-    assert_ne!(
-        labels[&0], labels[&1],
-        "25% acoustically attributed middle turn must survive smoothing"
+fn significant_coverage_survives_mono_smoothing_and_single_local_segmentation() {
+    let mut smooth = split_three_turns();
+    super::super::smooth_labels_mono(
+        &smooth.utterances,
+        &smooth.embs,
+        &smooth.durs,
+        &[1.0; 3],
+        &mut smooth.labels,
     );
-}
+    restore_protected(&mut smooth.labels, &smooth.protected);
+    assert_ne!(smooth.labels[&0], smooth.labels[&1]);
 
-#[test]
-fn significant_coverage_survives_single_local_segmentation() {
-    let SplitTurns {
-        utterances,
-        embs,
-        durs,
-        mut labels,
-        protected,
-    } = split_three_turns();
-    let segmentation = Segmentation {
-        frames: vec![1; 500],
-        windows: vec![mr_ml::onnx::segmentation::SegmentationWindow {
-            start_sample: 0,
-            classes: vec![1; 500],
-        }],
-    };
+    let mut assigned = split_three_turns();
+    let segmentation = seg(vec![1; 500]);
     super::super::super::speaker_assignment::apply(
         &segmentation,
-        &utterances,
-        &embs,
-        &durs,
+        &assigned.utterances,
+        &assigned.embs,
+        &assigned.durs,
         &[1.0; 3],
-        &mut labels,
+        &mut assigned.labels,
         &std::collections::HashSet::new(),
         &std::collections::HashSet::new(),
         2,
     );
-    restore_protected(&mut labels, &protected);
-    assert_ne!(
-        labels[&0], labels[&1],
-        "single local class must not erase significant acoustic coverage"
-    );
+    restore_protected(&mut assigned.labels, &assigned.protected);
+    assert_ne!(assigned.labels[&0], assigned.labels[&1]);
 }
 
 #[test]
@@ -387,14 +310,11 @@ fn sampled_short_majority_does_not_inflate_minority_share() {
     let core: Vec<_> = (0..units.len()).collect();
     let weights: Vec<_> = units.iter().map(|unit| unit.dur).collect();
     let labels = reject_small_clusters(&units, &core, labels, &weights, &[], None);
-    assert!(
-        labels.labels.iter().all(|label| *label == labels.labels[0]),
-        "2.9s is below 3% of 120s+2.9s speech with actual short-window sampling"
-    );
+    assert!(labels.labels.iter().all(|label| *label == labels.labels[0]));
 }
 
 #[test]
-fn recovers_supported_speakers_after_outlier_consumed_auto_slot() {
+fn recovers_supported_speakers_and_remaps_cannot_link_after_outlier_removal() {
     let mut units = vec![
         unit(0, 0.0, 10.0, 0),
         unit(1, 10.0, 20.0, 1),
@@ -411,26 +331,23 @@ fn recovers_supported_speakers_after_outlier_consumed_auto_slot() {
     );
     assert_eq!(validated.core_units, vec![0, 1]);
     assert_ne!(validated.labels[0], validated.labels[1]);
-}
 
-#[test]
-fn remaps_cannot_link_after_removing_earlier_outlier() {
-    let mut units = vec![
+    let mut remap_units = vec![
         unit(0, 0.0, 1.0, 0),
         unit(1, 1.0, 11.0, 0),
         unit(2, 11.0, 12.0, 1),
     ];
-    units[0].embedding = vec![-std::f64::consts::FRAC_1_SQRT_2; 2];
-    let validated = reject_small_clusters(
-        &units,
+    remap_units[0].embedding = vec![-std::f64::consts::FRAC_1_SQRT_2; 2];
+    let remapped = reject_small_clusters(
+        &remap_units,
         &[0, 1, 2],
         vec![0, 1, 2],
         &[1.0, 4.0, 1.0],
         &[(1, 2)],
         None,
     );
-    assert_eq!(validated.core_units, vec![1, 2]);
-    assert_ne!(validated.labels[0], validated.labels[1]);
+    assert_eq!(remapped.core_units, vec![1, 2]);
+    assert_ne!(remapped.labels[0], remapped.labels[1]);
 }
 
 #[test]
@@ -453,22 +370,6 @@ fn all_short_clusters_keep_largest_support_deterministically() {
 }
 
 #[test]
-fn configured_minimum_prevents_unsupported_rejection() {
-    let units = vec![unit(0, 0.0, 10.0, 0), unit(1, 10.0, 11.0, 1)];
-    let validated = super::reject_small_clusters(
-        &units,
-        &[0, 1],
-        vec![0, 1],
-        &[4.0, 1.0],
-        &[],
-        SpeechSupport::default(),
-        2..=8,
-    );
-    assert_eq!(validated.core_units, vec![0, 1]);
-    assert_ne!(validated.labels[0], validated.labels[1]);
-}
-
-#[test]
 fn wall_time_does_not_validate_cluster_without_enough_vad_speech() {
     let units = vec![unit(0, 0.0, 10.0, 0), unit(1, 10.0, 12.0, 1)];
     let mut vad = vec![1.0; 375];
@@ -485,9 +386,5 @@ fn wall_time_does_not_validate_cluster_without_enough_vad_speech() {
         },
         1..=8,
     );
-    assert_eq!(
-        validated.core_units,
-        vec![0],
-        "two-second window has only 0.976s of speech"
-    );
+    assert_eq!(validated.core_units, vec![0]);
 }

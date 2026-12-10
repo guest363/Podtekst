@@ -296,34 +296,20 @@ pub(super) fn split_step(duration: f64) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::transcribe::test_support::{utt, words};
 
-    fn word(w: &str, start_sec: f64, end_sec: f64) -> WordConf {
-        WordConf {
-            w: w.to_string(),
-            conf: 0.98,
-            needs_review: false,
-            start_sec,
-            end_sec,
-        }
-    }
-
-    fn utterance(start: f64, end: f64, words: Vec<WordConf>) -> Utterance {
-        let text = words
+    fn utterance(start: f64, end: f64, list: Vec<WordConf>) -> Utterance {
+        let text = list
             .iter()
             .map(|w| w.w.as_str())
             .collect::<Vec<_>>()
             .join(" ");
-        Utterance {
-            start,
-            end,
-            speaker: "X".to_string(),
-            channel: Some(1),
-            text,
-            diarized: false,
-            silhouette: 0.0,
-            words,
-            ctc_used: true,
-        }
+        let mut u = utt(start, end, "X", Some(1), &text);
+        u.diarized = false;
+        u.silhouette = 0.0;
+        u.words = list;
+        u.ctc_used = true;
+        u
     }
 
     #[test]
@@ -333,98 +319,96 @@ mod tests {
             let timed_dash = utterance(
                 0.0,
                 3.2,
-                vec![
-                    word("слово1", 0.2, 0.7),
-                    word(&end_word, 0.8, 1.4),
-                    word("—", 1.55, 1.60),
-                    word("слово3", 1.70, 2.3),
-                    word("слово4", 2.4, 3.0),
-                ],
+                words(&[
+                    ("слово1", 0.2, 0.7),
+                    (&end_word, 0.8, 1.4),
+                    ("—", 1.55, 1.60),
+                    ("слово3", 1.70, 2.3),
+                    ("слово4", 2.4, 3.0),
+                ]),
             );
             let out = split_by_word_pauses(&[timed_dash], 0.8);
             assert_eq!(out.len(), 2, "punct={punct}");
             assert_eq!(out[0].text, format!("слово1 {end_word}"));
             assert_eq!(out[1].text, "— слово3 слово4");
-            assert!(out[0].end - out[0].start >= 1.0);
-            assert!(out[1].end - out[1].start >= 1.0);
+            assert!(out[0].end - out[0].start >= 1.0 && out[1].end - out[1].start >= 1.0);
         }
 
         let untimed_punct = utterance(
             0.0,
             3.2,
-            vec![
-                word("слово1", 0.2, 0.7),
-                word("слово2", 0.8, 1.3),
-                word("...", 0.0, 0.0),
-                word("—", 0.0, 0.0),
-                word("слово3", 1.7, 2.4),
-                word("слово4", 2.5, 3.0),
-            ],
+            words(&[
+                ("слово1", 0.2, 0.7),
+                ("слово2", 0.8, 1.3),
+                ("...", 0.0, 0.0),
+                ("—", 0.0, 0.0),
+                ("слово3", 1.7, 2.4),
+                ("слово4", 2.5, 3.0),
+            ]),
         );
         let out_untimed = split_by_word_pauses(&[untimed_punct], 0.8);
         assert_eq!(out_untimed.len(), 2);
-        assert_eq!(out_untimed[0].text, "слово1 слово2 ...");
-        assert_eq!(out_untimed[1].text, "— слово3 слово4");
-        assert!(out_untimed[0].end - out_untimed[0].start >= 1.0);
-        assert!(out_untimed[1].end - out_untimed[1].start >= 1.0);
+        assert_eq!(
+            (out_untimed[0].text.as_str(), out_untimed[1].text.as_str()),
+            ("слово1 слово2 ...", "— слово3 слово4")
+        );
 
         let prefixed = utterance(
             0.0,
             3.2,
-            vec![
-                word("слово1", 0.2, 0.7),
-                word("слово2?", 0.8, 1.4),
-                word("—слово3", 1.65, 2.3),
-                word("слово4", 2.4, 3.0),
-            ],
+            words(&[
+                ("слово1", 0.2, 0.7),
+                ("слово2?", 0.8, 1.4),
+                ("—слово3", 1.65, 2.3),
+                ("слово4", 2.4, 3.0),
+            ]),
         );
         let out_prefixed = split_by_word_pauses(&[prefixed], 0.8);
         assert_eq!(out_prefixed.len(), 2);
-        assert_eq!(out_prefixed[0].text, "слово1 слово2?");
-        assert_eq!(out_prefixed[1].text, "—слово3 слово4");
-        assert!(out_prefixed[0].end - out_prefixed[0].start >= 1.0);
-        assert!(out_prefixed[1].end - out_prefixed[1].start >= 1.0);
+        assert_eq!(
+            (out_prefixed[0].text.as_str(), out_prefixed[1].text.as_str()),
+            ("слово1 слово2?", "—слово3 слово4")
+        );
     }
 
     #[test]
     fn turn_dash_respects_min_unit_and_ignores_mid_phrase_or_quoted_dash() {
-        let short_left = utterance(
-            0.0,
-            3.0,
-            vec![
-                word("слово1.", 0.1, 0.5),
-                word("—", 0.0, 0.0),
-                word("слово2", 0.7, 1.6),
-                word("слово3", 1.7, 2.8),
-            ],
-        );
-        assert_eq!(split_by_word_pauses(&[short_left], 0.8).len(), 1);
-
-        let mid_phrase_dash = utterance(
-            0.0,
-            3.2,
-            vec![
-                word("слово1", 0.2, 0.7),
-                word("слово2", 0.8, 1.4),
-                word("—", 0.0, 0.0),
-                word("слово3", 1.6, 2.3),
-                word("слово4", 2.4, 3.0),
-            ],
-        );
-        assert_eq!(split_by_word_pauses(&[mid_phrase_dash], 0.8).len(), 1);
-
-        let quoted_dash = utterance(
-            0.0,
-            3.2,
-            vec![
-                word("слово1", 0.2, 0.7),
-                word("«слово2.»", 0.8, 1.4),
-                word("—", 0.0, 0.0),
-                word("слово3", 1.6, 2.3),
-                word("слово4", 2.4, 3.0),
-            ],
-        );
-        assert_eq!(split_by_word_pauses(&[quoted_dash], 0.8).len(), 1);
+        for (end, list) in [
+            (
+                3.0,
+                words(&[
+                    ("слово1.", 0.1, 0.5),
+                    ("—", 0.0, 0.0),
+                    ("слово2", 0.7, 1.6),
+                    ("слово3", 1.7, 2.8),
+                ]),
+            ),
+            (
+                3.2,
+                words(&[
+                    ("слово1", 0.2, 0.7),
+                    ("слово2", 0.8, 1.4),
+                    ("—", 0.0, 0.0),
+                    ("слово3", 1.6, 2.3),
+                    ("слово4", 2.4, 3.0),
+                ]),
+            ),
+            (
+                3.2,
+                words(&[
+                    ("слово1", 0.2, 0.7),
+                    ("«слово2.»", 0.8, 1.4),
+                    ("—", 0.0, 0.0),
+                    ("слово3", 1.6, 2.3),
+                    ("слово4", 2.4, 3.0),
+                ]),
+            ),
+        ] {
+            assert_eq!(
+                split_by_word_pauses(&[utterance(0.0, end, list)], 0.8).len(),
+                1
+            );
+        }
     }
 
     #[test]
@@ -432,19 +416,19 @@ mod tests {
         let overlapping = utterance(
             0.0,
             3.2,
-            vec![
-                word("слово1", 0.2, 0.9),
-                word("слово2.", 1.0, 1.55),
-                word("—", 0.0, 0.0),
-                word("слово3", 1.45, 1.55),
-                word("слово4", 1.6, 3.0),
-            ],
+            words(&[
+                ("слово1", 0.2, 0.9),
+                ("слово2.", 1.0, 1.55),
+                ("—", 0.0, 0.0),
+                ("слово3", 1.45, 1.55),
+                ("слово4", 1.6, 3.0),
+            ]),
         );
         let boundaries = word_boundaries(&overlapping.words, overlapping.start, overlapping.end);
         assert_eq!(boundaries.len(), 4);
         assert!(boundaries
             .iter()
-            .all(|b| b.cut_t.is_finite() && b.cut_t >= 0.0 && b.cut_t <= 3.2));
+            .all(|b| b.cut_t.is_finite() && (0.0..=3.2).contains(&b.cut_t)));
         let split = split_by_word_pauses(&[overlapping], 0.8);
         assert_eq!(split.len(), 2, "{split:?}");
         assert!(split.iter().all(|u| u.start < u.end), "{split:?}");
@@ -452,13 +436,13 @@ mod tests {
         let earlier_than_utt = utterance(
             1.0,
             4.2,
-            vec![
-                word("—", 0.0, 0.0),
-                word("слово1.", 0.8, 1.2),
-                word("—", 0.0, 0.0),
-                word("слово2", 1.15, 2.5),
-                word("слово3", 2.6, 4.0),
-            ],
+            words(&[
+                ("—", 0.0, 0.0),
+                ("слово1.", 0.8, 1.2),
+                ("—", 0.0, 0.0),
+                ("слово2", 1.15, 2.5),
+                ("слово3", 2.6, 4.0),
+            ]),
         );
         let early_bounds = word_boundaries(
             &earlier_than_utt.words,
@@ -466,7 +450,6 @@ mod tests {
             earlier_than_utt.end,
         );
         assert!(early_bounds.iter().all(|b| b.cut_t.is_finite()));
-        let early_split = split_by_word_pauses(&[earlier_than_utt], 0.8);
-        assert!(!early_split.is_empty());
+        assert!(!split_by_word_pauses(&[earlier_than_utt], 0.8).is_empty());
     }
 }
