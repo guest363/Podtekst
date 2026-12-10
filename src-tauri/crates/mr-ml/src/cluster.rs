@@ -110,20 +110,9 @@ fn chain_merges(
             }
         })
         .collect();
-    // n×n bool — до сотен мегабайт на длинных встречах; без ограничений
-    // матрица не нужна вовсе.
-    let mut blocked = if cannot_link.is_empty() {
-        None
-    } else {
-        Some(vec![vec![false; n]; n])
-    };
     for &(i, j) in cannot_link {
         if i >= n || j >= n || i == j {
             continue;
-        }
-        if let Some(blocked) = blocked.as_mut() {
-            blocked[i][j] = true;
-            blocked[j][i] = true;
         }
         distances.set(i, j, CANNOT_LINK_DISTANCE);
     }
@@ -149,16 +138,15 @@ fn chain_merges(
             let (wa, wb) = (sizes[a], sizes[b]);
             for (c, &is_active) in active.iter().enumerate() {
                 if is_active && c != a && c != b {
-                    let d = (distances.get(a, c) * wa + distances.get(b, c) * wb) / (wa + wb);
-                    let is_blocked = blocked
-                        .as_ref()
-                        .is_some_and(|blocked| blocked[a][c] || blocked[b][c]);
-                    let d = if is_blocked { CANNOT_LINK_DISTANCE } else { d };
+                    let (d_ac, d_bc) = (distances.get(a, c), distances.get(b, c));
+                    // Свободные косинусные расстояния лежат в [0, 2]; значение 10.0
+                    // кодирует cannot-link без отдельной матрицы n×n.
+                    let d = if d_ac >= CANNOT_LINK_DISTANCE || d_bc >= CANNOT_LINK_DISTANCE {
+                        CANNOT_LINK_DISTANCE
+                    } else {
+                        (d_ac * wa + d_bc * wb) / (wa + wb)
+                    };
                     distances.set(a, c, d);
-                    if let Some(blocked) = blocked.as_mut() {
-                        blocked[a][c] = blocked[a][c] || blocked[b][c];
-                        blocked[c][a] = blocked[a][c];
-                    }
                 }
             }
             sizes[a] += sizes[b];
@@ -812,5 +800,22 @@ mod tests {
         assert_eq!(labels.len(), 3);
         assert_eq!(labels[1], labels[2]);
         assert_ne!(labels[0], labels[1]);
+    }
+
+    #[test]
+    fn cannot_link_propagates_transitively_across_multistep_merges() {
+        let at = |deg: f64| vec![deg.to_radians().cos(), deg.to_radians().sin()];
+        let embs = vec![at(0.0), at(1.0), at(5.0), at(15.0), at(15.5)];
+        let weights = [1.0; 5];
+        let forced_one = agglomerative_weighted(&embs, &weights, &[(0, 3)], 0.5, Some(1));
+        assert_eq!(forced_one[0], forced_one[1]);
+        assert_eq!(forced_one[0], forced_one[2]);
+        assert_eq!(forced_one[3], forced_one[4]);
+        assert_ne!(forced_one[0], forced_one[3]);
+
+        let by_threshold = agglomerative_weighted(&embs, &weights, &[(0, 3)], 0.5, None);
+        assert_eq!(by_threshold[0], by_threshold[2]);
+        assert_eq!(by_threshold[3], by_threshold[4]);
+        assert_ne!(by_threshold[0], by_threshold[3]);
     }
 }

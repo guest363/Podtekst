@@ -194,6 +194,44 @@ impl DiarIntervalTree {
     }
 }
 
+fn interpolate_word_bounds(
+    words: &[&str],
+    utt_start: f64,
+    utt_end: f64,
+    tree: Option<&DiarIntervalTree>,
+) -> Vec<(f64, f64)> {
+    let word_count = words.len();
+    if word_count == 0 {
+        return Vec::new();
+    }
+    let weights: Vec<f64> = words
+        .iter()
+        .map(|word| word.chars().count() as f64 + 1.0)
+        .collect();
+    let total: f64 = weights.iter().sum::<f64>().max(f64::EPSILON);
+    // 20 мс — минимум, чтобы assign_dominant_speaker видел пересечение;
+    // иначе кумулятивный пол даёт слова нулевой длины.
+    let step = ((utt_end - utt_start) / word_count as f64).min(0.02);
+    let mut bounds = Vec::with_capacity(word_count + 1);
+    bounds.push(utt_start);
+    let mut passed = 0.0;
+    for (i, weight) in weights.iter().take(word_count - 1).enumerate() {
+        passed += weight;
+        let raw = utt_start + (utt_end - utt_start) * passed / total;
+        let snapped = tree
+            .and_then(|tree| tree.snap_to_pause(raw, 0.15))
+            .unwrap_or(raw);
+        let previous = *bounds.last().unwrap_or(&utt_start);
+        // Резерв на оставшиеся слова: ранняя граница не должна съесть их время.
+        let upper = (utt_end - (word_count - 1 - i) as f64 * step).max(utt_start);
+        let lower = (previous + step).min(upper);
+        let chosen = if snapped > lower { snapped } else { raw };
+        bounds.push(chosen.clamp(lower, upper));
+    }
+    bounds.push(utt_end);
+    bounds.windows(2).map(|w| (w[0], w[1])).collect()
+}
+
 pub(crate) fn resolve_word_bounds(
     words: &[&str],
     raw_words: &[WordConf],
@@ -253,25 +291,7 @@ pub(crate) fn resolve_word_bounds(
         }
         resolved
     } else {
-        let weights: Vec<f64> = words
-            .iter()
-            .map(|word| word.chars().count() as f64 + 1.0)
-            .collect();
-        let total: f64 = weights.iter().sum::<f64>().max(f64::EPSILON);
-        let step = ((utt_end - utt_start) / word_count as f64).min(0.02);
-        let mut bounds = Vec::with_capacity(word_count + 1);
-        bounds.push(utt_start);
-        let mut passed = 0.0;
-        for (i, weight) in weights.iter().take(word_count - 1).enumerate() {
-            passed += weight;
-            let raw = utt_start + (utt_end - utt_start) * passed / total;
-            let previous = *bounds.last().unwrap_or(&utt_start);
-            let upper = (utt_end - (word_count - 1 - i) as f64 * step).max(utt_start);
-            let lower = (previous + step).min(upper);
-            bounds.push(raw.clamp(lower, upper));
-        }
-        bounds.push(utt_end);
-        bounds.windows(2).map(|w| (w[0], w[1])).collect()
+        interpolate_word_bounds(words, utt_start, utt_end, None)
     }
 }
 
@@ -284,43 +304,15 @@ pub(crate) fn split_utterance_by_word_speakers(
         return vec![utterance.clone()];
     }
     let word_count = words.len();
-    let timed: Vec<Option<(f64, f64)>> = (0..word_count)
-        .map(|i| {
-            utterance
-                .words
-                .get(i)
-                .filter(|w| w.end_sec > w.start_sec)
-                .map(|w| (w.start_sec, w.end_sec))
-        })
-        .collect();
-
-    let bounds: Vec<(f64, f64)> = if timed.iter().any(Option::is_some) {
+    let bounds: Vec<(f64, f64)> = if utterance
+        .words
+        .iter()
+        .take(word_count)
+        .any(|w| w.end_sec > w.start_sec)
+    {
         resolve_word_bounds(&words, &utterance.words, utterance.start, utterance.end)
     } else {
-        let weights: Vec<f64> = words
-            .iter()
-            .map(|word| word.chars().count() as f64 + 1.0)
-            .collect();
-        let total: f64 = weights.iter().sum::<f64>().max(f64::EPSILON);
-        // 20 мс — минимум, чтобы assign_dominant_speaker видел пересечение;
-        // иначе кумулятивный пол даёт слова нулевой длины.
-        let step = ((utterance.end - utterance.start) / word_count as f64).min(0.02);
-        let mut bounds = Vec::with_capacity(word_count + 1);
-        bounds.push(utterance.start);
-        let mut passed = 0.0;
-        for (i, weight) in weights.iter().take(word_count - 1).enumerate() {
-            passed += weight;
-            let raw = utterance.start + (utterance.end - utterance.start) * passed / total;
-            let snapped = tree.snap_to_pause(raw, 0.15).unwrap_or(raw);
-            let previous = *bounds.last().unwrap_or(&utterance.start);
-            // Резерв на оставшиеся слова: ранняя граница не должна съесть их время.
-            let upper = (utterance.end - (word_count - 1 - i) as f64 * step).max(utterance.start);
-            let lower = (previous + step).min(upper);
-            let chosen = if snapped > lower { snapped } else { raw };
-            bounds.push(chosen.clamp(lower, upper));
-        }
-        bounds.push(utterance.end);
-        bounds.windows(2).map(|w| (w[0], w[1])).collect()
+        interpolate_word_bounds(&words, utterance.start, utterance.end, Some(tree))
     };
     let mut assigned = Vec::with_capacity(word_count);
     for (i, word) in words.into_iter().enumerate() {

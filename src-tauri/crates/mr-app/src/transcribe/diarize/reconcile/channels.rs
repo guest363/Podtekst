@@ -39,7 +39,7 @@ fn pair_evidence(by_name: &HashMap<&str, Vec<&Utterance>>, a: &str, b: &str) -> 
             let ov = interval_overlap(u.start, u.end, v.start, v.end);
             if ov > 0.0 {
                 overlap += ov;
-                if !echo && text_similarity(&u.text, &v.text) >= 0.55 {
+                if !echo && text_similarity(&u.text, &v.text) >= super::ECHO_TEXT_MIN_SIM {
                     echo = true;
                 }
             }
@@ -128,13 +128,15 @@ pub(crate) fn reconcile_channels(infos: &mut Vec<SpeakerInfo>, utterances: &mut 
                                 *score >= mr_ml::DEFAULT_MATCH_THRESHOLD * 0.90
                                     && cand_name.to_lowercase() != matched_info.name.to_lowercase()
                             });
-                    (infos[i].matched ^ infos[j].matched) && sim >= 0.55 && !candidate_conflict
+                    (infos[i].matched ^ infos[j].matched)
+                        && sim >= mr_ml::SAME_SPEAKER_MERGE_SIM
+                        && !candidate_conflict
                 } else {
                     // Между каналами того же человека выдают общее имя или
                     // одновременная речь (эхо); похожести без перекрытия мало —
                     // голоса разных людей тоже похожи.
                     same_name
-                        || (sim >= 0.55 && overlap >= 0.3)
+                        || (sim >= mr_ml::SAME_SPEAKER_MERGE_SIM && overlap >= 0.3)
                         || (echo && sim >= 0.45 && overlap >= 0.3)
                         || (echo && short_mic_echo && overlap >= 0.8)
                 };

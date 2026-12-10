@@ -30,7 +30,7 @@ fn strong_echo_decision(
     ev: &EchoEvidence,
 ) -> StrongEchoDecision {
     let ch0_profile = echo::segment_profile(ev, u_ch0.start, u_ch0.end);
-    if sim >= 0.55 {
+    if sim >= super::ECHO_TEXT_MIN_SIM {
         // При сильном эхе ch1 → ch0 источник физически известен; однако при
         // реальной одновременной речи оба спикера могли сказать одно и то же слово.
         if ch0_profile.local_only < ECHO_PRECEDENCE_MAX_LOCAL_ONLY
@@ -131,7 +131,7 @@ pub(crate) fn dedupe_cross_channel_with_echo(
                     continue;
                 }
             }
-            if sim < 0.55 {
+            if sim < super::ECHO_TEXT_MIN_SIM {
                 continue;
             }
             let rms_i = utterance_rms(

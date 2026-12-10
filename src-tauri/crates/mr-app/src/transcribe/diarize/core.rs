@@ -32,17 +32,8 @@ fn short_unrounded_margin_ok(embedding: &[f64], profiles: &[SpeakerProfile]) -> 
     if profiles.len() <= 1 {
         return true;
     }
-    let (mut best, mut second) = (f64::NEG_INFINITY, f64::NEG_INFINITY);
-    for profile in profiles {
-        let score = mr_ml::score_speaker_similarity(embedding, profile);
-        if score > best {
-            second = best;
-            best = score;
-        } else if score > second {
-            second = score;
-        }
-    }
-    best - second >= SHORT_NAME_MIN_MARGIN
+    mr_ml::best_profile_match(embedding, profiles)
+        .is_some_and(|(_, best, second)| best - second >= SHORT_NAME_MIN_MARGIN)
 }
 
 /// Верхняя граница auto-k, если пользователь не задал max_speakers: защита от
