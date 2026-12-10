@@ -38,8 +38,8 @@ use self::people::{
 };
 use self::system_api::{handle_system, handle_system_check, handle_system_open};
 use self::transcribe_api::{
-    handle_hotwords_save, handle_models_update, handle_transcribe_start, serve_hotwords,
-    serve_transcribe_stream, serve_transcript,
+    handle_hotwords_save, handle_models_cancel, handle_models_update, handle_transcribe_start,
+    serve_hotwords, serve_transcribe_stream, serve_transcript,
 };
 #[cfg(feature = "onnx")]
 use self::transcribe_api::{handle_queue_clear, handle_queue_get, handle_queue_remove};
@@ -1318,6 +1318,10 @@ pub(crate) fn run_http_server(state: Arc<Mutex<RecordingState>>, port: u16) -> b
                     } else {
                         handle_models_update(request, body);
                     }
+                }
+                (tiny_http::Method::Post, "/api/models/cancel") => {
+                    let body = read_body_to_json(&mut request);
+                    handle_models_cancel(request, body);
                 }
                 _ => {
                     let resp = tiny_http::Response::from_string("Not Found").with_status_code(404);

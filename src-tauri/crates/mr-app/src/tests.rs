@@ -1591,4 +1591,114 @@ mod live_api_tests {
         }
         let _ = std::fs::remove_dir_all(&base);
     }
+
+    #[test]
+    fn models_cancel_route_cancels_single_or_all_and_emits_cancelled_event() {
+        let _guard = super::TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let base = std::env::temp_dir().join(format!(
+            "mr-models-cancel-{}-{}",
+            std::process::id(),
+            now_secs()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let prev = std::env::var("MEETING_RECORDER_DATA_DIR").ok();
+        std::env::set_var("MEETING_RECORDER_DATA_DIR", &base);
+        std::fs::write(
+            base.join("config.json"),
+            serde_json::to_vec(&json!({"save_dir": base.to_string_lossy()})).unwrap(),
+        )
+        .unwrap();
+
+        let port = free_port();
+        let state = Arc::new(Mutex::new(recording::RecordingState::default()));
+        std::thread::spawn(move || run_http_server(state, port));
+
+        let (st, v) = json(http(
+            port,
+            "POST",
+            "/api/models/cancel",
+            &[("Content-Type", "application/json")],
+            json!({"model_id": "missing"}).to_string().as_bytes(),
+        ));
+        assert_eq!(
+            (st, v["ok"].as_bool(), v["cancelled"].as_bool()),
+            (200, Some(true), Some(false))
+        );
+
+        let g1 = http::transcribe_api::register_model_download("model-a");
+        let g2 = http::transcribe_api::register_model_download("model-b");
+
+        let (st, v) = json(http(
+            port,
+            "POST",
+            "/api/models/cancel",
+            &[("Content-Type", "application/json")],
+            json!({"model_id": "model-a"}).to_string().as_bytes(),
+        ));
+        assert_eq!(
+            (st, v["ok"].as_bool(), v["cancelled"].as_bool()),
+            (200, Some(true), Some(true))
+        );
+        assert!(g1.is_cancelled());
+        assert!(!g2.is_cancelled());
+
+        let (st, v) = json(http(
+            port,
+            "POST",
+            "/api/models/cancel",
+            &[("Content-Type", "application/json")],
+            b"{}",
+        ));
+        assert_eq!(
+            (st, v["ok"].as_bool(), v["cancelled"].as_bool()),
+            (200, Some(true), Some(true))
+        );
+        assert!(g2.is_cancelled());
+
+        #[cfg(feature = "onnx")]
+        {
+            let (_, cursor, _) = crate::transcribe::take_new_events(usize::MAX);
+            crate::transcribe::start_model_download();
+            http::transcribe_api::finish_model_download(
+                "model-a",
+                "asr",
+                Err(mr_models::ModelsError::Cancelled),
+            );
+            let (events, _, _) = crate::transcribe::take_new_events(cursor);
+            assert!(
+                events.iter().any(|ev| {
+                    ev["type"] == "model-done"
+                        && ev["ok"] == false
+                        && ev["cancelled"] == true
+                        && ev["model_id"] == "model-a"
+                        && ev["error"] == "Скачивание отменено"
+                }),
+                "ожидалось SSE-событие отмены: {events:?}"
+            );
+        }
+
+        drop(g1);
+        drop(g2);
+        let (st, v) = json(http(
+            port,
+            "POST",
+            "/api/models/cancel",
+            &[("Content-Type", "application/json")],
+            b"{}",
+        ));
+        assert_eq!(
+            (st, v["ok"].as_bool(), v["cancelled"].as_bool()),
+            (200, Some(true), Some(false))
+        );
+
+        if let Some(p) = prev {
+            std::env::set_var("MEETING_RECORDER_DATA_DIR", p);
+        } else {
+            std::env::remove_var("MEETING_RECORDER_DATA_DIR");
+        }
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }
