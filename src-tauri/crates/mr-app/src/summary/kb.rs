@@ -1458,7 +1458,7 @@ pub fn search(input: &KbSearchInput) -> Result<KbSearchResponse, ApiError> {
         }
         _ => query_bm25(&conn, &input.query, spk_ref, date_from_ref, total_chunks)?,
     };
-    results.truncate(36);
+    results.truncate(48);
 
     if input.strategy != "bm25" && super::backend::fake_mode().is_none() && !results.is_empty() {
         let mut scorer = build_pair_scorer("sidecar");
@@ -1487,7 +1487,7 @@ pub fn search(input: &KbSearchInput) -> Result<KbSearchResponse, ApiError> {
         }
     }
 
-    let limit = input.limit.clamp(1, 24);
+    let limit = input.limit.clamp(1, 30);
     results = diversify_by_meeting(results, limit, 2);
     refine_matched_turns(&mut results, &input.query, spk_ref);
 
@@ -1585,7 +1585,7 @@ pub fn prepare_ask(input: KbSearchInput, recording: bool) -> Result<PreparedKbAs
         strategy: input.strategy,
         speaker: input.speaker,
         date_from: input.date_from,
-        limit: input.limit.clamp(1, 10),
+        limit: input.limit.clamp(1, 24),
         model_path,
         model_sha,
         threads,
@@ -1669,14 +1669,22 @@ pub fn stream_ask(prepared: PreparedKbAsk, emit: impl FnMut(KbEvent) -> bool) {
     };
     let n_ctx = backend.effective_n_ctx(config::context_tokens());
 
-    // Кириллица в Qwen занимает ~2–2.5 символа на токен; держим промпт строго ниже n_ctx,
-    // чтобы llama-server не обрезал системный промпт и не начинал повторять сырые фрагменты.
+    // Динамический отбор: берём до 24 фрагментов в пределах бюджета n_ctx,
+    // отсекая слабый хвост по оценке реранкера и относительному скору (минимум 3 оставляем).
     let char_budget = (n_ctx.saturating_sub(1400) as usize)
         .saturating_mul(2)
         .max(4_000);
+    let best_score = search_res.results.first().map(|r| r.score).unwrap_or(0.0);
+    let min_score = best_score * 0.55;
     let mut used_chars = 0usize;
     let mut used_results = Vec::with_capacity(search_res.results.len());
-    for r in search_res.results {
+    for (idx, r) in search_res.results.into_iter().enumerate() {
+        if idx >= 3 {
+            let rr_ok = r.rerank_score.is_none_or(|rr| rr >= 0.45);
+            if !rr_ok || r.score < min_score {
+                continue;
+            }
+        }
         let chunk_chars = r.text.chars().count() + r.title.chars().count() + 80;
         if !used_results.is_empty() && used_chars + chunk_chars > char_budget {
             break;
