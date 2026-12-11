@@ -278,6 +278,16 @@ $effect(() => {
     selectedEvidence = null
     snippetQueue.stop()
     void openTranscriptFile(ui.currentTranscriptPath).then(() => {
+      if (ui.pendingTurn !== null) {
+        const turn = ui.pendingTurn
+        ui.pendingTurn = null
+        const u = transcript.utterances[turn]
+        if (u) {
+          selectEvidence('kb', turn, { text: u.text ?? '', role: 'plain', source_turns: [turn] }, [
+            turn,
+          ])
+        }
+      }
       if (ui.pendingSeekSec !== null) {
         const target = ui.pendingSeekSec
         ui.pendingSeekSec = null

@@ -44,6 +44,8 @@ pub struct KbSearchResult {
     pub turn_end: usize,
     pub time_start: f64,
     pub time_end: f64,
+    pub matched_turn: usize,
+    pub matched_time: f64,
     pub speakers: Vec<String>,
     pub text: String,
     pub bm25_score: f32,
@@ -665,16 +667,20 @@ fn query_bm25(
             let speakers_json: String = row.get(8)?;
             let speakers: Vec<String> = serde_json::from_str(&speakers_json).unwrap_or_default();
             let rank: f64 = row.get(10)?;
+            let turn_start = row.get::<_, i64>(4)?.max(0) as usize;
+            let time_start: f64 = row.get(6)?;
             Ok((
                 KbSearchResult {
                     id: row.get(0)?,
                     file: row.get(1)?,
                     title: row.get(2)?,
                     date: row.get(3)?,
-                    turn_start: row.get::<_, i64>(4)?.max(0) as usize,
+                    turn_start,
                     turn_end: row.get::<_, i64>(5)?.max(0) as usize,
-                    time_start: row.get(6)?,
+                    time_start,
                     time_end: row.get(7)?,
+                    matched_turn: turn_start,
+                    matched_time: time_start,
                     speakers,
                     text: row.get(9)?,
                     bm25_score: 0.0,
@@ -739,16 +745,20 @@ fn query_vector(
             let speakers_json: String = row.get(8)?;
             let speakers: Vec<String> = serde_json::from_str(&speakers_json).unwrap_or_default();
             let blob: Vec<u8> = row.get(10)?;
+            let turn_start = row.get::<_, i64>(4)?.max(0) as usize;
+            let time_start: f64 = row.get(6)?;
             Ok((
                 KbSearchResult {
                     id: row.get(0)?,
                     file: row.get(1)?,
                     title: row.get(2)?,
                     date: row.get(3)?,
-                    turn_start: row.get::<_, i64>(4)?.max(0) as usize,
+                    turn_start,
                     turn_end: row.get::<_, i64>(5)?.max(0) as usize,
-                    time_start: row.get(6)?,
+                    time_start,
                     time_end: row.get(7)?,
+                    matched_turn: turn_start,
+                    matched_time: time_start,
                     speakers,
                     text: row.get(9)?,
                     bm25_score: 0.0,
@@ -891,6 +901,7 @@ pub fn search(input: &KbSearchInput) -> Result<KbSearchResponse, ApiError> {
 
     let limit = input.limit.clamp(1, 24);
     results.truncate(limit);
+    refine_matched_turns(&mut results, &input.query, spk_ref);
 
     Ok(KbSearchResponse {
         strategy_used,
@@ -898,6 +909,66 @@ pub fn search(input: &KbSearchInput) -> Result<KbSearchResponse, ApiError> {
         total_chunks,
         results,
     })
+}
+
+/// Уточняет конкретную реплику внутри диалогового окна (`turn_start..=turn_end`),
+/// чтобы клик из «Базы знаний» вёл точно на совпавшую фразу, а не на начало чанка.
+fn refine_matched_turns(results: &mut [KbSearchResult], query: &str, speaker_filter: Option<&str>) {
+    if results.is_empty() {
+        return;
+    }
+    let query_stems = mr_summarize::text::stem_set(query);
+    let query_words: Vec<String> = query
+        .split(|c: char| !c.is_alphanumeric())
+        .map(str::to_lowercase)
+        .filter(|w| w.chars().count() >= 3)
+        .collect();
+    let mut cache: HashMap<String, Option<Transcript>> = HashMap::new();
+
+    for item in results.iter_mut() {
+        let transcript = cache.entry(item.file.clone()).or_insert_with(|| {
+            let paths = super::store::resolve(&item.file).ok()?;
+            let raw = std::fs::read_to_string(&paths.transcript).ok()?;
+            Transcript::from_json(&raw).ok()
+        });
+        let Some(transcript) = transcript.as_ref() else {
+            continue;
+        };
+        if transcript.utterances.is_empty() {
+            continue;
+        }
+        let from = item.turn_start.min(transcript.utterances.len() - 1);
+        let to = item.turn_end.min(transcript.utterances.len() - 1);
+        let mut best_idx = from;
+        let mut best_score = 0usize;
+        for idx in from..=to {
+            let u = &transcript.utterances[idx];
+            if u.text.trim().is_empty() {
+                continue;
+            }
+            let spk_match = speaker_filter.is_some_and(|f| u.speaker.to_lowercase().contains(f));
+            let lower = u.text.to_lowercase();
+            let stem_hits = if query_stems.is_empty() {
+                0
+            } else {
+                let ts = mr_summarize::text::stem_set(&u.text);
+                query_stems.intersection(&ts).count()
+            };
+            let word_hits = query_words
+                .iter()
+                .filter(|w| lower.contains(w.as_str()))
+                .count();
+            let score = stem_hits * 3 + word_hits * 2 + usize::from(spk_match);
+            if score > best_score {
+                best_score = score;
+                best_idx = idx;
+            }
+        }
+        if best_score > 0 {
+            item.matched_turn = best_idx;
+            item.matched_time = transcript.utterances[best_idx].start;
+        }
+    }
 }
 
 fn embed_query(query: &str) -> Option<Vec<f32>> {

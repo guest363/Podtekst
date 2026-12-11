@@ -290,7 +290,7 @@ const onKeydown = (e: KeyboardEvent): void => {
               <button
                 type="button"
                 class="kb-cite-pill {activeChunkIdx === idx ? 'is-active' : ''}"
-                title={chunk ? `${chunk.title || chunk.file} · ${fmtClockShort(chunk.time_start)}` : `Фрагмент ${idx}`}
+                title={chunk ? `${chunk.title || chunk.file} · ${fmtClockShort(chunk.matched_time ?? chunk.time_start)}` : `Фрагмент ${idx}`}
                 onclick={() => focusChunk(idx)}
               >
                 [{idx}]{chunk?.title ? ` ${chunk.title}` : ''}
@@ -338,7 +338,7 @@ const onKeydown = (e: KeyboardEvent): void => {
                   {#if chunk.date}
                     <span>{chunk.date}</span>
                   {/if}
-                  <span class="kb-chunk-time">{fmtClockShort(chunk.time_start)}</span>
+                  <span class="kb-chunk-time">{fmtClockShort(chunk.matched_time ?? chunk.time_start)}</span>
                 </div>
               </div>
 
@@ -370,7 +370,13 @@ const onKeydown = (e: KeyboardEvent): void => {
                 <button
                   type="button"
                   class="kb-open-btn"
-                  onclick={() => openTranscript(chunk.file, undefined, chunk.time_start)}
+                  onclick={() =>
+                    openTranscript(
+                      chunk.file,
+                      undefined,
+                      chunk.matched_time ?? chunk.time_start,
+                      chunk.matched_turn ?? chunk.turn_start,
+                    )}
                 >
                   Открыть встречу
                 </button>

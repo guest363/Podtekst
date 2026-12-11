@@ -17,6 +17,7 @@ type UiState = {
   currentTranscriptPath: string
   currentTranscriptIsVideo: boolean
   pendingSeekSec: number | null
+  pendingTurn: number | null
 }
 
 export const ui: UiState = $state({
@@ -26,6 +27,7 @@ export const ui: UiState = $state({
   currentTranscriptPath: '',
   currentTranscriptIsVideo: false,
   pendingSeekSec: null,
+  pendingTurn: null,
 })
 
 export const selectTab = (tab: AppTab): void => {
@@ -42,11 +44,17 @@ export const selectTab = (tab: AppTab): void => {
   }
 }
 
-export const openTranscript = (path: string, isVideo?: boolean, seekSec?: number): void => {
+export const openTranscript = (
+  path: string,
+  isVideo?: boolean,
+  seekSec?: number,
+  turn?: number,
+): void => {
   const vid = typeof isVideo === 'boolean' ? isVideo : isVideoPath(path)
   ui.currentTranscriptPath = path
   ui.currentTranscriptIsVideo = vid
   ui.pendingSeekSec = typeof seekSec === 'number' && Number.isFinite(seekSec) ? seekSec : null
+  ui.pendingTurn = typeof turn === 'number' && Number.isInteger(turn) && turn >= 0 ? turn : null
   ui.transcriptOpen = true
   if (typeof window !== 'undefined') {
     const hash = `#/transcript?path=${encodeURIComponent(path)}&video=${vid ? '1' : '0'}`

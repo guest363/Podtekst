@@ -21,6 +21,8 @@ export type KbChunk = {
   turn_end: number
   time_start: number
   time_end: number
+  matched_turn?: number
+  matched_time?: number
   speakers: string[]
   text: string
   bm25_score: number
