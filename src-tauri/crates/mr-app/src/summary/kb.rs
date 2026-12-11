@@ -222,6 +222,37 @@ fn scan_transcripts() -> Vec<ScannedMeeting> {
     out
 }
 
+fn resolve_media_for_stem(parent: &Path, stem: &str) -> Option<PathBuf> {
+    if let Some(found) = MEDIA_EXTS
+        .iter()
+        .map(|ext| parent.join(format!("{stem}.{ext}")))
+        .find(|p| p.is_file())
+    {
+        return Some(found);
+    }
+    // Case-insensitive fallback на Linux (например, `.MP3`, `.WAV`, `.M4A`).
+    let entries = std::fs::read_dir(parent).ok()?;
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if !p.is_file() {
+            continue;
+        }
+        let Some(s) = p.file_stem().and_then(|v| v.to_str()) else {
+            continue;
+        };
+        if s != stem {
+            continue;
+        }
+        let Some(ext) = p.extension().and_then(|v| v.to_str()) else {
+            continue;
+        };
+        if MEDIA_EXTS.iter().any(|m| ext.eq_ignore_ascii_case(m)) {
+            return Some(p);
+        }
+    }
+    None
+}
+
 fn walk_transcripts(
     root: &Path,
     dir: &Path,
@@ -256,10 +287,7 @@ fn walk_transcripts(
             continue;
         }
         let parent = path.parent().unwrap_or(root);
-        let media_path = MEDIA_EXTS
-            .iter()
-            .map(|ext| parent.join(format!("{stem}.{ext}")))
-            .find(|p| p.is_file())
+        let media_path = resolve_media_for_stem(parent, stem)
             .unwrap_or_else(|| parent.join(format!("{stem}.wav")));
         if registry.is_hidden(&media_path) {
             continue;
