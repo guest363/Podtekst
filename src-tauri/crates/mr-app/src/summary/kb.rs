@@ -1469,8 +1469,15 @@ pub fn search(input: &KbSearchInput) -> Result<KbSearchResponse, ApiError> {
                 .collect();
             if let Ok(scores) = scorer.score_pairs(&pairs) {
                 if scores.len() == results.len() {
+                    let min_s = scores.iter().copied().fold(f32::INFINITY, f32::min);
+                    let max_s = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+                    let span = max_s - min_s;
                     for (item, sc) in results.iter_mut().zip(scores) {
-                        let rr = 1.0 / (1.0 + (-sc).exp());
+                        let rr = if span > 0.25 {
+                            ((sc - min_s) / span).clamp(0.0, 1.0)
+                        } else {
+                            1.0 / (1.0 + (-sc).exp())
+                        };
                         item.rerank_score = Some(rr);
                         item.score = 0.65 * rr + 0.35 * item.score;
                     }
@@ -1578,7 +1585,7 @@ pub fn prepare_ask(input: KbSearchInput, recording: bool) -> Result<PreparedKbAs
         strategy: input.strategy,
         speaker: input.speaker,
         date_from: input.date_from,
-        limit: input.limit.clamp(1, 16),
+        limit: input.limit.clamp(1, 10),
         model_path,
         model_sha,
         threads,
@@ -1637,16 +1644,12 @@ pub fn stream_ask(prepared: PreparedKbAsk, emit: impl FnMut(KbEvent) -> bool) {
         return;
     }
 
-    if !send(KbEvent::Meta {
-        strategy_used: search_res.strategy_used.clone(),
-        vectors_ready: search_res.vectors_ready,
-        chunks: search_res.results.clone(),
-    }) {
-        prepared.cancel.cancel();
-        return;
-    }
-
     if search_res.results.is_empty() {
+        let _ = send(KbEvent::Meta {
+            strategy_used: search_res.strategy_used.clone(),
+            vectors_ready: search_res.vectors_ready,
+            chunks: Vec::new(),
+        });
         let _ = send(KbEvent::Done {
             text: "В архиве встреч не найдено релевантных фрагментов по этому запросу.".to_string(),
             cited_chunks: Vec::new(),
@@ -1666,8 +1669,32 @@ pub fn stream_ask(prepared: PreparedKbAsk, emit: impl FnMut(KbEvent) -> bool) {
     };
     let n_ctx = backend.effective_n_ctx(config::context_tokens());
 
-    let refs: Vec<KbChunkRef> = search_res
-        .results
+    // Кириллица в Qwen занимает ~2–2.5 символа на токен; держим промпт строго ниже n_ctx,
+    // чтобы llama-server не обрезал системный промпт и не начинал повторять сырые фрагменты.
+    let char_budget = (n_ctx.saturating_sub(1400) as usize)
+        .saturating_mul(2)
+        .max(4_000);
+    let mut used_chars = 0usize;
+    let mut used_results = Vec::with_capacity(search_res.results.len());
+    for r in search_res.results {
+        let chunk_chars = r.text.chars().count() + r.title.chars().count() + 80;
+        if !used_results.is_empty() && used_chars + chunk_chars > char_budget {
+            break;
+        }
+        used_chars += chunk_chars;
+        used_results.push(r);
+    }
+
+    if !send(KbEvent::Meta {
+        strategy_used: search_res.strategy_used.clone(),
+        vectors_ready: search_res.vectors_ready,
+        chunks: used_results.clone(),
+    }) {
+        prepared.cancel.cancel();
+        return;
+    }
+
+    let refs: Vec<KbChunkRef> = used_results
         .iter()
         .enumerate()
         .map(|(i, r)| KbChunkRef {
@@ -1765,7 +1792,7 @@ pub fn stream_ask(prepared: PreparedKbAsk, emit: impl FnMut(KbEvent) -> bool) {
 
     match backend.generate_streaming(&req, &prepared.cancel, &mut on_prefill, &mut on_delta) {
         Ok(text) => {
-            let cited_chunks: Vec<usize> = extract_citations(&text, search_res.results.len() + 1)
+            let cited_chunks: Vec<usize> = extract_citations(&text, used_results.len() + 1)
                 .into_iter()
                 .filter(|&i| i >= 1)
                 .collect();
