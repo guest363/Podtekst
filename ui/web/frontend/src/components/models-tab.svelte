@@ -102,7 +102,9 @@ const presetModels = (key: PresetKey): ModelInfo[] => {
   if (key === 'std') return visibleModels.filter(isStdModel)
   return [
     ...visibleModels.filter(isStdModel),
-    ...settings.models.filter((m) => m.kind === 'summary' || m.kind === 'reranker'),
+    ...settings.models.filter(
+      (m) => m.kind === 'summary' || m.kind === 'reranker' || m.kind === 'embedder',
+    ),
   ]
 }
 
@@ -340,7 +342,9 @@ if (!system.snapshot) void loadSystem()
               <span class="section-title">Полный с ИИ-итогами</span>
               <span class="preset-size">~{presetSizeText('full')}</span>
             </div>
-            <div class="help-text">Локальная LLM для протоколов встреч и ускорение GPU.</div>
+            <div class="help-text">
+              Локальная LLM для протоколов встреч, векторный поиск и ускорение GPU.
+            </div>
           </div>
           <div>
             {#if presetPendingCount('full') === 0}
