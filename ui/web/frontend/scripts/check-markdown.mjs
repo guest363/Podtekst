@@ -27,6 +27,16 @@ assert.equal(
   '<a href="https://example.com/a?x=1&amp;y=2" target="_blank" rel="noopener noreferrer">link</a>',
 )
 assert.equal(inline('**&0;`x`**'), '<b>&amp;0;<code>x</code></b>')
+assert.equal(inline('*курсив*'), '<em>курсив</em>')
+assert.equal(inline('**жирный** и *курсив*'), '<b>жирный</b> и <em>курсив</em>')
+assert.equal(inline('**жирный *внутри* жирного**'), '<b>жирный <em>внутри</em> жирного</b>')
+assert.equal(inline('`*не курсив*`'), '<code>*не курсив*</code>')
+assert.equal(inline('2 * 3 * 4'), '2 * 3 * 4')
+assert.equal(inline('*<img onerror=alert(1)>*'), '<em>&lt;img onerror=alert(1)&gt;</em>')
+assert.equal(
+  inline('[*ссылка*](https://example.com)'),
+  '<a href="https://example.com" target="_blank" rel="noopener noreferrer"><em>ссылка</em></a>',
+)
 
 assert.equal(
   renderMarkdown('До\n```ts\nconst x = 1 < 2 && "**y**"\n\n  const z = `a`\n```\nПосле'),

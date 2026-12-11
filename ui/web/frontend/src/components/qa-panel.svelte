@@ -5,6 +5,7 @@ import { fmtClockShort } from '../lib/api'
 import { renderMarkdown } from '../lib/markdown'
 import { askQa, clearQa, loadQaForFile, qaState, stopQa } from '../lib/qa.svelte.ts'
 import { summaryState } from '../lib/summary.svelte.ts'
+import { copyText } from '../lib/toast.svelte.ts'
 import { engine } from '../lib/transcript.svelte.ts'
 
 type Props = {
@@ -30,17 +31,76 @@ let {
   ontoggleplay,
 }: Props = $props()
 
-const QUICK_PROMPTS = [
+const DEFAULT_PROMPTS = [
   'Какие решения приняли на встрече?',
   'Какие задачи и сроки назвали?',
   'Какие вопросы остались открытыми?',
 ]
 
+const PRESET_PROMPTS: Record<string, readonly string[]> = {
+  scrum: [
+    'Что уже сделано с прошлого стендапа?',
+    'Какие блокеры и риски назвали?',
+    'Какие задачи и сроки взяли в работу?',
+  ],
+  legal: [
+    'В чём позиции и доводы каждой стороны?',
+    'Какие статьи, акты и даты упоминались?',
+    'Какие следующие шаги и сроки назвали?',
+  ],
+  lecture: [
+    'Какая главная тема и ключевые тезисы?',
+    'Какие термины и определения дал лектор?',
+    'Какие примеры и выводы стоит запомнить?',
+  ],
+  psychology: [
+    'Какие основные темы и запросы звучали?',
+    'Какие наблюдения и гипотезы озвучили?',
+    'О чём договорились к следующей сессии?',
+  ],
+  personal: [
+    'Какие главные мысли и выводы в записи?',
+    'Какие решения приняты для себя?',
+    'Какие шаги и сроки намечены?',
+  ],
+  spin: [
+    'Какие проблемы и потери назвал клиент?',
+    'Какую выгоду и результат он ожидает?',
+    'О каких следующих шагах договорились?',
+  ],
+  star: [
+    'Какая была ситуация и задача у кандидата?',
+    'Каков личный вклад кандидата в кейсе?',
+    'Какие измеримые результаты он назвал?',
+  ],
+  soap: [
+    'Какие жалобы и симптомы были названы?',
+    'Какие замеры и наблюдения озвучили?',
+    'Какой план и рекомендации согласовали?',
+  ],
+}
+
+const quickPrompts = $derived.by(() => {
+  const presetId = summaryState.classification?.preset_id
+  return (presetId && PRESET_PROMPTS[presetId]) || DEFAULT_PROMPTS
+})
+
 let draft = $state('')
 let feedEl = $state<HTMLElement | null>(null)
+let copiedId = $state<number | null>(null)
+let copiedTimer: ReturnType<typeof setTimeout> | null = null
 
 $effect(() => {
-  if (file) loadQaForFile(file)
+  if (file) {
+    copiedId = null
+    loadQaForFile(file)
+  }
+  return () => {
+    if (copiedTimer !== null) {
+      clearTimeout(copiedTimer)
+      copiedTimer = null
+    }
+  }
 })
 
 $effect(() => {
@@ -73,10 +133,13 @@ const modelMissing = $derived(
 const disabled = $derived(hardBlock || softBlock || modelMissing)
 
 const blockNotice = $derived.by(() => {
-  if (modelMissing) return 'Для диалога нужна локальная модель итогов. Установите её во вкладке «Модели».'
+  if (modelMissing)
+    return 'Для диалога нужна локальная модель итогов. Установите её во вкладке «Модели».'
   if (summaryState.blockReason === 'runtime_missing') return 'Локальный движок ИИ не найден.'
-  if (summaryState.blockReason === 'low_memory') return 'Недостаточно свободной памяти для запуска модели.'
-  if (summaryState.blockReason === 'recording') return 'Идёт запись. Диалог доступен после её окончания.'
+  if (summaryState.blockReason === 'low_memory')
+    return 'Недостаточно свободной памяти для запуска модели.'
+  if (summaryState.blockReason === 'recording')
+    return 'Идёт запись. Диалог доступен после её окончания.'
   if (summaryState.blockReason === 'transcribing' || engine.running) {
     return 'Идёт расшифровка. Диалог доступен после её окончания.'
   }
@@ -89,7 +152,7 @@ const blockNotice = $derived.by(() => {
 const displayAnswer = (raw: string): string =>
   raw
     .replace(/^(?:Опорные реплики|Источники|Реплики|References|Sources):.*$/gim, '')
-    .replace(/\s*[\[(]#\d+(?:[\s,;–—-]*#?\d+)*[\])]/g, '')
+    .replace(/\s*[[(]#\d+(?:[\s,;–—-]*#?\d+)*[\])]/g, '')
     .replace(/\s+([.,;:!?])/g, '$1')
     .trim()
 
@@ -102,6 +165,7 @@ const citationSpeaker = (turnIdx: number): string => utterances[turnIdx]?.speake
 
 const makeEvidenceItem = (text: string, turnIdx: number): SummaryItem => ({
   text,
+  role: 'plain',
   source_turns: [turnIdx],
 })
 
@@ -111,6 +175,16 @@ const selectTurn = (msgId: number, turnIdx: number, text: string): void => {
 
 const playTurn = (msgId: number, turnIdx: number, text: string): void => {
   ontoggleplay?.(`qa-${msgId}`, turnIdx, makeEvidenceItem(text, turnIdx), [turnIdx])
+}
+
+const copyAnswer = async (id: number, text: string): Promise<void> => {
+  if (!(await copyText(text))) return
+  copiedId = id
+  if (copiedTimer !== null) clearTimeout(copiedTimer)
+  copiedTimer = setTimeout(() => {
+    if (copiedId === id) copiedId = null
+    copiedTimer = null
+  }, 1800)
 }
 
 const submit = (question = draft): void => {
@@ -141,7 +215,7 @@ const onKeydown = (e: KeyboardEvent): void => {
           Ответ строится локально по расшифровке со ссылками на реплики и таймкоды.
         </p>
         <div class="qa-chips">
-          {#each QUICK_PROMPTS as prompt}
+          {#each quickPrompts as prompt}
             <button
               type="button"
               class="qa-chip"
@@ -156,14 +230,29 @@ const onKeydown = (e: KeyboardEvent): void => {
     {:else}
       {#each qaState.items as item (item.id)}
         {@const visibleText = displayAnswer(item.answer)}
+        {@const canCopy = !item.streaming && Boolean(visibleText)}
         <div class="qa-turn">
           <div class="qa-q">{item.question}</div>
           <div class="qa-a">
-            {#if item.mode}
-              <div class="qa-meta">
-                {item.mode === 'full'
-                  ? 'Контекст: вся встреча'
-                  : `Отобрано фрагментов: ${item.turnsConsidered ?? 0}`}
+            {#if item.mode || canCopy}
+              <div class="qa-a-head">
+                {#if item.mode}
+                  <div class="qa-meta">
+                    {item.mode === 'full'
+                      ? 'Контекст: вся встреча'
+                      : `Отобрано фрагментов: ${item.turnsConsidered ?? 0}`}
+                  </div>
+                {/if}
+                {#if canCopy}
+                  <button
+                    type="button"
+                    class="qa-copy-btn {copiedId === item.id ? 'is-copied' : ''}"
+                    title="Копировать ответ в буфер"
+                    onclick={() => void copyAnswer(item.id, visibleText)}
+                  >
+                    {copiedId === item.id ? 'Скопировано' : 'Копировать'}
+                  </button>
+                {/if}
               </div>
             {/if}
 
@@ -239,6 +328,7 @@ const onKeydown = (e: KeyboardEvent): void => {
     <textarea
       rows="2"
       bind:value={draft}
+      aria-label="Вопрос по расшифровке"
       placeholder="Задайте вопрос по расшифровке…"
       disabled={disabled || qaState.streaming}
       onkeydown={onKeydown}
@@ -319,6 +409,7 @@ const onKeydown = (e: KeyboardEvent): void => {
     margin-top: 2px;
   }
   .qa-chip {
+    font: inherit;
     font-size: 12px;
     color: var(--text-primary);
     background: var(--bg-canvas);
@@ -363,9 +454,46 @@ const onKeydown = (e: KeyboardEvent): void => {
     flex-direction: column;
     gap: 8px;
   }
+  .qa-a-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    min-height: 22px;
+  }
   .qa-meta {
     font-size: 11px;
     color: var(--text-faint);
+  }
+  .qa-copy-btn {
+    margin-left: auto;
+    flex-shrink: 0;
+    font: inherit;
+    font-size: 11px;
+    font-weight: 500;
+    line-height: 1;
+    color: var(--text-muted);
+    background: var(--bg-canvas);
+    border: 1px solid var(--border-card);
+    border-radius: var(--radius-pill);
+    padding: 4px 9px;
+    cursor: pointer;
+    white-space: nowrap;
+    transition: border-color 140ms ease, color 140ms ease, background 140ms ease;
+  }
+  .qa-copy-btn:hover {
+    background: var(--bg-inset);
+    border-color: #cbd5e1;
+    color: var(--text-primary);
+  }
+  .qa-copy-btn:focus-visible {
+    outline: 2px solid var(--accent-blue);
+    outline-offset: 1px;
+  }
+  .qa-copy-btn.is-copied {
+    color: var(--accent-ok);
+    background: var(--accent-ok-bg);
+    border-color: #b7e3d1;
   }
   .qa-text {
     font-size: 13px;
@@ -429,6 +557,9 @@ const onKeydown = (e: KeyboardEvent): void => {
     border: 0;
     border-top: 1px solid var(--border-soft);
     margin: 8px 0;
+  }
+  .qa-text :global(a) {
+    color: var(--accent-blue);
   }
   .qa-thinking {
     font-size: 12px;
@@ -580,16 +711,23 @@ const onKeydown = (e: KeyboardEvent): void => {
   .qa-btn-send,
   .qa-btn-stop,
   .qa-btn-ghost {
+    font: inherit;
     font-size: 12px;
     font-weight: 500;
     border-radius: var(--radius-sm);
     padding: 5px 11px;
     cursor: pointer;
+    transition: background 140ms ease, border-color 140ms ease, color 140ms ease;
   }
   .qa-btn-send {
     border: 1px solid var(--accent-blue);
+    border-radius: var(--radius-pill);
     background: var(--accent-blue);
     color: #fff;
+  }
+  .qa-btn-send:hover:not(:disabled) {
+    background: #1d46a8;
+    border-color: #1d46a8;
   }
   .qa-btn-send:disabled {
     opacity: 0.5;
@@ -597,8 +735,14 @@ const onKeydown = (e: KeyboardEvent): void => {
   }
   .qa-btn-stop {
     border: 1px solid var(--accent-rec);
+    border-radius: var(--radius-pill);
     background: #fff;
     color: var(--accent-rec);
+  }
+  .qa-btn-stop:hover {
+    background: #fef2f2;
+    border-color: var(--accent-rec-hover);
+    color: var(--accent-rec-hover);
   }
   .qa-btn-ghost {
     border: 1px solid transparent;
@@ -608,5 +752,14 @@ const onKeydown = (e: KeyboardEvent): void => {
   }
   .qa-btn-ghost:hover {
     color: var(--text-primary);
+  }
+  .qa-chip:focus-visible,
+  .qa-cite-link:focus-visible,
+  .qa-play-btn:focus-visible,
+  .qa-btn-send:focus-visible,
+  .qa-btn-stop:focus-visible,
+  .qa-btn-ghost:focus-visible {
+    outline: 2px solid var(--accent-blue);
+    outline-offset: 1px;
   }
 </style>

@@ -124,6 +124,9 @@ export const askQa = async (file: string, rawQuestion: string): Promise<void> =>
 
   const controller = new AbortController()
   activeController = controller
+  const persistIfCurrent = (): void => {
+    if (qaState.file === file) persistCurrent()
+  }
 
   try {
     const res = await fetch('/api/qa/ask', {
@@ -143,14 +146,14 @@ export const askQa = async (file: string, rawQuestion: string): Promise<void> =>
       }
       item.error = msg
       item.streaming = false
-      persistCurrent()
+      persistIfCurrent()
       return
     }
 
     if (!res.body) {
       item.error = 'Сервер вернул пустой поток ответа.'
       item.streaming = false
-      persistCurrent()
+      persistIfCurrent()
       return
     }
 
@@ -188,17 +191,17 @@ export const askQa = async (file: string, rawQuestion: string): Promise<void> =>
           item.citations = data.citations.filter((v): v is number => typeof v === 'number')
         }
         item.streaming = false
-        qaState.streaming = false
+        if (activeController === controller) qaState.streaming = false
         finished = true
-        persistCurrent()
+        persistIfCurrent()
       } else if (name === 'error') {
         item.stageLabel = undefined
         item.stagePct = null
         item.error = typeof data.error === 'string' ? data.error : 'Не удалось получить ответ.'
         item.streaming = false
-        qaState.streaming = false
+        if (activeController === controller) qaState.streaming = false
         finished = true
-        persistCurrent()
+        persistIfCurrent()
       }
     }
 
@@ -220,9 +223,11 @@ export const askQa = async (file: string, rawQuestion: string): Promise<void> =>
     }
     if (finished) {
       void reader.cancel().catch(() => {})
+    } else if (!item.error && !item.answer.trim()) {
+      item.error = 'Соединение прервалось до завершения ответа.'
     }
     item.streaming = false
-    persistCurrent()
+    persistIfCurrent()
   } catch (err) {
     if (err instanceof DOMException && err.name === 'AbortError') {
       if (!item.answer.trim()) item.error = 'Генерация остановлена.'
@@ -230,9 +235,11 @@ export const askQa = async (file: string, rawQuestion: string): Promise<void> =>
       item.error = 'Не удалось связаться с локальным сервером.'
     }
     item.streaming = false
-    persistCurrent()
+    persistIfCurrent()
   } finally {
-    if (activeController === controller) activeController = null
-    qaState.streaming = false
+    if (activeController === controller) {
+      activeController = null
+      qaState.streaming = false
+    }
   }
 }

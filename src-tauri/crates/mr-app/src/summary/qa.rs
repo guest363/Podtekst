@@ -56,15 +56,13 @@ impl QaEvent {
                 "stage",
                 json!({ "phase": phase, "pct": pct, "label": label }),
             ),
-            Self::Meta { mode, turns } => (
-                "meta",
-                json!({ "mode": mode, "turns_considered": turns }),
-            ),
+            Self::Meta { mode, turns } => {
+                ("meta", json!({ "mode": mode, "turns_considered": turns }))
+            }
             Self::Delta(text) => ("delta", json!({ "text": text })),
-            Self::Done { text, citations } => (
-                "done",
-                json!({ "text": text, "citations": citations }),
-            ),
+            Self::Done { text, citations } => {
+                ("done", json!({ "text": text, "citations": citations }))
+            }
             Self::Error { code, error } => ("error", json!({ "code": code, "error": error })),
         };
         format!("event: {event}\ndata: {payload}\n\n")
@@ -135,19 +133,22 @@ pub fn prepare(input: QaInput, recording: bool) -> Result<PreparedQa, ApiError> 
             "Устанавливается ускорение GPU. Дождитесь окончания.",
         ));
     }
-    if job_cell().is_some() {
-        return Err(ApiError::new(
-            409,
-            "busy_summary",
-            "Сейчас собираются итоги. Дождитесь завершения.",
-        ));
-    }
-    if QA_RUNNING.swap(true, Ordering::SeqCst) {
-        return Err(ApiError::new(
-            409,
-            "busy_qa",
-            "Уже формируется ответ. Дождитесь завершения или остановите его.",
-        ));
+    {
+        let job = job_cell();
+        if job.is_some() {
+            return Err(ApiError::new(
+                409,
+                "busy_summary",
+                "Сейчас собираются итоги. Дождитесь завершения.",
+            ));
+        }
+        if QA_RUNNING.swap(true, Ordering::SeqCst) {
+            return Err(ApiError::new(
+                409,
+                "busy_qa",
+                "Уже формируется ответ. Дождитесь завершения или остановите его.",
+            ));
+        }
     }
     let guard = QaSlotGuard;
     let cancel = CancelToken::new();
@@ -156,8 +157,8 @@ pub fn prepare(input: QaInput, recording: bool) -> Result<PreparedQa, ApiError> 
     let paths = store::resolve(&input.file).map_err(ApiError::store)?;
     let raw = std::fs::read_to_string(&paths.transcript)
         .map_err(|_| ApiError::store(store::StoreError::NoTranscript))?;
-    let transcript = Transcript::from_json(&raw)
-        .map_err(|_| ApiError::store(store::StoreError::NoText))?;
+    let transcript =
+        Transcript::from_json(&raw).map_err(|_| ApiError::store(store::StoreError::NoText))?;
     if transcript
         .utterances
         .iter()
@@ -166,30 +167,40 @@ pub fn prepare(input: QaInput, recording: bool) -> Result<PreparedQa, ApiError> 
         return Err(ApiError::store(store::StoreError::NoText));
     }
 
-    if !runtime_ready() {
-        return Err(ApiError::new(
-            503,
-            "runtime_missing",
-            "Диалог недоступен: локальный движок не найден.",
-        ));
-    }
-    let Some(path) = model_path() else {
-        return Err(ApiError::new(
-            503,
-            "model_missing",
-            "Модель итогов не скачана.",
-        ));
+    let fake = super::backend::fake_mode().is_some();
+    let (path, model_sha, threads) = if fake {
+        (
+            std::path::PathBuf::new(),
+            config::model_sha256().to_string(),
+            memory::threads(memory::logical_cores()),
+        )
+    } else {
+        if !runtime_ready() {
+            return Err(ApiError::new(
+                503,
+                "runtime_missing",
+                "Диалог недоступен: локальный движок не найден.",
+            ));
+        }
+        let Some(path) = model_path() else {
+            return Err(ApiError::new(
+                503,
+                "model_missing",
+                "Модель итогов не скачана.",
+            ));
+        };
+        let Some(model_sha) = verified_model_sha(&path) else {
+            return Err(ApiError::new(
+                503,
+                "model_missing",
+                "Модель итогов не читается. Скачайте её заново.",
+            ));
+        };
+        let sidecar_loaded = sidecar::loaded_model_sha().as_deref() == Some(model_sha.as_str());
+        let mem = memory::precheck(sidecar_loaded)
+            .map_err(|error| ApiError::new(422, "low_memory", &error.user_message()))?;
+        (path, model_sha, mem.threads)
     };
-    let Some(model_sha) = verified_model_sha(&path) else {
-        return Err(ApiError::new(
-            503,
-            "model_missing",
-            "Модель итогов не читается. Скачайте её заново.",
-        ));
-    };
-    let sidecar_loaded = sidecar::loaded_model_sha().as_deref() == Some(model_sha.as_str());
-    let mem = memory::precheck(sidecar_loaded)
-        .map_err(|error| ApiError::new(422, "low_memory", &error.user_message()))?;
 
     Ok(PreparedQa {
         transcript,
@@ -197,17 +208,110 @@ pub fn prepare(input: QaInput, recording: bool) -> Result<PreparedQa, ApiError> 
         history: input.history,
         model_path: path,
         model_sha,
-        threads: mem.threads,
+        threads,
         cancel,
         _guard: guard,
     })
+}
+
+enum QaBackend {
+    Sidecar(Box<sidecar::SidecarBackend>),
+    #[cfg(any(debug_assertions, test))]
+    Fake(&'static str),
+}
+
+impl QaBackend {
+    fn open(model_sha: String, threads: u32) -> Result<Self, String> {
+        #[cfg(any(debug_assertions, test))]
+        if let Some(mode) = super::backend::fake_mode() {
+            return Ok(Self::Fake(mode));
+        }
+        open_backend(model_sha, threads).map(|b| Self::Sidecar(Box::new(b)))
+    }
+
+    fn is_fake(&self) -> bool {
+        #[cfg(any(debug_assertions, test))]
+        if matches!(self, Self::Fake(_)) {
+            return true;
+        }
+        false
+    }
+
+    fn effective_n_ctx(&self, requested: u32) -> u32 {
+        match self {
+            Self::Sidecar(b) => b.effective_n_ctx(requested),
+            #[cfg(any(debug_assertions, test))]
+            Self::Fake(_) => requested,
+        }
+    }
+
+    fn generate_streaming(
+        &mut self,
+        req: &GenerateRequest,
+        cancel: &CancelToken,
+        on_prefill: &mut dyn FnMut(u64, u64),
+        on_delta: &mut dyn FnMut(&str),
+    ) -> Result<String, BackendError> {
+        match self {
+            Self::Sidecar(b) => b.generate_streaming(req, cancel, on_prefill, on_delta),
+            #[cfg(any(debug_assertions, test))]
+            Self::Fake(mode) => fake_generate_streaming(mode, cancel, on_prefill, on_delta),
+        }
+    }
+
+    fn shutdown(&mut self) {
+        if let Self::Sidecar(b) = self {
+            b.shutdown();
+        }
+    }
+}
+
+#[cfg(any(debug_assertions, test))]
+fn fake_generate_streaming(
+    mode: &'static str,
+    cancel: &CancelToken,
+    on_prefill: &mut dyn FnMut(u64, u64),
+    on_delta: &mut dyn FnMut(&str),
+) -> Result<String, BackendError> {
+    if mode == "model_load" {
+        return Err(BackendError::Load("fake load failure".to_string()));
+    }
+    on_prefill(50, 100);
+    if mode == "gate" {
+        if let Some(path) = std::env::var_os("MR_SUMMARY_FAKE_GATE") {
+            let path = std::path::Path::new(&path);
+            while !path.exists() {
+                cancel.check()?;
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+        }
+    } else if mode == "slow" {
+        for _ in 0..100 {
+            cancel.check()?;
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+    }
+    cancel.check()?;
+    on_prefill(100, 100);
+    let chunks = [
+        "По итогам встречи согласованы шаги [#0]. ",
+        "Подробности уточнены отдельно [#1].\n",
+        "Опорные реплики: [#0, #1]",
+    ];
+    let mut out = String::new();
+    for chunk in chunks {
+        cancel.check()?;
+        on_delta(chunk);
+        out.push_str(chunk);
+    }
+    Ok(out)
 }
 
 pub fn stream(prepared: PreparedQa, emit: impl FnMut(QaEvent) -> bool) {
     let emit_cell = std::cell::RefCell::new(emit);
     let send = |ev: QaEvent| (emit_cell.borrow_mut())(ev);
 
-    let mut backend = match open_backend(prepared.model_sha.clone(), prepared.threads) {
+    let mut backend = match QaBackend::open(prepared.model_sha.clone(), prepared.threads) {
         Ok(b) => b,
         Err(msg) => {
             let _ = send(QaEvent::Error {
@@ -221,18 +325,18 @@ pub fn stream(prepared: PreparedQa, emit: impl FnMut(QaEvent) -> bool) {
     let max_chars = max_context_chars(n_ctx);
 
     let need_retrieve = needs_retrieval(&prepared.transcript, max_chars);
-    if need_retrieve {
-        if !send(QaEvent::Stage {
+    if need_retrieve
+        && !send(QaEvent::Stage {
             phase: "retrieve",
             pct: None,
             label: "Ищу релевантные фрагменты…".to_string(),
-        }) {
-            prepared.cancel.cancel();
-            return;
-        }
+        })
+    {
+        prepared.cancel.cancel();
+        return;
     }
 
-    let mut scorer: Box<dyn PairScorer> = if need_retrieve {
+    let mut scorer: Box<dyn PairScorer> = if need_retrieve && !backend.is_fake() {
         build_pair_scorer("sidecar")
     } else {
         Box::new(NoReranker)

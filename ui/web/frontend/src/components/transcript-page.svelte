@@ -945,7 +945,7 @@ const onWindowKey = (e: KeyboardEvent): void => {
           inert={!summaryOpen}
           role={panelDrawer && summaryOpen ? 'dialog' : 'region'}
           aria-modal={panelDrawer && summaryOpen ? 'true' : undefined}
-          aria-labelledby="summary-drawer-title"
+          aria-label="Панель ИИ"
           tabindex="-1"
           bind:this={summaryPanelEl}
         >
@@ -953,7 +953,6 @@ const onWindowKey = (e: KeyboardEvent): void => {
             <div class="summary-panel-tabs" role="tablist" aria-label="Режим панели ИИ">
               <button
                 type="button"
-                id="summary-drawer-title"
                 role="tab"
                 aria-selected={summaryTab === 'summary'}
                 class="summary-panel-tab {summaryTab === 'summary' ? 'active' : ''}"
@@ -973,8 +972,8 @@ const onWindowKey = (e: KeyboardEvent): void => {
             </div>
             <button
               class="btn-close-page"
-              aria-label="Скрыть панель итогов"
-              title="Скрыть панель итогов"
+              aria-label="Скрыть панель ИИ"
+              title="Скрыть панель ИИ"
               onclick={closeSummaryPanel}
             >
               ✕
@@ -1091,6 +1090,10 @@ const onWindowKey = (e: KeyboardEvent): void => {
   }
   .summary-panel-tab:hover {
     color: var(--text-primary);
+  }
+  .summary-panel-tab:focus-visible {
+    outline: 2px solid var(--accent-blue);
+    outline-offset: 1px;
   }
   .summary-panel-tab.active {
     color: var(--text-primary);

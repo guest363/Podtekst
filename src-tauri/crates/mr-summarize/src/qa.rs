@@ -3,7 +3,9 @@ use std::collections::{BTreeSet, HashSet};
 use serde::{Deserialize, Serialize};
 
 use crate::grounding::{Bm25Index, PairScorer};
-use crate::prompt::{append_speakers, data_block, format_transcript_turns, new_nonce, sanitize_data};
+use crate::prompt::{
+    append_speakers, data_block, format_transcript_turns, new_nonce, sanitize_data,
+};
 use crate::text::{self, Language, Transcript};
 
 pub const MAX_HISTORY_MESSAGES: usize = 6;
@@ -53,18 +55,18 @@ pub fn max_context_chars(n_ctx: u32) -> usize {
 }
 
 pub fn needs_retrieval(transcript: &Transcript, max_chars: usize) -> bool {
-    let total_non_empty = transcript
-        .utterances
-        .iter()
-        .filter(|u| !u.text.trim().is_empty())
-        .count();
-    let full = format_transcript_turns(
-        transcript.utterances.iter().enumerate(),
-        total_non_empty,
-        "",
-        false,
-    );
-    full.chars().count() > max_chars
+    let mut est = 0usize;
+    for u in &transcript.utterances {
+        let text = u.text.trim();
+        if text.is_empty() {
+            continue;
+        }
+        est += u.speaker.chars().count() + text.chars().count() + 12;
+        if est > max_chars {
+            return true;
+        }
+    }
+    false
 }
 
 pub fn build_qa_plan(
@@ -107,7 +109,9 @@ pub fn build_qa_plan(
         let selected = retrieve_turns(transcript, question, history, scorer);
         let turns_considered = selected.len();
         let mut body = format_transcript_turns(
-            selected.iter().map(|&idx| (idx, &transcript.utterances[idx])),
+            selected
+                .iter()
+                .map(|&idx| (idx, &transcript.utterances[idx])),
             turns_considered,
             "",
             false,
@@ -233,10 +237,20 @@ fn retrieve_turns(
 
     let anchors: Vec<usize> = if scored.is_empty() {
         // Fallback: первые и последние непустые реплики, если лексического совпадения нет.
-        (0..n)
+        let non_empty: Vec<usize> = (0..n)
             .filter(|&i| !transcript.utterances[i].text.trim().is_empty())
-            .take(BM25_ONLY_TOP_K)
-            .collect()
+            .collect();
+        if non_empty.len() <= BM25_ONLY_TOP_K {
+            non_empty
+        } else {
+            let head = BM25_ONLY_TOP_K / 2;
+            let tail = BM25_ONLY_TOP_K - head;
+            non_empty[..head]
+                .iter()
+                .chain(&non_empty[non_empty.len() - tail..])
+                .copied()
+                .collect()
+        }
     } else if scorer.is_neural() {
         let texts: Vec<String> = scored
             .iter()
@@ -288,6 +302,13 @@ fn retrieve_turns(
     window.into_iter().collect()
 }
 
+fn is_citation_group(inner: &str) -> bool {
+    inner.contains('#')
+        && inner
+            .chars()
+            .all(|c| c.is_ascii_digit() || matches!(c, '#' | ',' | ' ' | '-' | '–' | '—' | ';'))
+}
+
 /// Извлекает уникальные валидные индексы реплик из ссылок вида `[#12]`, `[#12, #15]`, `[#3-#5]`.
 pub fn extract_citations(answer: &str, total_turns: usize) -> Vec<usize> {
     let mut seen = HashSet::new();
@@ -295,23 +316,39 @@ pub fn extract_citations(answer: &str, total_turns: usize) -> Vec<usize> {
     let bytes = answer.as_bytes();
     let mut i = 0usize;
     while i < bytes.len() {
-        if bytes[i] == b'#' {
-            let start = i + 1;
-            let mut end = start;
-            while end < bytes.len() && bytes[end].is_ascii_digit() {
-                end += 1;
-            }
-            if end > start {
-                if let Ok(idx) = answer[start..end].parse::<usize>() {
-                    if idx < total_turns && seen.insert(idx) {
-                        out.push(idx);
+        let open = bytes[i];
+        if open == b'[' || open == b'(' {
+            let close = if open == b'[' { b']' } else { b')' };
+            if let Some(rel_end) = bytes[i + 1..].iter().position(|&b| b == close) {
+                let inner = &answer[i + 1..i + 1 + rel_end];
+                if is_citation_group(inner) {
+                    let ib = inner.as_bytes();
+                    let mut j = 0usize;
+                    while j < ib.len() {
+                        if ib[j] == b'#' {
+                            let start = j + 1;
+                            let mut end = start;
+                            while end < ib.len() && ib[end].is_ascii_digit() {
+                                end += 1;
+                            }
+                            if end > start {
+                                if let Ok(idx) = inner[start..end].parse::<usize>() {
+                                    if idx < total_turns && seen.insert(idx) {
+                                        out.push(idx);
+                                    }
+                                }
+                            }
+                            j = end;
+                        } else {
+                            j += 1;
+                        }
                     }
+                    i += rel_end + 2;
+                    continue;
                 }
             }
-            i = end;
-        } else {
-            i += 1;
         }
+        i += 1;
     }
     out
 }
@@ -350,12 +387,7 @@ fn strip_inline_refs(line: &str) -> String {
             let close = if open == b'[' { b']' } else { b')' };
             if let Some(rel_end) = bytes[i + 1..].iter().position(|&b| b == close) {
                 let inner = &line[i + 1..i + 1 + rel_end];
-                if inner.contains('#')
-                    && inner.chars().all(|c| {
-                        c.is_ascii_digit()
-                            || matches!(c, '#' | ',' | ' ' | '-' | '–' | '—' | ';')
-                    })
-                {
+                if is_citation_group(inner) {
                     if out.ends_with(' ') {
                         out.pop();
                     }
@@ -412,10 +444,7 @@ mod tests {
                 },
             })
             .collect();
-        Transcript {
-            utterances,
-            duration_sec: (count * 5) as f64,
-        }
+        Transcript { utterances }
     }
 
     #[test]
@@ -432,8 +461,35 @@ mod tests {
         assert!(plan_r.prompt.contains("[#30 | Спикер 1]:"));
 
         assert_eq!(
-            extract_citations("Решили [#30] и [#2, #999], повтор [#30].", 60),
-            vec![30, 2]
+            extract_citations(
+                "Задача #12 и PR #3 (см. #5): решили [#30] и [#2, #999], повтор [#30], детали (#4).",
+                60
+            ),
+            vec![30, 2, 4]
         );
+
+        let fallback = build_qa_plan(&long, "несуществующееслово", &[], 800, &mut reranker);
+        assert_eq!(fallback.mode, QaContextMode::Retrieved);
+        assert!(fallback.prompt.contains("[#0 | "));
+        assert!(fallback.prompt.contains("[#59 | "));
+    }
+
+    #[test]
+    fn strip_citation_markers_cleans_inline_and_trailing() {
+        let input = "Решили [#12] , обновить [план] [#1, #2] .\n\
+                     Детали (#4) и диапазон [#1–#3]  согласованы.\n\
+                     Опорные реплики: [#1, #2, #12]\n\
+                     Sources: [#4]";
+        let expected = "Решили, обновить [план].\nДетали и диапазон согласованы.";
+        assert_eq!(strip_citation_markers(input), expected);
+    }
+
+    #[test]
+    fn max_context_chars_caps_at_target() {
+        assert_eq!(max_context_chars(0), 4_096);
+        assert_eq!(max_context_chars(4_096), 4_096);
+        assert_eq!(max_context_chars(6_000), 4_832);
+        assert_eq!(max_context_chars(16_384), 6_000);
+        assert_eq!(max_context_chars(32_768), 6_000);
     }
 }

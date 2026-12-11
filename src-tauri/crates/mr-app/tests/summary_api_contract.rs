@@ -953,4 +953,119 @@ fn summary_contract_suite() {
     let (st, v) = c.delete(&format!("/api/summary/templates?id=%20{custom_id}%20"));
     assert_eq!((st, v["presets"].as_array().map(Vec::len)), (200, Some(10)));
     assert!(c.get("/api/summary/settings").1["settings"]["default_preset"].is_null());
+
+    assert_qa_contract(&c, renamed);
+}
+
+fn parse_sse_events(raw: &str) -> Vec<(String, Value)> {
+    let mut events = Vec::new();
+    let mut current_event = String::new();
+    for line in raw.lines() {
+        if let Some(ev) = line.strip_prefix("event: ") {
+            current_event = ev.trim().to_string();
+        } else if let Some(data) = line.strip_prefix("data: ") {
+            if let Ok(v) = serde_json::from_str::<Value>(data) {
+                events.push((std::mem::take(&mut current_event), v));
+            }
+        }
+    }
+    events
+}
+
+fn assert_qa_contract(c: &Contract, file: &str) {
+    let (st, v) = c.post("/api/qa/ask", json!({"file": file, "question": "   "}));
+    assert_eq!((st, v["code"].as_str()), (400, Some("empty_question")));
+
+    let body = serde_json::to_vec(&json!({
+        "file": file,
+        "question": "Какие шаги согласовали?",
+        "history": [],
+    }))
+    .unwrap();
+    let (st, headers, raw) = http(
+        c.port,
+        "POST",
+        "/api/qa/ask",
+        &[("Content-Type", "application/json")],
+        &body,
+    );
+    assert_eq!(st, 200);
+    assert!(headers
+        .iter()
+        .any(|(k, v)| k == "content-type" && v.contains("text/event-stream")));
+    let events = parse_sse_events(&String::from_utf8_lossy(&raw));
+    assert!(events.iter().any(|(ev, v)| ev == "meta"
+        && v["mode"] == "full"
+        && v["turns_considered"].as_u64() >= Some(2)));
+    assert!(events.iter().any(|(ev, _)| ev == "stage"));
+    assert!(events.iter().any(|(ev, _)| ev == "delta"));
+    let done = events
+        .iter()
+        .find(|(ev, _)| ev == "done")
+        .map(|(_, v)| v)
+        .expect("нет события done");
+    let done_text = done["text"].as_str().unwrap_or("");
+    assert!(!done_text.is_empty());
+    assert!(!done_text.contains("[#") && !done_text.contains("Опорные реплики"));
+    assert_eq!(done["citations"], json!([0, 1]));
+
+    let (st, v) = c.post("/api/qa/cancel", json!({}));
+    assert_eq!((st, v["cancelled"].as_bool()), (200, Some(false)));
+
+    let qa_gate = c.base.join("gate-qa-cancel");
+    let _ = std::fs::remove_file(&qa_gate);
+    std::env::set_var("MR_SUMMARY_FAKE_GATE", &qa_gate);
+    std::env::set_var("MR_SUMMARY_FAKE_BACKEND", "gate");
+    let port = c.port;
+    let ask_body = serde_json::to_vec(&json!({
+        "file": file,
+        "question": "Проверка отмены диалога",
+        "history": [],
+    }))
+    .unwrap();
+    let handle = std::thread::spawn(move || {
+        http(
+            port,
+            "POST",
+            "/api/qa/ask",
+            &[("Content-Type", "application/json")],
+            &ask_body,
+        )
+    });
+    let started = Instant::now();
+    let mut cancelled = false;
+    while started.elapsed() < Duration::from_secs(5) {
+        let (st, v) = c.post("/api/qa/cancel", json!({}));
+        assert_eq!(st, 200);
+        if v["cancelled"].as_bool() == Some(true) {
+            cancelled = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(cancelled, "qa cancel не сработал");
+    let (st, _, raw) = handle.join().unwrap();
+    assert_eq!(st, 200);
+    let cancel_events = parse_sse_events(&String::from_utf8_lossy(&raw));
+    assert!(cancel_events
+        .iter()
+        .any(|(ev, v)| ev == "error" && v["code"] == "cancelled"));
+
+    let busy_gate = c.base.join("gate-qa-busy");
+    let _ = std::fs::remove_file(&busy_gate);
+    std::env::set_var("MR_SUMMARY_FAKE_GATE", &busy_gate);
+    let (st, _) = c.post(
+        "/api/summary/generate",
+        json!({"file": file, "preset_id": "meeting", "detail": "normal", "source_rev": c.rev(file), "force": true}),
+    );
+    assert_eq!(st, 202);
+    let (st, v) = c.post(
+        "/api/qa/ask",
+        json!({"file": file, "question": "Проверка занятости итогов"}),
+    );
+    assert_eq!((st, v["code"].as_str()), (409, Some("busy_summary")));
+    std::fs::write(&busy_gate, b"1").unwrap();
+    assert!(c.wait_idle(Duration::from_secs(20)));
+    std::env::remove_var("MR_SUMMARY_FAKE_GATE");
+    std::env::set_var("MR_SUMMARY_FAKE_BACKEND", "1");
 }

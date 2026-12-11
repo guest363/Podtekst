@@ -132,7 +132,10 @@ fn stage(job: &Arc<Job>, event: BackendEvent) {
     emit_event(event);
 }
 
-pub(super) fn open_backend(model_sha: String, threads: u32) -> Result<sidecar::SidecarBackend, String> {
+pub(super) fn open_backend(
+    model_sha: String,
+    threads: u32,
+) -> Result<sidecar::SidecarBackend, String> {
     let cpu = super::runtime_locator::locate().map_err(|e| format!("Runtime не найден: {e:?}"))?;
     let gpu = if super::config::load().gpu == super::config::GpuMode::Auto {
         super::gpu::installed_runtime()
