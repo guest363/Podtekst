@@ -269,6 +269,49 @@
       "ram_mb": 900,
       "required_free_mb": 1200,
       "min_system_ram_mb": 4096
+    },
+    {
+      "id": "kb-embedder-frida-int8",
+      "kind": "embedder",
+      "tier": "",
+      "title": "FRIDA INT8 (векторный поиск по встречам)",
+      "title_en": "FRIDA INT8 (semantic search embeddings)",
+      "version": "1.0-int8",
+      "order": 9,
+      "quant": "INT8",
+      "upstream": {
+        "kind": "hf",
+        "repo": "guest363/frida-onnx-int8",
+        "revision": "02149cffb4beacd35a92421c3d77c965fb371a01",
+        "version": "1.0"
+      },
+      "files": [
+        {
+          "filename": "model_int8.onnx",
+          "url_hf": "https://huggingface.co/guest363/frida-onnx-int8/resolve/02149cffb4beacd35a92421c3d77c965fb371a01/model_int8.onnx",
+          "mirrors": [],
+          "size_bytes": 864738478,
+          "sha256": "024993f60af48297d687175cbd93f3382bfd4788d2bb8259358f3d88d6d0f408",
+          "optional": false
+        },
+        {
+          "filename": "tokenizer.json",
+          "url_hf": "https://huggingface.co/guest363/frida-onnx-int8/resolve/02149cffb4beacd35a92421c3d77c965fb371a01/tokenizer.json",
+          "mirrors": [],
+          "size_bytes": 5592981,
+          "sha256": "fad60ebecad875f146cac79ab7774047b9896a050bd6a1ed4362bfbdb0ffb503",
+          "optional": false
+        }
+      ],
+      "embedding_space": null,
+      "license": "MIT",
+      "license_url": "https://huggingface.co/ai-forever/FRIDA",
+      "source_url": "https://huggingface.co/guest363/frida-onnx-int8",
+      "description": "Локальная русскоязычная модель эмбеддингов FRIDA (1536 dim, INT8) для семантического и гибридного поиска по архиву встреч. 830 МиБ на диске.",
+      "context_tokens": 512,
+      "ram_mb": 1400,
+      "required_free_mb": 1600,
+      "min_system_ram_mb": 4096
     }
   ]
 }

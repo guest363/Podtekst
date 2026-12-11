@@ -272,9 +272,9 @@ mod tests {
     fn bundled_manifest_is_valid() {
         let bundled = bundled();
         validate(bundled).expect("вшитый манифест должен проходить проверку");
-        assert_eq!(bundled.models.len(), 8, "ожидается восемь моделей");
+        assert_eq!(bundled.models.len(), 9, "ожидается девять моделей");
         let orders: Vec<u32> = bundled.models.iter().map(|m| m.order).collect();
-        assert_eq!(orders, (1..=8).collect::<Vec<u32>>(), "order по порядку");
+        assert_eq!(orders, (1..=9).collect::<Vec<u32>>(), "order по порядку");
         assert_eq!(
             bundled
                 .models
@@ -292,6 +292,15 @@ mod tests {
                 .count(),
             1,
             "модель реранкера в манифесте ровно одна"
+        );
+        assert_eq!(
+            bundled
+                .models
+                .iter()
+                .filter(|m| m.kind == "embedder")
+                .count(),
+            1,
+            "модель эмбеддингов в манифесте ровно одна"
         );
     }
 
