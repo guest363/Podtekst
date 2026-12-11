@@ -8,14 +8,14 @@ copyright-уведомления пакетов - в upstream-репозитор
 
 ## Сводка
 
-* Всего пакетов: 586
-* `MIT OR Apache-2.0` - 284
-* `MIT` - 117
+* Всего пакетов: 596
+* `MIT OR Apache-2.0` - 287
+* `MIT` - 119
 * `Apache-2.0 OR MIT` - 56
+* `MIT/Apache-2.0` - 20
 * `Zlib OR Apache-2.0 OR MIT` - 20
 * `MPL-2.0` - 18
 * `Unicode-3.0` - 18
-* `MIT/Apache-2.0` - 17
 * `Unlicense OR MIT` - 9
 * `Apache-2.0` - 7
 * `Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT` - 5
@@ -30,6 +30,7 @@ copyright-уведомления пакетов - в upstream-репозитор
 * `MIT OR Apache-2.0 OR LGPL-2.1-or-later` - 2
 * `Unlicense/MIT` - 2
 * `(MIT OR Apache-2.0) AND Unicode-3.0` - 2
+* `BSD-2-Clause OR Apache-2.0 OR MIT` - 2
 * `0BSD OR MIT OR Apache-2.0` - 1
 * `Apache-2.0/MIT` - 1
 * `Apache-2.0 AND MIT` - 1
@@ -44,6 +45,7 @@ copyright-уведомления пакетов - в upstream-репозитор
 | Пакет | Версия | Лицензия | Источник |
 |---|---|---|---|
 | `adler2` | 2.0.1 | 0BSD OR MIT OR Apache-2.0 | https://github.com/oyvindln/adler2 |
+| `ahash` | 0.8.17 | MIT OR Apache-2.0 | https://github.com/tkaitchuck/ahash |
 | `aho-corasick` | 1.1.5 | Unlicense OR MIT | https://github.com/BurntSushi/aho-corasick |
 | `android_system_properties` | 0.1.6 | MIT OR Apache-2.0 | https://github.com/nical/android_system_properties |
 | `anstream` | 1.0.0 | MIT OR Apache-2.0 | https://github.com/rust-cli/anstyle.git |
@@ -165,6 +167,8 @@ copyright-уведомления пакетов - в upstream-репозитор
 | `event-listener` | 5.4.2 | Apache-2.0 OR MIT | https://github.com/smol-rs/event-listener |
 | `event-listener-strategy` | 0.5.4 | Apache-2.0 OR MIT | https://github.com/smol-rs/event-listener-strategy |
 | `extended` | 0.1.0 | MIT | https://github.com/depp/extended-rs |
+| `fallible-iterator` | 0.3.0 | MIT/Apache-2.0 | https://github.com/sfackler/rust-fallible-iterator |
+| `fallible-streaming-iterator` | 0.1.9 | MIT/Apache-2.0 | https://github.com/sfackler/fallible-streaming-iterator |
 | `fastrand` | 2.5.0 | Apache-2.0 OR MIT | https://github.com/smol-rs/fastrand |
 | `fdeflate` | 0.3.7 | MIT OR Apache-2.0 | https://github.com/image-rs/fdeflate |
 | `field-offset` | 0.3.6 | MIT OR Apache-2.0 | https://github.com/Diggsey/rust-field-offset |
@@ -209,7 +213,9 @@ copyright-уведомления пакетов - в upstream-репозитор
 | `gtk-sys` | 0.18.2 | MIT | https://github.com/gtk-rs/gtk3-rs |
 | `gtk3-macros` | 0.18.2 | MIT | https://github.com/gtk-rs/gtk3-rs |
 | `hashbrown` | 0.12.3 | MIT OR Apache-2.0 | https://github.com/rust-lang/hashbrown |
+| `hashbrown` | 0.14.5 | MIT OR Apache-2.0 | https://github.com/rust-lang/hashbrown |
 | `hashbrown` | 0.17.1 | MIT OR Apache-2.0 | https://github.com/rust-lang/hashbrown |
+| `hashlink` | 0.9.1 | MIT OR Apache-2.0 | https://github.com/kyren/hashlink |
 | `heck` | 0.4.1 | MIT OR Apache-2.0 | https://github.com/withoutboats/heck |
 | `heck` | 0.5.0 | MIT OR Apache-2.0 | https://github.com/withoutboats/heck |
 | `hermit-abi` | 0.5.3 | MIT OR Apache-2.0 | https://github.com/hermit-os/hermit-rs |
@@ -269,6 +275,7 @@ copyright-уведомления пакетов - в upstream-репозитор
 | `libc` | 0.2.191 | MIT OR Apache-2.0 | https://github.com/rust-lang/libc |
 | `libloading` | 0.7.4 | ISC | https://github.com/nagisa/rust_libloading/ |
 | `libredox` | 0.1.25 | MIT | https://gitlab.redox-os.org/redox-os/libredox.git |
+| `libsqlite3-sys` | 0.30.1 | MIT | https://github.com/rusqlite/rusqlite |
 | `linux-raw-sys` | 0.12.1 | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT | https://github.com/sunfishcode/linux-raw-sys |
 | `litemap` | 0.8.3 | Unicode-3.0 | https://github.com/unicode-org/icu4x |
 | `lock_api` | 0.4.14 | MIT OR Apache-2.0 | https://github.com/Amanieu/parking_lot |
@@ -371,6 +378,7 @@ copyright-уведомления пакетов - в upstream-репозитор
 | `regex-syntax` | 0.8.12 | MIT OR Apache-2.0 | https://github.com/rust-lang/regex |
 | `reqwest` | 0.13.5 | MIT OR Apache-2.0 | https://github.com/seanmonstar/reqwest |
 | `ring` | 0.17.14 | Apache-2.0 AND ISC | https://github.com/briansmith/ring |
+| `rusqlite` | 0.32.1 | MIT | https://github.com/rusqlite/rusqlite |
 | `rustc-hash` | 2.1.3 | Apache-2.0 OR MIT | https://github.com/rust-lang/rustc-hash |
 | `rustc_version` | 0.4.1 | MIT OR Apache-2.0 | https://github.com/djc/rustc-version-rs |
 | `rustix` | 1.1.5 | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT | https://github.com/bytecodealliance/rustix |
@@ -517,6 +525,7 @@ copyright-уведомления пакетов - в upstream-репозитор
 | `utf8_iter` | 1.0.4 | Apache-2.0 OR MIT | https://github.com/hsivonen/utf8_iter |
 | `utf8parse` | 0.2.2 | Apache-2.0 OR MIT | https://github.com/alacritty/vte |
 | `uuid` | 1.29.3 | Apache-2.0 OR MIT | https://github.com/uuid-rs/uuid |
+| `vcpkg` | 0.2.15 | MIT/Apache-2.0 | https://github.com/mcgoo/vcpkg-rs |
 | `version-compare` | 0.2.1 | MIT | https://gitlab.com/timvisee/version-compare |
 | `version_check` | 0.9.5 | MIT/Apache-2.0 | https://github.com/SergioBenitez/version_check |
 | `vswhom` | 0.1.0 | MIT | https://github.com/nabijaczleweli/vswhom.rs |
@@ -614,6 +623,8 @@ copyright-уведомления пакетов - в upstream-репозитор
 | `zbus_names` | 4.3.5 | MIT | https://github.com/z-galaxy/zbus/ |
 | `zbus_utils` | 6.2.0 | MIT | https://github.com/z-galaxy/zbus/ |
 | `zcheapstr` | 1.4.0 | MIT | https://github.com/z-galaxy/zcheapstr/ |
+| `zerocopy` | 0.8.66 | BSD-2-Clause OR Apache-2.0 OR MIT | https://github.com/google/zerocopy |
+| `zerocopy-derive` | 0.8.66 | BSD-2-Clause OR Apache-2.0 OR MIT | https://github.com/google/zerocopy |
 | `zerofrom` | 0.1.8 | Unicode-3.0 | https://github.com/unicode-org/icu4x |
 | `zerofrom-derive` | 0.1.8 | Unicode-3.0 | https://github.com/unicode-org/icu4x |
 | `zeroize` | 1.9.1 | Apache-2.0 OR MIT | https://github.com/RustCrypto/utils |
