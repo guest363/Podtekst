@@ -832,7 +832,7 @@ pub fn arm_idle_monitor() {
     }
     std::thread::spawn(|| loop {
         std::thread::sleep(Duration::from_secs(5));
-        if super::is_active() {
+        if super::is_active() || super::qa::is_active() {
             touch();
             continue;
         }
