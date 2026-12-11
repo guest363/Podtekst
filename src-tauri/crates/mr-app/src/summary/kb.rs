@@ -66,6 +66,7 @@ pub struct KbSearchInput {
     pub query: String,
     pub strategy: String,
     pub speaker: Option<String>,
+    pub date_from: Option<String>,
     pub limit: usize,
 }
 
@@ -73,6 +74,7 @@ pub struct PreparedKbAsk {
     query: String,
     strategy: String,
     speaker: Option<String>,
+    date_from: Option<String>,
     limit: usize,
     model_path: PathBuf,
     model_sha: String,
@@ -629,198 +631,114 @@ pub fn reindex() -> Result<Value, ApiError> {
     }))
 }
 
-const KB_STOP_WORDS: &[&str] = &[
-    "что",
-    "кто",
-    "как",
-    "где",
-    "когда",
-    "почему",
-    "зачем",
-    "какой",
-    "какая",
-    "какие",
-    "каких",
-    "это",
-    "этот",
-    "эта",
-    "эти",
-    "этом",
-    "этой",
-    "этих",
-    "для",
-    "про",
-    "при",
-    "или",
-    "над",
-    "под",
-    "без",
-    "был",
-    "была",
-    "были",
-    "было",
-    "быть",
-    "будет",
-    "есть",
-    "нет",
-    "да",
-    "не",
-    "ни",
-    "но",
-    "за",
-    "на",
-    "по",
-    "из",
-    "от",
-    "до",
-    "во",
-    "со",
-    "об",
-    "обо",
-    "делал",
-    "делала",
-    "делали",
-    "делать",
-    "сделал",
-    "сделала",
-    "сделали",
-    "сделать",
-    "сказал",
-    "сказала",
-    "сказали",
-    "говорил",
-    "говорила",
-    "говорили",
-    "сотрудник",
-    "сотрудница",
-    "сотрудников",
-    "сотрудники",
-    "человек",
-    "люди",
-    "месяц",
-    "месяца",
-    "месяце",
-    "неделю",
-    "неделя",
-    "недели",
-    "неделе",
-    "последний",
-    "последнюю",
-    "последние",
-    "сегодня",
-    "вчера",
-    "встреча",
-    "встречи",
-    "встрече",
-    "встречах",
-    "запись",
-    "записи",
-    "записях",
-    "расскажи",
-    "покажи",
-    "найди",
-    "what",
-    "who",
-    "how",
-    "when",
-    "where",
-    "why",
-    "the",
-    "and",
-    "for",
-    "with",
-    "this",
-    "that",
-    "did",
-    "does",
-    "was",
-    "were",
-    "about",
-    "from",
-    "last",
-    "month",
-    "week",
-];
-
 fn stem_fts_token(word: &str) -> String {
     let chars: Vec<char> = word.chars().collect();
     let is_cyr = chars.iter().any(|c| ('а'..='я').contains(c) || *c == 'ё');
     if !is_cyr || chars.len() < 5 {
         return word.to_string();
     }
-    // Для русских слов >= 5 букв обрезаем 1–2 символа окончания, чтобы `"элин"*`
-    // матчил все падежи («Элина», «Элины», «Элине», «Элину», «Элиной»).
     let cut = if chars.len() >= 7 { 2 } else { 1 };
     chars[..chars.len() - cut].iter().collect()
 }
 
-fn build_fts_query(query: &str) -> Option<String> {
-    let mut all_tokens = Vec::new();
-    let mut content_tokens = Vec::new();
-    let mut seen_all = HashSet::new();
-    let mut seen_content = HashSet::new();
+fn fts_term(token: &str) -> String {
+    if token.chars().count() >= 3 {
+        format!("\"{token}\"*")
+    } else {
+        format!("\"{token}\"")
+    }
+}
+
+fn tokenize_query(query: &str) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
     for part in query.split(|c: char| !c.is_alphanumeric()) {
         let lower = part.to_lowercase().replace('ё', "е");
         if lower.chars().count() < 2 {
             continue;
         }
-        if seen_all.insert(lower.clone()) {
-            all_tokens.push(lower.clone());
-        }
-        if !KB_STOP_WORDS.contains(&lower.as_str()) {
-            let stemmed = stem_fts_token(&lower);
-            if seen_content.insert(stemmed.clone()) {
-                content_tokens.push(stemmed);
-                if content_tokens.len() >= 12 {
-                    break;
-                }
+        let stemmed = stem_fts_token(&lower);
+        if seen.insert(stemmed.clone()) {
+            out.push(stemmed);
+            if out.len() >= 16 {
+                break;
             }
         }
     }
-    let chosen = if content_tokens.is_empty() {
-        all_tokens
-    } else {
-        content_tokens
-    };
-    if chosen.is_empty() {
-        return None;
-    }
-    let expr = chosen
-        .into_iter()
-        .map(|t| {
-            if t.chars().count() >= 3 {
-                format!("\"{t}\"*")
-            } else {
-                format!("\"{t}\"")
-            }
-        })
-        .collect::<Vec<_>>()
-        .join(" OR ");
-    Some(expr)
+    out
 }
 
-/// Определяет временное окно из фраз вроде «за месяц» / «за неделю».
-fn detect_date_cutoff(query: &str) -> Option<String> {
-    let q = query.to_lowercase();
-    let days: i64 = if q.contains("за неделю")
-        || q.contains("на этой неделе")
-        || q.contains("последнюю неделю")
-        || q.contains("last week")
-    {
-        7
-    } else if q.contains("за месяц")
-        || q.contains("в этом месяце")
-        || q.contains("последний месяц")
-        || q.contains("last month")
-    {
-        31
-    } else if q.contains("за квартал") || q.contains("за 3 месяца") {
-        92
-    } else {
+fn build_fts_query(query: &str) -> Option<String> {
+    let tokens = tokenize_query(query);
+    if tokens.is_empty() {
         return None;
+    }
+    Some(
+        tokens
+            .into_iter()
+            .map(|t| fts_term(&t))
+            .collect::<Vec<_>>()
+            .join(" OR "),
+    )
+}
+
+/// Статистический отбор токенов по документной частоте (IDF) без хардкода стоп-слов:
+/// частые слова (>35% фрагментов архива) автоматически отсекаются, а самые редкие
+/// термины/имена идут первыми в строгий `AND`-запрос, с откатом на `OR` по редким токенам.
+fn build_idf_fts_queries(conn: &Connection, query: &str, total_chunks: usize) -> Vec<String> {
+    let tokens = tokenize_query(query);
+    if tokens.is_empty() {
+        return Vec::new();
+    }
+    let mut with_df: Vec<(String, usize)> = tokens
+        .into_iter()
+        .map(|t| {
+            let expr = fts_term(&t);
+            let df: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM chunks_fts WHERE chunks_fts MATCH ?1",
+                    params![&expr],
+                    |r| r.get(0),
+                )
+                .unwrap_or(0);
+            (t, df.max(0) as usize)
+        })
+        .filter(|(_, df)| *df > 0)
+        .collect();
+    if with_df.is_empty() {
+        return Vec::new();
+    }
+    with_df.sort_by_key(|(_, df)| *df);
+
+    let max_df = ((total_chunks as f64) * 0.35).ceil() as usize;
+    let rare: Vec<String> = with_df
+        .iter()
+        .filter(|(_, df)| total_chunks < 10 || *df <= max_df)
+        .map(|(t, _)| t.clone())
+        .collect();
+    let chosen: Vec<String> = if rare.is_empty() {
+        with_df.into_iter().take(4).map(|(t, _)| t).collect()
+    } else {
+        rare.into_iter().take(6).collect()
     };
-    let cutoff = chrono::Local::now() - chrono::Duration::days(days);
-    Some(cutoff.format("%Y-%m-%d").to_string())
+
+    let mut queries = Vec::new();
+    if chosen.len() >= 2 {
+        let strict = chosen
+            .iter()
+            .take(3)
+            .map(|t| fts_term(t))
+            .collect::<Vec<_>>()
+            .join(" AND ");
+        queries.push(strict);
+    }
+    let broad = chosen
+        .iter()
+        .map(|t| fts_term(t))
+        .collect::<Vec<_>>()
+        .join(" OR ");
+    queries.push(broad);
+    queries
 }
 
 /// Ограничивает число фрагментов с одной встречи (до `max_per_meeting`),
@@ -858,14 +776,13 @@ fn query_bm25(
     conn: &Connection,
     query: &str,
     speaker_filter: Option<&str>,
+    total_chunks: usize,
 ) -> Result<Vec<KbSearchResult>, ApiError> {
-    let Some(fts_query) = build_fts_query(query) else {
+    let fts_queries = build_idf_fts_queries(conn, query, total_chunks);
+    if fts_queries.is_empty() {
         return Ok(Vec::new());
-    };
-    let effective_fts = match speaker_filter.and_then(build_fts_query) {
-        Some(spk_fts) => format!("({fts_query}) AND speakers_json:({spk_fts})"),
-        None => fts_query,
-    };
+    }
+    let spk_fts = speaker_filter.and_then(build_fts_query);
     let sql_limit: i64 = if speaker_filter.is_some() { 128 } else { 64 };
 
     let mut stmt = conn
@@ -882,50 +799,68 @@ fn query_bm25(
         )
         .map_err(|_| ApiError::new(500, "kb_db_error", "Ошибка поиска в индексе."))?;
 
+    let mut seen_ids = HashSet::new();
     let mut rows_out: Vec<(KbSearchResult, f64)> = Vec::new();
-    let iter = stmt
-        .query_map(params![&effective_fts, sql_limit], |row| {
-            let speakers_json: String = row.get(8)?;
-            let speakers: Vec<String> = serde_json::from_str(&speakers_json).unwrap_or_default();
-            let rank: f64 = row.get(10)?;
-            let turn_start = row.get::<_, i64>(4)?.max(0) as usize;
-            let time_start: f64 = row.get(6)?;
-            Ok((
-                KbSearchResult {
-                    id: row.get(0)?,
-                    file: row.get(1)?,
-                    title: row.get(2)?,
-                    date: row.get(3)?,
-                    turn_start,
-                    turn_end: row.get::<_, i64>(5)?.max(0) as usize,
-                    time_start,
-                    time_end: row.get(7)?,
-                    matched_turn: turn_start,
-                    matched_time: time_start,
-                    speakers,
-                    text: row.get(9)?,
-                    bm25_score: 0.0,
-                    vector_score: None,
-                    rerank_score: None,
-                    score: 0.0,
-                },
-                (-rank).max(0.0),
-            ))
-        })
-        .map_err(|_| ApiError::new(500, "kb_db_error", "Ошибка выполнения поиска."))?;
+    for (stage_idx, fts_q) in fts_queries.iter().enumerate() {
+        let effective_fts = match spk_fts.as_deref() {
+            Some(sf) => format!("({fts_q}) AND speakers_json:({sf})"),
+            None => fts_q.clone(),
+        };
+        let stage_boost = if stage_idx == 0 && fts_queries.len() > 1 {
+            1.35
+        } else {
+            1.0
+        };
+        let iter = stmt
+            .query_map(params![&effective_fts, sql_limit], |row| {
+                let speakers_json: String = row.get(8)?;
+                let speakers: Vec<String> =
+                    serde_json::from_str(&speakers_json).unwrap_or_default();
+                let rank: f64 = row.get(10)?;
+                let turn_start = row.get::<_, i64>(4)?.max(0) as usize;
+                let time_start: f64 = row.get(6)?;
+                Ok((
+                    KbSearchResult {
+                        id: row.get(0)?,
+                        file: row.get(1)?,
+                        title: row.get(2)?,
+                        date: row.get(3)?,
+                        turn_start,
+                        turn_end: row.get::<_, i64>(5)?.max(0) as usize,
+                        time_start,
+                        time_end: row.get(7)?,
+                        matched_turn: turn_start,
+                        matched_time: time_start,
+                        speakers,
+                        text: row.get(9)?,
+                        bm25_score: 0.0,
+                        vector_score: None,
+                        rerank_score: None,
+                        score: 0.0,
+                    },
+                    (-rank).max(0.0) * stage_boost,
+                ))
+            })
+            .map_err(|_| ApiError::new(500, "kb_db_error", "Ошибка выполнения поиска."))?;
 
-    for item in iter.flatten() {
-        if let Some(spk) = speaker_filter {
-            if !item
-                .0
-                .speakers
-                .iter()
-                .any(|s| s.to_lowercase().contains(spk))
-            {
-                continue;
+        for item in iter.flatten() {
+            if let Some(spk) = speaker_filter {
+                if !item
+                    .0
+                    .speakers
+                    .iter()
+                    .any(|s| s.to_lowercase().contains(spk))
+                {
+                    continue;
+                }
+            }
+            if seen_ids.insert(item.0.id) {
+                rows_out.push(item);
             }
         }
-        rows_out.push(item);
+        if rows_out.len() >= 32 {
+            break;
+        }
     }
 
     let max_raw = rows_out.iter().map(|(_, raw)| *raw).fold(0.0_f64, f64::max);
@@ -1056,11 +991,11 @@ pub fn search(input: &KbSearchInput) -> Result<KbSearchResponse, ApiError> {
             Some(qv) => query_vector(&conn, &qv, spk_ref)?,
             None => {
                 strategy_used = "bm25".to_string();
-                query_bm25(&conn, &input.query, spk_ref)?
+                query_bm25(&conn, &input.query, spk_ref, total_chunks)?
             }
         },
         "hybrid" => {
-            let bm25_res = query_bm25(&conn, &input.query, spk_ref)?;
+            let bm25_res = query_bm25(&conn, &input.query, spk_ref, total_chunks)?;
             let vec_res = match embed_query(&input.query) {
                 Some(qv) => query_vector(&conn, &qv, spk_ref)?,
                 None => {
@@ -1096,7 +1031,7 @@ pub fn search(input: &KbSearchInput) -> Result<KbSearchResponse, ApiError> {
                 combined
             }
         }
-        _ => query_bm25(&conn, &input.query, spk_ref)?,
+        _ => query_bm25(&conn, &input.query, spk_ref, total_chunks)?,
     };
     results.truncate(24);
 
@@ -1120,15 +1055,13 @@ pub fn search(input: &KbSearchInput) -> Result<KbSearchResponse, ApiError> {
         }
     }
 
-    if let Some(cutoff) = detect_date_cutoff(&input.query) {
-        let recent: Vec<KbSearchResult> = results
-            .iter()
-            .filter(|r| r.date.as_str() >= cutoff.as_str())
-            .cloned()
-            .collect();
-        if !recent.is_empty() {
-            results = recent;
-        }
+    if let Some(from) = input
+        .date_from
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        results.retain(|r| r.date.as_str() >= from);
     }
 
     let limit = input.limit.clamp(1, 24);
@@ -1221,6 +1154,7 @@ pub fn prepare_ask(input: KbSearchInput, recording: bool) -> Result<PreparedKbAs
         query: input.query,
         strategy: input.strategy,
         speaker: input.speaker,
+        date_from: input.date_from,
         limit: input.limit.clamp(1, 10),
         model_path,
         model_sha,
@@ -1259,6 +1193,7 @@ pub fn stream_ask(prepared: PreparedKbAsk, emit: impl FnMut(KbEvent) -> bool) {
         query: prepared.query.clone(),
         strategy: prepared.strategy.clone(),
         speaker: prepared.speaker.clone(),
+        date_from: prepared.date_from.clone(),
         limit: prepared.limit,
     }) {
         Ok(res) => res,

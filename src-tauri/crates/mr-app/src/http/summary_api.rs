@@ -466,6 +466,10 @@ fn kb_input_from_json(body: &Value, default_limit: usize) -> summary::kb::KbSear
             .get("speaker")
             .and_then(Value::as_str)
             .map(str::to_string),
+        date_from: body
+            .get("date_from")
+            .and_then(Value::as_str)
+            .map(str::to_string),
         limit: body
             .get("limit")
             .and_then(Value::as_u64)

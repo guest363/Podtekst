@@ -5,6 +5,7 @@ import {
   askKb,
   clearKbHistory,
   type KbHistoryEntry,
+  type KbPeriod,
   kbState,
   loadKbStatus,
   reindexKb,
@@ -17,17 +18,35 @@ import { peopleState } from '../lib/people.svelte.ts'
 import { copyText } from '../lib/toast.svelte.ts'
 import { openTranscript } from '../lib/ui.svelte.ts'
 
+const PERIODS: readonly { id: KbPeriod; label: string }[] = [
+  { id: 'all', label: 'За всё время' },
+  { id: 'week', label: 'За неделю' },
+  { id: 'month', label: 'За месяц' },
+  { id: 'quarter', label: 'За квартал' },
+]
+
 let copiedId = $state<number | null>(null)
 let copiedTimer: ReturnType<typeof setTimeout> | null = null
 let speakerMenuOpen = $state(false)
+let periodMenuOpen = $state(false)
 
 const pickSpeaker = (name: string): void => {
   kbState.speaker = name
   speakerMenuOpen = false
 }
 
+const pickPeriod = (p: KbPeriod): void => {
+  kbState.period = p
+  periodMenuOpen = false
+}
+
+const periodLabel = $derived(PERIODS.find((p) => p.id === kbState.period)?.label ?? 'За всё время')
+
 const onWindowKeydown = (e: KeyboardEvent): void => {
-  if (e.key === 'Escape' && speakerMenuOpen) speakerMenuOpen = false
+  if (e.key === 'Escape') {
+    speakerMenuOpen = false
+    periodMenuOpen = false
+  }
 }
 
 onMount(() => {
@@ -221,6 +240,54 @@ const entryMeta = (entry: KbHistoryEntry): string => {
                     <span class="speaker-select-item-name">{name}</span>
                   </span>
                   {#if kbState.speaker === name}
+                    <span class="kb-check" aria-hidden="true">✓</span>
+                  {/if}
+                </button>
+              {/each}
+            </div>
+          {/if}
+        </div>
+
+        <div class="kb-speaker-menu">
+          <button
+            type="button"
+            class="btn-secondary btn-sm kb-speaker-trigger"
+            aria-haspopup="listbox"
+            aria-expanded={periodMenuOpen}
+            aria-label="Период поиска"
+            onclick={() => {
+              periodMenuOpen = !periodMenuOpen
+              speakerMenuOpen = false
+            }}
+          >
+            <span class="kb-speaker-label">{periodLabel}</span>
+            <span class="kb-speaker-chevron {periodMenuOpen ? 'open' : ''}" aria-hidden="true">
+              <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+                <polyline points="6 9 12 15 18 9" />
+              </svg>
+            </span>
+          </button>
+
+          {#if periodMenuOpen}
+            <button
+              type="button"
+              class="kb-menu-backdrop"
+              aria-label="Закрыть выбор периода"
+              onclick={() => (periodMenuOpen = false)}
+            ></button>
+            <div class="speaker-select-popover kb-speaker-popover" role="listbox" aria-label="Период">
+              {#each PERIODS as p (p.id)}
+                <button
+                  type="button"
+                  role="option"
+                  aria-selected={kbState.period === p.id}
+                  class="speaker-select-item {kbState.period === p.id ? 'is-selected' : ''}"
+                  onclick={() => pickPeriod(p.id)}
+                >
+                  <span class="speaker-select-item-left">
+                    <span class="speaker-select-item-name">{p.label}</span>
+                  </span>
+                  {#if kbState.period === p.id}
                     <span class="kb-check" aria-hidden="true">✓</span>
                   {/if}
                 </button>

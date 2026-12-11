@@ -27,6 +27,8 @@ export type KbStatus = {
   vector_chunks?: number
 }
 
+export type KbPeriod = 'all' | 'week' | 'month' | 'quarter'
+
 export type KbHistoryEntry = {
   id: number
   query: string
@@ -81,6 +83,7 @@ export const kbState = $state<{
   reindexing: boolean
   query: string
   speaker: string
+  period: KbPeriod
   entries: KbHistoryEntry[]
   searching: boolean
   asking: boolean
@@ -90,10 +93,21 @@ export const kbState = $state<{
   reindexing: false,
   query: '',
   speaker: '',
+  period: 'all',
   entries: readSavedEntries(),
   searching: false,
   asking: false,
 })
+
+const periodDateFrom = (period: KbPeriod): string | undefined => {
+  const days = period === 'week' ? 7 : period === 'month' ? 31 : period === 'quarter' ? 92 : 0
+  if (days === 0) return undefined
+  const d = new Date(Date.now() - days * 86_400_000)
+  const y = d.getFullYear()
+  const m = String(d.getMonth() + 1).padStart(2, '0')
+  const day = String(d.getDate()).padStart(2, '0')
+  return `${y}-${m}-${day}`
+}
 
 const persistEntries = (): void => {
   if (typeof localStorage === 'undefined') return
@@ -225,6 +239,7 @@ export const searchKb = async (rawQuery = kbState.query): Promise<void> => {
         query,
         strategy: 'hybrid',
         speaker: kbState.speaker || undefined,
+        date_from: periodDateFrom(kbState.period),
         limit: 12,
       }),
       signal: controller.signal,
@@ -281,6 +296,7 @@ export const askKb = async (rawQuery = kbState.query): Promise<void> => {
         query,
         strategy: 'hybrid',
         speaker: kbState.speaker || undefined,
+        date_from: periodDateFrom(kbState.period),
         limit: 12,
       }),
       signal: controller.signal,
