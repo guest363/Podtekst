@@ -19,14 +19,14 @@ const NEURAL_FALLBACK_TURN_MIN: f32 = 0.10;
 pub(super) const NEURAL_ACTION_MIN_PROB: f32 = 0.14;
 pub(super) const NEURAL_PLAIN_MIN_PROB: f32 = 0.10;
 
-struct Bm25Index<'a> {
+pub(crate) struct Bm25Index<'a> {
     df: HashMap<&'a str, usize>,
     doc_count: f64,
     avg_len: f64,
 }
 
 impl<'a> Bm25Index<'a> {
-    fn build(stems: &'a [HashSet<String>]) -> Self {
+    pub(crate) fn build(stems: &'a [HashSet<String>]) -> Self {
         let mut df: HashMap<&'a str, usize> = HashMap::new();
         let mut total_len = 0usize;
         for doc in stems {
@@ -44,7 +44,7 @@ impl<'a> Bm25Index<'a> {
         }
     }
 
-    fn score(&self, query: &HashSet<String>, doc: &HashSet<String>) -> f64 {
+    pub(crate) fn score(&self, query: &HashSet<String>, doc: &HashSet<String>) -> f64 {
         if query.is_empty() || doc.is_empty() {
             return 0.0;
         }

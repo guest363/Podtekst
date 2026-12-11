@@ -839,7 +839,7 @@ fn spawn_reranker_warmup(runtime: &str) -> Option<std::thread::JoinHandle<()>> {
     }
 }
 
-fn build_pair_scorer(runtime: &str) -> Box<dyn PairScorer> {
+pub(super) fn build_pair_scorer(runtime: &str) -> Box<dyn PairScorer> {
     if runtime == "fake" {
         return Box::new(NoReranker);
     }

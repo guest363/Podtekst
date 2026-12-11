@@ -21,6 +21,7 @@ import {
 } from '../lib/transcript.svelte.ts'
 import { closeTranscript, ui } from '../lib/ui.svelte.ts'
 import MetricsPanel from './metrics-panel.svelte'
+import QaPanel from './qa-panel.svelte'
 import SlimPlayer from './slim-player.svelte'
 import SpeakersPane from './speakers-pane.svelte'
 import SummaryPanel from './summary-panel.svelte'
@@ -36,6 +37,7 @@ let speakersOpen = $state(
     ? localStorage.getItem('mr_speakers_open') !== 'false' && !initialSpeakersDrawer
     : true,
 )
+let summaryTab = $state<'summary' | 'qa'>('summary')
 
 // v2: старый ключ хранил «скрыто» по умолчанию и не должен отменять новый дефолт.
 const SUMMARY_OPEN_KEY = 'mr_summary_open_v2'
@@ -590,21 +592,17 @@ const onWindowKey = (e: KeyboardEvent): void => {
         {#if summaryAvailable}
           <button
             class="btn-secondary btn-sm btn-summary-toggle {summaryOpen ? 'active' : ''}"
-            aria-label="Итоги встречи"
+            aria-label="ИИ-панель"
             aria-expanded={summaryOpen}
             aria-controls="summary-panel"
-            title={summaryOpen ? 'Скрыть панель итогов' : 'Показать итоги встречи'}
+            title={summaryOpen ? 'Скрыть панель ИИ' : 'Показать панель ИИ (итоги и диалог)'}
             bind:this={summaryBtn}
             onclick={toggleSummaryPanel}
           >
             <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-              <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"></path>
-              <polyline points="14 2 14 8 20 8"></polyline>
-              <line x1="16" y1="13" x2="8" y2="13"></line>
-              <line x1="16" y1="17" x2="8" y2="17"></line>
-              <line x1="10" y1="9" x2="8" y2="9"></line>
+              <path d="M12 3l1.9 5.1L19 10l-5.1 1.9L12 17l-1.9-5.1L5 10l5.1-1.9L12 3z"></path>
             </svg>
-            <span>Итоги</span>
+            <span>ИИ</span>
             {#if summaryState.generating}
               <span class="spk-notify-dot warn" aria-hidden="true" title="Идёт формирование итогов"></span>
             {:else if summaryState.record}
@@ -952,7 +950,27 @@ const onWindowKey = (e: KeyboardEvent): void => {
           bind:this={summaryPanelEl}
         >
           <div class="summary-drawer-top">
-            <span id="summary-drawer-title" class="card-title">Итоги встречи</span>
+            <div class="summary-panel-tabs" role="tablist" aria-label="Режим панели ИИ">
+              <button
+                type="button"
+                id="summary-drawer-title"
+                role="tab"
+                aria-selected={summaryTab === 'summary'}
+                class="summary-panel-tab {summaryTab === 'summary' ? 'active' : ''}"
+                onclick={() => (summaryTab = 'summary')}
+              >
+                Итоги
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={summaryTab === 'qa'}
+                class="summary-panel-tab {summaryTab === 'qa' ? 'active' : ''}"
+                onclick={() => (summaryTab = 'qa')}
+              >
+                Диалог
+              </button>
+            </div>
             <button
               class="btn-close-page"
               aria-label="Скрыть панель итогов"
@@ -962,15 +980,26 @@ const onWindowKey = (e: KeyboardEvent): void => {
               ✕
             </button>
           </div>
-          <SummaryPanel
-            file={ui.currentTranscriptPath}
-            transcriptMarkdown={buildFullTranscriptMarkdown}
-            utterances={transcript.utterances}
-            activeEvidenceKey={selectedEvidence?.key ?? ''}
-            {playingEvidenceKey}
-            onselectevidence={selectEvidence}
-            ontoggleplay={togglePlayEvidence}
-          />
+          {#if summaryTab === 'summary'}
+            <SummaryPanel
+              file={ui.currentTranscriptPath}
+              transcriptMarkdown={buildFullTranscriptMarkdown}
+              utterances={transcript.utterances}
+              activeEvidenceKey={selectedEvidence?.key ?? ''}
+              {playingEvidenceKey}
+              onselectevidence={selectEvidence}
+              ontoggleplay={togglePlayEvidence}
+            />
+          {:else}
+            <QaPanel
+              file={ui.currentTranscriptPath}
+              utterances={transcript.utterances}
+              activeEvidenceKey={selectedEvidence?.key ?? ''}
+              {playingEvidenceKey}
+              onselectevidence={selectEvidence}
+              ontoggleplay={togglePlayEvidence}
+            />
+          {/if}
         </div>
       {/if}
 
@@ -1043,5 +1072,29 @@ const onWindowKey = (e: KeyboardEvent): void => {
     opacity: 0.5;
     cursor: default;
     background: transparent;
+  }
+  .summary-panel-tabs {
+    display: inline-flex;
+    align-items: center;
+    gap: 14px;
+  }
+  .summary-panel-tab {
+    border: none;
+    border-bottom: 2px solid transparent;
+    background: transparent;
+    padding: 4px 0;
+    font-size: 13px;
+    font-weight: 500;
+    color: var(--text-muted);
+    cursor: pointer;
+    transition: color 0.15s ease, border-color 0.15s ease;
+  }
+  .summary-panel-tab:hover {
+    color: var(--text-primary);
+  }
+  .summary-panel-tab.active {
+    color: var(--text-primary);
+    font-weight: 600;
+    border-bottom-color: var(--text-primary);
   }
 </style>

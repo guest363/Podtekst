@@ -10,6 +10,7 @@ mod merge;
 mod rerank;
 mod rules;
 mod verify;
+pub(crate) use rerank::Bm25Index;
 use rerank::{dialogue_window, ItemEval, NEURAL_PLAIN_MIN_PROB};
 pub(crate) use rules::condition_supported;
 pub(crate) use rules::find_date_time_turn;

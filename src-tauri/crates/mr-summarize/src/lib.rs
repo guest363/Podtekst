@@ -10,6 +10,7 @@ mod noise;
 pub mod parse;
 pub mod preset;
 pub mod prompt;
+pub mod qa;
 pub mod structured;
 pub mod text;
 

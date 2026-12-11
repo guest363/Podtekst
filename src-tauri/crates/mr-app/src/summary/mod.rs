@@ -10,6 +10,7 @@ mod job;
 mod memory;
 mod pipeline;
 mod process;
+pub mod qa;
 mod runner;
 mod runtime_locator;
 mod sidecar;

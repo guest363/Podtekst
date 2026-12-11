@@ -1,4 +1,4 @@
-use std::io::Read;
+use std::io::{Read, Write};
 
 use serde_json::{json, Value};
 
@@ -285,6 +285,56 @@ pub(super) fn dispatch(
             }
             Ok(())
         }
+        (tiny_http::Method::Post, "/api/qa/ask") => {
+            match read_json(&mut request) {
+                Ok(body) => {
+                    let history = body
+                        .get("history")
+                        .and_then(|v| {
+                            serde_json::from_value::<Vec<mr_summarize::qa::QaMessage>>(v.clone())
+                                .ok()
+                        })
+                        .unwrap_or_default();
+                    let input = summary::qa::QaInput {
+                        file: body
+                            .get("file")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_string(),
+                        question: body
+                            .get("question")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_string(),
+                        history,
+                    };
+                    match summary::qa::prepare(input, recording) {
+                        Ok(prepared) => {
+                            let mut out = request.into_writer();
+                            let headers = b"HTTP/1.1 200 OK\r\n\
+                                Content-Type: text/event-stream; charset=utf-8\r\n\
+                                Cache-Control: no-cache\r\n\
+                                Connection: close\r\n\r\n";
+                            if out.write_all(headers).and_then(|_| out.flush()).is_ok() {
+                                summary::qa::stream(prepared, |ev| {
+                                    out.write_all(ev.to_sse().as_bytes())
+                                        .and_then(|_| out.flush())
+                                        .is_ok()
+                                });
+                            }
+                        }
+                        Err(error) => error_response(request, error),
+                    }
+                }
+                Err(error) => error_response(request, error),
+            }
+            Ok(())
+        }
+        (tiny_http::Method::Post, "/api/qa/cancel") => {
+            let cancelled = summary::qa::cancel();
+            json_response(request, json!({"ok": true, "cancelled": cancelled}), 200);
+            Ok(())
+        }
         (
             _,
             "/api/summary"
@@ -297,7 +347,9 @@ pub(super) fn dispatch(
             | "/api/summary/gpu/install"
             | "/api/summary/gpu/cancel"
             | "/api/summary/gpu/remove"
-            | "/api/summary/settings",
+            | "/api/summary/settings"
+            | "/api/qa/ask"
+            | "/api/qa/cancel",
         ) => {
             error_response(
                 request,

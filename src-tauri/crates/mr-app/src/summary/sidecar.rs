@@ -393,6 +393,32 @@ impl SidecarBackend {
         Ok(text)
     }
 
+    pub(super) fn generate_streaming(
+        &mut self,
+        req: &GenerateRequest,
+        cancel: &CancelToken,
+        on_prefill: &mut dyn FnMut(u64, u64),
+        on_delta: &mut dyn FnMut(&str),
+    ) -> Result<String, BackendError> {
+        let (port, token) = self.connection(req, cancel)?;
+        let mut noop = |_| {};
+        let (text, truncated) = send_completion_with_delta(
+            &self.http_generate,
+            port,
+            &token,
+            req,
+            cancel,
+            &mut noop,
+            Some(on_prefill),
+            Some(on_delta),
+        )
+        .inspect_err(|_| {
+            self.probed = None;
+        })?;
+        self.record_truncation(truncated);
+        Ok(text)
+    }
+
     fn record_truncation(&mut self, truncated: bool) {
         self.last_truncated = truncated;
         if truncated {
@@ -410,6 +436,20 @@ fn send_completion(
     cancel: &CancelToken,
     on_event: &mut dyn FnMut(BackendEvent),
 ) -> Result<(String, bool), BackendError> {
+    send_completion_with_delta(agent, port, token, req, cancel, on_event, None, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn send_completion_with_delta(
+    agent: &ureq::Agent,
+    port: u16,
+    token: &str,
+    req: &GenerateRequest,
+    cancel: &CancelToken,
+    on_event: &mut dyn FnMut(BackendEvent),
+    on_prefill: Option<&mut dyn FnMut(u64, u64)>,
+    on_delta: Option<&mut dyn FnMut(&str)>,
+) -> Result<(String, bool), BackendError> {
     let response = agent
         .post(&format!("http://127.0.0.1:{port}/v1/chat/completions"))
         .set("Content-Type", "application/json")
@@ -423,8 +463,15 @@ fn send_completion(
     });
     let cap = stream_cap(req.max_tokens);
     let reader = BufReader::new(response.into_reader().take(cap as u64 + 1));
-    let (text, finish_reason) =
-        read_stream_with_meta(reader, req.max_tokens, cap, cancel, on_event)?;
+    let (text, finish_reason) = read_stream_inner(
+        reader,
+        req.max_tokens,
+        cap,
+        cancel,
+        on_event,
+        on_prefill,
+        on_delta,
+    )?;
     let truncated = finish_reason.as_deref() == Some("length");
     Ok((sanitize_output(&text), truncated))
 }
@@ -466,12 +513,25 @@ fn completion_body(req: &GenerateRequest, include_grammar: bool) -> serde_json::
     body
 }
 
+#[cfg(test)]
 fn read_stream_with_meta<R: BufRead>(
     reader: R,
     max_tokens: u32,
     cap: usize,
     cancel: &CancelToken,
     on_event: &mut dyn FnMut(BackendEvent),
+) -> Result<(String, Option<String>), BackendError> {
+    read_stream_inner(reader, max_tokens, cap, cancel, on_event, None, None)
+}
+
+fn read_stream_inner<R: BufRead>(
+    reader: R,
+    max_tokens: u32,
+    cap: usize,
+    cancel: &CancelToken,
+    on_event: &mut dyn FnMut(BackendEvent),
+    mut on_prefill: Option<&mut dyn FnMut(u64, u64)>,
+    mut on_delta: Option<&mut dyn FnMut(&str)>,
 ) -> Result<(String, Option<String>), BackendError> {
     let mut text = String::new();
     let mut bytes = 0usize;
@@ -502,6 +562,13 @@ fn read_stream_with_meta<R: BufRead>(
             .filter(|processed| *processed > prefilled)
         {
             prefilled = processed;
+            if let Some(cb) = on_prefill.as_deref_mut() {
+                let total = value
+                    .pointer("/prompt_progress/total")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(processed);
+                cb(processed, total);
+            }
             on_event(BackendEvent {
                 phase: Phase::Generate,
                 tokens_done: done,
@@ -519,6 +586,9 @@ fn read_stream_with_meta<R: BufRead>(
             .and_then(|v| v.as_str())
         {
             text.push_str(delta);
+            if let Some(cb) = on_delta.as_deref_mut() {
+                cb(delta);
+            }
             done += 1;
             if done.is_multiple_of(8) {
                 on_event(BackendEvent {

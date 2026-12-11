@@ -273,6 +273,13 @@ pub fn generate(input: &GenerateInput, recording: bool) -> Result<StartOutcome, 
             "Устанавливается ускорение GPU. Дождитесь окончания.",
         ));
     }
+    if super::qa::is_active() {
+        return Err(ApiError::new(
+            409,
+            "busy_qa",
+            "Сейчас формируется ответ в диалоге. Дождитесь окончания.",
+        ));
+    }
     let preset = super::catalog::resolve_preset(&input.preset_id)
         .ok_or_else(|| ApiError::new(400, "invalid_preset", "Неизвестный шаблон."))?;
     let detail = Detail::parse(&input.detail)
@@ -298,6 +305,13 @@ pub fn generate(input: &GenerateInput, recording: bool) -> Result<StartOutcome, 
             409,
             "gpu_installing",
             "Устанавливается ускорение GPU. Дождитесь окончания.",
+        ));
+    }
+    if super::qa::is_active() {
+        return Err(ApiError::new(
+            409,
+            "busy_qa",
+            "Сейчас формируется ответ в диалоге. Дождитесь окончания.",
         ));
     }
     let source = super::cache::read(&paths).map_err(ApiError::store)?;
