@@ -20,6 +20,16 @@ import { openTranscript } from '../lib/ui.svelte.ts'
 let copiedId = $state<number | null>(null)
 let copiedTimer: ReturnType<typeof setTimeout> | null = null
 let activeChunkKey = $state<string | null>(null)
+let speakerMenuOpen = $state(false)
+
+const pickSpeaker = (name: string): void => {
+  kbState.speaker = name
+  speakerMenuOpen = false
+}
+
+const onWindowKeydown = (e: KeyboardEvent): void => {
+  if (e.key === 'Escape' && speakerMenuOpen) speakerMenuOpen = false
+}
 
 onMount(() => {
   void loadKbStatus()
@@ -119,6 +129,8 @@ const entryMeta = (entry: KbHistoryEntry): string => {
 }
 </script>
 
+<svelte:window onkeydown={onWindowKeydown} />
+
 <section class="kb-tab" aria-label="Поиск по записям">
   <div class="kb-toolbar">
     <div class="kb-search-row">
@@ -164,16 +176,64 @@ const entryMeta = (entry: KbHistoryEntry): string => {
 
     <div class="kb-filter-row">
       <div class="kb-filter-left">
-        <select
-          class="kb-select"
-          aria-label="Фильтр по спикеру"
-          bind:value={kbState.speaker}
-        >
-          <option value="">Все спикеры</option>
-          {#each speakerOptions as name (name)}
-            <option value={name}>{name}</option>
-          {/each}
-        </select>
+        <div class="kb-speaker-menu">
+          <button
+            type="button"
+            class="btn-secondary btn-sm kb-speaker-trigger"
+            aria-haspopup="listbox"
+            aria-expanded={speakerMenuOpen}
+            aria-label="Фильтр по спикеру"
+            onclick={() => (speakerMenuOpen = !speakerMenuOpen)}
+          >
+            <span class="kb-speaker-label">{kbState.speaker || 'Все спикеры'}</span>
+            <span class="kb-speaker-chevron {speakerMenuOpen ? 'open' : ''}" aria-hidden="true">
+              <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+                <polyline points="6 9 12 15 18 9" />
+              </svg>
+            </span>
+          </button>
+
+          {#if speakerMenuOpen}
+            <button
+              type="button"
+              class="kb-menu-backdrop"
+              aria-label="Закрыть список спикеров"
+              onclick={() => (speakerMenuOpen = false)}
+            ></button>
+            <div class="speaker-select-popover kb-speaker-popover" role="listbox" aria-label="Спикеры">
+              <button
+                type="button"
+                role="option"
+                aria-selected={kbState.speaker === ''}
+                class="speaker-select-item {kbState.speaker === '' ? 'is-selected' : ''}"
+                onclick={() => pickSpeaker('')}
+              >
+                <span class="speaker-select-item-left">
+                  <span class="speaker-select-item-name">Все спикеры</span>
+                </span>
+                {#if kbState.speaker === ''}
+                  <span class="kb-check" aria-hidden="true">✓</span>
+                {/if}
+              </button>
+              {#each speakerOptions as name (name)}
+                <button
+                  type="button"
+                  role="option"
+                  aria-selected={kbState.speaker === name}
+                  class="speaker-select-item {kbState.speaker === name ? 'is-selected' : ''}"
+                  onclick={() => pickSpeaker(name)}
+                >
+                  <span class="speaker-select-item-left">
+                    <span class="speaker-select-item-name">{name}</span>
+                  </span>
+                  {#if kbState.speaker === name}
+                    <span class="kb-check" aria-hidden="true">✓</span>
+                  {/if}
+                </button>
+              {/each}
+            </div>
+          {/if}
+        </div>
 
         {#if kbState.entries.length > 0 && !busy}
           <button type="button" class="kb-btn-ghost" onclick={clearKbHistory}>
@@ -401,39 +461,39 @@ const entryMeta = (entry: KbHistoryEntry): string => {
   .kb-input-wrap {
     flex: 1 1 280px;
     min-width: 0;
-    position: relative;
     display: flex;
     align-items: center;
+    gap: 8px;
+    height: 36px;
+    padding: 0 12px;
+    background: rgba(15, 30, 51, 0.04);
+    border: 1px solid var(--border-card);
+    border-radius: var(--radius-pill);
+    transition: background 160ms ease, border-color 160ms ease, box-shadow 160ms ease;
+  }
+
+  .kb-input-wrap:focus-within {
+    background: #fff;
+    border-color: var(--accent-blue);
+    box-shadow: 0 0 0 3px rgba(36, 86, 198, 0.1);
   }
 
   .kb-search-ico {
-    position: absolute;
-    left: 11px;
+    flex-shrink: 0;
     color: var(--text-faint);
     pointer-events: none;
   }
 
   .kb-input {
     width: 100%;
-    height: 36px;
-    padding: 0 12px 0 34px;
+    height: 100%;
+    padding: 0;
+    border: 0;
+    outline: none;
+    background: transparent;
     font: inherit;
     font-size: 13px;
     color: var(--text-primary);
-    background: var(--bg-inset);
-    border: 1px solid var(--border-card);
-    border-radius: var(--radius-inner);
-    transition: border-color 140ms ease, background 140ms ease;
-  }
-
-  .kb-input:focus {
-    background: var(--bg-canvas);
-    border-color: var(--accent-blue);
-  }
-
-  .kb-input:focus-visible {
-    outline: 2px solid var(--accent-blue);
-    outline-offset: 1px;
   }
 
   .kb-btn-group {
@@ -536,17 +596,64 @@ const entryMeta = (entry: KbHistoryEntry): string => {
     flex-wrap: wrap;
   }
 
-  .kb-select {
-    font: inherit;
+  .kb-speaker-menu {
+    position: relative;
+    display: inline-flex;
+  }
+
+  .kb-speaker-trigger {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    max-width: 240px;
+  }
+
+  .kb-speaker-label {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .kb-speaker-chevron {
+    display: inline-flex;
+    align-items: center;
+    color: var(--text-faint);
+    transition: transform 160ms var(--ease-spring);
+  }
+
+  .kb-speaker-chevron.open {
+    transform: rotate(180deg);
+  }
+
+  .kb-menu-backdrop {
+    position: fixed;
+    inset: 0;
+    z-index: 69;
+    border: 0;
+    background: transparent;
+    cursor: default;
+  }
+
+  .kb-speaker-popover {
+    position: absolute;
+    top: calc(100% + 4px);
+    left: 0;
+    min-width: 210px;
+    max-width: min(280px, calc(100vw - 24px));
+    max-height: 260px;
+    overflow-y: auto;
+  }
+
+  .kb-speaker-popover .speaker-select-item.is-selected {
+    background: #eef3fe;
+    color: var(--accent-blue);
+    font-weight: 500;
+  }
+
+  .kb-check {
     font-size: 12px;
-    height: 28px;
-    padding: 0 24px 0 10px;
-    color: var(--text-primary);
-    background: var(--bg-canvas);
-    border: 1px solid var(--border-card);
-    border-radius: var(--radius-pill);
-    cursor: pointer;
-    max-width: 220px;
+    color: var(--accent-blue);
+    flex-shrink: 0;
   }
 
   .kb-status-pill {
@@ -942,7 +1049,7 @@ const entryMeta = (entry: KbHistoryEntry): string => {
   .kb-btn-stop:focus-visible,
   .kb-btn-reindex:focus-visible,
   .kb-btn-ghost:focus-visible,
-  .kb-select:focus-visible,
+  .kb-speaker-trigger:focus-visible,
   .kb-entry-head:focus-visible,
   .kb-copy-btn:focus-visible,
   .kb-cite-pill:focus-visible,
