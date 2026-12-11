@@ -1,17 +1,3 @@
-import { readJsonSafe } from './api'
-
-export type KbStrategy = 'hybrid' | 'bm25' | 'vector'
-
-export type KbStatus = {
-  indexed_meetings: number
-  total_meetings: number
-  total_chunks: number
-  vectors_ready: boolean
-  indexing: boolean
-  embedder_ready?: boolean
-  vector_chunks?: number
-}
-
 export type KbChunk = {
   id: number
   file: string
@@ -31,108 +17,91 @@ export type KbChunk = {
   score: number
 }
 
-type KbStatusResponse = KbStatus & { ok?: boolean; error?: string }
-type KbReindexResponse = {
-  ok?: boolean
-  indexed_meetings?: number
-  total_chunks?: number
-  error?: string
-}
-type KbSearchResponse = {
-  ok?: boolean
-  strategy_used?: string
-  vectors_ready?: boolean
-  total_chunks?: number
-  results?: KbChunk[]
-  error?: string
+export type KbStatus = {
+  indexed_meetings: number
+  total_meetings: number
+  total_chunks: number
+  vectors_ready: boolean
+  indexing: boolean
+  embedder_ready?: boolean
+  vector_chunks?: number
 }
 
-let activeSearchController: AbortController | null = null
+export type KbHistoryEntry = {
+  id: number
+  query: string
+  kind: 'ask' | 'search'
+  speaker: string
+  answer: string
+  citedChunks: number[]
+  results: KbChunk[]
+  stageLabel: string
+  stagePct: number | null
+  loading: boolean
+  error: string
+  collapsed: boolean
+}
+
+let nextEntryId = 1
 let activeAskController: AbortController | null = null
+let activeSearchController: AbortController | null = null
 
 export const kbState = $state<{
   status: KbStatus | null
+  statusLoading: boolean
   reindexing: boolean
   query: string
-  strategy: KbStrategy
   speaker: string
-  results: KbChunk[]
-  answer: string
-  citedChunks: number[]
-  stageLabel: string
-  stagePct: number | null
+  entries: KbHistoryEntry[]
   searching: boolean
   asking: boolean
-  hasSearched: boolean
-  error: string
-  vectorsReady: boolean
-  strategyUsed: string
 }>({
   status: null,
+  statusLoading: false,
   reindexing: false,
   query: '',
-  strategy: 'hybrid',
   speaker: '',
-  results: [],
-  answer: '',
-  citedChunks: [],
-  stageLabel: '',
-  stagePct: null,
+  entries: [],
   searching: false,
   asking: false,
-  hasSearched: false,
-  error: '',
-  vectorsReady: false,
-  strategyUsed: '',
 })
 
-const isKbChunk = (v: unknown): v is KbChunk =>
-  typeof v === 'object' && v !== null && typeof (v as KbChunk).file === 'string'
+const parseStatus = (body: Record<string, unknown>): KbStatus => ({
+  indexed_meetings: typeof body.indexed_meetings === 'number' ? body.indexed_meetings : 0,
+  total_meetings: typeof body.total_meetings === 'number' ? body.total_meetings : 0,
+  total_chunks: typeof body.total_chunks === 'number' ? body.total_chunks : 0,
+  vectors_ready: Boolean(body.vectors_ready),
+  indexing: Boolean(body.indexing),
+  embedder_ready: typeof body.embedder_ready === 'boolean' ? body.embedder_ready : undefined,
+  vector_chunks: typeof body.vector_chunks === 'number' ? body.vector_chunks : undefined,
+})
 
 export const loadKbStatus = async (): Promise<void> => {
+  kbState.statusLoading = true
   try {
-    const r = await fetch('/api/kb/status')
-    if (!r.ok) return
-    const d = await readJsonSafe<KbStatusResponse>(r)
-    kbState.status = {
-      indexed_meetings: Number(d.indexed_meetings ?? 0),
-      total_meetings: Number(d.total_meetings ?? 0),
-      total_chunks: Number(d.total_chunks ?? 0),
-      vectors_ready: Boolean(d.vectors_ready),
-      indexing: Boolean(d.indexing),
-      embedder_ready: typeof d.embedder_ready === 'boolean' ? d.embedder_ready : undefined,
-      vector_chunks: typeof d.vector_chunks === 'number' ? d.vector_chunks : undefined,
-    }
-    kbState.vectorsReady = Boolean(d.vectors_ready)
+    const res = await fetch('/api/kb/status')
+    if (!res.ok) return
+    const body = (await res.json()) as Record<string, unknown>
+    kbState.status = parseStatus(body)
   } catch {
-    // Сервер может быть временно недоступен — оставляем последнее состояние.
+    // статус обновится при следующем запросе
+  } finally {
+    kbState.statusLoading = false
   }
 }
 
 export const reindexKb = async (): Promise<void> => {
   if (kbState.reindexing) return
   kbState.reindexing = true
-  kbState.error = ''
   try {
-    const r = await fetch('/api/kb/reindex', { method: 'POST' })
-    const d = await readJsonSafe<KbReindexResponse>(r)
-    if (!r.ok || d.ok === false) {
-      kbState.error = d.error || `Не удалось обновить индекс (${r.status}).`
-      return
+    const res = await fetch('/api/kb/reindex', { method: 'POST' })
+    if (res.ok) {
+      await loadKbStatus()
     }
-    await loadKbStatus()
   } catch {
-    kbState.error = 'Не удалось связаться с локальным сервером.'
+    // тихий сбой: статус останется прежним
   } finally {
     kbState.reindexing = false
-  }
-}
-
-export const setStrategy = (next: KbStrategy): void => {
-  if (kbState.strategy === next) return
-  kbState.strategy = next
-  if (kbState.query.trim() && !kbState.asking) {
-    void searchKb()
   }
 }
 
@@ -143,70 +112,93 @@ export const stopKb = (): void => {
   }
   if (kbState.asking) {
     kbState.asking = false
-    kbState.stageLabel = ''
-    kbState.stagePct = null
+    for (const e of kbState.entries) {
+      if (e.loading) e.loading = false
+    }
     void fetch('/api/kb/cancel', { method: 'POST' }).catch(() => {})
   }
 }
 
-const buildPayload = (
-  query: string,
-  limit = 12,
-): { query: string; strategy: KbStrategy; speaker?: string; limit: number } => {
-  const speaker = kbState.speaker.trim()
-  return {
-    query,
-    strategy: kbState.strategy,
-    ...(speaker ? { speaker } : {}),
-    limit,
+export const toggleKbEntry = (id: number): void => {
+  const entry = kbState.entries.find((e) => e.id === id)
+  if (entry) entry.collapsed = !entry.collapsed
+}
+
+export const clearKbHistory = (): void => {
+  stopKb()
+  kbState.entries = []
+}
+
+const pushEntry = (query: string, kind: 'ask' | 'search', speaker: string): KbHistoryEntry => {
+  // Автоматически сворачиваем предыдущие вопросы при появлении нового.
+  for (const prev of kbState.entries) {
+    prev.collapsed = true
   }
+  const entry: KbHistoryEntry = {
+    id: nextEntryId++,
+    query,
+    kind,
+    speaker,
+    answer: '',
+    citedChunks: [],
+    results: [],
+    stageLabel: kind === 'ask' ? 'Ищу по записям…' : '',
+    stagePct: null,
+    loading: true,
+    error: '',
+    collapsed: false,
+  }
+  kbState.entries.unshift(entry)
+  return kbState.entries[0]
 }
 
 export const searchKb = async (rawQuery = kbState.query): Promise<void> => {
   const query = rawQuery.trim()
   if (!query) return
   kbState.query = query
-  stopKb()
+
   if (activeSearchController) {
     activeSearchController.abort()
     activeSearchController = null
   }
 
+  const entry = pushEntry(query, 'search', kbState.speaker)
   const controller = new AbortController()
   activeSearchController = controller
   kbState.searching = true
-  kbState.error = ''
-  kbState.answer = ''
-  kbState.citedChunks = []
-  kbState.stageLabel = ''
-  kbState.stagePct = null
 
   try {
-    const r = await fetch('/api/kb/search', {
+    const res = await fetch('/api/kb/search', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(buildPayload(query)),
+      body: JSON.stringify({
+        query,
+        strategy: 'hybrid',
+        speaker: kbState.speaker || undefined,
+        limit: 12,
+      }),
       signal: controller.signal,
     })
-    const d = await readJsonSafe<KbSearchResponse>(r)
-    if (activeSearchController !== controller) return
-    if (!r.ok || d.ok === false) {
-      kbState.error = d.error || `Ошибка поиска (${r.status}).`
+
+    const body = (await res.json().catch(() => ({}))) as Record<string, unknown>
+    if (!res.ok) {
+      entry.error = typeof body.error === 'string' ? body.error : `Ошибка поиска (${res.status}).`
       return
     }
-    kbState.results = Array.isArray(d.results) ? d.results.filter(isKbChunk) : []
-    kbState.strategyUsed = d.strategy_used || kbState.strategy
-    if (typeof d.vectors_ready === 'boolean') kbState.vectorsReady = d.vectors_ready
-    kbState.hasSearched = true
-    if (typeof d.total_chunks === 'number' && d.total_chunks !== kbState.status?.total_chunks) {
+    if (Array.isArray(body.results)) {
+      entry.results = body.results as KbChunk[]
+    }
+    if (
+      typeof body.total_chunks === 'number' &&
+      body.total_chunks !== kbState.status?.total_chunks
+    ) {
       void loadKbStatus()
     }
   } catch (err) {
     if (err instanceof DOMException && err.name === 'AbortError') return
-    if (activeSearchController === controller) {
-      kbState.error = 'Не удалось связаться с локальным сервером.'
-    }
+    entry.error = 'Не удалось выполнить поиск по записям.'
   } finally {
+    entry.loading = false
     if (activeSearchController === controller) {
       activeSearchController = null
       kbState.searching = false
@@ -225,20 +217,21 @@ export const askKb = async (rawQuery = kbState.query): Promise<void> => {
     kbState.searching = false
   }
 
+  const entry = pushEntry(query, 'ask', kbState.speaker)
   const controller = new AbortController()
   activeAskController = controller
   kbState.asking = true
-  kbState.error = ''
-  kbState.answer = ''
-  kbState.citedChunks = []
-  kbState.stageLabel = 'Ищу фрагменты по архиву…'
-  kbState.stagePct = null
 
   try {
     const res = await fetch('/api/kb/ask', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(buildPayload(query)),
+      body: JSON.stringify({
+        query,
+        strategy: 'hybrid',
+        speaker: kbState.speaker || undefined,
+        limit: 12,
+      }),
       signal: controller.signal,
     })
 
@@ -250,12 +243,12 @@ export const askKb = async (rawQuery = kbState.query): Promise<void> => {
       } catch {
         // оставляем дефолтное сообщение
       }
-      if (activeAskController === controller) kbState.error = msg
+      entry.error = msg
       return
     }
 
     if (!res.body) {
-      if (activeAskController === controller) kbState.error = 'Сервер вернул пустой поток ответа.'
+      entry.error = 'Сервер вернул пустой поток ответа.'
       return
     }
 
@@ -266,7 +259,7 @@ export const askKb = async (rawQuery = kbState.query): Promise<void> => {
     let finished = false
 
     const handleFrame = (name: string, rawData: string): void => {
-      if (!rawData || activeAskController !== controller) return
+      if (!rawData) return
       let data: Record<string, unknown>
       try {
         data = JSON.parse(rawData) as Record<string, unknown>
@@ -274,35 +267,40 @@ export const askKb = async (rawQuery = kbState.query): Promise<void> => {
         return
       }
       if (name === 'stage') {
-        if (typeof data.label === 'string') kbState.stageLabel = data.label
-        kbState.stagePct = typeof data.pct === 'number' ? data.pct : null
+        if (typeof data.label === 'string') entry.stageLabel = data.label
+        entry.stagePct = typeof data.pct === 'number' ? data.pct : null
       } else if (name === 'meta') {
-        if (typeof data.strategy_used === 'string') kbState.strategyUsed = data.strategy_used
-        if (typeof data.vectors_ready === 'boolean') kbState.vectorsReady = data.vectors_ready
         if (Array.isArray(data.chunks)) {
-          kbState.results = data.chunks.filter(isKbChunk)
-          kbState.hasSearched = true
+          entry.results = data.chunks as KbChunk[]
         }
         if ((kbState.status?.total_chunks ?? 0) === 0) {
           void loadKbStatus()
         }
       } else if (name === 'delta') {
-        kbState.stageLabel = ''
-        kbState.stagePct = null
-        if (typeof data.text === 'string') kbState.answer += data.text
+        entry.stageLabel = ''
+        entry.stagePct = null
+        if (typeof data.text === 'string') entry.answer += data.text
       } else if (name === 'done') {
-        kbState.stageLabel = ''
-        kbState.stagePct = null
-        if (typeof data.text === 'string') kbState.answer = data.text
+        entry.stageLabel = ''
+        entry.stagePct = null
+        if (typeof data.text === 'string') entry.answer = data.text
         if (Array.isArray(data.cited_chunks)) {
-          kbState.citedChunks = data.cited_chunks.filter((v): v is number => typeof v === 'number')
+          entry.citedChunks = data.cited_chunks.filter((v): v is number => typeof v === 'number')
         }
         finished = true
+        entry.loading = false
+        if (activeAskController === controller) {
+          kbState.asking = false
+        }
       } else if (name === 'error') {
-        kbState.stageLabel = ''
-        kbState.stagePct = null
-        kbState.error = typeof data.error === 'string' ? data.error : 'Не удалось получить ответ.'
+        entry.stageLabel = ''
+        entry.stagePct = null
+        entry.error = typeof data.error === 'string' ? data.error : 'Не удалось получить ответ.'
         finished = true
+        entry.loading = false
+        if (activeAskController === controller) {
+          kbState.asking = false
+        }
       }
     }
 
@@ -322,26 +320,22 @@ export const askKb = async (rawQuery = kbState.query): Promise<void> => {
         }
       }
     }
-
     if (finished) {
       void reader.cancel().catch(() => {})
-    } else if (activeAskController === controller && !kbState.error && !kbState.answer.trim()) {
-      kbState.error = 'Соединение прервалось до завершения ответа.'
+    } else if (!entry.error && !entry.answer.trim()) {
+      entry.error = 'Соединение прервалось до завершения ответа.'
     }
   } catch (err) {
     if (err instanceof DOMException && err.name === 'AbortError') {
-      if (activeAskController === controller && !kbState.answer.trim()) {
-        kbState.error = 'Генерация остановлена.'
-      }
-    } else if (activeAskController === controller) {
-      kbState.error = 'Не удалось связаться с локальным сервером.'
+      if (!entry.answer.trim()) entry.error = 'Генерация остановлена.'
+    } else {
+      entry.error = 'Не удалось связаться с локальным сервером.'
     }
   } finally {
+    entry.loading = false
     if (activeAskController === controller) {
       activeAskController = null
       kbState.asking = false
-      kbState.stageLabel = ''
-      kbState.stagePct = null
     }
   }
 }

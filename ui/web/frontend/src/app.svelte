@@ -166,7 +166,7 @@ const activePresetWords = $derived(
 const TAB_TITLES: Record<string, string> = {
   studio: 'Запись',
   queue: 'Очередь',
-  kb: 'База знаний',
+  kb: 'Поиск',
   people: 'Участники',
   dict: 'Словарь',
   templates: 'Шаблоны',
@@ -313,7 +313,7 @@ onMount(() => {
             <circle cx="11" cy="11" r="7" />
             <line x1="21" y1="21" x2="16.65" y2="16.65" />
           </svg>
-          <span class="sidebar-btn-label">Поиск и ИИ</span>
+          <span class="sidebar-btn-label">Поиск</span>
         </button>
 
         <button
@@ -594,7 +594,7 @@ onMount(() => {
             <circle cx="11" cy="11" r="7" />
             <line x1="21" y1="21" x2="16.65" y2="16.65" />
           </svg>
-          <span>База</span>
+          <span>Поиск</span>
         </button>
 
         <button
