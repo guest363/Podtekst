@@ -8,6 +8,8 @@ export type KbStatus = {
   total_chunks: number
   vectors_ready: boolean
   indexing: boolean
+  embedder_ready?: boolean
+  vector_chunks?: number
 }
 
 export type KbChunk = {
@@ -96,6 +98,8 @@ export const loadKbStatus = async (): Promise<void> => {
       total_chunks: Number(d.total_chunks ?? 0),
       vectors_ready: Boolean(d.vectors_ready),
       indexing: Boolean(d.indexing),
+      embedder_ready: typeof d.embedder_ready === 'boolean' ? d.embedder_ready : undefined,
+      vector_chunks: typeof d.vector_chunks === 'number' ? d.vector_chunks : undefined,
     }
     kbState.vectorsReady = Boolean(d.vectors_ready)
   } catch {
@@ -119,6 +123,14 @@ export const reindexKb = async (): Promise<void> => {
     kbState.error = 'Не удалось связаться с локальным сервером.'
   } finally {
     kbState.reindexing = false
+  }
+}
+
+export const setStrategy = (next: KbStrategy): void => {
+  if (kbState.strategy === next) return
+  kbState.strategy = next
+  if (kbState.query.trim() && !kbState.asking) {
+    void searchKb()
   }
 }
 

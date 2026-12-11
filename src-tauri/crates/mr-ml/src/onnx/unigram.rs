@@ -146,6 +146,16 @@ impl UnigramTokenizer {
         self.pad_id
     }
 
+    pub fn encode_single(&self, text: &str, max_len: usize) -> Vec<i64> {
+        let ids = self.encode_text(text);
+        let take = ids.len().min(max_len.saturating_sub(2));
+        let mut out = Vec::with_capacity(take + 2);
+        out.push(self.bos_id);
+        out.extend_from_slice(&ids[..take]);
+        out.push(self.eos_id);
+        out
+    }
+
     pub fn encode_pair(&self, query: &str, document: &str, max_len: usize) -> Vec<i64> {
         let q_ids = self.encode_text(query);
         let d_ids = self.encode_text(document);

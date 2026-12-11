@@ -395,6 +395,8 @@ pub fn sync_index(force: bool) -> Result<(usize, usize), ApiError> {
     tx.commit()
         .map_err(|_| ApiError::new(500, "kb_db_error", "Не удалось сохранить индекс."))?;
 
+    backfill_embeddings(&mut conn)?;
+
     let indexed_meetings: i64 = conn
         .query_row("SELECT COUNT(*) FROM meetings", [], |r| r.get(0))
         .unwrap_or(0);
@@ -402,6 +404,163 @@ pub fn sync_index(force: bool) -> Result<(usize, usize), ApiError> {
         .query_row("SELECT COUNT(*) FROM chunks", [], |r| r.get(0))
         .unwrap_or(0);
     Ok((indexed_meetings as usize, total_chunks as usize))
+}
+
+pub(crate) fn encode_vec(v: &[f32]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(v.len() * 4);
+    for &x in v {
+        out.extend_from_slice(&x.to_le_bytes());
+    }
+    out
+}
+
+pub(crate) fn decode_vec(bytes: &[u8]) -> Option<Vec<f32>> {
+    let (chunks, rest) = bytes.as_chunks::<4>();
+    if chunks.is_empty() || !rest.is_empty() {
+        return None;
+    }
+    Some(chunks.iter().copied().map(f32::from_le_bytes).collect())
+}
+
+pub(crate) fn dot_product(a: &[f32], b: &[f32]) -> f32 {
+    if a.len() != b.len() {
+        return 0.0;
+    }
+    a.iter().zip(b).map(|(x, y)| x * y).sum()
+}
+
+pub(crate) fn rrf_fuse(bm25_ids: &[i64], vec_ids: &[i64], k: f32) -> HashMap<i64, f32> {
+    let mut scores: HashMap<i64, f32> = HashMap::new();
+    for (rank, &id) in bm25_ids.iter().enumerate() {
+        *scores.entry(id).or_insert(0.0) += 1.0 / (k + (rank as f32) + 1.0);
+    }
+    for (rank, &id) in vec_ids.iter().enumerate() {
+        *scores.entry(id).or_insert(0.0) += 1.0 / (k + (rank as f32) + 1.0);
+    }
+    let max_score = scores.values().copied().fold(0.0_f32, f32::max);
+    if max_score > 0.0 {
+        for v in scores.values_mut() {
+            *v = (*v / max_score).clamp(0.0, 1.0);
+        }
+    }
+    scores
+}
+
+enum KbEmbedder {
+    #[cfg(feature = "onnx")]
+    Onnx(Box<mr_ml::onnx::TextEmbedder>),
+    #[cfg(any(debug_assertions, test))]
+    Fake,
+}
+
+impl KbEmbedder {
+    fn is_available() -> bool {
+        #[cfg(any(debug_assertions, test))]
+        if super::backend::fake_mode().is_some() {
+            return true;
+        }
+        #[cfg(feature = "onnx")]
+        if super::catalog::embedder_dir().is_some() {
+            return true;
+        }
+        false
+    }
+
+    fn open() -> Option<Self> {
+        #[cfg(any(debug_assertions, test))]
+        if super::backend::fake_mode().is_some() {
+            return Some(Self::Fake);
+        }
+        #[cfg(feature = "onnx")]
+        if let Some((dir, _)) = super::catalog::embedder_dir() {
+            if let Ok(embedder) = mr_ml::onnx::TextEmbedder::load(&dir) {
+                return Some(Self::Onnx(Box::new(embedder)));
+            }
+        }
+        None
+    }
+
+    fn embed(&mut self, texts: &[&str]) -> Result<Vec<Vec<f32>>, String> {
+        match self {
+            #[cfg(feature = "onnx")]
+            Self::Onnx(e) => e.embed_texts(texts),
+            #[cfg(any(debug_assertions, test))]
+            Self::Fake => Ok(texts.iter().map(|t| fake_trigram_embed(t)).collect()),
+        }
+    }
+}
+
+#[cfg(any(debug_assertions, test))]
+fn fake_trigram_embed(text: &str) -> Vec<f32> {
+    let mut v = vec![0.0_f32; 16];
+    let chars: Vec<char> = text.to_lowercase().chars().collect();
+    if chars.len() < 3 {
+        let mut h = 0xcbf29ce484222325_u64;
+        for ch in chars {
+            h ^= ch as u64;
+            h = h.wrapping_mul(0x100000001b3);
+        }
+        v[(h as usize) % 16] += 1.0;
+    } else {
+        for win in chars.windows(3) {
+            let mut h = 0xcbf29ce484222325_u64;
+            for &ch in win {
+                h ^= ch as u64;
+                h = h.wrapping_mul(0x100000001b3);
+            }
+            v[(h as usize) % 16] += 1.0;
+        }
+    }
+    let norm: f32 = v.iter().map(|x| x * x).sum::<f32>().sqrt();
+    if norm > 0.0 {
+        for x in &mut v {
+            *x /= norm;
+        }
+    }
+    v
+}
+
+fn backfill_embeddings(conn: &mut Connection) -> Result<(), ApiError> {
+    if !KbEmbedder::is_available() {
+        return Ok(());
+    }
+    let pending: Vec<(i64, String)> = {
+        let mut stmt = conn
+            .prepare("SELECT id, text FROM chunks WHERE embedding IS NULL")
+            .map_err(|_| ApiError::new(500, "kb_db_error", "Ошибка чтения чанков для векторов."))?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+            })
+            .map_err(|_| ApiError::new(500, "kb_db_error", "Ошибка чтения чанков для векторов."))?;
+        rows.flatten().collect()
+    };
+    if pending.is_empty() {
+        return Ok(());
+    }
+    let Some(mut embedder) = KbEmbedder::open() else {
+        return Ok(());
+    };
+    let db_err = |_| ApiError::new(500, "kb_db_error", "Ошибка сохранения векторов.");
+    for batch in pending.chunks(32) {
+        let texts: Vec<&str> = batch.iter().map(|(_, t)| t.as_str()).collect();
+        let Ok(vecs) = embedder.embed(&texts) else {
+            break;
+        };
+        let tx = conn.transaction().map_err(db_err)?;
+        for ((id, _), vec) in batch.iter().zip(vecs) {
+            let blob = encode_vec(&vec);
+            tx.execute(
+                "UPDATE chunks SET embedding = ?1 WHERE id = ?2",
+                params![blob, id],
+            )
+            .map_err(db_err)?;
+        }
+        tx.commit().map_err(db_err)?;
+    }
+    // Освобождаем ONNX-сессию сразу после индексации, чтобы не конкурировать с llama-server за ОЗУ.
+    drop(embedder);
+    Ok(())
 }
 
 pub fn status() -> Result<Value, ApiError> {
@@ -420,11 +579,14 @@ pub fn status() -> Result<Value, ApiError> {
             |r| r.get(0),
         )
         .unwrap_or(0);
+    let embedder_ready = KbEmbedder::is_available();
     Ok(json!({
         "indexed_meetings": indexed_meetings as usize,
         "total_meetings": total_meetings,
         "total_chunks": total_chunks as usize,
-        "vectors_ready": vectors_count > 0,
+        "vectors_ready": vectors_count > 0 && embedder_ready,
+        "embedder_ready": embedder_ready,
+        "vector_chunks": vectors_count as usize,
         "indexing": KB_INDEXING.load(Ordering::SeqCst),
     }))
 }
@@ -469,41 +631,15 @@ fn build_fts_query(query: &str) -> Option<String> {
     Some(expr)
 }
 
-pub fn search(input: &KbSearchInput) -> Result<KbSearchResponse, ApiError> {
-    let (_, total_chunks) = sync_index(false)?;
-    let conn = open_db()?;
-    let vectors_count: i64 = conn
-        .query_row(
-            "SELECT COUNT(*) FROM chunks WHERE embedding IS NOT NULL",
-            [],
-            |r| r.get(0),
-        )
-        .unwrap_or(0);
-    let vectors_ready = vectors_count > 0;
-    let strategy_used = match input.strategy.as_str() {
-        "bm25" => "bm25",
-        "vector" if vectors_ready => "vector",
-        "hybrid" if vectors_ready => "hybrid",
-        _ => "bm25",
-    }
-    .to_string();
-
-    let Some(fts_query) = build_fts_query(&input.query) else {
-        return Ok(KbSearchResponse {
-            strategy_used,
-            vectors_ready,
-            total_chunks,
-            results: Vec::new(),
-        });
+fn query_bm25(
+    conn: &Connection,
+    query: &str,
+    speaker_filter: Option<&str>,
+) -> Result<Vec<KbSearchResult>, ApiError> {
+    let Some(fts_query) = build_fts_query(query) else {
+        return Ok(Vec::new());
     };
-
-    let speaker_filter = input
-        .speaker
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_lowercase);
-    let effective_fts = match speaker_filter.as_deref().and_then(build_fts_query) {
+    let effective_fts = match speaker_filter.and_then(build_fts_query) {
         Some(spk_fts) => format!("({fts_query}) AND speakers_json:({spk_fts})"),
         None => fts_query,
     };
@@ -552,13 +688,13 @@ pub fn search(input: &KbSearchInput) -> Result<KbSearchResponse, ApiError> {
         .map_err(|_| ApiError::new(500, "kb_db_error", "Ошибка выполнения поиска."))?;
 
     for item in iter.flatten() {
-        if let Some(ref spk) = speaker_filter {
-            let matches_speaker = item
+        if let Some(spk) = speaker_filter {
+            if !item
                 .0
                 .speakers
                 .iter()
-                .any(|s| s.to_lowercase().contains(spk));
-            if !matches_speaker {
+                .any(|s| s.to_lowercase().contains(spk))
+            {
                 continue;
             }
         }
@@ -566,9 +702,9 @@ pub fn search(input: &KbSearchInput) -> Result<KbSearchResponse, ApiError> {
     }
 
     let max_raw = rows_out.iter().map(|(_, raw)| *raw).fold(0.0_f64, f64::max);
-    let mut results: Vec<KbSearchResult> = rows_out
+    Ok(rows_out
         .into_iter()
-        .take(24)
+        .take(64)
         .map(|(mut item, raw)| {
             let norm = if max_raw > 0.0 {
                 (raw / max_raw).clamp(0.0, 1.0) as f32
@@ -579,7 +715,159 @@ pub fn search(input: &KbSearchInput) -> Result<KbSearchResponse, ApiError> {
             item.score = norm;
             item
         })
-        .collect();
+        .collect())
+}
+
+fn query_vector(
+    conn: &Connection,
+    query_vec: &[f32],
+    speaker_filter: Option<&str>,
+) -> Result<Vec<KbSearchResult>, ApiError> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT c.id, c.meeting_path, m.title, m.date,
+                    c.turn_start, c.turn_end, c.time_start, c.time_end,
+                    c.speakers_json, c.text, c.embedding
+             FROM chunks c
+             JOIN meetings m ON m.path = c.meeting_path
+             WHERE c.embedding IS NOT NULL",
+        )
+        .map_err(|_| ApiError::new(500, "kb_db_error", "Ошибка векторного поиска."))?;
+
+    let iter = stmt
+        .query_map([], |row| {
+            let speakers_json: String = row.get(8)?;
+            let speakers: Vec<String> = serde_json::from_str(&speakers_json).unwrap_or_default();
+            let blob: Vec<u8> = row.get(10)?;
+            Ok((
+                KbSearchResult {
+                    id: row.get(0)?,
+                    file: row.get(1)?,
+                    title: row.get(2)?,
+                    date: row.get(3)?,
+                    turn_start: row.get::<_, i64>(4)?.max(0) as usize,
+                    turn_end: row.get::<_, i64>(5)?.max(0) as usize,
+                    time_start: row.get(6)?,
+                    time_end: row.get(7)?,
+                    speakers,
+                    text: row.get(9)?,
+                    bm25_score: 0.0,
+                    vector_score: None,
+                    rerank_score: None,
+                    score: 0.0,
+                },
+                blob,
+            ))
+        })
+        .map_err(|_| ApiError::new(500, "kb_db_error", "Ошибка векторного поиска."))?;
+
+    let mut out = Vec::new();
+    for (mut item, blob) in iter.flatten() {
+        if let Some(spk) = speaker_filter {
+            if !item.speakers.iter().any(|s| s.to_lowercase().contains(spk)) {
+                continue;
+            }
+        }
+        let Some(vec) = decode_vec(&blob) else {
+            continue;
+        };
+        let sim = dot_product(query_vec, &vec).clamp(0.0, 1.0);
+        if sim <= 0.0 {
+            continue;
+        }
+        item.vector_score = Some(sim);
+        item.score = sim;
+        out.push(item);
+    }
+    out.sort_by(|a, b| b.score.total_cmp(&a.score));
+    out.truncate(64);
+    Ok(out)
+}
+
+pub fn search(input: &KbSearchInput) -> Result<KbSearchResponse, ApiError> {
+    let (_, total_chunks) = sync_index(false)?;
+    let conn = open_db()?;
+    let vectors_count: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM chunks WHERE embedding IS NOT NULL",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap_or(0);
+    let vectors_ready = vectors_count > 0 && KbEmbedder::is_available();
+    let mut strategy_used = match input.strategy.as_str() {
+        "bm25" => "bm25",
+        "vector" if vectors_ready => "vector",
+        "hybrid" if vectors_ready => "hybrid",
+        _ => "bm25",
+    }
+    .to_string();
+
+    if input.query.trim().is_empty() {
+        return Ok(KbSearchResponse {
+            strategy_used,
+            vectors_ready,
+            total_chunks,
+            results: Vec::new(),
+        });
+    }
+
+    let speaker_filter = input
+        .speaker
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_lowercase);
+    let spk_ref = speaker_filter.as_deref();
+
+    let mut results = match strategy_used.as_str() {
+        "vector" => match embed_query(&input.query) {
+            Some(qv) => query_vector(&conn, &qv, spk_ref)?,
+            None => {
+                strategy_used = "bm25".to_string();
+                query_bm25(&conn, &input.query, spk_ref)?
+            }
+        },
+        "hybrid" => {
+            let bm25_res = query_bm25(&conn, &input.query, spk_ref)?;
+            let vec_res = match embed_query(&input.query) {
+                Some(qv) => query_vector(&conn, &qv, spk_ref)?,
+                None => {
+                    strategy_used = "bm25".to_string();
+                    Vec::new()
+                }
+            };
+            if vec_res.is_empty() {
+                bm25_res
+            } else {
+                let bm25_ids: Vec<i64> = bm25_res.iter().map(|r| r.id).collect();
+                let vec_ids: Vec<i64> = vec_res.iter().map(|r| r.id).collect();
+                let fused = rrf_fuse(&bm25_ids, &vec_ids, 60.0);
+                let mut merged: HashMap<i64, KbSearchResult> = HashMap::new();
+                for item in bm25_res {
+                    merged.insert(item.id, item);
+                }
+                for item in vec_res {
+                    if let Some(existing) = merged.get_mut(&item.id) {
+                        existing.vector_score = item.vector_score;
+                    } else {
+                        merged.insert(item.id, item);
+                    }
+                }
+                let mut combined: Vec<KbSearchResult> = merged
+                    .into_values()
+                    .map(|mut item| {
+                        item.score = fused.get(&item.id).copied().unwrap_or(0.0);
+                        item
+                    })
+                    .collect();
+                combined.sort_by(|a, b| b.score.total_cmp(&a.score));
+                combined
+            }
+        }
+        _ => query_bm25(&conn, &input.query, spk_ref)?,
+    };
+    results.truncate(24);
 
     if input.strategy != "bm25" && super::backend::fake_mode().is_none() && !results.is_empty() {
         let mut scorer = build_pair_scorer("sidecar");
@@ -593,7 +881,7 @@ pub fn search(input: &KbSearchInput) -> Result<KbSearchResponse, ApiError> {
                     for (item, sc) in results.iter_mut().zip(scores) {
                         let rr = sc.clamp(0.0, 1.0);
                         item.rerank_score = Some(rr);
-                        item.score = 0.65 * rr + 0.35 * item.bm25_score;
+                        item.score = 0.65 * rr + 0.35 * item.score;
                     }
                     results.sort_by(|a, b| b.score.total_cmp(&a.score));
                 }
@@ -610,6 +898,13 @@ pub fn search(input: &KbSearchInput) -> Result<KbSearchResponse, ApiError> {
         total_chunks,
         results,
     })
+}
+
+fn embed_query(query: &str) -> Option<Vec<f32>> {
+    let mut embedder = KbEmbedder::open()?;
+    let vec = embedder.embed(&[query]).ok()?.into_iter().next();
+    drop(embedder);
+    vec
 }
 
 pub fn prepare_ask(input: KbSearchInput, recording: bool) -> Result<PreparedKbAsk, ApiError> {
@@ -840,4 +1135,33 @@ pub fn stream_ask(prepared: PreparedKbAsk, emit: impl FnMut(KbEvent) -> bool) {
         }
     }
     backend.shutdown();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn encode_decode_and_dot_product_roundtrip() {
+        let a = vec![0.6_f32, 0.8];
+        let b = vec![0.8_f32, 0.6];
+        let bytes = encode_vec(&a);
+        assert_eq!(decode_vec(&bytes), Some(a.clone()));
+        assert_eq!(decode_vec(&[]), None);
+        assert_eq!(decode_vec(&[1, 2, 3]), None);
+        assert!((dot_product(&a, &b) - 0.96).abs() < 1e-6);
+        assert_eq!(dot_product(&a, &[1.0]), 0.0);
+    }
+
+    #[test]
+    fn rrf_fuse_ranks_shared_hits_highest() {
+        let scores = rrf_fuse(&[10, 20, 30], &[20, 40, 10], 60.0);
+        let s10 = scores[&10];
+        let s20 = scores[&20];
+        let s30 = scores[&30];
+        let s40 = scores[&40];
+        assert!((s20 - 1.0).abs() < 1e-6);
+        assert!(s10 > s30 && s10 > s40);
+        assert!(s20 >= s10);
+    }
 }

@@ -221,6 +221,26 @@ fn has_reranker_files(dir: &std::path::Path) -> bool {
     dir.join("model_int8.onnx").is_file() && dir.join("tokenizer.json").is_file()
 }
 
+pub fn embedder_dir() -> Option<(std::path::PathBuf, bool)> {
+    for key in ["MR_KB_EMBEDDER_DIR", "PODTEKST_KB_EMBEDDER_DIR"] {
+        if let Ok(value) = std::env::var(key) {
+            let dir = std::path::PathBuf::from(value);
+            if has_embedder_files(&dir) {
+                return Some((dir, true));
+            }
+        }
+    }
+    let dir = mr_models::models_dir(&crate::config::app_data_dir()).join("kb-embedder");
+    has_embedder_files(&dir).then_some((dir, false))
+}
+
+fn has_embedder_files(dir: &std::path::Path) -> bool {
+    let has_model = ["model_quantized.onnx", "model_int8.onnx", "model.onnx"]
+        .iter()
+        .any(|f| dir.join(f).is_file());
+    has_model && dir.join("tokenizer.json").is_file()
+}
+
 pub fn capabilities() -> Value {
     json!({
         "summary_supported": super::supported(),

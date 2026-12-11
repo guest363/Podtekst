@@ -8,6 +8,7 @@ import {
   loadKbStatus,
   reindexKb,
   searchKb,
+  setStrategy,
   stopKb,
 } from '../lib/kb.svelte.ts'
 import { renderMarkdown } from '../lib/markdown'
@@ -111,6 +112,12 @@ const runSearch = (): void => {
   void searchKb()
 }
 
+const pickStrategy = (next: KbStrategy): void => {
+  if (kbState.strategy === next) return
+  activeChunkIdx = null
+  setStrategy(next)
+}
+
 const onKeydown = (e: KeyboardEvent): void => {
   if (e.key === 'Enter' && !e.shiftKey) {
     e.preventDefault()
@@ -174,7 +181,7 @@ const onKeydown = (e: KeyboardEvent): void => {
             class="kb-seg-btn {kbState.strategy === strat.id ? 'active' : ''}"
             aria-pressed={kbState.strategy === strat.id}
             disabled={kbState.asking}
-            onclick={() => (kbState.strategy = strat.id)}
+            onclick={() => pickStrategy(strat.id)}
           >
             {strat.label}
           </button>
@@ -198,6 +205,14 @@ const onKeydown = (e: KeyboardEvent): void => {
       <span class="kb-status-pill">
         {#if kbState.status}
           {kbState.status.indexed_meetings} встреч · {kbState.status.total_chunks} фрагментов
+          {#if kbState.status.vectors_ready}
+            <span class="kb-status-vec is-ready">
+              · векторы готовы{#if typeof kbState.status.vector_chunks === 'number' && kbState.status.vector_chunks < kbState.status.total_chunks}
+                ({kbState.status.vector_chunks}/{kbState.status.total_chunks}){/if}
+            </span>
+          {:else}
+            <span class="kb-status-vec">· только BM25</span>
+          {/if}
         {:else}
           Индекс загружается…
         {/if}
@@ -213,9 +228,9 @@ const onKeydown = (e: KeyboardEvent): void => {
     </div>
   </div>
 
-  {#if !kbState.vectorsReady}
+  {#if !kbState.vectorsReady && kbState.strategy !== 'bm25'}
     <p class="kb-vec-note">
-      Векторный поиск активируется после установки модели эмбеддингов во вкладке «Модели ИИ».
+      Сейчас работает поиск BM25. Для векторного и гибридного режима поместите локальную ONNX-модель эмбеддингов в <code>models/kb-embedder/</code> или укажите <code>MR_KB_EMBEDDER_DIR</code>.
     </p>
   {/if}
 
@@ -341,9 +356,11 @@ const onKeydown = (e: KeyboardEvent): void => {
 
               <div class="kb-chunk-foot">
                 <div class="kb-scores">
-                  <span class="kb-score-badge">BM25 {fmtScore(chunk.bm25_score)}</span>
+                  {#if chunk.bm25_score > 0 || chunk.vector_score === null}
+                    <span class="kb-score-badge">BM25 {fmtScore(chunk.bm25_score)}</span>
+                  {/if}
                   {#if chunk.vector_score !== null}
-                    <span class="kb-score-badge">Vec {fmtScore(chunk.vector_score)}</span>
+                    <span class="kb-score-badge is-vec">Vec {fmtScore(chunk.vector_score)}</span>
                   {/if}
                   {#if chunk.rerank_score !== null}
                     <span class="kb-score-badge is-rerank">Rerank {fmtScore(chunk.rerank_score)}</span>
@@ -504,6 +521,9 @@ const onKeydown = (e: KeyboardEvent): void => {
     flex-wrap: wrap;
   }
   .kb-status-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
     font-size: 11.5px;
     color: var(--text-muted);
     background: var(--bg-inset);
@@ -512,6 +532,13 @@ const onKeydown = (e: KeyboardEvent): void => {
     padding: 4px 10px;
     font-variant-numeric: tabular-nums;
     white-space: nowrap;
+  }
+  .kb-status-vec {
+    color: var(--text-faint);
+  }
+  .kb-status-vec.is-ready {
+    color: var(--accent-ok);
+    font-weight: 600;
   }
   .kb-reindex-btn {
     font: inherit;
@@ -543,6 +570,11 @@ const onKeydown = (e: KeyboardEvent): void => {
     border-radius: var(--radius-inner);
     padding: 7px 10px;
     line-height: 1.45;
+  }
+  .kb-vec-note code {
+    font-family: var(--font-mono);
+    font-size: 11.5px;
+    color: var(--text-primary);
   }
   .kb-grid {
     display: grid;
@@ -839,16 +871,26 @@ const onKeydown = (e: KeyboardEvent): void => {
     align-items: center;
     gap: 5px;
     flex-wrap: wrap;
+    min-height: 22px;
   }
   .kb-score-badge {
+    display: inline-flex;
+    align-items: center;
     font-family: var(--font-mono);
     font-size: 10.5px;
+    line-height: 1.4;
     color: var(--text-muted);
     background: var(--bg-inset);
     border: 1px solid var(--border-soft);
     border-radius: var(--radius-sm);
     padding: 1px 6px;
     font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+  }
+  .kb-score-badge.is-vec {
+    color: var(--accent-blue);
+    background: #eef3fe;
+    border-color: #c7d6f5;
   }
   .kb-score-badge.is-rerank {
     color: var(--accent-ok);

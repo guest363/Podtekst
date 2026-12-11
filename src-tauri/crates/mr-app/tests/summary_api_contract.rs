@@ -1087,26 +1087,57 @@ fn assert_kb_contract(c: &Contract) {
     let (st, v) = c.get("/api/kb/status");
     assert_eq!(st, 200);
     assert_eq!(
-        (v["vectors_ready"].as_bool(), v["indexing"].as_bool()),
-        (Some(false), Some(false))
+        (
+            v["vectors_ready"].as_bool(),
+            v["embedder_ready"].as_bool(),
+            v["indexing"].as_bool()
+        ),
+        (Some(true), Some(true), Some(false))
     );
     assert!(v["indexed_meetings"].as_u64().unwrap_or(0) >= 1);
     assert!(v["total_meetings"].as_u64().unwrap_or(0) >= 1);
+    assert!(v["vector_chunks"].as_u64().unwrap_or(0) >= 1);
 
-    // Пунктуация в запросе не должна ломать FTS5, а strategy=vector без векторов падает в bm25.
+    // Пунктуация в запросе не должна ломать FTS5; проверяем bm25, vector и hybrid (RRF).
     let (st, v) = c.post(
         "/api/kb/search",
-        json!({"query": "кластер?! (хранилище)", "strategy": "vector", "speaker": "Спикер 1", "limit": 5}),
+        json!({"query": "кластер?! (хранилище)", "strategy": "bm25", "speaker": "Спикер 1", "limit": 5}),
     );
     assert_eq!(st, 200);
-    assert_eq!(
-        (v["strategy_used"].as_str(), v["vectors_ready"].as_bool()),
-        (Some("bm25"), Some(false))
-    );
+    assert_eq!(v["strategy_used"].as_str(), Some("bm25"));
     let results = v["results"].as_array().unwrap();
     assert!(!results.is_empty());
     assert!(results.iter().any(|r| r["title"] == "kb-alpha"));
     assert!(results[0]["bm25_score"].as_f64().unwrap_or(0.0) > 0.0);
+    assert!(results[0]["vector_score"].is_null());
+
+    let (st, v) = c.post(
+        "/api/kb/search",
+        json!({"query": "нагрузка на кластер хранилище", "strategy": "vector", "speaker": "Спикер 1", "limit": 5}),
+    );
+    assert_eq!(st, 200);
+    assert_eq!(
+        (v["strategy_used"].as_str(), v["vectors_ready"].as_bool()),
+        (Some("vector"), Some(true))
+    );
+    let vec_results = v["results"].as_array().unwrap();
+    assert!(!vec_results.is_empty());
+    assert!(vec_results[0]["vector_score"].as_f64().unwrap_or(0.0) > 0.0);
+    assert_eq!(vec_results[0]["bm25_score"].as_f64(), Some(0.0));
+
+    let (st, v) = c.post(
+        "/api/kb/search",
+        json!({"query": "нагрузка на кластер хранилище", "strategy": "hybrid", "speaker": "Спикер 1", "limit": 5}),
+    );
+    assert_eq!(st, 200);
+    assert_eq!(v["strategy_used"].as_str(), Some("hybrid"));
+    let hyb_results = v["results"].as_array().unwrap();
+    let alpha = hyb_results
+        .iter()
+        .find(|r| r["title"] == "kb-alpha")
+        .expect("kb-alpha не найден в hybrid");
+    assert!(alpha["bm25_score"].as_f64().unwrap_or(0.0) > 0.0);
+    assert!(alpha["vector_score"].as_f64().unwrap_or(0.0) > 0.0);
 
     let (st, v) = c.post("/api/kb/ask", json!({"query": "   ", "strategy": "hybrid"}));
     assert_eq!((st, v["code"].as_str()), (400, Some("empty_question")));
@@ -1131,8 +1162,8 @@ fn assert_kb_contract(c: &Contract) {
     let events = parse_sse_events(&String::from_utf8_lossy(&raw));
     assert!(events.iter().any(|(ev, _)| ev == "stage"));
     assert!(events.iter().any(|(ev, v)| ev == "meta"
-        && v["strategy_used"] == "bm25"
-        && v["vectors_ready"] == false
+        && v["strategy_used"] == "hybrid"
+        && v["vectors_ready"] == true
         && !v["chunks"].as_array().unwrap().is_empty()));
     assert!(events.iter().any(|(ev, _)| ev == "delta"));
     let done = events
