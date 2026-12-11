@@ -19,7 +19,6 @@ import { openTranscript } from '../lib/ui.svelte.ts'
 
 let copiedId = $state<number | null>(null)
 let copiedTimer: ReturnType<typeof setTimeout> | null = null
-let activeChunkKey = $state<string | null>(null)
 let speakerMenuOpen = $state(false)
 
 const pickSpeaker = (name: string): void => {
@@ -93,22 +92,13 @@ const copyEntryAnswer = async (entry: KbHistoryEntry): Promise<void> => {
   }, 1800)
 }
 
-const focusChunk = (entryId: number, oneBasedIdx: number): void => {
-  const key = `${entryId}:${oneBasedIdx}`
-  activeChunkKey = key
-  const el = document.getElementById(`kb-chunk-${entryId}-${oneBasedIdx}`)
-  el?.scrollIntoView({ behavior: 'smooth', block: 'nearest' })
-}
-
 const runAsk = (): void => {
   if (!kbState.query.trim() || kbState.asking) return
-  activeChunkKey = null
   void askKb()
 }
 
 const runSearch = (): void => {
   if (!kbState.query.trim() || kbState.asking) return
-  activeChunkKey = null
   void searchKb()
 }
 
@@ -122,8 +112,12 @@ const onKeydown = (e: KeyboardEvent): void => {
 const entryMeta = (entry: KbHistoryEntry): string => {
   if (entry.loading) return entry.stageLabel || 'Ищу…'
   const parts: string[] = []
-  if (entry.kind === 'ask' && displayAnswer(entry.answer)) parts.push('Ответ ИИ')
-  parts.push(`Фрагментов: ${entry.results.length}`)
+  if (entry.kind === 'ask') {
+    parts.push('Ответ ИИ')
+    if (entry.citedChunks.length > 0) parts.push(`Источников: ${entry.citedChunks.length}`)
+  } else {
+    parts.push(`Найдено: ${entry.results.length}`)
+  }
   if (entry.speaker) parts.push(entry.speaker)
   return parts.join(' · ')
 }
@@ -277,7 +271,6 @@ const entryMeta = (entry: KbHistoryEntry): string => {
     {:else}
       {#each kbState.entries as entry (entry.id)}
         {@const visibleAnswer = displayAnswer(entry.answer)}
-        {@const citedSet = new Set(entry.citedChunks)}
         <article class="kb-entry {entry.collapsed ? 'is-collapsed' : ''}">
           <button
             type="button"
@@ -340,62 +333,14 @@ const entryMeta = (entry: KbHistoryEntry): string => {
                   {/if}
 
                   {#if entry.citedChunks.length > 0}
-                    <div class="kb-cites" aria-label="Ссылки на фрагменты">
+                    <div class="kb-cites" aria-label="Источники ответа">
                       {#each entry.citedChunks as idx (idx)}
                         {@const chunk = entry.results[idx - 1]}
-                        {@const cKey = `${entry.id}:${idx}`}
-                        <button
-                          type="button"
-                          class="kb-cite-pill {activeChunkKey === cKey ? 'is-active' : ''}"
-                          title={chunk
-                            ? `${chunk.title || chunk.file} · ${fmtClockShort(chunk.matched_time ?? chunk.time_start)}`
-                            : `Фрагмент ${idx}`}
-                          onclick={() => focusChunk(entry.id, idx)}
-                        >
-                          [{idx}]{chunk?.title ? ` ${chunk.title}` : ''}
-                        </button>
-                      {/each}
-                    </div>
-                  {/if}
-                </div>
-              {/if}
-
-              <div class="kb-chunks-section">
-                <div class="kb-chunks-head">
-                  <span class="kb-section-title">Найденные фрагменты</span>
-                  <span class="kb-chunks-count">{entry.results.length}</span>
-                </div>
-
-                {#if entry.results.length === 0}
-                  <p class="kb-empty-chunks">
-                    {entry.loading ? 'Ищу совпадения…' : 'По этому запросу фрагментов не найдено.'}
-                  </p>
-                {:else}
-                  <div class="kb-chunk-list">
-                    {#each entry.results as chunk, i (chunk.id)}
-                      {@const idx = i + 1}
-                      {@const cKey = `${entry.id}:${idx}`}
-                      <div
-                        id="kb-chunk-{entry.id}-{idx}"
-                        class="kb-chunk {activeChunkKey === cKey ? 'is-active' : ''} {citedSet.has(idx) ? 'is-cited' : ''}"
-                      >
-                        <div class="kb-chunk-top">
-                          <div class="kb-chunk-title-row">
-                            <span class="kb-chunk-num">[{idx}]</span>
-                            <span class="kb-chunk-title" title={chunk.title || chunk.file}>
-                              {chunk.title || chunk.file}
-                            </span>
-                            {#if chunk.date}
-                              <span class="kb-chunk-meta">{chunk.date}</span>
-                            {/if}
-                            <span class="kb-chunk-time">
-                              {fmtClockShort(chunk.matched_time ?? chunk.time_start)}
-                            </span>
-                          </div>
-
+                        {#if chunk}
                           <button
                             type="button"
-                            class="kb-open-btn"
+                            class="kb-cite-pill"
+                            title="Открыть встречу на этом моменте"
                             onclick={() =>
                               openTranscript(
                                 chunk.file,
@@ -404,28 +349,77 @@ const entryMeta = (entry: KbHistoryEntry): string => {
                                 chunk.matched_turn ?? chunk.turn_start,
                               )}
                           >
-                            Открыть встречу
+                            ↗ {chunk.title || chunk.file} · {fmtClockShort(chunk.matched_time ?? chunk.time_start)}
                           </button>
-                        </div>
-
-                        <p class="kb-chunk-text">
-                          {#each highlightParts(chunk.text, entry.query) as part}
-                            {#if part.hit}
-                              <mark class="kb-mark">{part.text}</mark>
-                            {:else}
-                              {part.text}
-                            {/if}
-                          {/each}
-                        </p>
-
-                        {#if chunk.speakers.length > 0}
-                          <div class="kb-chunk-speakers">{chunk.speakers.join(', ')}</div>
                         {/if}
-                      </div>
-                    {/each}
+                      {/each}
+                    </div>
+                  {/if}
+                </div>
+              {:else}
+                <div class="kb-chunks-section">
+                  <div class="kb-chunks-head">
+                    <span class="kb-section-title">Найденные фрагменты</span>
+                    <span class="kb-chunks-count">{entry.results.length}</span>
                   </div>
-                {/if}
-              </div>
+
+                  {#if entry.results.length === 0}
+                    <p class="kb-empty-chunks">
+                      {entry.loading ? 'Ищу совпадения…' : 'По этому запросу фрагментов не найдено.'}
+                    </p>
+                  {:else}
+                    <div class="kb-chunk-list">
+                      {#each entry.results as chunk, i (chunk.id)}
+                        {@const idx = i + 1}
+                        <div class="kb-chunk">
+                          <div class="kb-chunk-top">
+                            <div class="kb-chunk-title-row">
+                              <span class="kb-chunk-num">[{idx}]</span>
+                              <span class="kb-chunk-title" title={chunk.title || chunk.file}>
+                                {chunk.title || chunk.file}
+                              </span>
+                              {#if chunk.date}
+                                <span class="kb-chunk-meta">{chunk.date}</span>
+                              {/if}
+                              <span class="kb-chunk-time">
+                                {fmtClockShort(chunk.matched_time ?? chunk.time_start)}
+                              </span>
+                            </div>
+
+                            <button
+                              type="button"
+                              class="kb-open-btn"
+                              onclick={() =>
+                                openTranscript(
+                                  chunk.file,
+                                  undefined,
+                                  chunk.matched_time ?? chunk.time_start,
+                                  chunk.matched_turn ?? chunk.turn_start,
+                                )}
+                            >
+                              Открыть встречу
+                            </button>
+                          </div>
+
+                          <p class="kb-chunk-text">
+                            {#each highlightParts(chunk.text, entry.query) as part}
+                              {#if part.hit}
+                                <mark class="kb-mark">{part.text}</mark>
+                              {:else}
+                                {part.text}
+                              {/if}
+                            {/each}
+                          </p>
+
+                          {#if chunk.speakers.length > 0}
+                            <div class="kb-chunk-speakers">{chunk.speakers.join(', ')}</div>
+                          {/if}
+                        </div>
+                      {/each}
+                    </div>
+                  {/if}
+                </div>
+              {/if}
             </div>
           {/if}
         </article>
@@ -918,8 +912,7 @@ const entryMeta = (entry: KbHistoryEntry): string => {
     white-space: nowrap;
   }
 
-  .kb-cite-pill:hover,
-  .kb-cite-pill.is-active {
+  .kb-cite-pill:hover {
     background: var(--accent-blue);
     border-color: var(--accent-blue);
     color: #fff;
@@ -951,15 +944,6 @@ const entryMeta = (entry: KbHistoryEntry): string => {
     flex-direction: column;
     gap: 6px;
     transition: border-color 140ms ease, background 140ms ease;
-  }
-
-  .kb-chunk.is-cited {
-    border-left: 3px solid var(--accent-blue);
-  }
-
-  .kb-chunk.is-active {
-    border-color: var(--accent-blue);
-    background: #f5f8ff;
   }
 
   .kb-chunk-top {

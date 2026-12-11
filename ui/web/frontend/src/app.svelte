@@ -1354,6 +1354,7 @@ onMount(() => {
     }
     .people-page-card,
     .queue-page-card,
+    .kb-page-card,
     .dict-page-card,
     .models-page-card,
     .system-page-card,
@@ -1409,6 +1410,7 @@ onMount(() => {
     }
     .people-page-card,
     .queue-page-card,
+    .kb-page-card,
     .dict-page-card,
     .models-page-card,
     .system-page-card {
