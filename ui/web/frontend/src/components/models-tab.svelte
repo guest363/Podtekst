@@ -30,12 +30,17 @@ let activePreset = $state<PresetKey | null>(null)
 
 const summaryVisible = $derived(settings.summaryFeature === true)
 const coreReady = $derived(system.snapshot?.models?.core_ready === true)
+const embedderModels = $derived(settings.models.filter((m) => m.kind === 'embedder'))
 const visibleModels = $derived(
-  settings.models.filter((m) => m.kind !== 'summary' && m.kind !== 'reranker'),
+  settings.models.filter(
+    (m) => m.kind !== 'summary' && m.kind !== 'reranker' && m.kind !== 'embedder',
+  ),
 )
 const asrModels = $derived(visibleModels.filter((m) => !m.id.startsWith('diar-')))
 const speakerModels = $derived(visibleModels.filter((m) => m.id.startsWith('diar-')))
-const countedModels = $derived(summaryVisible ? settings.models : visibleModels)
+const countedModels = $derived(
+  summaryVisible ? settings.models : [...visibleModels, ...embedderModels],
+)
 const allInstalled = $derived(
   Boolean(
     countedModels.length &&
@@ -75,7 +80,7 @@ const isMinModel = (m: ModelInfo): boolean => {
 }
 
 const isStdModel = (m: ModelInfo): boolean => {
-  if (m.kind === 'summary' || m.kind === 'reranker') return false
+  if (m.kind === 'summary' || m.kind === 'reranker' || m.kind === 'embedder') return false
   return !m.id.toLowerCase().includes('whisper')
 }
 
@@ -148,6 +153,7 @@ const installPreset = async (key: PresetKey): Promise<void> => {
 }
 
 const roleTag = (m: ModelInfo): string => {
+  if (m.kind === 'embedder') return 'Поиск по смыслу'
   const id = m.id.toLowerCase()
   if (id.startsWith('vad-')) return 'Детектор речи'
   if (id.includes('rnnt')) return 'Основной (RU)'
@@ -451,6 +457,20 @@ if (!system.snapshot) void loadSystem()
 
   {#if summaryVisible}
     <SummarySettingsTab />
+  {/if}
+
+  {#if embedderModels.length > 0}
+    <div class="models-sections">
+      <div class="section-head">
+        <span class="section-title">{summaryVisible ? '4.' : '3.'} Поиск по встречам</span>
+        <span class="help-text">Опционально: векторный поиск по смыслу</span>
+      </div>
+      <div class="item-list">
+        {#each embedderModels as m (m.id)}
+          {@render modelRow(m)}
+        {/each}
+      </div>
+    </div>
   {/if}
 </div>
 

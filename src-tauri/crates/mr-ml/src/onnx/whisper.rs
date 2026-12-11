@@ -601,7 +601,7 @@ pub struct Gpt2Bpe {
     byte_to_char: [char; 256],
 }
 
-fn gpt2_byte_tables() -> (HashMap<char, u8>, [char; 256]) {
+pub(crate) fn gpt2_byte_tables() -> (HashMap<char, u8>, [char; 256]) {
     let mut bs: Vec<u32> = (0x21..=0x7E).collect();
     bs.extend(0xA1..=0xAC);
     bs.extend(0xAE..=0xFF);
@@ -677,7 +677,7 @@ fn match_spaces(rest: &str) -> Option<usize> {
     }
 }
 
-fn gpt2_pretokenize(text: &str) -> Vec<&str> {
+pub(crate) fn gpt2_pretokenize(text: &str) -> Vec<&str> {
     let mut chunks = Vec::new();
     let mut i = 0;
     while i < text.len() {

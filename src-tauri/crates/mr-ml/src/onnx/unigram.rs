@@ -60,6 +60,7 @@ pub struct UnigramTokenizer {
     eos_id: i64,
     unk_id: u32,
     unk_score: f64,
+    vocab_size: usize,
     replacement: char,
     add_prefix_space: bool,
     split_metaspace: bool,
@@ -127,6 +128,7 @@ impl UnigramTokenizer {
         let (replacement, add_prefix_space, split_metaspace) =
             extract_metaspace(parsed.pre_tokenizer.as_ref());
         let lowercase = has_lowercase_normalizer(parsed.normalizer.as_ref());
+        let vocab_size = parsed.model.vocab.len();
 
         Ok(Self {
             trie,
@@ -135,6 +137,7 @@ impl UnigramTokenizer {
             eos_id: eos_id as i64,
             unk_id: u32::try_from(unk_id).unwrap_or(3),
             unk_score: min_score - DEFAULT_UNK_PENALTY,
+            vocab_size,
             replacement,
             add_prefix_space,
             split_metaspace,
@@ -144,6 +147,10 @@ impl UnigramTokenizer {
 
     pub fn pad_id(&self) -> i64 {
         self.pad_id
+    }
+
+    pub fn vocab_size(&self) -> usize {
+        self.vocab_size
     }
 
     pub fn encode_single(&self, text: &str, max_len: usize) -> Vec<i64> {
@@ -346,11 +353,11 @@ fn insert_piece(trie: &mut Vec<TrieNode>, piece: &[u8], token_id: u32, score: f6
     }
 }
 
-fn extract_metaspace(value: Option<&serde_json::Value>) -> (char, bool, bool) {
+pub(crate) fn extract_metaspace(value: Option<&serde_json::Value>) -> (char, bool, bool) {
     let Some(val) = value else {
         return ('▁', true, true);
     };
-    if let Some(found) = find_metaspace_node(val) {
+    if let Some(found) = find_pretokenizer_node(val, "Metaspace") {
         let replacement = found
             .get("replacement")
             .and_then(|v| v.as_str())
@@ -368,19 +375,24 @@ fn extract_metaspace(value: Option<&serde_json::Value>) -> (char, bool, bool) {
     ('▁', true, true)
 }
 
-fn find_metaspace_node(val: &serde_json::Value) -> Option<&serde_json::Value> {
+pub(crate) fn find_pretokenizer_node<'a>(
+    val: &'a serde_json::Value,
+    target_type: &str,
+) -> Option<&'a serde_json::Value> {
     let kind = val.get("type").and_then(|v| v.as_str())?;
-    if kind == "Metaspace" {
+    if kind == target_type {
         return Some(val);
     }
     if kind == "Sequence" {
         let items = val.get("pretokenizers")?.as_array()?;
-        return items.iter().find_map(find_metaspace_node);
+        return items
+            .iter()
+            .find_map(|item| find_pretokenizer_node(item, target_type));
     }
     None
 }
 
-fn has_lowercase_normalizer(val: Option<&serde_json::Value>) -> bool {
+pub(crate) fn has_lowercase_normalizer(val: Option<&serde_json::Value>) -> bool {
     let Some(node) = val else {
         return false;
     };

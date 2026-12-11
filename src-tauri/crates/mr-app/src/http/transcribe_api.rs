@@ -485,9 +485,9 @@ pub(crate) fn try_register_model_download(model_id: &str) -> Option<DownloadCanc
 
 pub(crate) fn finish_model_download(model_id: &str, kind: &str, res: mr_models::Result<()>) {
     if res.is_ok() {
-        // Модели итогов и реранкера не вытесняют ASR-кэш: иначе расшифровка
+        // Модели итогов, реранкера и эмбеддера не вытесняют ASR-кэш: иначе расшифровка
         // после их загрузки сбрасывала бы готовность диктовки.
-        if kind == "summary" || kind == "reranker" {
+        if kind == "summary" || kind == "reranker" || kind == "embedder" {
             crate::summary::invalidate_model_cache();
         } else {
             #[cfg(feature = "onnx")]

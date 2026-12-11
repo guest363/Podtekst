@@ -222,6 +222,16 @@ fn has_reranker_files(dir: &std::path::Path) -> bool {
 }
 
 pub fn embedder_dir() -> Option<(std::path::PathBuf, bool)> {
+    embedder_dir_with(
+        &crate::config::app_data_dir(),
+        &mr_models::load_bundled_manifest(),
+    )
+}
+
+pub(crate) fn embedder_dir_with(
+    app_data: &std::path::Path,
+    manifest: &mr_models::ModelsManifest,
+) -> Option<(std::path::PathBuf, bool)> {
     for key in ["MR_KB_EMBEDDER_DIR", "PODTEKST_KB_EMBEDDER_DIR"] {
         if let Ok(value) = std::env::var(key) {
             let dir = std::path::PathBuf::from(value);
@@ -230,12 +240,23 @@ pub fn embedder_dir() -> Option<(std::path::PathBuf, bool)> {
             }
         }
     }
-    let dir = mr_models::models_dir(&crate::config::app_data_dir()).join("kb-embedder");
+    let models_root = mr_models::models_dir(app_data);
+    if manifest.models.iter().any(|m| m.kind == "embedder") {
+        for status in mr_models::get_models_status(app_data, manifest) {
+            if status.kind == "embedder" && status.is_installed {
+                let dir = models_root.join(&status.id);
+                if has_embedder_files(&dir) {
+                    return Some((dir, false));
+                }
+            }
+        }
+    }
+    let dir = models_root.join("kb-embedder");
     has_embedder_files(&dir).then_some((dir, false))
 }
 
 fn has_embedder_files(dir: &std::path::Path) -> bool {
-    let has_model = ["model_quantized.onnx", "model_int8.onnx", "model.onnx"]
+    let has_model = ["model_int8.onnx", "model_quantized.onnx", "model.onnx"]
         .iter()
         .any(|f| dir.join(f).is_file());
     has_model && dir.join("tokenizer.json").is_file()

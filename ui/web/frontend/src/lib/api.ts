@@ -58,9 +58,9 @@ export const remainingMb = (m: ModelInfo): number => {
 }
 
 /** Whisper и CTC — дополнения: без них распознавание и спикеры работают.
- *  Модель итогов не входит в базовый набор и не влияет на его готовность. */
+ *  Модели итогов и поиска не входят в базовый набор и не влияют на его готовность. */
 export const isCoreModel = (m: ModelInfo): boolean => {
-  if (m.kind === 'summary' || m.kind === 'reranker') return false
+  if (m.kind === 'summary' || m.kind === 'reranker' || m.kind === 'embedder') return false
   const id = m.id.toLowerCase()
   return !id.includes('whisper') && !id.includes('ctc')
 }

@@ -8,8 +8,9 @@
 - **Безопасная загрузка:** скачивание выполняется во временные файлы `.part`. Замена на рабочий `.onnx` файл происходит атомарно только после успешной проверки SHA-256.
 - **Возобновление загрузки:** поддерживается докачка частично скачанных файлов при обрыве соединения по заголовку `Range`.
 - **Локальное хранение:** скачанные веса хранятся строго в `<app_data>/models/<id>/`.
-- **Тип модели:** `kind:"asr"` (по умолчанию, старые манифесты без поля), `kind:"summary"` или `kind:"reranker"`.
-  Summary и reranker не входят в core/onboarding/readiness; их `model-done` не
+- **Тип модели:** `kind:"asr"` (по умолчанию, старые манифесты без поля), `kind:"summary"`,
+  `kind:"reranker"` или `kind:"embedder"`.
+  Summary, reranker и embedder не входят в core/onboarding/readiness; их `model-done` не
   инвалидирует ASR-кэш, только summary-кэш. Поля `ram_mb/required_free_mb/
   context_tokens/min_system_ram_mb/license_url/source_url/quant` — additive с serde-defaults.
   Единственную запись `kind: summary` используют приложение и релизные проверки.

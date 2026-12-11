@@ -22,6 +22,12 @@ use super::ApiError;
 static KB_SYNC_LOCK: Mutex<()> = Mutex::new(());
 static KB_INDEXING: AtomicBool = AtomicBool::new(false);
 
+const F16_BLOB_MAGIC: [u8; 4] = *b"F16\x01";
+const RRF_WEIGHT_BM25: f32 = 0.35;
+const RRF_WEIGHT_VEC: f32 = 0.65;
+const SUMMARY_CHUNK_MAX_CHARS: usize = 1_800;
+const SUMMARY_CHUNK_HEADER: &str = "[Итоги встречи]";
+
 const MEDIA_EXTS: &[&str] = &[
     "wav", "mp3", "m4a", "ogg", "flac", "aac", "opus", "mp4", "mkv", "mov", "avi", "webm", "m4v",
 ];
@@ -155,12 +161,18 @@ fn open_db() -> Result<Connection, ApiError> {
     conn.execute_batch(
         "PRAGMA journal_mode = WAL;
          PRAGMA synchronous = NORMAL;
+         CREATE TABLE IF NOT EXISTS kb_meta (
+             key TEXT PRIMARY KEY,
+             value TEXT NOT NULL
+         );
          CREATE TABLE IF NOT EXISTS meetings (
              path TEXT PRIMARY KEY,
              mtime_sec INTEGER NOT NULL,
              size_bytes INTEGER NOT NULL,
              title TEXT NOT NULL,
-             date TEXT NOT NULL
+             date TEXT NOT NULL,
+             summary_mtime_sec INTEGER NOT NULL DEFAULT 0,
+             summary_size_bytes INTEGER NOT NULL DEFAULT 0
          );
          CREATE TABLE IF NOT EXISTS chunks (
              id INTEGER PRIMARY KEY,
@@ -204,6 +216,16 @@ fn open_db() -> Result<Connection, ApiError> {
             "Не удалось инициализировать схему индекса.",
         )
     })?;
+    if conn
+        .prepare("SELECT summary_mtime_sec FROM meetings LIMIT 0")
+        .is_err()
+    {
+        conn.execute_batch(
+            "ALTER TABLE meetings ADD COLUMN summary_mtime_sec INTEGER NOT NULL DEFAULT 0;
+             ALTER TABLE meetings ADD COLUMN summary_size_bytes INTEGER NOT NULL DEFAULT 0;",
+        )
+        .map_err(|_| ApiError::new(500, "kb_db_error", "Не удалось обновить схему индекса."))?;
+    }
     Ok(conn)
 }
 
@@ -212,8 +234,27 @@ struct ScannedMeeting {
     transcript_path: PathBuf,
     mtime_sec: i64,
     size_bytes: i64,
+    summary_path: PathBuf,
+    summary_mtime_sec: i64,
+    summary_size_bytes: i64,
     title: String,
     date: String,
+}
+
+fn file_stamp(path: &Path) -> (i64, i64) {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return (0, 0);
+    };
+    if !meta.is_file() {
+        return (0, 0);
+    }
+    let mtime = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    (mtime, meta.len() as i64)
 }
 
 fn scan_transcripts() -> Vec<ScannedMeeting> {
@@ -313,15 +354,110 @@ fn walk_transcripts(
             })
             .unwrap_or_default();
         let title = stem.to_string();
+        let summary_path = parent.join(format!("{stem}.summary.json"));
+        let (summary_mtime_sec, summary_size_bytes) = file_stamp(&summary_path);
         out.push(ScannedMeeting {
             file,
             transcript_path: path,
             mtime_sec,
             size_bytes,
+            summary_path,
+            summary_mtime_sec,
+            summary_size_bytes,
             title,
             date,
         });
     }
+}
+
+fn read_summary_chunk(
+    summary_path: &Path,
+    transcript: &Transcript,
+) -> Option<(String, Vec<String>)> {
+    let raw = std::fs::read_to_string(summary_path).ok()?;
+    let artifact = mr_summarize::artifact::parse_artifact(&raw).ok()?;
+    format_summary_chunk(&artifact, transcript)
+}
+
+fn format_summary_chunk(
+    artifact: &mr_summarize::artifact::SummaryArtifact,
+    transcript: &Transcript,
+) -> Option<(String, Vec<String>)> {
+    let mut out = String::from(SUMMARY_CHUNK_HEADER);
+    let mut speakers: Vec<String> = Vec::new();
+    for u in &transcript.utterances {
+        let spk = u.speaker.trim();
+        if !spk.is_empty() && !speakers.iter().any(|s| s == spk) {
+            speakers.push(spk.to_string());
+        }
+    }
+    let mut pushed_any = false;
+    'sections: for sec in &artifact.summary.sections {
+        let items: Vec<String> = sec
+            .items
+            .iter()
+            .filter_map(|item| {
+                let text = item.text.trim();
+                if text.is_empty() {
+                    return None;
+                }
+                let mut line = format!("- {text}");
+                if let Some(task) = &item.task {
+                    if let Some(assignee) = task
+                        .assignee
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        if !speakers.iter().any(|s| s == assignee) {
+                            speakers.push(assignee.to_string());
+                        }
+                        line.push_str(&format!(" ({assignee})"));
+                    }
+                    if let Some(deadline) = task
+                        .deadline
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        line.push_str(&format!(" [срок: {deadline}]"));
+                    }
+                }
+                Some(line)
+            })
+            .collect();
+        if items.is_empty() {
+            continue;
+        }
+        let title = sec.title.trim();
+        if !title.is_empty() {
+            let need = out.chars().count() + title.chars().count() + 2;
+            if pushed_any && need >= SUMMARY_CHUNK_MAX_CHARS {
+                break;
+            }
+            out.push('\n');
+            out.push_str(title);
+            out.push(':');
+        }
+        for line in items {
+            let need = out.chars().count() + line.chars().count() + 1;
+            if need > SUMMARY_CHUNK_MAX_CHARS {
+                if !pushed_any {
+                    let room = SUMMARY_CHUNK_MAX_CHARS.saturating_sub(out.chars().count() + 1);
+                    if room > 0 {
+                        out.push('\n');
+                        out.extend(line.chars().take(room));
+                        pushed_any = true;
+                    }
+                }
+                break 'sections;
+            }
+            out.push('\n');
+            out.push_str(&line);
+            pushed_any = true;
+        }
+    }
+    pushed_any.then_some((out, speakers))
 }
 
 pub fn sync_index(force: bool) -> Result<(usize, usize), ApiError> {
@@ -334,10 +470,13 @@ pub fn sync_index(force: bool) -> Result<(usize, usize), ApiError> {
     let scanned_map: HashMap<&str, &ScannedMeeting> =
         scanned.iter().map(|m| (m.file.as_str(), m)).collect();
 
-    let mut existing: HashMap<String, (i64, i64)> = HashMap::new();
+    let mut existing: HashMap<String, (i64, i64, i64, i64)> = HashMap::new();
     {
         let mut stmt = conn
-            .prepare("SELECT path, mtime_sec, size_bytes FROM meetings")
+            .prepare(
+                "SELECT path, mtime_sec, size_bytes, summary_mtime_sec, summary_size_bytes
+                 FROM meetings",
+            )
             .map_err(|_| ApiError::new(500, "kb_db_error", "Ошибка чтения индекса."))?;
         let rows = stmt
             .query_map([], |row| {
@@ -345,11 +484,13 @@ pub fn sync_index(force: bool) -> Result<(usize, usize), ApiError> {
                     row.get::<_, String>(0)?,
                     row.get::<_, i64>(1)?,
                     row.get::<_, i64>(2)?,
+                    row.get::<_, i64>(3)?,
+                    row.get::<_, i64>(4)?,
                 ))
             })
             .map_err(|_| ApiError::new(500, "kb_db_error", "Ошибка чтения индекса."))?;
         for row in rows.flatten() {
-            existing.insert(row.0, (row.1, row.2));
+            existing.insert(row.0, (row.1, row.2, row.3, row.4));
         }
     }
 
@@ -369,9 +510,12 @@ pub fn sync_index(force: bool) -> Result<(usize, usize), ApiError> {
 
     for item in &scanned {
         let unchanged = !force
-            && existing
-                .get(&item.file)
-                .is_some_and(|&(m, s)| m == item.mtime_sec && s == item.size_bytes);
+            && existing.get(&item.file).is_some_and(|&(m, s, sm, ss)| {
+                m == item.mtime_sec
+                    && s == item.size_bytes
+                    && sm == item.summary_mtime_sec
+                    && ss == item.summary_size_bytes
+            });
         if unchanged {
             continue;
         }
@@ -385,22 +529,41 @@ pub fn sync_index(force: bool) -> Result<(usize, usize), ApiError> {
         tx.execute("DELETE FROM chunks WHERE meeting_path = ?1", [&item.file])
             .map_err(db_err)?;
         tx.execute(
-            "INSERT INTO meetings(path, mtime_sec, size_bytes, title, date)
-             VALUES (?1, ?2, ?3, ?4, ?5)
+            "INSERT INTO meetings(
+                 path, mtime_sec, size_bytes, title, date, summary_mtime_sec, summary_size_bytes
+             )
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
              ON CONFLICT(path) DO UPDATE SET
                mtime_sec = excluded.mtime_sec,
                size_bytes = excluded.size_bytes,
                title = excluded.title,
-               date = excluded.date",
+               date = excluded.date,
+               summary_mtime_sec = excluded.summary_mtime_sec,
+               summary_size_bytes = excluded.summary_size_bytes",
             params![
                 item.file,
                 item.mtime_sec,
                 item.size_bytes,
                 item.title,
-                item.date
+                item.date,
+                item.summary_mtime_sec,
+                item.summary_size_bytes
             ],
         )
         .map_err(db_err)?;
+        if let Some((sum_text, sum_speakers)) = read_summary_chunk(&item.summary_path, &transcript)
+        {
+            let speakers_json =
+                serde_json::to_string(&sum_speakers).unwrap_or_else(|_| "[]".to_string());
+            tx.execute(
+                "INSERT INTO chunks(
+                     meeting_path, chunk_idx, turn_start, turn_end,
+                     time_start, time_end, speakers_json, text, embedding
+                 ) VALUES (?1, -1, 0, 0, 0.0, 0.0, ?2, ?3, NULL)",
+                params![item.file, speakers_json, sum_text],
+            )
+            .map_err(db_err)?;
+        }
         for chunk in chunks {
             let speakers_json =
                 serde_json::to_string(&chunk.speakers).unwrap_or_else(|_| "[]".to_string());
@@ -438,15 +601,101 @@ pub fn sync_index(force: bool) -> Result<(usize, usize), ApiError> {
     Ok((indexed_meetings as usize, total_chunks as usize))
 }
 
+pub(crate) fn f32_to_f16(val: f32) -> u16 {
+    let bits = val.to_bits();
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let exp = ((bits >> 23) & 0xff) as i32;
+    let mant = bits & 0x007f_ffff;
+
+    if exp == 255 {
+        if mant == 0 {
+            return sign | 0x7c00;
+        }
+        let nan_mant = ((mant >> 13) as u16) | 0x0200;
+        return sign | 0x7c00 | nan_mant;
+    }
+
+    let new_exp = exp - 127 + 15;
+    if new_exp >= 31 {
+        return sign | 0x7c00;
+    }
+    if new_exp <= 0 {
+        if new_exp < -10 {
+            return sign;
+        }
+        let full_mant = mant | 0x0080_0000;
+        let shift = (14 - new_exp) as u32;
+        let half_mant = full_mant >> shift;
+        let rem = full_mant & ((1_u32 << shift) - 1);
+        let half = 1_u32 << (shift - 1);
+        let round = u32::from(rem > half || (rem == half && (half_mant & 1) != 0));
+        return sign | ((half_mant + round) as u16);
+    }
+
+    let half_mant = mant >> 13;
+    let rem = mant & 0x1fff;
+    let round = u32::from(rem > 0x1000 || (rem == 0x1000 && (half_mant & 1) != 0));
+    let rounded = ((new_exp as u32) << 10 | half_mant) + round;
+    if (rounded >> 10) >= 31 {
+        return sign | 0x7c00;
+    }
+    sign | (rounded as u16)
+}
+
+pub(crate) fn f16_to_f32(bits: u16) -> f32 {
+    let sign = u32::from(bits & 0x8000) << 16;
+    let exp = u32::from((bits >> 10) & 0x1f);
+    let mant = u32::from(bits & 0x03ff);
+
+    let f32_bits = if exp == 0 {
+        if mant == 0 {
+            sign
+        } else {
+            let mut m = mant;
+            let mut e = 127_u32 - 14;
+            while (m & 0x0400) == 0 {
+                m <<= 1;
+                e -= 1;
+            }
+            m &= 0x03ff;
+            sign | (e << 23) | (m << 13)
+        }
+    } else if exp == 31 {
+        if mant == 0 {
+            sign | 0x7f80_0000
+        } else {
+            sign | 0x7fc0_0000 | (mant << 13)
+        }
+    } else {
+        let new_exp = exp + (127 - 15);
+        sign | (new_exp << 23) | (mant << 13)
+    };
+    f32::from_bits(f32_bits)
+}
+
 pub(crate) fn encode_vec(v: &[f32]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(v.len() * 4);
+    let mut out = Vec::with_capacity(F16_BLOB_MAGIC.len() + v.len() * 2);
+    out.extend_from_slice(&F16_BLOB_MAGIC);
     for &x in v {
-        out.extend_from_slice(&x.to_le_bytes());
+        out.extend_from_slice(&f32_to_f16(x).to_le_bytes());
     }
     out
 }
 
 pub(crate) fn decode_vec(bytes: &[u8]) -> Option<Vec<f32>> {
+    if let Some(payload) = bytes.strip_prefix(&F16_BLOB_MAGIC) {
+        let (chunks, rest) = payload.as_chunks::<2>();
+        if chunks.is_empty() || !rest.is_empty() {
+            return None;
+        }
+        return Some(
+            chunks
+                .iter()
+                .copied()
+                .map(|b| f16_to_f32(u16::from_le_bytes(b)))
+                .collect(),
+        );
+    }
     let (chunks, rest) = bytes.as_chunks::<4>();
     if chunks.is_empty() || !rest.is_empty() {
         return None;
@@ -464,10 +713,10 @@ pub(crate) fn dot_product(a: &[f32], b: &[f32]) -> f32 {
 pub(crate) fn rrf_fuse(bm25_ids: &[i64], vec_ids: &[i64], k: f32) -> HashMap<i64, f32> {
     let mut scores: HashMap<i64, f32> = HashMap::new();
     for (rank, &id) in bm25_ids.iter().enumerate() {
-        *scores.entry(id).or_insert(0.0) += 1.0 / (k + (rank as f32) + 1.0);
+        *scores.entry(id).or_insert(0.0) += RRF_WEIGHT_BM25 / (k + (rank as f32) + 1.0);
     }
     for (rank, &id) in vec_ids.iter().enumerate() {
-        *scores.entry(id).or_insert(0.0) += 1.0 / (k + (rank as f32) + 1.0);
+        *scores.entry(id).or_insert(0.0) += RRF_WEIGHT_VEC / (k + (rank as f32) + 1.0);
     }
     let max_score = scores.values().copied().fold(0.0_f32, f32::max);
     if max_score > 0.0 {
@@ -498,6 +747,23 @@ impl KbEmbedder {
         false
     }
 
+    fn fingerprint() -> Option<String> {
+        #[cfg(any(debug_assertions, test))]
+        if super::backend::fake_mode().is_some() {
+            return Some("fake:16".to_string());
+        }
+        #[cfg(feature = "onnx")]
+        if let Some((dir, _)) = super::catalog::embedder_dir() {
+            let model_file = ["model_int8.onnx", "model_quantized.onnx", "model.onnx"]
+                .iter()
+                .map(|f| dir.join(f))
+                .find(|p| p.is_file());
+            let (mtime, size) = model_file.as_deref().map(file_stamp).unwrap_or((0, 0));
+            return Some(format!("{}|{size}|{mtime}", dir.display()));
+        }
+        None
+    }
+
     fn open() -> Option<Self> {
         #[cfg(any(debug_assertions, test))]
         if super::backend::fake_mode().is_some() {
@@ -512,12 +778,21 @@ impl KbEmbedder {
         None
     }
 
-    fn embed(&mut self, texts: &[&str]) -> Result<Vec<Vec<f32>>, String> {
+    fn embed_query(&mut self, query: &str) -> Result<Vec<f32>, String> {
         match self {
             #[cfg(feature = "onnx")]
-            Self::Onnx(e) => e.embed_texts(texts),
+            Self::Onnx(e) => e.embed_query(query),
             #[cfg(any(debug_assertions, test))]
-            Self::Fake => Ok(texts.iter().map(|t| fake_trigram_embed(t)).collect()),
+            Self::Fake => Ok(fake_trigram_embed(query)),
+        }
+    }
+
+    fn embed_documents(&mut self, docs: &[&str]) -> Result<Vec<Vec<f32>>, String> {
+        match self {
+            #[cfg(feature = "onnx")]
+            Self::Onnx(e) => e.embed_documents(docs),
+            #[cfg(any(debug_assertions, test))]
+            Self::Fake => Ok(docs.iter().map(|t| fake_trigram_embed(t)).collect()),
         }
     }
 }
@@ -552,33 +827,163 @@ fn fake_trigram_embed(text: &str) -> Vec<f32> {
     v
 }
 
+fn read_meta(conn: &Connection, key: &str) -> Option<String> {
+    conn.query_row(
+        "SELECT value FROM kb_meta WHERE key = ?1",
+        params![key],
+        |r| r.get(0),
+    )
+    .ok()
+}
+
+fn write_embedder_meta(conn: &Connection, fp: &str, dim: usize) -> Result<(), ApiError> {
+    let db_err = |_| ApiError::new(500, "kb_db_error", "Ошибка метаданных индекса.");
+    conn.execute(
+        "INSERT INTO kb_meta(key, value) VALUES ('embedder_fp', ?1)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        params![fp],
+    )
+    .map_err(db_err)?;
+    conn.execute(
+        "INSERT INTO kb_meta(key, value) VALUES ('embedder_dim', ?1)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        params![dim.to_string()],
+    )
+    .map_err(db_err)?;
+    Ok(())
+}
+
+fn pending_chunks_for_dim(
+    conn: &Connection,
+    expected_dim: Option<usize>,
+) -> Result<Vec<(i64, String)>, ApiError> {
+    let db_err = |_| ApiError::new(500, "kb_db_error", "Ошибка чтения чанков для векторов.");
+    let mut rows_out = Vec::new();
+    match expected_dim {
+        Some(dim) => {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT id, text FROM chunks
+                     WHERE embedding IS NULL
+                        OR (
+                            CASE
+                                WHEN substr(embedding, 1, 4) = X'46313601' THEN
+                                    CASE WHEN length(embedding) > 4 AND (length(embedding) - 4) % 2 = 0
+                                         THEN (length(embedding) - 4) / 2
+                                         ELSE 0 END
+                                ELSE
+                                    CASE WHEN length(embedding) > 0 AND length(embedding) % 4 = 0
+                                         THEN length(embedding) / 4
+                                         ELSE 0 END
+                            END
+                        ) != ?1",
+                )
+                .map_err(db_err)?;
+            let rows = stmt
+                .query_map(params![dim as i64], |row| {
+                    Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+                })
+                .map_err(db_err)?;
+            rows_out.extend(rows.flatten());
+        }
+        None => {
+            let mut stmt = conn
+                .prepare("SELECT id, text FROM chunks WHERE embedding IS NULL")
+                .map_err(db_err)?;
+            let rows = stmt
+                .query_map([], |row| {
+                    Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+                })
+                .map_err(db_err)?;
+            rows_out.extend(rows.flatten());
+        }
+    }
+    Ok(rows_out)
+}
+
 fn backfill_embeddings(conn: &mut Connection) -> Result<(), ApiError> {
-    if !KbEmbedder::is_available() {
+    let Some(fp) = KbEmbedder::fingerprint() else {
         return Ok(());
-    }
-    let pending: Vec<(i64, String)> = {
-        let mut stmt = conn
-            .prepare("SELECT id, text FROM chunks WHERE embedding IS NULL")
-            .map_err(|_| ApiError::new(500, "kb_db_error", "Ошибка чтения чанков для векторов."))?;
-        let rows = stmt
-            .query_map([], |row| {
-                Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
-            })
-            .map_err(|_| ApiError::new(500, "kb_db_error", "Ошибка чтения чанков для векторов."))?;
-        rows.flatten().collect()
     };
-    if pending.is_empty() {
+    let total_chunks: i64 = conn
+        .query_row("SELECT COUNT(*) FROM chunks", [], |r| r.get(0))
+        .unwrap_or(0);
+    if total_chunks == 0 {
         return Ok(());
     }
+
+    let cached_fp = read_meta(conn, "embedder_fp");
+    let cached_dim = read_meta(conn, "embedder_dim")
+        .and_then(|s| s.parse::<usize>().ok())
+        .filter(|&d| d > 0);
+    let known_dim = if cached_fp.as_deref() == Some(fp.as_str()) {
+        cached_dim
+    } else {
+        None
+    };
+
+    if let Some(dim) = known_dim {
+        let pending = pending_chunks_for_dim(conn, Some(dim))?;
+        if pending.is_empty() {
+            return Ok(());
+        }
+        let Some(mut embedder) = KbEmbedder::open() else {
+            return Ok(());
+        };
+        return write_chunk_embeddings(conn, &mut embedder, &pending, Some(&fp));
+    }
+
     let Some(mut embedder) = KbEmbedder::open() else {
         return Ok(());
     };
+    let embedded_count: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM chunks WHERE embedding IS NOT NULL",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap_or(0);
+
+    let pending = if embedded_count == 0 {
+        pending_chunks_for_dim(conn, None)?
+    } else {
+        let Ok(probe) = embedder.embed_documents(&[" "]) else {
+            return Ok(());
+        };
+        let Some(active_dim) = probe.first().map(Vec::len).filter(|&d| d > 0) else {
+            return Ok(());
+        };
+        write_embedder_meta(conn, &fp, active_dim)?;
+        pending_chunks_for_dim(conn, Some(active_dim))?
+    };
+
+    if !pending.is_empty() {
+        write_chunk_embeddings(conn, &mut embedder, &pending, Some(&fp))?;
+    }
+    // Освобождаем ONNX-сессию сразу после индексации, чтобы не конкурировать с llama-server за ОЗУ.
+    drop(embedder);
+    Ok(())
+}
+
+fn write_chunk_embeddings(
+    conn: &mut Connection,
+    embedder: &mut KbEmbedder,
+    pending: &[(i64, String)],
+    fp: Option<&str>,
+) -> Result<(), ApiError> {
     let db_err = |_| ApiError::new(500, "kb_db_error", "Ошибка сохранения векторов.");
+    let mut meta_written = false;
     for batch in pending.chunks(32) {
         let texts: Vec<&str> = batch.iter().map(|(_, t)| t.as_str()).collect();
-        let Ok(vecs) = embedder.embed(&texts) else {
+        let Ok(vecs) = embedder.embed_documents(&texts) else {
             break;
         };
+        if !meta_written {
+            if let (Some(fp), Some(dim)) = (fp, vecs.first().map(Vec::len).filter(|&d| d > 0)) {
+                write_embedder_meta(conn, fp, dim)?;
+                meta_written = true;
+            }
+        }
         let tx = conn.transaction().map_err(db_err)?;
         for ((id, _), vec) in batch.iter().zip(vecs) {
             let blob = encode_vec(&vec);
@@ -590,8 +995,6 @@ fn backfill_embeddings(conn: &mut Connection) -> Result<(), ApiError> {
         }
         tx.commit().map_err(db_err)?;
     }
-    // Освобождаем ONNX-сессию сразу после индексации, чтобы не конкурировать с llama-server за ОЗУ.
-    drop(embedder);
     Ok(())
 }
 
@@ -937,6 +1340,9 @@ fn query_vector(
         let Some(vec) = decode_vec(&blob) else {
             continue;
         };
+        if vec.len() != query_vec.len() {
+            continue;
+        }
         let sim = dot_product(query_vec, &vec).clamp(0.0, 1.0);
         if sim <= 0.0 {
             continue;
@@ -1091,6 +1497,13 @@ fn refine_matched_turns(results: &mut [KbSearchResult], query: &str, speaker_fil
     let mut cache: HashMap<String, Option<Transcript>> = HashMap::new();
 
     for item in results.iter_mut() {
+        if item.turn_start == 0
+            && item.turn_end == 0
+            && item.time_end == 0.0
+            && item.text.starts_with(SUMMARY_CHUNK_HEADER)
+        {
+            continue;
+        }
         let transcript = cache.entry(item.file.clone()).or_insert_with(|| {
             let paths = super::store::resolve(&item.file).ok()?;
             let raw = std::fs::read_to_string(&paths.transcript).ok()?;
@@ -1138,7 +1551,7 @@ fn refine_matched_turns(results: &mut [KbSearchResult], query: &str, speaker_fil
 
 fn embed_query(query: &str) -> Option<Vec<f32>> {
     let mut embedder = KbEmbedder::open()?;
-    let vec = embedder.embed(&[query]).ok()?.into_iter().next();
+    let vec = embedder.embed_query(query).ok();
     drop(embedder);
     vec
 }
@@ -1378,13 +1791,75 @@ pub fn stream_ask(prepared: PreparedKbAsk, emit: impl FnMut(KbEvent) -> bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use mr_summarize::artifact::SCHEMA;
+
+    fn sample_summary_json(item_text: &str) -> String {
+        format!(
+            r#"{{"schema":"{SCHEMA}","schema_minor":0,"id":"sum-1","generated_at":"2026-12-11T10:00:00Z",
+            "source":{{"schema":1,"rev":"rev1","utterances":2,"chars":40,"language":"ru","duration_sec":10.0}},
+            "classification":{{"preset_id":"meeting","confidence":"high","alternatives":[],"signals":[],
+            "ambiguous":false,"style":"dialogue","language":"ru","classified_at":"2026-12-11T10:00:00Z",
+            "heuristic_version":1,"spec_version":"classify-spec.v1","user_override":false}},
+            "preset":{{"id":"meeting","version":1,"label":"Встреча","confirmed_sensitive":false}},
+            "detail":"normal","output_language":"ru",
+            "generator":{{"runtime":"llama.cpp/b12182","runtime_commit":"fd27b2034","backend":"sidecar",
+            "model_id":"m","model_title":"M","model_sha256":"s","quant":"Q4_K_M","context":8192,
+            "threads":2,"temperature":0.0,"top_p":0.9,"repeat_penalty":1.1,"max_tokens":768,
+            "seed":42,"prompt_version":"meeting-v2","duration_ms":1,
+            "timings_ms":{{"load":0,"prepare":0,"generate":1,"verify":0,"total":1}}}},
+            "summary":{{"sections":[{{"id":"decisions","title":"Решения","role":"decision","items":[
+                {{"text":"{item_text}","role":"decision","task":{{"assignee":"Спикер 1","deadline":"пятница","deadline_source":"model"}}}}
+            ]}}],"warnings":[],"truncated":false,"coverage":1.0,"items_total":1}},
+            "provenance":{{"mode":"single_pass","chunks":1,"reduce_levels":0,"items_dropped":0,
+            "soft_claims_dropped":0,"parser_retries":0,"parser_recovered":0,"retry_reason":null}}}}"#
+        )
+    }
+
+    #[test]
+    fn f16_roundtrip_and_special_values() {
+        let mut unit = vec![0.6_f32, 0.8, -0.25, 0.0, 0.001_f32, -0.42];
+        let norm: f32 = unit.iter().map(|x| x * x).sum::<f32>().sqrt();
+        for x in &mut unit {
+            *x /= norm;
+        }
+        for &x in &unit {
+            let decoded = f16_to_f32(f32_to_f16(x));
+            assert!((decoded - x).abs() < 1e-3, "{x} -> {decoded}");
+        }
+
+        assert_eq!(f16_to_f32(f32_to_f16(0.0)).to_bits(), 0.0_f32.to_bits());
+        assert_eq!(f16_to_f32(f32_to_f16(-0.0)).to_bits(), (-0.0_f32).to_bits());
+        assert!(f16_to_f32(f32_to_f16(f32::NAN)).is_nan());
+        assert_eq!(f16_to_f32(f32_to_f16(f32::INFINITY)), f32::INFINITY);
+        assert_eq!(f16_to_f32(f32_to_f16(f32::NEG_INFINITY)), f32::NEG_INFINITY);
+        assert_eq!(f16_to_f32(f32_to_f16(1e5)), f32::INFINITY);
+
+        let sub = 2.0_f32.powi(-18);
+        let sub_rt = f16_to_f32(f32_to_f16(sub));
+        assert!((sub_rt - sub).abs() < 1e-6);
+        assert_eq!(f16_to_f32(f32_to_f16(1e-10)), 0.0);
+    }
 
     #[test]
     fn encode_decode_and_dot_product_roundtrip() {
         let a = vec![0.6_f32, 0.8];
         let b = vec![0.8_f32, 0.6];
         let bytes = encode_vec(&a);
-        assert_eq!(decode_vec(&bytes), Some(a.clone()));
+        assert!(bytes.starts_with(&F16_BLOB_MAGIC));
+        assert_eq!(bytes.len(), 4 + a.len() * 2);
+        let decoded = decode_vec(&bytes).expect("валидный f16 вектор");
+        assert_eq!(decoded.len(), 2);
+        for (&x, &y) in a.iter().zip(&decoded) {
+            assert!((x - y).abs() < 1e-3);
+        }
+
+        let mut legacy_f32 = Vec::new();
+        for &x in &a {
+            legacy_f32.extend_from_slice(&x.to_le_bytes());
+        }
+        assert_eq!(decode_vec(&legacy_f32), Some(a.clone()));
+        assert_eq!(decode_vec(&F16_BLOB_MAGIC), None);
+        assert_eq!(decode_vec(&[b'F', b'1', b'6', 1, 0]), None);
         assert_eq!(decode_vec(&[]), None);
         assert_eq!(decode_vec(&[1, 2, 3]), None);
         assert!((dot_product(&a, &b) - 0.96).abs() < 1e-6);
@@ -1392,7 +1867,7 @@ mod tests {
     }
 
     #[test]
-    fn rrf_fuse_ranks_shared_hits_highest() {
+    fn rrf_fuse_uses_vector_weighted_scores() {
         let scores = rrf_fuse(&[10, 20, 30], &[20, 40, 10], 60.0);
         let s10 = scores[&10];
         let s20 = scores[&20];
@@ -1401,5 +1876,88 @@ mod tests {
         assert!((s20 - 1.0).abs() < 1e-6);
         assert!(s10 > s30 && s10 > s40);
         assert!(s20 >= s10);
+
+        let tie = rrf_fuse(&[1], &[2], 60.0);
+        assert!(tie[&2] > tie[&1], "ранг 0 вектора весит 0.65 > 0.35 BM25");
+        assert!((tie[&1] / tie[&2] - (0.35 / 0.65)).abs() < 1e-5);
+    }
+
+    #[test]
+    fn sync_index_reembeds_dim_mismatch_and_indexes_summary() {
+        let (mut env, rec) = crate::TempDataDir::new("kb-sync-opt").with_save_dir("rec");
+        env.set_var("MR_SUMMARY_FAKE_BACKEND", "1");
+
+        let transcript = serde_json::json!({
+            "meta": {"speakers": ["Спикер 1"]},
+            "utterances": [
+                {"start": 1.0, "end": 3.0, "speaker": "Спикер 1", "text": "Обсудили бюджет и план запуска на четверг."}
+            ]
+        });
+        std::fs::write(
+            rec.join("sync-meeting.transcript.json"),
+            serde_json::to_vec(&transcript).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            rec.join("sync-meeting.summary.json"),
+            sample_summary_json("Утвердили релизный график и квоту кластера"),
+        )
+        .unwrap();
+
+        let (meetings, chunks) = sync_index(false).expect("первичная индексация");
+        assert_eq!(meetings, 1);
+        assert_eq!(chunks, 2);
+
+        let conn = open_db().unwrap();
+        let sum_row: (i64, i64, f64, String, Vec<u8>) = conn
+            .query_row(
+                "SELECT chunk_idx, turn_start, time_start, text, embedding FROM chunks WHERE chunk_idx = -1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )
+            .expect("сводный чанк должен быть проиндексирован");
+        assert_eq!(sum_row.0, -1);
+        assert_eq!(sum_row.1, 0);
+        assert_eq!(sum_row.2, 0.0);
+        assert!(sum_row.3.contains("Утвердили релизный график"));
+        assert!(sum_row.4.starts_with(&F16_BLOB_MAGIC));
+        assert_eq!(decode_vec(&sum_row.4).unwrap().len(), 16);
+
+        let wrong_dim_blob = encode_vec(&[0.5_f32, 0.5, 0.5, 0.5]);
+        conn.execute(
+            "UPDATE chunks SET embedding = ?1 WHERE chunk_idx = -1",
+            params![wrong_dim_blob],
+        )
+        .unwrap();
+        drop(conn);
+
+        sync_index(false).expect("автопереиндексация несовпадающей размерности");
+        let conn = open_db().unwrap();
+        let fixed_blob: Vec<u8> = conn
+            .query_row(
+                "SELECT embedding FROM chunks WHERE chunk_idx = -1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(decode_vec(&fixed_blob).unwrap().len(), 16);
+
+        let hit = search(&KbSearchInput {
+            query: "квоту кластера".to_string(),
+            strategy: "hybrid".to_string(),
+            speaker: None,
+            date_from: None,
+            limit: 5,
+        })
+        .unwrap();
+        assert!(hit
+            .results
+            .iter()
+            .any(|r| r.text.contains("квоту кластера") && r.matched_time == 0.0));
+
+        drop(conn);
+        std::fs::remove_file(rec.join("sync-meeting.summary.json")).unwrap();
+        let (_, chunks_after) = sync_index(false).expect("переиндексация после удаления summary");
+        assert_eq!(chunks_after, 1);
     }
 }

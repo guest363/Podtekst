@@ -53,7 +53,7 @@ pub struct ModelEntry {
     /// Английское название для англоязычного вывода; пусто — берётся `title`.
     #[serde(default)]
     pub title_en: String,
-    /// `asr` для речевых моделей, `summary` для локальных итогов. Старый
+    /// `asr` для речевых моделей, `summary`/`reranker`/`embedder` для итогов и поиска. Старый
     /// манифест без поля читается как `asr`.
     #[serde(default = "default_kind")]
     pub kind: String,
@@ -348,5 +348,28 @@ mod tests {
         assert_eq!(parsed.models[0].order, 1, "старый манифест = первая версия");
         assert_eq!(parsed.models[0].kind, "asr");
         assert!(parsed.models[0].upstream.revision.is_empty());
+    }
+
+    #[test]
+    fn embedder_kind_validates_and_reports_status() {
+        let mut emb = entry();
+        emb.id = "kb-frida-int8".to_string();
+        emb.kind = "embedder".to_string();
+        emb.embedding_dim = Some(1536);
+        let m = manifest(vec![emb]);
+        validate(&m).expect("модель embedder должна проходить валидацию");
+
+        let tmp = crate::testdir::new("emb-status");
+        let statuses = crate::get_models_status(&tmp, &m);
+        assert_eq!(statuses.len(), 1);
+        assert_eq!(statuses[0].kind, "embedder");
+        assert!(!statuses[0].is_installed);
+
+        let dir = crate::models_dir(&tmp).join("kb-frida-int8");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("w.onnx"), b"abcd").unwrap();
+        let statuses = crate::get_models_status(&tmp, &m);
+        assert!(statuses[0].is_installed);
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

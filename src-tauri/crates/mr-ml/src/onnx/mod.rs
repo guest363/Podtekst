@@ -8,6 +8,7 @@ pub mod rnnt;
 pub mod segmentation;
 pub mod session;
 pub mod text_embedder;
+pub mod tokenizer;
 pub mod unigram;
 pub mod vad;
 pub mod whisper;

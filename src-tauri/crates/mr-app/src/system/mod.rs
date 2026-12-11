@@ -18,7 +18,7 @@ pub(crate) fn snapshot(recording: bool, elapsed: u64, mode: &str) -> Value {
     let manifest = mr_models::load_bundled_manifest();
     let models = mr_models::get_models_status(&data, &manifest);
     let is_core = |m: &mr_models::ModelStatus| {
-        if m.kind == "summary" || m.kind == "reranker" {
+        if m.kind == "summary" || m.kind == "reranker" || m.kind == "embedder" {
             return false;
         }
         let id = m.id.to_lowercase();
@@ -32,7 +32,9 @@ pub(crate) fn snapshot(recording: bool, elapsed: u64, mode: &str) -> Value {
         .collect();
     let updates: Vec<String> = models
         .iter()
-        .filter(|m| m.has_update && m.kind != "summary" && m.kind != "reranker")
+        .filter(|m| {
+            m.has_update && m.kind != "summary" && m.kind != "reranker" && m.kind != "embedder"
+        })
         .map(|m| m.id.clone())
         .collect();
     let cfg = crate::config::load_config();
