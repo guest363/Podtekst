@@ -335,6 +335,70 @@ pub(super) fn dispatch(
             json_response(request, json!({"ok": true, "cancelled": cancelled}), 200);
             Ok(())
         }
+        (tiny_http::Method::Get, "/api/kb/status") => {
+            match summary::kb::status() {
+                Ok(view) => json_response(request, merge_ok(view), 200),
+                Err(error) => error_response(request, error),
+            }
+            Ok(())
+        }
+        (tiny_http::Method::Post, "/api/kb/reindex") => {
+            match summary::kb::reindex() {
+                Ok(view) => json_response(request, merge_ok(view), 200),
+                Err(error) => error_response(request, error),
+            }
+            Ok(())
+        }
+        (tiny_http::Method::Post, "/api/kb/search") => {
+            match read_json(&mut request) {
+                Ok(body) => {
+                    let input = kb_input_from_json(&body, 8);
+                    match summary::kb::search(&input) {
+                        Ok(res) => match serde_json::to_value(res) {
+                            Ok(val) => json_response(request, merge_ok(val), 200),
+                            Err(_) => error_response(
+                                request,
+                                ApiError::new(500, "internal", "Ошибка сериализации ответа."),
+                            ),
+                        },
+                        Err(error) => error_response(request, error),
+                    }
+                }
+                Err(error) => error_response(request, error),
+            }
+            Ok(())
+        }
+        (tiny_http::Method::Post, "/api/kb/ask") => {
+            match read_json(&mut request) {
+                Ok(body) => {
+                    let input = kb_input_from_json(&body, 6);
+                    match summary::kb::prepare_ask(input, recording) {
+                        Ok(prepared) => {
+                            let mut out = request.into_writer();
+                            let headers = b"HTTP/1.1 200 OK\r\n\
+                                Content-Type: text/event-stream; charset=utf-8\r\n\
+                                Cache-Control: no-cache\r\n\
+                                Connection: close\r\n\r\n";
+                            if out.write_all(headers).and_then(|_| out.flush()).is_ok() {
+                                summary::kb::stream_ask(prepared, |ev| {
+                                    out.write_all(ev.to_sse().as_bytes())
+                                        .and_then(|_| out.flush())
+                                        .is_ok()
+                                });
+                            }
+                        }
+                        Err(error) => error_response(request, error),
+                    }
+                }
+                Err(error) => error_response(request, error),
+            }
+            Ok(())
+        }
+        (tiny_http::Method::Post, "/api/kb/cancel") => {
+            let cancelled = summary::qa::cancel();
+            json_response(request, json!({"ok": true, "cancelled": cancelled}), 200);
+            Ok(())
+        }
         (
             _,
             "/api/summary"
@@ -349,7 +413,12 @@ pub(super) fn dispatch(
             | "/api/summary/gpu/remove"
             | "/api/summary/settings"
             | "/api/qa/ask"
-            | "/api/qa/cancel",
+            | "/api/qa/cancel"
+            | "/api/kb/status"
+            | "/api/kb/reindex"
+            | "/api/kb/search"
+            | "/api/kb/ask"
+            | "/api/kb/cancel",
         ) => {
             error_response(
                 request,
@@ -379,6 +448,30 @@ pub(super) fn dispatch(
             Ok(())
         }
     };
+}
+
+fn kb_input_from_json(body: &Value, default_limit: usize) -> summary::kb::KbSearchInput {
+    summary::kb::KbSearchInput {
+        query: body
+            .get("query")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string(),
+        strategy: body
+            .get("strategy")
+            .and_then(Value::as_str)
+            .unwrap_or("hybrid")
+            .to_string(),
+        speaker: body
+            .get("speaker")
+            .and_then(Value::as_str)
+            .map(str::to_string),
+        limit: body
+            .get("limit")
+            .and_then(Value::as_u64)
+            .map(|n| n as usize)
+            .unwrap_or(default_limit),
+    }
 }
 
 fn merge_ok(view: Value) -> Value {

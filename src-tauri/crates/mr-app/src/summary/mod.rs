@@ -7,6 +7,7 @@ mod fake;
 pub mod gpu;
 mod id;
 mod job;
+pub mod kb;
 mod memory;
 mod pipeline;
 mod process;

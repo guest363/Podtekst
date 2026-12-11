@@ -420,6 +420,149 @@ fn strip_inline_refs(line: &str) -> String {
     compact
 }
 
+const KB_CHUNK_TARGET_WORDS: usize = 180;
+const KB_CHUNK_MAX_CHARS: usize = 1_200;
+const KB_CHUNK_OVERLAP_TURNS: usize = 2;
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DialogueChunk {
+    pub chunk_idx: usize,
+    pub turn_start: usize,
+    pub turn_end: usize,
+    pub time_start: f64,
+    pub time_end: f64,
+    pub speakers: Vec<String>,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KbChunkRef {
+    pub ref_id: usize,
+    pub title: String,
+    pub date: String,
+    pub time_label: String,
+    pub speakers: Vec<String>,
+    pub text: String,
+}
+
+pub fn chunk_transcript(transcript: &Transcript) -> Vec<DialogueChunk> {
+    let non_empty: Vec<(usize, &text::Utterance)> = transcript
+        .utterances
+        .iter()
+        .enumerate()
+        .filter(|(_, u)| !u.text.trim().is_empty())
+        .collect();
+    if non_empty.is_empty() {
+        return Vec::new();
+    }
+    let mut chunks = Vec::new();
+    let mut start = 0usize;
+    while start < non_empty.len() {
+        let mut end = start;
+        let mut words = 0usize;
+        let mut chars = 0usize;
+        let mut text = String::new();
+        let mut speakers: Vec<String> = Vec::new();
+        while end < non_empty.len() {
+            let (_, u) = non_empty[end];
+            let line = format!("[{}]: {}", u.speaker, u.text.trim());
+            let line_words = u.text.split_whitespace().count();
+            let line_chars = line.chars().count() + usize::from(!text.is_empty());
+            if end > start
+                && (words + line_words > KB_CHUNK_TARGET_WORDS
+                    || chars + line_chars > KB_CHUNK_MAX_CHARS)
+            {
+                break;
+            }
+            if !text.is_empty() {
+                text.push('\n');
+            }
+            text.push_str(&line);
+            words += line_words;
+            chars += line_chars;
+            if !u.speaker.trim().is_empty() && !speakers.iter().any(|s| s == &u.speaker) {
+                speakers.push(u.speaker.clone());
+            }
+            end += 1;
+        }
+        let last = end - 1;
+        chunks.push(DialogueChunk {
+            chunk_idx: chunks.len(),
+            turn_start: non_empty[start].0,
+            turn_end: non_empty[last].0,
+            time_start: non_empty[start].1.start,
+            time_end: non_empty[last].1.end,
+            speakers,
+            text,
+        });
+        if end >= non_empty.len() {
+            break;
+        }
+        start = end.saturating_sub(KB_CHUNK_OVERLAP_TURNS).max(start + 1);
+    }
+    chunks
+}
+
+pub fn build_kb_qa_prompt(question: &str, chunks: &[KbChunkRef]) -> (String, String) {
+    let language = match text::language_of(question) {
+        Language::Other => {
+            let sample: String = chunks
+                .iter()
+                .take(4)
+                .map(|c| c.text.as_str())
+                .collect::<Vec<_>>()
+                .join(" ");
+            text::language_of(&sample)
+        }
+        lang => lang,
+    };
+    let nonce_turns: Vec<text::Utterance> = chunks
+        .iter()
+        .map(|c| text::Utterance {
+            start: 0.0,
+            end: 0.0,
+            speaker: c.title.clone(),
+            text: c.text.clone(),
+        })
+        .collect();
+    let nonce = new_nonce(&nonce_turns);
+
+    let mut data_body = String::new();
+    for chunk in chunks {
+        let speakers = chunk.speakers.join(", ");
+        let clean_title = sanitize_data(&chunk.title);
+        let clean_text = sanitize_data(&chunk.text);
+        data_body.push_str(&format!(
+            "[#{} | {} | {} {} | {}]\n{}\n\n",
+            chunk.ref_id, clean_title, chunk.date, chunk.time_label, speakers, clean_text
+        ));
+    }
+
+    let system = if language == Language::En {
+        "You answer questions strictly based on the meeting excerpts inside <<<DATA_...>>>. \
+         Every excerpt has a reference [#N | title | ...]. Cite supporting excerpts inline like [#1] or [#1, #2] after facts. \
+         Be concise and direct. Never invent facts or reference numbers. \
+         If the excerpts do not contain the answer, state clearly that it was not found in the archive."
+            .to_string()
+    } else {
+        "Отвечай на вопросы строго по фрагментам встреч внутри <<<DATA_...>>>. \
+         Каждый фрагмент помечен ссылкой [#N | встреча | ...]. После фактов указывай опорные фрагменты в формате [#1] или [#1, #2]. \
+         Отвечай кратко, по делу, на языке вопроса. Не выдумывай факты и номера ссылок. \
+         Если в найденных фрагментах нет ответа, прямо скажи, что в архиве об этом не упоминалось."
+            .to_string()
+    };
+
+    let mut prompt = data_block(&nonce, data_body.trim_end());
+    let clean_q = sanitize_data(question.trim());
+    if language == Language::En {
+        prompt.push_str("\nQuestion: ");
+    } else {
+        prompt.push_str("\nВопрос: ");
+    }
+    prompt.push_str(&clean_q);
+    (system, prompt)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -491,5 +634,38 @@ mod tests {
         assert_eq!(max_context_chars(6_000), 4_832);
         assert_eq!(max_context_chars(16_384), 6_000);
         assert_eq!(max_context_chars(32_768), 6_000);
+    }
+
+    #[test]
+    fn chunk_transcript_overlaps_and_skips_empty() {
+        let mut tr = sample_transcript(30);
+        tr.utterances[1].text = "   ".to_string();
+        let chunks = chunk_transcript(&tr);
+        assert!(chunks.len() >= 2);
+        assert_eq!(chunks[0].chunk_idx, 0);
+        assert_eq!(chunks[0].turn_start, 0);
+        assert_eq!(chunks.last().unwrap().turn_end, 29);
+        assert!(chunks[1].turn_start <= chunks[0].turn_end);
+        assert!(chunks
+            .iter()
+            .all(|c| c.text.chars().count() <= KB_CHUNK_MAX_CHARS && !c.speakers.is_empty()));
+    }
+
+    #[test]
+    fn build_kb_qa_prompt_wraps_data_and_nonce() {
+        let refs = vec![KbChunkRef {
+            ref_id: 1,
+            title: "sync-sample".to_string(),
+            date: "2026-01-10 10:00".to_string(),
+            time_label: "00:15".to_string(),
+            speakers: vec!["Спикер 1".to_string()],
+            text: "[Спикер 1]: Решили обновить кэш.".to_string(),
+        }];
+        let (sys1, p1) = build_kb_qa_prompt("Что решили по кэшу?", &refs);
+        let (_, p2) = build_kb_qa_prompt("Что решили по кэшу?", &refs);
+        assert_eq!(p1, p2);
+        assert!(sys1.contains("[#1]"));
+        assert!(p1.contains("<<<DATA_") && p1.contains("[#1 | sync-sample |"));
+        assert!(p1.ends_with("Вопрос: Что решили по кэшу?"));
     }
 }

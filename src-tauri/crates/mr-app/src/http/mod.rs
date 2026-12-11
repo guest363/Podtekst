@@ -494,7 +494,8 @@ pub(crate) fn run_http_server(state: Arc<Mutex<RecordingState>>, port: u16) -> b
                 (_, p)
                     if p == "/api/summary"
                         || p.starts_with("/api/summary/")
-                        || p.starts_with("/api/qa/") =>
+                        || p.starts_with("/api/qa/")
+                        || p.starts_with("/api/kb/") =>
                 {
                     let recording = state.lock().unwrap_or_else(|e| e.into_inner()).is_recording;
                     summary_api::dispatch(request, &method, p, &query, recording);

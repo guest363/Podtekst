@@ -3,6 +3,7 @@ import { onMount } from 'svelte'
 import CrashBanner from './components/crash-banner.svelte'
 import Dictionary from './components/dictionary.svelte'
 import DonateModal from './components/donate-modal.svelte'
+import KbTab from './components/kb-tab.svelte'
 import ModelsTab from './components/models-tab.svelte'
 import People from './components/people.svelte'
 import QueueHub from './components/queue-hub.svelte'
@@ -165,6 +166,7 @@ const activePresetWords = $derived(
 const TAB_TITLES: Record<string, string> = {
   studio: 'Запись',
   queue: 'Очередь',
+  kb: 'База знаний',
   people: 'Участники',
   dict: 'Словарь',
   templates: 'Шаблоны',
@@ -301,6 +303,19 @@ onMount(() => {
         </button>
 
         <div class="sidebar-group-label spaced">База знаний</div>
+        <button
+          type="button"
+          class="sidebar-btn"
+          class:active={ui.activeTab === 'kb'}
+          onclick={() => selectTab('kb')}
+        >
+          <svg class="nav-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="11" cy="11" r="7" />
+            <line x1="21" y1="21" x2="16.65" y2="16.65" />
+          </svg>
+          <span class="sidebar-btn-label">Поиск и ИИ</span>
+        </button>
+
         <button
           type="button"
           class="sidebar-btn"
@@ -509,6 +524,10 @@ onMount(() => {
           <div class="card queue-page-card">
             <QueueHub />
           </div>
+        {:else if ui.activeTab === 'kb'}
+          <div class="card kb-page-card">
+            <KbTab />
+          </div>
         {:else if ui.activeTab === 'people'}
           <div class="card people-page-card">
             <People />
@@ -563,6 +582,19 @@ onMount(() => {
             <line x1="3" y1="18" x2="3.01" y2="18" />
           </svg>
           <span>Очередь</span>
+        </button>
+
+        <button
+          type="button"
+          class="mobile-tab-btn"
+          class:active={ui.activeTab === 'kb'}
+          onclick={() => selectTab('kb')}
+        >
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="11" cy="11" r="7" />
+            <line x1="21" y1="21" x2="16.65" y2="16.65" />
+          </svg>
+          <span>База</span>
         </button>
 
         <button

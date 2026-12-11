@@ -955,6 +955,7 @@ fn summary_contract_suite() {
     assert!(c.get("/api/summary/settings").1["settings"]["default_preset"].is_null());
 
     assert_qa_contract(&c, renamed);
+    assert_kb_contract(&c);
 }
 
 fn parse_sse_events(raw: &str) -> Vec<(String, Value)> {
@@ -1068,4 +1069,81 @@ fn assert_qa_contract(c: &Contract, file: &str) {
     assert!(c.wait_idle(Duration::from_secs(20)));
     std::env::remove_var("MR_SUMMARY_FAKE_GATE");
     std::env::set_var("MR_SUMMARY_FAKE_BACKEND", "1");
+}
+
+fn assert_kb_contract(c: &Contract) {
+    c.write_transcript(
+        "kb-alpha",
+        &[
+            "Согласовали переход на новый индексный слой и хранилище.",
+            "Решили проверить нагрузку на кластер к пятнице.",
+        ],
+    );
+    let (st, v) = c.post("/api/kb/reindex", json!({}));
+    assert_eq!(st, 200);
+    assert!(v["indexed_meetings"].as_u64().unwrap_or(0) >= 1);
+    assert!(v["total_chunks"].as_u64().unwrap_or(0) >= 1);
+
+    let (st, v) = c.get("/api/kb/status");
+    assert_eq!(st, 200);
+    assert_eq!(
+        (v["vectors_ready"].as_bool(), v["indexing"].as_bool()),
+        (Some(false), Some(false))
+    );
+    assert!(v["indexed_meetings"].as_u64().unwrap_or(0) >= 1);
+    assert!(v["total_meetings"].as_u64().unwrap_or(0) >= 1);
+
+    // Пунктуация в запросе не должна ломать FTS5, а strategy=vector без векторов падает в bm25.
+    let (st, v) = c.post(
+        "/api/kb/search",
+        json!({"query": "кластер?! (хранилище)", "strategy": "vector", "speaker": "Спикер 1", "limit": 5}),
+    );
+    assert_eq!(st, 200);
+    assert_eq!(
+        (v["strategy_used"].as_str(), v["vectors_ready"].as_bool()),
+        (Some("bm25"), Some(false))
+    );
+    let results = v["results"].as_array().unwrap();
+    assert!(!results.is_empty());
+    assert!(results.iter().any(|r| r["title"] == "kb-alpha"));
+    assert!(results[0]["bm25_score"].as_f64().unwrap_or(0.0) > 0.0);
+
+    let (st, v) = c.post("/api/kb/ask", json!({"query": "   ", "strategy": "hybrid"}));
+    assert_eq!((st, v["code"].as_str()), (400, Some("empty_question")));
+
+    let body = serde_json::to_vec(&json!({
+        "query": "Что решили про нагрузку на кластер?",
+        "strategy": "hybrid",
+        "limit": 4,
+    }))
+    .unwrap();
+    let (st, headers, raw) = http(
+        c.port,
+        "POST",
+        "/api/kb/ask",
+        &[("Content-Type", "application/json")],
+        &body,
+    );
+    assert_eq!(st, 200);
+    assert!(headers
+        .iter()
+        .any(|(k, v)| k == "content-type" && v.contains("text/event-stream")));
+    let events = parse_sse_events(&String::from_utf8_lossy(&raw));
+    assert!(events.iter().any(|(ev, _)| ev == "stage"));
+    assert!(events.iter().any(|(ev, v)| ev == "meta"
+        && v["strategy_used"] == "bm25"
+        && v["vectors_ready"] == false
+        && !v["chunks"].as_array().unwrap().is_empty()));
+    assert!(events.iter().any(|(ev, _)| ev == "delta"));
+    let done = events
+        .iter()
+        .find(|(ev, _)| ev == "done")
+        .map(|(_, v)| v)
+        .expect("нет события done в /api/kb/ask");
+    let text = done["text"].as_str().unwrap_or("");
+    assert!(!text.is_empty() && !text.contains("[#") && !text.contains("Опорные реплики"));
+    assert_eq!(done["cited_chunks"], json!([1]));
+
+    let (st, v) = c.post("/api/kb/cancel", json!({}));
+    assert_eq!((st, v["cancelled"].as_bool()), (200, Some(false)));
 }

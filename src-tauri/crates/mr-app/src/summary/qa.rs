@@ -84,7 +84,7 @@ pub fn cancel() -> bool {
     }
 }
 
-struct QaSlotGuard;
+pub(super) struct QaSlotGuard;
 
 impl Drop for QaSlotGuard {
     fn drop(&mut self) {
@@ -94,24 +94,8 @@ impl Drop for QaSlotGuard {
     }
 }
 
-pub struct PreparedQa {
-    transcript: Transcript,
-    question: String,
-    history: Vec<QaMessage>,
-    model_path: std::path::PathBuf,
-    model_sha: String,
-    threads: u32,
-    cancel: CancelToken,
-    _guard: QaSlotGuard,
-}
-
-/// Валидация и захват слота до отправки HTTP 200 SSE-заголовков,
-/// чтобы ошибки preflight (400/409/422/503) уходили обычным JSON.
-pub fn prepare(input: QaInput, recording: bool) -> Result<PreparedQa, ApiError> {
+pub(super) fn acquire_qa_slot(recording: bool) -> Result<(CancelToken, QaSlotGuard), ApiError> {
     super::ensure_enabled()?;
-    if input.question.trim().is_empty() {
-        return Err(ApiError::new(400, "empty_question", "Введите вопрос."));
-    }
     if recording {
         return Err(ApiError::new(
             409,
@@ -153,6 +137,64 @@ pub fn prepare(input: QaInput, recording: bool) -> Result<PreparedQa, ApiError> 
     let guard = QaSlotGuard;
     let cancel = CancelToken::new();
     *QA_CANCEL.lock().unwrap_or_else(|e| e.into_inner()) = Some(cancel.clone());
+    Ok((cancel, guard))
+}
+
+pub(super) fn resolve_qa_model() -> Result<(std::path::PathBuf, String, u32), ApiError> {
+    let fake = super::backend::fake_mode().is_some();
+    if fake {
+        return Ok((
+            std::path::PathBuf::new(),
+            config::model_sha256().to_string(),
+            memory::threads(memory::logical_cores()),
+        ));
+    }
+    if !runtime_ready() {
+        return Err(ApiError::new(
+            503,
+            "runtime_missing",
+            "Диалог недоступен: локальный движок не найден.",
+        ));
+    }
+    let Some(path) = model_path() else {
+        return Err(ApiError::new(
+            503,
+            "model_missing",
+            "Модель итогов не скачана.",
+        ));
+    };
+    let Some(model_sha) = verified_model_sha(&path) else {
+        return Err(ApiError::new(
+            503,
+            "model_missing",
+            "Модель итогов не читается. Скачайте её заново.",
+        ));
+    };
+    let sidecar_loaded = sidecar::loaded_model_sha().as_deref() == Some(model_sha.as_str());
+    let mem = memory::precheck(sidecar_loaded)
+        .map_err(|error| ApiError::new(422, "low_memory", &error.user_message()))?;
+    Ok((path, model_sha, mem.threads))
+}
+
+pub struct PreparedQa {
+    transcript: Transcript,
+    question: String,
+    history: Vec<QaMessage>,
+    model_path: std::path::PathBuf,
+    model_sha: String,
+    threads: u32,
+    cancel: CancelToken,
+    _guard: QaSlotGuard,
+}
+
+/// Валидация и захват слота до отправки HTTP 200 SSE-заголовков,
+/// чтобы ошибки preflight (400/409/422/503) уходили обычным JSON.
+pub fn prepare(input: QaInput, recording: bool) -> Result<PreparedQa, ApiError> {
+    super::ensure_enabled()?;
+    if input.question.trim().is_empty() {
+        return Err(ApiError::new(400, "empty_question", "Введите вопрос."));
+    }
+    let (cancel, guard) = acquire_qa_slot(recording)?;
 
     let paths = store::resolve(&input.file).map_err(ApiError::store)?;
     let raw = std::fs::read_to_string(&paths.transcript)
@@ -167,40 +209,7 @@ pub fn prepare(input: QaInput, recording: bool) -> Result<PreparedQa, ApiError> 
         return Err(ApiError::store(store::StoreError::NoText));
     }
 
-    let fake = super::backend::fake_mode().is_some();
-    let (path, model_sha, threads) = if fake {
-        (
-            std::path::PathBuf::new(),
-            config::model_sha256().to_string(),
-            memory::threads(memory::logical_cores()),
-        )
-    } else {
-        if !runtime_ready() {
-            return Err(ApiError::new(
-                503,
-                "runtime_missing",
-                "Диалог недоступен: локальный движок не найден.",
-            ));
-        }
-        let Some(path) = model_path() else {
-            return Err(ApiError::new(
-                503,
-                "model_missing",
-                "Модель итогов не скачана.",
-            ));
-        };
-        let Some(model_sha) = verified_model_sha(&path) else {
-            return Err(ApiError::new(
-                503,
-                "model_missing",
-                "Модель итогов не читается. Скачайте её заново.",
-            ));
-        };
-        let sidecar_loaded = sidecar::loaded_model_sha().as_deref() == Some(model_sha.as_str());
-        let mem = memory::precheck(sidecar_loaded)
-            .map_err(|error| ApiError::new(422, "low_memory", &error.user_message()))?;
-        (path, model_sha, mem.threads)
-    };
+    let (path, model_sha, threads) = resolve_qa_model()?;
 
     Ok(PreparedQa {
         transcript,
@@ -214,14 +223,14 @@ pub fn prepare(input: QaInput, recording: bool) -> Result<PreparedQa, ApiError> 
     })
 }
 
-enum QaBackend {
+pub(super) enum QaBackend {
     Sidecar(Box<sidecar::SidecarBackend>),
     #[cfg(any(debug_assertions, test))]
     Fake(&'static str),
 }
 
 impl QaBackend {
-    fn open(model_sha: String, threads: u32) -> Result<Self, String> {
+    pub(super) fn open(model_sha: String, threads: u32) -> Result<Self, String> {
         #[cfg(any(debug_assertions, test))]
         if let Some(mode) = super::backend::fake_mode() {
             return Ok(Self::Fake(mode));
@@ -229,7 +238,7 @@ impl QaBackend {
         open_backend(model_sha, threads).map(|b| Self::Sidecar(Box::new(b)))
     }
 
-    fn is_fake(&self) -> bool {
+    pub(super) fn is_fake(&self) -> bool {
         #[cfg(any(debug_assertions, test))]
         if matches!(self, Self::Fake(_)) {
             return true;
@@ -237,7 +246,7 @@ impl QaBackend {
         false
     }
 
-    fn effective_n_ctx(&self, requested: u32) -> u32 {
+    pub(super) fn effective_n_ctx(&self, requested: u32) -> u32 {
         match self {
             Self::Sidecar(b) => b.effective_n_ctx(requested),
             #[cfg(any(debug_assertions, test))]
@@ -245,7 +254,7 @@ impl QaBackend {
         }
     }
 
-    fn generate_streaming(
+    pub(super) fn generate_streaming(
         &mut self,
         req: &GenerateRequest,
         cancel: &CancelToken,
@@ -255,11 +264,11 @@ impl QaBackend {
         match self {
             Self::Sidecar(b) => b.generate_streaming(req, cancel, on_prefill, on_delta),
             #[cfg(any(debug_assertions, test))]
-            Self::Fake(mode) => fake_generate_streaming(mode, cancel, on_prefill, on_delta),
+            Self::Fake(mode) => fake_generate_streaming(mode, req, cancel, on_prefill, on_delta),
         }
     }
 
-    fn shutdown(&mut self) {
+    pub(super) fn shutdown(&mut self) {
         if let Self::Sidecar(b) = self {
             b.shutdown();
         }
@@ -269,6 +278,7 @@ impl QaBackend {
 #[cfg(any(debug_assertions, test))]
 fn fake_generate_streaming(
     mode: &'static str,
+    req: &GenerateRequest,
     cancel: &CancelToken,
     on_prefill: &mut dyn FnMut(u64, u64),
     on_delta: &mut dyn FnMut(&str),
@@ -293,11 +303,19 @@ fn fake_generate_streaming(
     }
     cancel.check()?;
     on_prefill(100, 100);
-    let chunks = [
-        "По итогам встречи согласованы шаги [#0]. ",
-        "Подробности уточнены отдельно [#1].\n",
-        "Опорные реплики: [#0, #1]",
-    ];
+    let is_kb = req.prompt.contains("[#1 | ") && !req.prompt.contains("[#0 | ");
+    let chunks: &[&str] = if is_kb {
+        &[
+            "По архиву встреч согласованы шаги [#1].\n",
+            "Опорные реплики: [#1]",
+        ]
+    } else {
+        &[
+            "По итогам встречи согласованы шаги [#0]. ",
+            "Подробности уточнены отдельно [#1].\n",
+            "Опорные реплики: [#0, #1]",
+        ]
+    };
     let mut out = String::new();
     for chunk in chunks {
         cancel.check()?;
