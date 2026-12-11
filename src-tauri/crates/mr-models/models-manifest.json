@@ -287,7 +287,7 @@
       },
       "files": [
         {
-          "filename": "model_int8.onnx",
+          "filename": "frida_int8.onnx",
           "url_hf": "https://huggingface.co/guest363/frida-onnx-int8/resolve/02149cffb4beacd35a92421c3d77c965fb371a01/model_int8.onnx",
           "mirrors": [],
           "size_bytes": 864738478,
@@ -295,7 +295,7 @@
           "optional": false
         },
         {
-          "filename": "tokenizer.json",
+          "filename": "frida_tokenizer.json",
           "url_hf": "https://huggingface.co/guest363/frida-onnx-int8/resolve/02149cffb4beacd35a92421c3d77c965fb371a01/tokenizer.json",
           "mirrors": [],
           "size_bytes": 5592981,

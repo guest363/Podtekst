@@ -256,10 +256,18 @@ pub(crate) fn embedder_dir_with(
 }
 
 fn has_embedder_files(dir: &std::path::Path) -> bool {
-    let has_model = ["model_int8.onnx", "model_quantized.onnx", "model.onnx"]
+    let has_model = [
+        "frida_int8.onnx",
+        "model_int8.onnx",
+        "model_quantized.onnx",
+        "model.onnx",
+    ]
+    .iter()
+    .any(|f| dir.join(f).is_file());
+    let has_tok = ["frida_tokenizer.json", "tokenizer.json"]
         .iter()
         .any(|f| dir.join(f).is_file());
-    has_model && dir.join("tokenizer.json").is_file()
+    has_model && has_tok
 }
 
 pub fn capabilities() -> Value {

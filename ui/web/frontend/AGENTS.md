@@ -28,12 +28,14 @@ Node.js ≥ 20.19 / ≥ 22.12 (минимум диктует Vite 8) и Yarn 4 �
   DTO меняются только вместе с Rust-структурами; сначала править Rust + его тесты.
 - `lib/guards.ts` - `isRecord`, `errText`, `isAbortError` для безопасной работы с `unknown`.
 - `lib/*.svelte.ts` - разделяемое состояние на рунах (`$state`): `ui` (модалки + текущий файл),
-  `people`, `recordings`, `support`, `transcript`, `settings`, события `on/emit` (там же).
+  `people`, `recordings`, `support`, `transcript`, `settings`, `qa`, `kb`, события `on/emit` (там же).
   Импорт рун-модулей - всегда с полным именем файла: `from './ui.svelte.ts'`
   (голый `.svelte` резолвится в компонент, а не в модуль - проверено кровью).
 - `components/` - по одному компоненту на файл, имена kebab-case: `recording-deck.svelte`,
   `people.svelte`, `recordings.svelte`, `slim-player.svelte` (свой slim-плеер вместо нативных
   `<audio>`), `transcript-page.svelte`, `transcript-doc.svelte`, `speakers-pane.svelte`,
+  `qa-panel.svelte` (вкладка «Диалог» по записи с переходом и прослушкой реплик), `kb-tab.svelte`
+  (раздел «Поиск» `#/kb`: гибридный поиск и ответы ИИ по архиву с историей в `localStorage` `mr_kb_history_v1`),
   `system-settings-tab.svelte`, `templates.svelte` (инспектор шаблонов `#/templates`, методик SPIN/STAR/SOAP и предпросмотр в `<dialog>`), `update-modal.svelte`,
   `crash-banner.svelte`, `donate-modal.svelte`, `toasts.svelte`.
 - `styles/*.css` - глобальные слои `@layer tokens, base, components, responsive`

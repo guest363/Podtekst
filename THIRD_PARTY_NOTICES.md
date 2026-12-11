@@ -19,6 +19,7 @@
 | ERes2NetV2 192-dim (speech_eres2netv2_sv_zh-cn_16k-common) | Apache-2.0 | https://github.com/modelscope/3D-Speaker , конвертация https://huggingface.co/protocolvoice/asr-models |
 | Qwen3.5-9B UD-Q4_K_XL (локальные итоги) | Apache-2.0 | https://huggingface.co/Qwen/Qwen3.5-9B , квантование https://huggingface.co/unsloth/Qwen3.5-9B-GGUF (ревизия `3885219b6810b007914f3a7950a8d1b469d598a5`) |
 | BGE-reranker-v2-m3 INT8 (ONNX, сверка итогов) | MIT | https://huggingface.co/BAAI/bge-reranker-v2-m3 , конвертация https://huggingface.co/onnx-community/bge-reranker-v2-m3-ONNX |
+| FRIDA INT8 (ONNX, векторный поиск) | MIT | https://huggingface.co/ai-forever/FRIDA , квантованная сборка https://huggingface.co/guest363/frida-onnx-int8 |
 
 Модели не входят в репозиторий и не распространяются вместе с бинарником:
 приложение скачивает их с указанных источников по HTTPS и проверяет SHA-256.

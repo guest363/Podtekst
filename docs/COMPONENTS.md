@@ -49,6 +49,7 @@
 | `diar-eres2netv2-emb` | 2.0.0 | `protocolvoice/asr-models` | `5c38f63a48b67384745d7abbe02a4e539ac47868` |
 | `sum-qwen35-9b-ud-q4kxl` | 3.5-9b-ud-q4kxl-1 | `unsloth/Qwen3.5-9B-GGUF` | `3885219b6810b007914f3a7950a8d1b469d598a5` |
 | `sum-bge-reranker-v2-m3-int8` | 1.0-int8 | `onnx-community/bge-reranker-v2-m3-ONNX` | `6f5ff65298512715a1e669753bc754d2bc8f367b` |
+| `kb-embedder-frida-int8` | 1.0-int8 | `guest363/frida-onnx-int8` | `02149cffb4beacd35a92421c3d77c965fb371a01` |
 
 `order` растёт при каждой смене версии или файлов. Установленная копия с
 меньшим `order` считается устаревшей: в «Компонентах» появляется кнопка

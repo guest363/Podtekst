@@ -15,6 +15,7 @@
   context_tokens/min_system_ram_mb/license_url/source_url/quant` — additive с serde-defaults.
   Единственную запись `kind: summary` используют приложение и релизные проверки.
   Единственную запись `kind: reranker` использует конвейер итогов для отбора и сверки фактов.
+  Запись `kind: embedder` (`kb-embedder-frida-int8`) используется локальным поиском по архиву.
   Для новых весов нужен новый ID, чтобы версии могли храниться отдельно.
 
 ## 2. Ключевые файлы

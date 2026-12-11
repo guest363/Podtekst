@@ -39,6 +39,13 @@
                                   │
                                   ▼
                    Локальные итоги (.summary.md / .summary.json)
+                                  │
+                                  ▼
+                   [FRIDA INT8] + SQLite FTS5
+                   (ONNX: 1536-dim векторы, 830 МиБ)
+                                  │
+                                  ▼
+                   Диалог по записи и глобальный «Поиск»
 ```
 
 Метрики речи (доли участников, монологи, перехваты, паузы, темп и качество записи) программа считает отдельно и не передаёт в сеть.
@@ -53,14 +60,15 @@
 | **Silero VAD v6.3** | Детектор речи | 2,2 МБ | ~15 МБ | Окно 32 мс, отсекает вздохи, щелчки и фоновый шум | MIT |
 | **PyAnnote 3.0** | Сегментация и перекрытия | 6 МБ (FP32) | ~30 МБ | Находит границы фраз и одновременную речь | MIT |
 | **ERes2NetV2 3D-Speaker** | Отпечатки голоса | 71 МБ (FP32) | ~120 МБ | 192-мерные векторы, работает на отрезках от 1,5 с | Apache-2.0 |
-| **Qwen3.5-9B** | Локальные итоги и правка текста | 5,56 ГиБ (GGUF) | от 8 ГиБ свободной (при 16 ГиБ ОЗУ) | Работает на процессоре или видеокарте (Metal / Vulkan), 7 шаблонов | Apache-2.0 |
-| **BGE-reranker-v2-m3** | Сверка итогов с репликами | 561 МиБ (INT8) | ~900 МБ | Отсекает приветствия и находит опорные реплики в один проход | MIT |
+| **Qwen3.5-9B** | Локальные итоги, правка текста и диалог | 5,56 ГиБ (GGUF) | от 8 ГиБ свободной (при 16 ГиБ ОЗУ) | Работает на процессоре или видеокарте (Metal / Vulkan), 10 шаблонов и Q&A | Apache-2.0 |
+| **BGE-reranker-v2-m3** | Сверка итогов и ранжирование поиска | 561 МиБ (INT8) | ~900 МБ | Отсекает шум и выбирает релевантные реплики и фрагменты в один проход | MIT |
+| **FRIDA INT8** | Векторный поиск по архиву встреч | 830 МиБ (INT8) | ~1,4 ГиБ | Русскоязычные эмбеддинги 1536 dim (BPE + CLS) для гибридного поиска | MIT |
 
 **Сколько места нужно на диске:**
 
 - Базовый комплект (Silero VAD, GigaAM RNNT и CTC, PyAnnote 3.0, ERes2NetV2) - около 530 МБ.
 - С моделью Whisper Turbo - около 1,6 ГБ.
-- Для локальных итогов: модель Qwen3.5-9B (5,56 ГиБ) и опциональный реранкер BGE-reranker-v2-m3 (561 МиБ).
+- Для локальных итогов и поиска: модель Qwen3.5-9B (5,56 ГиБ), реранкер BGE-reranker-v2-m3 (561 МиБ) и эмбеддер FRIDA INT8 (830 МиБ).
 - Пакет ускорения Vulkan - около 45 МБ.
 
 ## Загрузка моделей и голосовые пакеты
@@ -78,6 +86,7 @@
 - [PyAnnote](https://github.com/pyannote/pyannote-audio) (Hervé Bredin / onnx-community) - сегментация речи и поиск перекрытий.
 - [Qwen](https://github.com/QwenLM/Qwen) (Alibaba Cloud) - языковая модель Qwen3.5-9B для итогов встреч и правки стенограмм.
 - [BGE-reranker-v2-m3](https://huggingface.co/BAAI/bge-reranker-v2-m3) (BAAI / onnx-community) - кросс-энкодер для сверки итогов с репликами.
+- [FRIDA](https://huggingface.co/ai-forever/FRIDA) (ai-forever) - русскоязычный энкодер эмбеддингов для векторного поиска по архиву; в приложении работает ONNX INT8-сборка ([`guest363/frida-onnx-int8`](https://huggingface.co/guest363/frida-onnx-int8)).
 - [Silero VAD](https://github.com/snakers4/silero-vad) (Silero Team / Александр Вейсов) - потоковый детектор речи.
 - [3D-Speaker & ERes2NetV2](https://github.com/alibaba-damo-academy/3D-Speaker) (Alibaba Tongyi Speech Lab / ModelScope) - модель голосовых отпечатков.
 - [ONNX Runtime](https://onnxruntime.ai/) (Microsoft) и [llama.cpp](https://github.com/ggerganov/llama.cpp) (Georgi Gerganov) - локальное исполнение нейросетей.

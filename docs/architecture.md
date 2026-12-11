@@ -37,8 +37,15 @@
 ответа. Одиночный проход ограничен порогом `14K` символов и `n_ctx`; длинные встречи идут
 в структурированный map-reduce (`Stage 1` JSON-карта по чанкам → `Stage 2` сверка `E00..E95` →
 единый `Stage 3` синтез в один JSON; при невалидном синтезе события переводятся в разделы
-напрямую). `mr-summarize` убирает шум, а
-локальный BGE-реранкер (`512` токенов) и 3-уровневая сверка ставят опоры и `ItemConfidence`.
+напрямую). `mr-summarize` убирает шум, а локальный BGE-реранкер (`512` токенов) и
+3-уровневая сверка ставят опоры и `ItemConfidence`.
+
+Поверх тех же `llama-server` и `BgeReranker` работают **Диалог по записи** (`mr-summarize::qa`,
+`mr-app::summary::qa`, `/api/qa/*`: полный контекст до `12K` символов с `cache_prompt` либо
+BM25 с индексацией имён спикеров + реранкер) и **Поиск по архиву** (`mr-app::summary::kb`,
+`/api/kb/*`): SQLite FTS5 + локальные `f16`-эмбеддинги `FRIDA INT8` (1536 dim, `kind: embedder`),
+взвешенный RRF (`0.35 BM25 + 0.65 Vec`), `BgeReranker` и динамический отбор до 24 фрагментов
+в пределах `n_ctx` с инкрементальной индексацией `.transcript.json` и `.summary.json`.
 
 ## Соответствие UI ↔ Rust ↔ файлы
 
@@ -56,6 +63,8 @@
 | Настройки приложения | `mr_app::config::AppConfig` | `<app_data>/config.json` | Устройства, пороги, язык и автоопределение звонков |
 | Словарь и пресеты | `mr_app::hotwords` | `<app_data>/config.json` | Личный словарь (до 500) и активные тематические пресеты (`hotword_presets`) |
 | Шаблоны итогов | `mr_app::summary::templates` | `<app_data>/summary_templates.json` | Пользовательские шаблоны итогов; встроенные и SPIN/STAR/SOAP в `mr-summarize` |
+| Диалог по записи (Q&A) | `mr_summarize::qa::QaPlan`, `mr_app::summary::qa` | `<storage>/<name>.transcript.json` | Стриминг ответов по встрече, история беседы, чипы таймкодов |
+| Индекс поиска (БЗ) | `mr_app::summary::kb` | `<app_data>/kb_index.sqlite3` | FTS5-индекс и `f16`-векторы FRIDA по встречам и `.summary.json` |
 
 ## Диаризация: текущая конфигурация
 

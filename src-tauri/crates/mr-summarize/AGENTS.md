@@ -96,6 +96,7 @@
 | `src/noise.rs` | Детерминированный фильтр шума созвона |
 | `src/grounding.rs` + `grounding/` | BM25 + `PairScorer`, точечный `ClaimVerifier` (`verify.rs`), `source_turns` и сверка |
 | `src/deadline.rs` | Детерминированное извлечение сроков |
+| `src/qa.rs` | Диалог по записи и архиву (`build_qa_plan`, `build_kb_qa_prompt`, чанкинг `chunk_transcript`, очистка маркеров) |
 | `src/artifact.rs` + `artifact/{dto,markdown}.rs` | Схема, digest, DTO, `.md`, caps |
 
 ## Проверка

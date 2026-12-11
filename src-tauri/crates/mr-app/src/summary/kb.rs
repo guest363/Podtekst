@@ -758,10 +758,15 @@ impl KbEmbedder {
         }
         #[cfg(feature = "onnx")]
         if let Some((dir, _)) = super::catalog::embedder_dir() {
-            let model_file = ["model_int8.onnx", "model_quantized.onnx", "model.onnx"]
-                .iter()
-                .map(|f| dir.join(f))
-                .find(|p| p.is_file());
+            let model_file = [
+                "frida_int8.onnx",
+                "model_int8.onnx",
+                "model_quantized.onnx",
+                "model.onnx",
+            ]
+            .iter()
+            .map(|f| dir.join(f))
+            .find(|p| p.is_file());
             let (mtime, size) = model_file.as_deref().map(file_stamp).unwrap_or((0, 0));
             return Some(format!("{}|{size}|{mtime}", dir.display()));
         }

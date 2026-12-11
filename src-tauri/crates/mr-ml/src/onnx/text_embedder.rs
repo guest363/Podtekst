@@ -8,7 +8,13 @@ use super::tokenizer::TextTokenizer;
 
 pub const MAX_EMBED_TOKENS: usize = 512;
 const EMBED_BATCH_SIZE: usize = 16;
-const MODEL_CANDIDATES: [&str; 3] = ["model_int8.onnx", "model_quantized.onnx", "model.onnx"];
+const MODEL_CANDIDATES: [&str; 4] = [
+    "frida_int8.onnx",
+    "model_int8.onnx",
+    "model_quantized.onnx",
+    "model.onnx",
+];
+const TOKENIZER_CANDIDATES: [&str; 2] = ["frida_tokenizer.json", "tokenizer.json"];
 const FRIDA_QUERY_PREFIX: &str = "search_query: ";
 const FRIDA_DOC_PREFIX: &str = "search_document: ";
 
@@ -31,7 +37,12 @@ impl TextEmbedder {
                 model_dir.display()
             )
         })?;
-        let tok_path = model_dir.join("tokenizer.json");
+        let tok_path = resolve_tokenizer_file(model_dir).ok_or_else(|| {
+            format!(
+                "Не найден файл токенизатора эмбеддера в {}",
+                model_dir.display()
+            )
+        })?;
         let tokenizer = TextTokenizer::from_file(&tok_path)?;
         let is_frida = detect_frida_model(model_dir, tokenizer.is_bpe(), tokenizer.vocab_size());
         let session = OrtSession::load_with_profile(&model_path, 0, SessionProfile::CpuOnly)?;
@@ -135,6 +146,13 @@ impl TextEmbedder {
 
 pub(crate) fn resolve_model_file(model_dir: &Path) -> Option<PathBuf> {
     MODEL_CANDIDATES
+        .iter()
+        .map(|name| model_dir.join(name))
+        .find(|p| p.is_file())
+}
+
+pub(crate) fn resolve_tokenizer_file(model_dir: &Path) -> Option<PathBuf> {
+    TOKENIZER_CANDIDATES
         .iter()
         .map(|name| model_dir.join(name))
         .find(|p| p.is_file())
