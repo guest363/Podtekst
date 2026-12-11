@@ -42,9 +42,38 @@ export type KbHistoryEntry = {
   collapsed: boolean
 }
 
+const STORAGE_KEY = 'mr_kb_history_v1'
+const MAX_STORED_ENTRIES = 25
+
 let nextEntryId = 1
 let activeAskController: AbortController | null = null
 let activeSearchController: AbortController | null = null
+
+const readSavedEntries = (): KbHistoryEntry[] => {
+  if (typeof localStorage === 'undefined') return []
+  try {
+    const raw = localStorage.getItem(STORAGE_KEY)
+    if (!raw) return []
+    const parsed = JSON.parse(raw) as KbHistoryEntry[]
+    if (!Array.isArray(parsed)) return []
+    const clean = parsed
+      .filter((e) => e && typeof e.query === 'string' && e.query.trim())
+      .slice(0, MAX_STORED_ENTRIES)
+      .map((e) => ({
+        ...e,
+        loading: false,
+        stageLabel: '',
+        stagePct: null,
+        results: Array.isArray(e.results) ? e.results : [],
+        citedChunks: Array.isArray(e.citedChunks) ? e.citedChunks : [],
+      }))
+    const maxId = clean.reduce((acc, e) => Math.max(acc, e.id || 0), 0)
+    nextEntryId = Math.max(nextEntryId, maxId + 1)
+    return clean
+  } catch {
+    return []
+  }
+}
 
 export const kbState = $state<{
   status: KbStatus | null
@@ -61,10 +90,27 @@ export const kbState = $state<{
   reindexing: false,
   query: '',
   speaker: '',
-  entries: [],
+  entries: readSavedEntries(),
   searching: false,
   asking: false,
 })
+
+const persistEntries = (): void => {
+  if (typeof localStorage === 'undefined') return
+  try {
+    const clean = kbState.entries
+      .filter((e) => e.query.trim() && (e.answer.trim() || e.results.length > 0 || e.error))
+      .slice(0, MAX_STORED_ENTRIES)
+      .map((e) => ({ ...e, loading: false, stageLabel: '', stagePct: null }))
+    if (clean.length === 0) {
+      localStorage.removeItem(STORAGE_KEY)
+    } else {
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(clean))
+    }
+  } catch {
+    // quota exceeded — оставляем в памяти
+  }
+}
 
 const parseStatus = (body: Record<string, unknown>): KbStatus => ({
   indexed_meetings: typeof body.indexed_meetings === 'number' ? body.indexed_meetings : 0,
@@ -121,12 +167,16 @@ export const stopKb = (): void => {
 
 export const toggleKbEntry = (id: number): void => {
   const entry = kbState.entries.find((e) => e.id === id)
-  if (entry) entry.collapsed = !entry.collapsed
+  if (entry) {
+    entry.collapsed = !entry.collapsed
+    persistEntries()
+  }
 }
 
 export const clearKbHistory = (): void => {
   stopKb()
   kbState.entries = []
+  persistEntries()
 }
 
 const pushEntry = (query: string, kind: 'ask' | 'search', speaker: string): KbHistoryEntry => {
@@ -199,6 +249,7 @@ export const searchKb = async (rawQuery = kbState.query): Promise<void> => {
     entry.error = 'Не удалось выполнить поиск по записям.'
   } finally {
     entry.loading = false
+    persistEntries()
     if (activeSearchController === controller) {
       activeSearchController = null
       kbState.searching = false
@@ -333,6 +384,7 @@ export const askKb = async (rawQuery = kbState.query): Promise<void> => {
     }
   } finally {
     entry.loading = false
+    persistEntries()
     if (activeAskController === controller) {
       activeAskController = null
       kbState.asking = false
