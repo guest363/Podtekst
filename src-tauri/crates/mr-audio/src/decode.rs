@@ -54,7 +54,7 @@ fn decode_symphonia_channels(
     path: &Path,
     range: Option<(f64, f64)>,
     skip_seek: bool,
-) -> Result<Vec<Vec<f32>>> {
+) -> Result<(Vec<Vec<f32>>, usize, usize)> {
     if let Some((s, e)) = range {
         if !s.is_finite() || !e.is_finite() || s < 0.0 || e <= s {
             return Err(AudioError::Other(
@@ -177,6 +177,8 @@ fn decode_symphonia_channels(
     let mut pcm_buf: Option<symphonia::core::audio::SampleBuffer<f32>> = None;
     let mut rem_pre_skip = pre_skip;
     let mut window_start_out_sec = if range.is_some() { None } else { Some(0.0) };
+    let mut total_packets: usize = 0;
+    let mut decode_errors: usize = 0;
 
     loop {
         let packet = match format.next_packet() {
@@ -196,6 +198,7 @@ fn decode_symphonia_channels(
             continue;
         }
         let packet_ts = packet.ts();
+        total_packets += 1;
 
         if let Some(op) = opus.as_mut() {
             let need = op.max_frame_size_per_channel() * n_ch;
@@ -224,7 +227,21 @@ fn decode_symphonia_channels(
             };
             let decoded = match dec.decode(&packet) {
                 Ok(d) => d,
-                Err(_) => continue,
+                Err(_) => {
+                    decode_errors += 1;
+                    // Сохраняем временную шкалу: пропуск пакета без тишины сдвигает
+                    // все последующие таймкоды влево относительно оригинала в плеере.
+                    if window_start_out_sec.is_some() && packet.dur() > 0 {
+                        let pad_sec = ts_to_sec(time_base, 0, packet.dur());
+                        let pad_frames = (pad_sec * src_rate as f64).round() as usize;
+                        if pad_frames > 0 && pad_frames <= src_rate as usize * 2 {
+                            for ch in &mut chans {
+                                ch.resize(ch.len() + pad_frames, 0.0);
+                            }
+                        }
+                    }
+                    continue;
+                }
             };
             let spec = *decoded.spec();
             let need = decoded
@@ -285,17 +302,17 @@ fn decode_symphonia_channels(
             return Err(AudioError::Other("пустой аудиофрагмент".to_string()));
         }
     }
-    Ok(out)
+    Ok((out, decode_errors, total_packets))
 }
 
 pub fn decode_to_channels_16k(path: &Path) -> Result<Vec<Vec<f32>>> {
-    decode_symphonia_channels(path, None, false)
+    decode_symphonia_channels(path, None, false).map(|(ch, _, _)| ch)
 }
 
 /// Быстрое декодирование интервала `[start_sec, end_sec]` в 16 кГц по каналам.
 /// Позиция считается в той же шкале времени, что и у `decode_to_channels_16k`.
 pub fn decode_range_16k(path: &Path, start_sec: f64, end_sec: f64) -> Result<Vec<Vec<f32>>> {
-    decode_symphonia_channels(path, Some((start_sec, end_sec)), false)
+    decode_symphonia_channels(path, Some((start_sec, end_sec)), false).map(|(ch, _, _)| ch)
 }
 
 pub fn decode_wav_range_16k(
@@ -564,9 +581,27 @@ pub fn media_duration_sec(path: &Path) -> Option<f64> {
 /// извлечение аудиодорожки через `ffmpeg` во временный WAV (нужно для MKV/WebM/MOV/AVI,
 /// у которых нет symphonia-демuxера).
 /// shortcut: внешний ffmpeg только как fallback для контейнеров без symphonia-поддержки; upgrade: нативный demuxer при появлении в symphonia.
+fn too_many_decode_errors(errors: usize, total: usize) -> bool {
+    errors > 0 && errors.saturating_mul(200) > total.max(1)
+}
+
 pub fn decode_to_channels_16k_auto(path: &Path) -> Result<Vec<Vec<f32>>> {
-    match decode_to_channels_16k(path) {
-        Ok(ch) => Ok(ch),
+    match decode_symphonia_channels(path, None, false) {
+        Ok((ch, errs, total)) => {
+            if too_many_decode_errors(errs, total) {
+                log::warn!(
+                    "decode: symphonia пропустил {errs}/{total} пакетов, пробую ffmpeg для сохранения тайминга и речи"
+                );
+                if let Ok(tmp) = ffmpeg_extract_to_wav(path, None) {
+                    let res = decode_to_channels_16k(&tmp);
+                    let _ = std::fs::remove_file(&tmp);
+                    if let Ok(ff_ch) = res {
+                        return Ok(ff_ch);
+                    }
+                }
+            }
+            Ok(ch)
+        }
         Err(e) if !is_video_path(path) => Err(e),
         Err(_) => ffmpeg_extract_to_wav(path, None).and_then(|tmp| {
             let res = decode_to_channels_16k(&tmp);
@@ -576,11 +611,22 @@ pub fn decode_to_channels_16k_auto(path: &Path) -> Result<Vec<Vec<f32>>> {
     }
 }
 
-/// Диапазонное декодирование с fallback на `ffmpeg` для видеоконтейнеров.
+/// Диапазонное декодирование с fallback на `ffmpeg` для видеоконтейнеров и сбойных MP3.
 /// Разворот фрагмента в 16 кГц экономит память на длинных MP3/M4A/OGG/MP4.
 pub fn decode_range_16k_auto(path: &Path, start_sec: f64, end_sec: f64) -> Result<Vec<Vec<f32>>> {
-    match decode_range_16k(path, start_sec, end_sec) {
-        Ok(ch) => Ok(ch),
+    match decode_symphonia_channels(path, Some((start_sec, end_sec)), false) {
+        Ok((ch, errs, total)) => {
+            if too_many_decode_errors(errs, total) {
+                if let Ok(tmp) = ffmpeg_extract_to_wav(path, Some((start_sec, end_sec))) {
+                    let res = decode_to_channels_16k(&tmp);
+                    let _ = std::fs::remove_file(&tmp);
+                    if let Ok(ff_ch) = res {
+                        return Ok(ff_ch);
+                    }
+                }
+            }
+            Ok(ch)
+        }
         Err(e) if !is_video_path(path) => Err(e),
         Err(_) => ffmpeg_extract_to_wav(path, Some((start_sec, end_sec))).and_then(|tmp| {
             let res = decode_to_channels_16k(&tmp);
@@ -1040,7 +1086,7 @@ mod tests {
                 rms(&quiet[0])
             );
 
-            let no_seek = decode_symphonia_channels(&path, Some((1.7, 2.6)), true).unwrap();
+            let (no_seek, _, _) = decode_symphonia_channels(&path, Some((1.7, 2.6)), true).unwrap();
             assert!(
                 rms(&no_seek[0]) > 0.25,
                 "{name}: fallback без seek потерял окно, rms0={:.4}",
