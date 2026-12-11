@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Mutex;
 use std::time::UNIX_EPOCH;
 
@@ -21,6 +21,8 @@ use super::ApiError;
 
 static KB_SYNC_LOCK: Mutex<()> = Mutex::new(());
 static KB_INDEXING: AtomicBool = AtomicBool::new(false);
+static KB_INDEX_DONE: AtomicUsize = AtomicUsize::new(0);
+static KB_INDEX_TOTAL: AtomicUsize = AtomicUsize::new(0);
 
 const F16_BLOB_MAGIC: [u8; 4] = *b"F16\x01";
 const RRF_WEIGHT_BM25: f32 = 0.35;
@@ -37,6 +39,8 @@ struct IndexingGuard;
 impl Drop for IndexingGuard {
     fn drop(&mut self) {
         KB_INDEXING.store(false, Ordering::SeqCst);
+        KB_INDEX_DONE.store(0, Ordering::Relaxed);
+        KB_INDEX_TOTAL.store(0, Ordering::Relaxed);
     }
 }
 
@@ -972,8 +976,10 @@ fn write_chunk_embeddings(
     fp: Option<&str>,
 ) -> Result<(), ApiError> {
     let db_err = |_| ApiError::new(500, "kb_db_error", "Ошибка сохранения векторов.");
+    KB_INDEX_TOTAL.store(pending.len(), Ordering::SeqCst);
+    KB_INDEX_DONE.store(0, Ordering::SeqCst);
     let mut meta_written = false;
-    for batch in pending.chunks(32) {
+    for batch in pending.chunks(16) {
         let texts: Vec<&str> = batch.iter().map(|(_, t)| t.as_str()).collect();
         let Ok(vecs) = embedder.embed_documents(&texts) else {
             break;
@@ -994,6 +1000,7 @@ fn write_chunk_embeddings(
             .map_err(db_err)?;
         }
         tx.commit().map_err(db_err)?;
+        KB_INDEX_DONE.fetch_add(batch.len(), Ordering::SeqCst);
     }
     Ok(())
 }
@@ -1023,11 +1030,14 @@ pub fn status() -> Result<Value, ApiError> {
         "embedder_ready": embedder_ready,
         "vector_chunks": vectors_count as usize,
         "indexing": KB_INDEXING.load(Ordering::SeqCst),
+        "index_done": KB_INDEX_DONE.load(Ordering::SeqCst),
+        "index_total": KB_INDEX_TOTAL.load(Ordering::SeqCst),
     }))
 }
 
 pub fn reindex() -> Result<Value, ApiError> {
-    let (indexed_meetings, total_chunks) = sync_index(true)?;
+    // Инкрементально: не трогаем неизменённые встречи и уже посчитанные векторы.
+    let (indexed_meetings, total_chunks) = sync_index(false)?;
     Ok(json!({
         "indexed_meetings": indexed_meetings,
         "total_chunks": total_chunks,

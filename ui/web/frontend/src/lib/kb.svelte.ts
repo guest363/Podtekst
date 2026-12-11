@@ -25,6 +25,8 @@ export type KbStatus = {
   indexing: boolean
   embedder_ready?: boolean
   vector_chunks?: number
+  index_done?: number
+  index_total?: number
 }
 
 export type KbPeriod = 'all' | 'week' | 'month' | 'quarter'
@@ -134,7 +136,25 @@ const parseStatus = (body: Record<string, unknown>): KbStatus => ({
   indexing: Boolean(body.indexing),
   embedder_ready: typeof body.embedder_ready === 'boolean' ? body.embedder_ready : undefined,
   vector_chunks: typeof body.vector_chunks === 'number' ? body.vector_chunks : undefined,
+  index_done: typeof body.index_done === 'number' ? body.index_done : 0,
+  index_total: typeof body.index_total === 'number' ? body.index_total : 0,
 })
+
+let statusPollTimer: ReturnType<typeof setInterval> | null = null
+
+const startStatusPoll = (): void => {
+  if (statusPollTimer !== null) return
+  statusPollTimer = setInterval(() => {
+    void loadKbStatus()
+  }, 1500)
+}
+
+export const stopStatusPoll = (): void => {
+  if (statusPollTimer !== null) {
+    clearInterval(statusPollTimer)
+    statusPollTimer = null
+  }
+}
 
 export const loadKbStatus = async (): Promise<void> => {
   kbState.statusLoading = true
@@ -143,6 +163,11 @@ export const loadKbStatus = async (): Promise<void> => {
     if (!res.ok) return
     const body = (await res.json()) as Record<string, unknown>
     kbState.status = parseStatus(body)
+    if (kbState.status.indexing) {
+      startStatusPoll()
+    } else if (!kbState.reindexing) {
+      stopStatusPoll()
+    }
   } catch {
     // статус обновится при следующем запросе
   } finally {
@@ -153,6 +178,7 @@ export const loadKbStatus = async (): Promise<void> => {
 export const reindexKb = async (): Promise<void> => {
   if (kbState.reindexing) return
   kbState.reindexing = true
+  startStatusPoll()
   try {
     const res = await fetch('/api/kb/reindex', { method: 'POST' })
     if (res.ok) {
@@ -162,6 +188,7 @@ export const reindexKb = async (): Promise<void> => {
     // тихий сбой: статус останется прежним
   } finally {
     kbState.reindexing = false
+    if (!kbState.status?.indexing) stopStatusPoll()
   }
 }
 

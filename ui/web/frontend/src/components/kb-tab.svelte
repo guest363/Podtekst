@@ -11,6 +11,7 @@ import {
   reindexKb,
   searchKb,
   stopKb,
+  stopStatusPoll,
   toggleKbEntry,
 } from '../lib/kb.svelte.ts'
 import { renderMarkdown } from '../lib/markdown'
@@ -52,6 +53,7 @@ const onWindowKeydown = (e: KeyboardEvent): void => {
 onMount(() => {
   void loadKbStatus()
   return () => {
+    stopStatusPoll()
     if (copiedTimer !== null) {
       clearTimeout(copiedTimer)
       copiedTimer = null
@@ -77,6 +79,12 @@ const speakerOptions = $derived.by(() => {
 })
 
 const busy = $derived(kbState.asking || kbState.searching)
+const indexingNow = $derived(kbState.reindexing || Boolean(kbState.status?.indexing))
+const indexDone = $derived(kbState.status?.index_done ?? 0)
+const indexTotal = $derived(kbState.status?.index_total ?? 0)
+const indexPct = $derived(
+  indexTotal > 0 ? Math.min(100, Math.round((indexDone / indexTotal) * 100)) : null,
+)
 
 const displayAnswer = (raw: string): string =>
   raw
@@ -317,13 +325,34 @@ const entryMeta = (entry: KbHistoryEntry): string => {
         <button
           type="button"
           class="kb-btn-reindex"
-          disabled={kbState.reindexing || kbState.status?.indexing}
+          disabled={indexingNow}
           onclick={() => void reindexKb()}
         >
-          {kbState.reindexing || kbState.status?.indexing ? 'Обновляю…' : 'Обновить индекс'}
+          {indexingNow ? 'Обновляю…' : 'Обновить индекс'}
         </button>
       </div>
     </div>
+
+    {#if indexingNow}
+      <div class="kb-index-progress" aria-live="polite">
+        <div class="kb-index-progress-head">
+          <span>
+            {#if indexTotal > 0}
+              Индексация векторов: {indexDone} из {indexTotal} ({indexPct}%)
+            {:else}
+              Проверяю встречи и загружаю модель индексации…
+            {/if}
+          </span>
+        </div>
+        <div class="kb-bar">
+          {#if indexPct !== null}
+            <div class="kb-bar-fill" style="width: {Math.max(3, indexPct)}%"></div>
+          {:else}
+            <div class="kb-bar-indeterminate"></div>
+          {/if}
+        </div>
+      </div>
+    {/if}
   </div>
 
   <div class="kb-feed">
@@ -725,6 +754,22 @@ const entryMeta = (entry: KbHistoryEntry): string => {
     border-radius: var(--radius-pill);
     padding: 3px 10px;
     white-space: nowrap;
+  }
+
+  .kb-index-progress {
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+    padding: 8px 10px;
+    background: var(--bg-inset);
+    border: 1px solid var(--border-soft);
+    border-radius: var(--radius-inner);
+  }
+
+  .kb-index-progress-head {
+    font-size: 12px;
+    color: var(--text-muted);
+    font-variant-numeric: tabular-nums;
   }
 
   .kb-feed {
