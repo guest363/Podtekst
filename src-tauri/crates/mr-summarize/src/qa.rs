@@ -10,7 +10,7 @@ use crate::text::{self, Language, Transcript};
 
 pub const MAX_HISTORY_MESSAGES: usize = 6;
 const MAX_HISTORY_CHARS: usize = 2_400;
-const QA_TARGET_CONTEXT_CHARS: usize = 6_000;
+const QA_TARGET_CONTEXT_CHARS: usize = 12_000;
 const BM25_TOP_K: usize = 24;
 const RERANK_TOP_K: usize = 6;
 const BM25_ONLY_TOP_K: usize = 8;
@@ -213,27 +213,37 @@ fn retrieve_turns(
     let stems: Vec<HashSet<String>> = transcript
         .utterances
         .iter()
-        .map(|u| text::stem_set(&u.text))
+        .map(|u| {
+            let mut s = text::stem_set(&u.text);
+            s.extend(text::stem_set(&u.speaker));
+            s
+        })
         .collect();
     let index = Bm25Index::build(&stems);
 
-    let mut query_stems = text::stem_set(question);
-    // Для короткого уточняющего вопроса подмешиваем ключевые слова предыдущего вопроса.
-    if query_stems.len() < 4 {
+    let query_stems = text::stem_set(question);
+    let score_for = |qs: &HashSet<String>| -> Vec<(usize, f64)> {
+        let mut s: Vec<(usize, f64)> = stems
+            .iter()
+            .enumerate()
+            .filter(|(i, st)| !st.is_empty() && !transcript.utterances[*i].text.trim().is_empty())
+            .map(|(i, st)| (i, index.score(qs, st)))
+            .filter(|(_, sc)| *sc > 0.0)
+            .collect();
+        s.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        s.truncate(BM25_TOP_K);
+        s
+    };
+
+    let mut scored = score_for(&query_stems);
+    // Подмешиваем предыдущий вопрос только если текущий (например «а подробнее?») ничего не нашёл сам.
+    if scored.is_empty() {
         if let Some(prev_user) = history.iter().rev().find(|m| m.role == "user") {
-            query_stems.extend(text::stem_set(&prev_user.content));
+            let mut combined = query_stems;
+            combined.extend(text::stem_set(&prev_user.content));
+            scored = score_for(&combined);
         }
     }
-
-    let mut scored: Vec<(usize, f64)> = stems
-        .iter()
-        .enumerate()
-        .filter(|(i, s)| !s.is_empty() && !transcript.utterances[*i].text.trim().is_empty())
-        .map(|(i, s)| (i, index.score(&query_stems, s)))
-        .filter(|(_, sc)| *sc > 0.0)
-        .collect();
-    scored.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-    scored.truncate(BM25_TOP_K);
 
     let anchors: Vec<usize> = if scored.is_empty() {
         // Fallback: первые и последние непустые реплики, если лексического совпадения нет.
@@ -639,8 +649,8 @@ mod tests {
         assert_eq!(max_context_chars(0), 4_096);
         assert_eq!(max_context_chars(4_096), 4_096);
         assert_eq!(max_context_chars(6_000), 4_832);
-        assert_eq!(max_context_chars(16_384), 6_000);
-        assert_eq!(max_context_chars(32_768), 6_000);
+        assert_eq!(max_context_chars(16_384), 12_000);
+        assert_eq!(max_context_chars(32_768), 12_000);
     }
 
     #[test]
