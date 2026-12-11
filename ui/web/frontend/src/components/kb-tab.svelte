@@ -92,6 +92,7 @@ const displayAnswer = (raw: string): string =>
       /^(?:Опорные реплики|Опорные фрагменты|Источники|Фрагменты|References|Sources):.*$/gim,
       '',
     )
+    .replace(/^[^\n]{0,80}:\s*[.,;]+[\s.,;]*$/gm, '')
     .replace(/\s*[[(]#\d+(?:[\s,;–—-]*#?\d+)*[\])]/g, '')
     .replace(/\s+([.,;:!?])/g, '$1')
     .trim()
