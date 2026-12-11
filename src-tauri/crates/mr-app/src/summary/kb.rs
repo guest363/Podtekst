@@ -629,25 +629,163 @@ pub fn reindex() -> Result<Value, ApiError> {
     }))
 }
 
+const KB_STOP_WORDS: &[&str] = &[
+    "что",
+    "кто",
+    "как",
+    "где",
+    "когда",
+    "почему",
+    "зачем",
+    "какой",
+    "какая",
+    "какие",
+    "каких",
+    "это",
+    "этот",
+    "эта",
+    "эти",
+    "этом",
+    "этой",
+    "этих",
+    "для",
+    "про",
+    "при",
+    "или",
+    "над",
+    "под",
+    "без",
+    "был",
+    "была",
+    "были",
+    "было",
+    "быть",
+    "будет",
+    "есть",
+    "нет",
+    "да",
+    "не",
+    "ни",
+    "но",
+    "за",
+    "на",
+    "по",
+    "из",
+    "от",
+    "до",
+    "во",
+    "со",
+    "об",
+    "обо",
+    "делал",
+    "делала",
+    "делали",
+    "делать",
+    "сделал",
+    "сделала",
+    "сделали",
+    "сделать",
+    "сказал",
+    "сказала",
+    "сказали",
+    "говорил",
+    "говорила",
+    "говорили",
+    "сотрудник",
+    "сотрудница",
+    "сотрудников",
+    "сотрудники",
+    "человек",
+    "люди",
+    "месяц",
+    "месяца",
+    "месяце",
+    "неделю",
+    "неделя",
+    "недели",
+    "неделе",
+    "последний",
+    "последнюю",
+    "последние",
+    "сегодня",
+    "вчера",
+    "встреча",
+    "встречи",
+    "встрече",
+    "встречах",
+    "запись",
+    "записи",
+    "записях",
+    "расскажи",
+    "покажи",
+    "найди",
+    "what",
+    "who",
+    "how",
+    "when",
+    "where",
+    "why",
+    "the",
+    "and",
+    "for",
+    "with",
+    "this",
+    "that",
+    "did",
+    "does",
+    "was",
+    "were",
+    "about",
+    "from",
+    "last",
+    "month",
+    "week",
+];
+
+fn stem_fts_token(word: &str) -> String {
+    let chars: Vec<char> = word.chars().collect();
+    let is_cyr = chars.iter().any(|c| ('а'..='я').contains(c) || *c == 'ё');
+    if !is_cyr || chars.len() < 5 {
+        return word.to_string();
+    }
+    // Для русских слов >= 5 букв обрезаем 1–2 символа окончания, чтобы `"элин"*`
+    // матчил все падежи («Элина», «Элины», «Элине», «Элину», «Элиной»).
+    let cut = if chars.len() >= 7 { 2 } else { 1 };
+    chars[..chars.len() - cut].iter().collect()
+}
+
 fn build_fts_query(query: &str) -> Option<String> {
-    let mut seen = HashSet::new();
-    let mut tokens = Vec::new();
+    let mut all_tokens = Vec::new();
+    let mut content_tokens = Vec::new();
+    let mut seen_all = HashSet::new();
+    let mut seen_content = HashSet::new();
     for part in query.split(|c: char| !c.is_alphanumeric()) {
-        let lower = part.to_lowercase();
+        let lower = part.to_lowercase().replace('ё', "е");
         if lower.chars().count() < 2 {
             continue;
         }
-        if seen.insert(lower.clone()) {
-            tokens.push(lower);
-            if tokens.len() >= 16 {
-                break;
+        if seen_all.insert(lower.clone()) {
+            all_tokens.push(lower.clone());
+        }
+        if !KB_STOP_WORDS.contains(&lower.as_str()) {
+            let stemmed = stem_fts_token(&lower);
+            if seen_content.insert(stemmed.clone()) {
+                content_tokens.push(stemmed);
+                if content_tokens.len() >= 12 {
+                    break;
+                }
             }
         }
     }
-    if tokens.is_empty() {
+    let chosen = if content_tokens.is_empty() {
+        all_tokens
+    } else {
+        content_tokens
+    };
+    if chosen.is_empty() {
         return None;
     }
-    let expr = tokens
+    let expr = chosen
         .into_iter()
         .map(|t| {
             if t.chars().count() >= 3 {
@@ -659,6 +797,61 @@ fn build_fts_query(query: &str) -> Option<String> {
         .collect::<Vec<_>>()
         .join(" OR ");
     Some(expr)
+}
+
+/// Определяет временное окно из фраз вроде «за месяц» / «за неделю».
+fn detect_date_cutoff(query: &str) -> Option<String> {
+    let q = query.to_lowercase();
+    let days: i64 = if q.contains("за неделю")
+        || q.contains("на этой неделе")
+        || q.contains("последнюю неделю")
+        || q.contains("last week")
+    {
+        7
+    } else if q.contains("за месяц")
+        || q.contains("в этом месяце")
+        || q.contains("последний месяц")
+        || q.contains("last month")
+    {
+        31
+    } else if q.contains("за квартал") || q.contains("за 3 месяца") {
+        92
+    } else {
+        return None;
+    };
+    let cutoff = chrono::Local::now() - chrono::Duration::days(days);
+    Some(cutoff.format("%Y-%m-%d").to_string())
+}
+
+/// Ограничивает число фрагментов с одной встречи (до `max_per_meeting`),
+/// чтобы обзорные запросы по архиву охватывали разные встречи, а не один созвон.
+fn diversify_by_meeting(
+    results: Vec<KbSearchResult>,
+    limit: usize,
+    max_per_meeting: usize,
+) -> Vec<KbSearchResult> {
+    let mut per_meeting: HashMap<String, usize> = HashMap::new();
+    let mut picked = Vec::with_capacity(limit.min(results.len()));
+    let mut overflow = Vec::new();
+    for item in results {
+        let cnt = per_meeting.entry(item.file.clone()).or_insert(0);
+        if *cnt < max_per_meeting {
+            *cnt += 1;
+            picked.push(item);
+            if picked.len() >= limit {
+                return picked;
+            }
+        } else {
+            overflow.push(item);
+        }
+    }
+    for item in overflow {
+        if picked.len() >= limit {
+            break;
+        }
+        picked.push(item);
+    }
+    picked
 }
 
 fn query_bm25(
@@ -927,8 +1120,19 @@ pub fn search(input: &KbSearchInput) -> Result<KbSearchResponse, ApiError> {
         }
     }
 
+    if let Some(cutoff) = detect_date_cutoff(&input.query) {
+        let recent: Vec<KbSearchResult> = results
+            .iter()
+            .filter(|r| r.date.as_str() >= cutoff.as_str())
+            .cloned()
+            .collect();
+        if !recent.is_empty() {
+            results = recent;
+        }
+    }
+
     let limit = input.limit.clamp(1, 24);
-    results.truncate(limit);
+    results = diversify_by_meeting(results, limit, 2);
     refine_matched_turns(&mut results, &input.query, spk_ref);
 
     Ok(KbSearchResponse {
