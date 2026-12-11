@@ -267,7 +267,7 @@ export const searchKb = async (rawQuery = kbState.query): Promise<void> => {
         strategy: 'hybrid',
         speaker: kbState.speaker || undefined,
         date_from: periodDateFrom(kbState.period),
-        limit: 12,
+        limit: 16,
       }),
       signal: controller.signal,
     })
@@ -324,7 +324,7 @@ export const askKb = async (rawQuery = kbState.query): Promise<void> => {
         strategy: 'hybrid',
         speaker: kbState.speaker || undefined,
         date_from: periodDateFrom(kbState.period),
-        limit: 12,
+        limit: 16,
       }),
       signal: controller.signal,
     })

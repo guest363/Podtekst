@@ -1189,6 +1189,7 @@ fn query_bm25(
     conn: &Connection,
     query: &str,
     speaker_filter: Option<&str>,
+    date_from: Option<&str>,
     total_chunks: usize,
 ) -> Result<Vec<KbSearchResult>, ApiError> {
     let fts_queries = build_idf_fts_queries(conn, query, total_chunks);
@@ -1197,6 +1198,7 @@ fn query_bm25(
     }
     let spk_fts = speaker_filter.and_then(build_fts_query);
     let sql_limit: i64 = if speaker_filter.is_some() { 128 } else { 64 };
+    let date_min = date_from.unwrap_or("");
 
     let mut stmt = conn
         .prepare(
@@ -1206,9 +1208,9 @@ fn query_bm25(
              FROM chunks_fts
              JOIN chunks c ON c.id = chunks_fts.rowid
              JOIN meetings m ON m.path = c.meeting_path
-             WHERE chunks_fts MATCH ?1
+             WHERE chunks_fts MATCH ?1 AND (?2 = '' OR m.date >= ?2)
              ORDER BY rank
-             LIMIT ?2",
+             LIMIT ?3",
         )
         .map_err(|_| ApiError::new(500, "kb_db_error", "Ошибка поиска в индексе."))?;
 
@@ -1225,7 +1227,7 @@ fn query_bm25(
             1.0
         };
         let iter = stmt
-            .query_map(params![&effective_fts, sql_limit], |row| {
+            .query_map(params![&effective_fts, date_min, sql_limit], |row| {
                 let speakers_json: String = row.get(8)?;
                 let speakers: Vec<String> =
                     serde_json::from_str(&speakers_json).unwrap_or_default();
@@ -1297,7 +1299,9 @@ fn query_vector(
     conn: &Connection,
     query_vec: &[f32],
     speaker_filter: Option<&str>,
+    date_from: Option<&str>,
 ) -> Result<Vec<KbSearchResult>, ApiError> {
+    let date_min = date_from.unwrap_or("");
     let mut stmt = conn
         .prepare(
             "SELECT c.id, c.meeting_path, m.title, m.date,
@@ -1305,12 +1309,12 @@ fn query_vector(
                     c.speakers_json, c.text, c.embedding
              FROM chunks c
              JOIN meetings m ON m.path = c.meeting_path
-             WHERE c.embedding IS NOT NULL",
+             WHERE c.embedding IS NOT NULL AND (?1 = '' OR m.date >= ?1)",
         )
         .map_err(|_| ApiError::new(500, "kb_db_error", "Ошибка векторного поиска."))?;
 
     let iter = stmt
-        .query_map([], |row| {
+        .query_map(params![date_min], |row| {
             let speakers_json: String = row.get(8)?;
             let speakers: Vec<String> = serde_json::from_str(&speakers_json).unwrap_or_default();
             let blob: Vec<u8> = row.get(10)?;
@@ -1401,19 +1405,24 @@ pub fn search(input: &KbSearchInput) -> Result<KbSearchResponse, ApiError> {
         .filter(|s| !s.is_empty())
         .map(str::to_lowercase);
     let spk_ref = speaker_filter.as_deref();
+    let date_from_ref = input
+        .date_from
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
 
     let mut results = match strategy_used.as_str() {
         "vector" => match embed_query(&input.query) {
-            Some(qv) => query_vector(&conn, &qv, spk_ref)?,
+            Some(qv) => query_vector(&conn, &qv, spk_ref, date_from_ref)?,
             None => {
                 strategy_used = "bm25".to_string();
-                query_bm25(&conn, &input.query, spk_ref, total_chunks)?
+                query_bm25(&conn, &input.query, spk_ref, date_from_ref, total_chunks)?
             }
         },
         "hybrid" => {
-            let bm25_res = query_bm25(&conn, &input.query, spk_ref, total_chunks)?;
+            let bm25_res = query_bm25(&conn, &input.query, spk_ref, date_from_ref, total_chunks)?;
             let vec_res = match embed_query(&input.query) {
-                Some(qv) => query_vector(&conn, &qv, spk_ref)?,
+                Some(qv) => query_vector(&conn, &qv, spk_ref, date_from_ref)?,
                 None => {
                     strategy_used = "bm25".to_string();
                     Vec::new()
@@ -1447,9 +1456,9 @@ pub fn search(input: &KbSearchInput) -> Result<KbSearchResponse, ApiError> {
                 combined
             }
         }
-        _ => query_bm25(&conn, &input.query, spk_ref, total_chunks)?,
+        _ => query_bm25(&conn, &input.query, spk_ref, date_from_ref, total_chunks)?,
     };
-    results.truncate(24);
+    results.truncate(36);
 
     if input.strategy != "bm25" && super::backend::fake_mode().is_none() && !results.is_empty() {
         let mut scorer = build_pair_scorer("sidecar");
@@ -1461,7 +1470,7 @@ pub fn search(input: &KbSearchInput) -> Result<KbSearchResponse, ApiError> {
             if let Ok(scores) = scorer.score_pairs(&pairs) {
                 if scores.len() == results.len() {
                     for (item, sc) in results.iter_mut().zip(scores) {
-                        let rr = sc.clamp(0.0, 1.0);
+                        let rr = 1.0 / (1.0 + (-sc).exp());
                         item.rerank_score = Some(rr);
                         item.score = 0.65 * rr + 0.35 * item.score;
                     }
@@ -1469,15 +1478,6 @@ pub fn search(input: &KbSearchInput) -> Result<KbSearchResponse, ApiError> {
                 }
             }
         }
-    }
-
-    if let Some(from) = input
-        .date_from
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        results.retain(|r| r.date.as_str() >= from);
     }
 
     let limit = input.limit.clamp(1, 24);
@@ -1578,7 +1578,7 @@ pub fn prepare_ask(input: KbSearchInput, recording: bool) -> Result<PreparedKbAs
         strategy: input.strategy,
         speaker: input.speaker,
         date_from: input.date_from,
-        limit: input.limit.clamp(1, 10),
+        limit: input.limit.clamp(1, 16),
         model_path,
         model_sha,
         threads,

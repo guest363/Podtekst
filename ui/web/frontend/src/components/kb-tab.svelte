@@ -88,7 +88,10 @@ const indexPct = $derived(
 
 const displayAnswer = (raw: string): string =>
   raw
-    .replace(/^(?:Опорные реплики|Источники|Фрагменты|References|Sources):.*$/gim, '')
+    .replace(
+      /^(?:Опорные реплики|Опорные фрагменты|Источники|Фрагменты|References|Sources):.*$/gim,
+      '',
+    )
     .replace(/\s*[[(]#\d+(?:[\s,;–—-]*#?\d+)*[\])]/g, '')
     .replace(/\s+([.,;:!?])/g, '$1')
     .trim()
