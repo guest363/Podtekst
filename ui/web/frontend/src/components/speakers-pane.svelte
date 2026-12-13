@@ -3,9 +3,14 @@ import { onDestroy, tick } from 'svelte'
 import type { SpeakerInfo, SpeakerSample, SpeechMetrics, TranscriptData } from '../lib/api'
 import { baseName, encPath, fmtClockShort, readJsonSafe, speakerColor } from '../lib/api'
 import { errText } from '../lib/guards.ts'
-import { loadPeople, peopleState } from '../lib/people.svelte.ts'
-import { toast, toastConfirm } from '../lib/toast.svelte.ts'
-import { applyTranscriptState, editTranscript, transcript } from '../lib/transcript.svelte.ts'
+import { peopleState } from '../lib/people.svelte.ts'
+import { toast } from '../lib/toast.svelte.ts'
+import {
+  applyTranscriptState,
+  editTranscript,
+  saveSpeakerVoiceprint,
+  transcript,
+} from '../lib/transcript.svelte.ts'
 import { emit, ui } from '../lib/ui.svelte.ts'
 
 type Props = {
@@ -179,51 +184,22 @@ const saveVoiceprint = async (
   sample?: { start: number; end: number; channel?: number | null },
   targetPackId?: string,
 ): Promise<void> => {
-  const finalName = rawName.trim()
-  if (!finalName) {
-    toast('Выберите человека из списка или впишите имя')
-    return
-  }
   savingKey = spkKey
   try {
-    const hasEmb = Boolean(embedding && embedding.length > 0)
-    const r = await fetch('/api/voiceprints/save', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        name: finalName,
-        pack_id: targetPackId || undefined,
-        embedding: hasEmb ? embedding : null,
-        audio_file: ui.currentTranscriptPath,
-        old_name: oldName,
-        sample_start: sample?.start,
-        sample_end: sample ? Math.max(sample.start, sample.end) : undefined,
-        sample_channel: sample?.channel,
-      }),
+    const ok = await saveSpeakerVoiceprint({
+      oldName,
+      name: rawName,
+      embedding,
+      sample,
+      packId: targetPackId,
     })
-    const d = await readJsonSafe<
-      TranscriptData & { ok?: boolean; error?: string; voiceprint_saved?: boolean }
-    >(r)
-    if (d.ok) {
+    if (ok) {
       stopSample()
       delete expandedCards[spkKey]
       delete inputValues[spkKey]
       delete cardPack[spkKey]
       delete showAltCandidates[spkKey]
-      if (d.voiceprint_saved || hasEmb) {
-        toast(`Голос спикера «${oldName}» привязан к «${finalName}». Текст обновлён.`)
-      } else {
-        toast(`Спикер «${oldName}» переименован в «${finalName}». Участник сохранён.`)
-      }
-      if (Array.isArray(d.utterances)) applyTranscriptState(d, ui.currentTranscriptPath)
-      else emit('transcript-reload')
-      emit('voiceprints-changed')
-      await loadPeople()
-    } else {
-      toast(`Не удалось сохранить: ${d.error || 'неизвестная ошибка'}`, 'error')
     }
-  } catch (e) {
-    toast(`Сетевая ошибка: ${errText(e)}`, 'error')
   } finally {
     if (savingKey === spkKey) savingKey = ''
   }

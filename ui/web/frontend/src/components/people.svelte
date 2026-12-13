@@ -224,32 +224,45 @@ const removePerson = async (name: string, packId: string): Promise<void> => {
           <span class="count-badge">{peopleState.list.length}</span>
         {/if}
       </div>
-      <div class="seg-bar people-seg" role="tablist" aria-label="Подразделы участников">
-        <button
-          type="button"
-          class="seg-item {subTab === 'list' ? 'active' : ''}"
-          role="tab"
-          aria-selected={subTab === 'list'}
-          onclick={() => (subTab = 'list')}
-        >
-          Участники ({peopleState.list.length})
-        </button>
-        <button
-          type="button"
-          class="seg-item {subTab === 'packs' ? 'active' : ''}"
-          role="tab"
-          aria-selected={subTab === 'packs'}
-          onclick={() => (subTab = 'packs')}
-        >
-          Голосовые пакеты ({settings.packs.length})
-        </button>
-      </div>
+      {#if settings.packs.length > 1}
+        <div class="seg-bar people-seg" role="tablist" aria-label="Подразделы участников">
+          <button
+            type="button"
+            class="seg-item {subTab === 'list' ? 'active' : ''}"
+            role="tab"
+            aria-selected={subTab === 'list'}
+            onclick={() => (subTab = 'list')}
+          >
+            Участники ({peopleState.list.length})
+          </button>
+          <button
+            type="button"
+            class="seg-item {subTab === 'packs' ? 'active' : ''}"
+            role="tab"
+            aria-selected={subTab === 'packs'}
+            onclick={() => (subTab = 'packs')}
+          >
+            Голосовые пакеты ({settings.packs.length})
+          </button>
+        </div>
+      {/if}
     </div>
-    {#if subTab === 'list' && !formOpen}
-      <button class="btn-secondary" onclick={startAdd}>
-        + Добавить участника
-      </button>
-    {/if}
+    <div class="row-start">
+      {#if settings.packs.length <= 1}
+        <button
+          type="button"
+          class="btn-secondary"
+          onclick={() => (subTab = subTab === 'list' ? 'packs' : 'list')}
+        >
+          {subTab === 'list' ? 'Пакеты' : '← К участникам'}
+        </button>
+      {/if}
+      {#if subTab === 'list' && !formOpen}
+        <button class="btn-secondary" onclick={startAdd}>
+          + Добавить участника
+        </button>
+      {/if}
+    </div>
   </div>
 
   {#if subTab === 'list'}
@@ -453,9 +466,8 @@ const removePerson = async (name: string, packId: string): Promise<void> => {
   {/if}
 
   <div class="help-text">
-    Каталог участников: имена и роли. Образцы голоса хранятся во вкладке «Голоса».
-    Они привязываются к людям кнопкой «Запомнить» на странице расшифровки.
-    Чтобы посмотреть или удалить образцы голоса, нажмите на значок карандаша.
+    Каталог участников: имена, роли и образцы голоса. Голос привязывается кнопкой «Запомнить» на странице расшифровки;
+    нажмите на значок карандаша, чтобы прослушать или удалить образцы.
   </div>
 
   {#if peopleState.packs.length > 1}

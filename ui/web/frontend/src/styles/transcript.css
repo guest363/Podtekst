@@ -247,14 +247,6 @@ body:has(.transcript-page) {
   grid-template-columns: 350px minmax(0, 1fr) clamp(400px, 27vw, 460px);
 }
 
-.transcript-grid.metrics-open {
-  grid-template-columns: 0px minmax(0, 1fr) clamp(400px, 27vw, 460px);
-}
-
-.transcript-grid.sidebar-open.metrics-open {
-  grid-template-columns: 350px minmax(0, 1fr) clamp(400px, 27vw, 460px);
-}
-
 .transcript-speakers-wrap {
   grid-column: 1;
   grid-row: 1;
@@ -279,44 +271,9 @@ body:has(.transcript-page) {
   padding-right: 20px;
 }
 
-.transcript-summary-wrap,
-.transcript-metrics-wrap {
+.transcript-summary-wrap {
   grid-column: 3;
   grid-row: 1;
-}
-
-.transcript-metrics-wrap {
-  display: flex;
-  flex-direction: column;
-  width: 100%;
-  overflow: hidden;
-  opacity: 0;
-  pointer-events: none;
-  transition:
-    opacity 180ms ease,
-    padding 180ms ease;
-  min-width: 0;
-  height: 100%;
-  min-height: 0;
-  box-sizing: border-box;
-}
-
-.transcript-metrics-wrap:focus {
-  outline: 2px solid var(--accent-blue);
-  outline-offset: -2px;
-}
-
-.transcript-grid.metrics-open .transcript-metrics-wrap {
-  opacity: 1;
-  pointer-events: auto;
-  padding-left: 20px;
-}
-
-.transcript-grid.sidebar-open.metrics-open .transcript-metrics-wrap {
-  padding-left: 16px;
-}
-
-.transcript-summary-wrap {
   display: flex;
   flex-direction: column;
   width: 100%;
@@ -366,8 +323,7 @@ body:has(.transcript-page) {
   transition: all 160ms ease;
 }
 .btn-speakers-toggle.active,
-.btn-summary-toggle.active,
-.btn-metrics-toggle.active {
+.btn-summary-toggle.active {
   background: rgba(37, 99, 235, 0.09);
   border-color: rgba(37, 99, 235, 0.35);
   color: var(--accent-blue);
@@ -1097,22 +1053,17 @@ body:has(.transcript-page) {
   .transcript-grid.sidebar-open {
     grid-template-columns: 260px minmax(0, 1fr) 0px;
   }
-  .transcript-grid.summary-open,
-  .transcript-grid.metrics-open {
+  .transcript-grid.summary-open {
     grid-template-columns: 0px minmax(0, 1fr) 0px;
   }
-  .transcript-grid.sidebar-open.summary-open,
-  .transcript-grid.sidebar-open.metrics-open {
+  .transcript-grid.sidebar-open.summary-open {
     grid-template-columns: 260px minmax(0, 1fr) 0px;
   }
-  .transcript-summary-wrap,
-  .transcript-metrics-wrap {
+  .transcript-summary-wrap {
     display: none;
   }
   .transcript-summary-wrap.open,
-  .transcript-summary-wrap.drawer-open,
-  .transcript-metrics-wrap.open,
-  .transcript-metrics-wrap.drawer-open {
+  .transcript-summary-wrap.drawer-open {
     display: flex;
     flex-direction: column;
     position: fixed;
@@ -1132,8 +1083,7 @@ body:has(.transcript-page) {
     opacity: 1;
     pointer-events: auto;
   }
-  .summary-drawer-overlay,
-  .metrics-drawer-overlay {
+  .summary-drawer-overlay {
     display: block;
     position: fixed;
     inset: 0;
@@ -1141,13 +1091,8 @@ body:has(.transcript-page) {
     background: rgba(15, 30, 51, 0.45);
     backdrop-filter: blur(4px);
   }
-  body:has(.metrics-drawer-overlay),
   body:has(.summary-drawer-overlay) {
     overflow: hidden;
-  }
-  .transcript-metrics-wrap .btn-close-page {
-    width: 44px;
-    height: 44px;
   }
   .transcript-btns .btn-sm {
     min-height: 40px;
@@ -1219,16 +1164,13 @@ body:has(.transcript-page) {
   }
 
   .transcript-speakers-wrap,
-  .transcript-summary-wrap,
-  .transcript-metrics-wrap {
+  .transcript-summary-wrap {
     display: none;
   }
   .transcript-speakers-wrap.open,
   .transcript-speakers-wrap.drawer-open,
   .transcript-summary-wrap.open,
-  .transcript-summary-wrap.drawer-open,
-  .transcript-metrics-wrap.open,
-  .transcript-metrics-wrap.drawer-open {
+  .transcript-summary-wrap.drawer-open {
     display: flex;
     flex-direction: column;
     position: fixed;
@@ -1251,20 +1193,14 @@ body:has(.transcript-page) {
     opacity: 1;
     pointer-events: auto;
   }
-  body:has(.metrics-drawer-overlay),
   body:has(.summary-drawer-overlay) {
     overflow: hidden;
   }
   .transcript-btns .btn-sm {
     min-height: 40px;
   }
-  .transcript-metrics-wrap .btn-close-page {
-    width: 44px;
-    height: 44px;
-  }
   .speakers-drawer-overlay,
-  .summary-drawer-overlay,
-  .metrics-drawer-overlay {
+  .summary-drawer-overlay {
     display: block;
     position: fixed;
     inset: 0;
@@ -1321,7 +1257,6 @@ body:has(.transcript-page) {
   .transcript-progress,
   .transcript-speakers-wrap,
   .transcript-summary-wrap,
-  .transcript-metrics-wrap,
   .transcript-doc-header,
   .follow-current,
   .speaker-popover,
@@ -1398,9 +1333,5 @@ body:has(.transcript-page) {
 @media (prefers-reduced-motion: reduce) {
   .transcript-grid {
     transition: none;
-  }
-  .transcript-metrics-wrap,
-  .metrics-drawer-overlay {
-    animation: none;
   }
 }

@@ -1,6 +1,6 @@
 <script lang="ts">
 import { tick } from 'svelte'
-import type { SummaryItem, Utterance } from '../lib/api'
+import type { SummaryDetail, SummaryItem, Utterance } from '../lib/api'
 import { settings } from '../lib/settings.svelte.ts'
 import {
   cancelSensitive,
@@ -10,6 +10,7 @@ import {
   loadSummary,
   pickPreset,
   sameRecording,
+  saveSummarySettings,
   stopSummaryPolling,
   summaryState,
   updateStaleSummary,
@@ -165,6 +166,16 @@ const regenerate = (): void => {
   const record = summaryState.record
   if (record) void generateSummary(record.preset_id, { force: true })
 }
+const changeDetail = async (next: SummaryDetail): Promise<void> => {
+  const cur = summaryState.settings?.detail ?? summaryState.record?.detail
+  if (cur !== next) {
+    await saveSummarySettings({ detail: next })
+  }
+  const record = summaryState.record
+  if (record && next !== record.detail && canRegenerate) {
+    void generateSummary(record.preset_id, { force: true, detail: next })
+  }
+}
 const onWindowKey = (e: KeyboardEvent): void => {
   if (!visible || e.key !== 'Escape') return
   if (pickerOpen) {
@@ -205,12 +216,14 @@ const onWindowKey = (e: KeyboardEvent): void => {
           {activeEvidenceKey}
           {playingEvidenceKey}
           stale={summaryState.stale}
+          detail={summaryState.settings?.detail ?? summaryState.record.detail}
           sensitive={currentPreset?.sensitive ?? false}
           caution={currentPreset?.caution ?? ''}
           regenerateDisabled={!canRegenerate}
           onregenerate={regenerate}
           onupdate={updateStaleSummary}
           onchange={openPickerAt}
+          ondetailchange={(d) => void changeDetail(d)}
           oncopy={() => void copySummary()}
           onexport={() => void exportSummary(transcriptMarkdown())}
           {onselectevidence}

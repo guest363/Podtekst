@@ -1,7 +1,9 @@
 import type { OkResponse, RecordingItem } from './api'
 import { encPath, isVideoPath, readJsonSafe } from './api'
 import { errText } from './guards.ts'
+import { loadQueue } from './queue.svelte.ts'
 import { toast } from './toast.svelte.ts'
+import { startTranscription } from './transcript.svelte.ts'
 import { emit, openTranscript } from './ui.svelte.ts'
 
 type RecordingsResponse = { recordings?: RecordingItem[] }
@@ -31,28 +33,78 @@ export const loadRecordings = async (): Promise<void> => {
 }
 
 export const handleFileUpload = async (file: File, btn: HTMLButtonElement): Promise<void> => {
+  await handleFilesUpload([file], btn)
+}
+
+export const handleFilesUpload = async (
+  files: FileList | File[],
+  btn: HTMLButtonElement,
+): Promise<void> => {
+  const list = Array.from(files)
+  if (list.length === 0) return
+  if (list.length === 1) {
+    const file = list[0]
+    const oldText = btn.textContent
+    btn.textContent = 'Загрузка…'
+    btn.disabled = true
+    try {
+      const res = await fetch('/api/upload', {
+        method: 'POST',
+        headers: {
+          'X-Filename': encPath(file.name),
+          'Content-Type': file.type || 'application/octet-stream',
+        },
+        body: file,
+      })
+      const data = await readJsonSafe<UploadResponse>(res)
+      if (!res.ok || !data.ok) throw new Error(data.error || `HTTP ${res.status}`)
+      toast(`Файл «${file.name}» загружен`)
+      await loadRecordings()
+      openTranscript(data.path, isVideoPath(data.path))
+    } catch (e) {
+      toast(`Не удалось загрузить файл: ${errText(e)}`, 'error')
+    } finally {
+      btn.textContent = oldText
+      btn.disabled = false
+    }
+    return
+  }
+
   const oldText = btn.textContent
   btn.textContent = 'Загрузка…'
   btn.disabled = true
+  let okCount = 0
+  let failed = 0
   try {
-    const res = await fetch('/api/upload', {
-      method: 'POST',
-      headers: {
-        'X-Filename': encPath(file.name),
-        'Content-Type': file.type || 'application/octet-stream',
-      },
-      body: file,
-    })
-    const data = await readJsonSafe<UploadResponse>(res)
-    if (!res.ok || !data.ok) throw new Error(data.error || `HTTP ${res.status}`)
-    toast(`Файл «${file.name}» загружен`)
-    await loadRecordings()
-    openTranscript(data.path, isVideoPath(data.path))
+    for (const file of list) {
+      const res = await fetch('/api/upload', {
+        method: 'POST',
+        headers: {
+          'X-Filename': encPath(file.name),
+          'Content-Type': file.type || 'application/octet-stream',
+        },
+        body: file,
+      })
+      const data = await readJsonSafe<UploadResponse>(res)
+      if (res.ok && data.ok && data.path) {
+        okCount += 1
+        await startTranscription(data.path)
+      } else {
+        failed += 1
+        toast(data?.error || `Файл «${file.name}» не принят`, 'error')
+      }
+    }
+    if (okCount > 0) toast(`Добавлено файлов в очередь: ${okCount}`)
   } catch (e) {
-    toast(`Не удалось загрузить файл: ${errText(e)}`, 'error')
+    failed += 1
+    toast(`Ошибка загрузки: ${errText(e)}`, 'error')
   } finally {
     btn.textContent = oldText
     btn.disabled = false
+    if (okCount > 0 || failed > 0) {
+      await loadRecordings()
+      await loadQueue()
+    }
   }
 }
 

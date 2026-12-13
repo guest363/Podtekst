@@ -34,9 +34,11 @@ Node.js ≥ 20.19 / ≥ 22.12 (минимум диктует Vite 8) и Yarn 4 �
 - `components/` - по одному компоненту на файл, имена kebab-case: `recording-deck.svelte`,
   `people.svelte`, `recordings.svelte`, `slim-player.svelte` (свой slim-плеер вместо нативных
   `<audio>`), `transcript-page.svelte`, `transcript-doc.svelte`, `speakers-pane.svelte`,
-  `qa-panel.svelte` (вкладка «Диалог» по записи с переходом и прослушкой реплик), `kb-tab.svelte`
-  (раздел «Поиск» `#/kb`: гибридный поиск и ответы ИИ по архиву с историей в `localStorage` `mr_kb_history_v1`),
-  `system-settings-tab.svelte`, `templates.svelte` (инспектор шаблонов `#/templates`, методик SPIN/STAR/SOAP и предпросмотр в `<dialog>`), `update-modal.svelte`,
+  `qa-panel.svelte` (вкладка «Диалог» в правом инспекторе вместе с «Итоги» и «Аналитика»),
+  `kb-tab.svelte` (раздел «Поиск» `#/kb`: гибридный поиск и ответы ИИ по архиву с историей в
+  `localStorage` `mr_kb_history_v1`), `models-tab.svelte` (объединённый раздел «Модели и система»
+  с подвкладкой «Диагностика» из `system-settings-tab.svelte`), `templates.svelte` (инспектор
+  шаблонов `#/templates`, методик SPIN/STAR/SOAP и предпросмотр в `<dialog>`), `update-modal.svelte`,
   `crash-banner.svelte`, `donate-modal.svelte`, `toasts.svelte`.
 - `styles/*.css` - глобальные слои `@layer tokens, base, components, responsive`
   (импорт порядком каскада в `app.css`). Компонентные `<style>` - без слоёв:

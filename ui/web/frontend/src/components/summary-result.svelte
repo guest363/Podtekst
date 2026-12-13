@@ -1,5 +1,5 @@
 <script lang="ts">
-import type { SummaryItem, SummaryRecord, Utterance } from '../lib/api'
+import type { SummaryDetail, SummaryItem, SummaryRecord, Utterance } from '../lib/api'
 import { fmtClockShort } from '../lib/api'
 import { renderInline } from '../lib/markdown'
 import { resolveItemTurns } from '../lib/summary-evidence.ts'
@@ -16,12 +16,14 @@ type Props = {
   activeEvidenceKey?: string
   playingEvidenceKey?: string
   stale: boolean
+  detail?: SummaryDetail
   sensitive?: boolean
   caution?: string
   regenerateDisabled?: boolean
   onregenerate: () => void
   onupdate: () => void
   onchange: (e: MouseEvent) => void
+  ondetailchange?: (d: SummaryDetail) => void
   oncopy: () => void
   onexport: () => void
   onselectevidence?: (
@@ -38,12 +40,14 @@ let {
   activeEvidenceKey = '',
   playingEvidenceKey = '',
   stale,
+  detail = record.detail,
   sensitive = false,
   caution = '',
   regenerateDisabled = false,
   onregenerate,
   onupdate,
   onchange,
+  ondetailchange,
   oncopy,
   onexport,
   onselectevidence,
@@ -87,6 +91,20 @@ const turnsByKey = $derived.by(() => {
       {/if}
     </div>
     <div class="summary-subhead-right">
+      {#if ondetailchange}
+        <div class="seg-bar summary-detail-mini" role="group" aria-label="Подробность итогов">
+          {#each [['short', 'Кратко'], ['normal', 'Обычно'], ['long', 'Подробно']] as const as [val, label] (val)}
+            <button
+              type="button"
+              class="seg-item {detail === val ? 'active' : ''}"
+              disabled={regenerateDisabled}
+              onclick={() => ondetailchange(val)}
+            >
+              {label}
+            </button>
+          {/each}
+        </div>
+      {/if}
       <button
         type="button"
         class="btn-secondary btn-sm"
@@ -230,7 +248,7 @@ const turnsByKey = $derived.by(() => {
   </div>
 
   <p class="summary-disclaimer">
-    Итоги собраны локальной моделью. {caution || 'Проверьте имена, сроки и решения.'}
+    {caution || 'Проверьте имена, сроки и решения.'}
   </p>
 </div>
 
@@ -257,7 +275,16 @@ const turnsByKey = $derived.by(() => {
     min-width: 0;
   }
   .summary-subhead-right {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
     flex-shrink: 0;
+  }
+  .summary-detail-mini .seg-item {
+    flex: 0 0 auto;
+    padding: 3px 7px;
+    font-size: 11px;
   }
   .summary-preset-chip {
     display: inline-flex;

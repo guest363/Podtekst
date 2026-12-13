@@ -74,9 +74,6 @@ let qualityOpen = $state(false)
       Сбросить базовую линию
     </button>
   {/if}
-  {#if hasBaseline}
-    <p class="metrics-muted">Профиль хранится только на этом устройстве.</p>
-  {/if}
 </div>
 
 <div class="metrics-section">

@@ -8,7 +8,6 @@ import {
   type KbPeriod,
   kbState,
   loadKbStatus,
-  reindexKb,
   searchKb,
   stopKb,
   stopStatusPoll,
@@ -16,6 +15,7 @@ import {
 } from '../lib/kb.svelte.ts'
 import { renderMarkdown } from '../lib/markdown'
 import { peopleState } from '../lib/people.svelte.ts'
+import { settings } from '../lib/settings.svelte.ts'
 import { copyText } from '../lib/toast.svelte.ts'
 import { openTranscript } from '../lib/ui.svelte.ts'
 
@@ -30,6 +30,7 @@ let copiedId = $state<number | null>(null)
 let copiedTimer: ReturnType<typeof setTimeout> | null = null
 let speakerMenuOpen = $state(false)
 let periodMenuOpen = $state(false)
+let wantAi = $state(true)
 
 const pickSpeaker = (name: string): void => {
   kbState.speaker = name
@@ -79,6 +80,11 @@ const speakerOptions = $derived.by(() => {
 })
 
 const busy = $derived(kbState.asking || kbState.searching)
+const aiReady = $derived(
+  settings.summaryFeature !== false &&
+    settings.models.some((m) => m.kind === 'summary' && m.is_installed),
+)
+const useAi = $derived(aiReady && wantAi)
 const indexingNow = $derived(kbState.reindexing || Boolean(kbState.status?.indexing))
 const indexDone = $derived(kbState.status?.index_done ?? 0)
 const indexTotal = $derived(kbState.status?.index_total ?? 0)
@@ -124,20 +130,16 @@ const copyEntryAnswer = async (entry: KbHistoryEntry): Promise<void> => {
   }, 1800)
 }
 
-const runAsk = (): void => {
-  if (!kbState.query.trim() || kbState.asking) return
-  void askKb()
-}
-
-const runSearch = (): void => {
-  if (!kbState.query.trim() || kbState.asking) return
-  void searchKb()
+const runPrimary = (): void => {
+  if (!kbState.query.trim() || busy) return
+  if (useAi) void askKb()
+  else void searchKb()
 }
 
 const onKeydown = (e: KeyboardEvent): void => {
   if (e.key === 'Enter' && !e.shiftKey) {
     e.preventDefault()
-    runAsk()
+    runPrimary()
   }
 }
 
@@ -156,6 +158,58 @@ const entryMeta = (entry: KbHistoryEntry): string => {
 </script>
 
 <svelte:window onkeydown={onWindowKeydown} />
+
+{#snippet chunkList(entry: KbHistoryEntry)}
+  <div class="kb-chunk-list">
+    {#each entry.results as chunk, i (chunk.id)}
+      {@const idx = i + 1}
+      <div class="kb-chunk">
+        <div class="kb-chunk-top">
+          <div class="kb-chunk-title-row">
+            <span class="kb-chunk-num">[{idx}]</span>
+            <span class="kb-chunk-title" title={chunk.title || chunk.file}>
+              {chunk.title || chunk.file}
+            </span>
+            {#if chunk.date}
+              <span class="kb-chunk-meta">{chunk.date}</span>
+            {/if}
+            <span class="kb-chunk-time">
+              {fmtClockShort(chunk.matched_time ?? chunk.time_start)}
+            </span>
+          </div>
+
+          <button
+            type="button"
+            class="kb-open-btn"
+            onclick={() =>
+              openTranscript(
+                chunk.file,
+                undefined,
+                chunk.matched_time ?? chunk.time_start,
+                chunk.matched_turn ?? chunk.turn_start,
+              )}
+          >
+            Открыть встречу
+          </button>
+        </div>
+
+        <p class="kb-chunk-text">
+          {#each highlightParts(chunk.text, entry.query) as part}
+            {#if part.hit}
+              <mark class="kb-mark">{part.text}</mark>
+            {:else}
+              {part.text}
+            {/if}
+          {/each}
+        </p>
+
+        {#if chunk.speakers.length > 0}
+          <div class="kb-chunk-speakers">{chunk.speakers.join(', ')}</div>
+        {/if}
+      </div>
+    {/each}
+  </div>
+{/snippet}
 
 <section class="kb-tab" aria-label="Поиск по записям">
   <div class="kb-toolbar">
@@ -182,26 +236,28 @@ const entryMeta = (entry: KbHistoryEntry): string => {
           <button
             type="button"
             class="kb-btn-primary"
-            disabled={!kbState.query.trim()}
-            onclick={runAsk}
+            disabled={!kbState.query.trim() || busy}
+            onclick={runPrimary}
           >
-            Спросить ИИ
+            {kbState.searching ? 'Ищу…' : 'Искать'}
           </button>
         {/if}
-
-        <button
-          type="button"
-          class="kb-btn-secondary"
-          disabled={!kbState.query.trim() || busy}
-          onclick={runSearch}
-        >
-          {kbState.searching ? 'Ищу…' : 'Найти'}
-        </button>
       </div>
     </div>
 
     <div class="kb-filter-row">
       <div class="kb-filter-left">
+        {#if aiReady}
+          <button
+            type="button"
+            class="btn-secondary btn-sm kb-ai-toggle {wantAi ? 'is-active' : ''}"
+            aria-pressed={wantAi}
+            title="Включить или отключить сводный ответ ИИ; без него выполняется только быстрый поиск фрагментов"
+            onclick={() => (wantAi = !wantAi)}
+          >
+            Ответ ИИ
+          </button>
+        {/if}
         <div class="kb-speaker-menu">
           <button
             type="button"
@@ -315,27 +371,6 @@ const entryMeta = (entry: KbHistoryEntry): string => {
           </button>
         {/if}
       </div>
-
-      <div class="kb-status-group">
-        <span class="kb-status-pill" aria-live="polite">
-          {#if kbState.status}
-            {kbState.status.indexed_meetings} встреч · {kbState.status.total_chunks} фрагментов
-          {:else if kbState.statusLoading}
-            Индекс загружается…
-          {:else}
-            Индекс не загружен
-          {/if}
-        </span>
-
-        <button
-          type="button"
-          class="kb-btn-reindex"
-          disabled={indexingNow}
-          onclick={() => void reindexKb()}
-        >
-          {indexingNow ? 'Обновляю…' : 'Обновить индекс'}
-        </button>
-      </div>
     </div>
 
     {#if indexingNow}
@@ -365,8 +400,7 @@ const entryMeta = (entry: KbHistoryEntry): string => {
       <div class="kb-empty">
         <p class="kb-empty-title">Поиск по всем расшифровкам</p>
         <p class="kb-empty-sub">
-          Введите вопрос и нажмите «Спросить ИИ» для сводного ответа со ссылками на встречи,
-          или «Найти» для быстрого поиска по фрагментам.
+          Введите вопрос или фразу и нажмите Enter — поиск найдёт фрагменты и при наличии модели соберёт сводный ответ ИИ.
         </p>
       </div>
     {:else}
@@ -457,6 +491,14 @@ const entryMeta = (entry: KbHistoryEntry): string => {
                     </div>
                   {/if}
                 </div>
+                {#if entry.results.length > 0}
+                  <details class="kb-chunks-details" open={!visibleAnswer && !entry.loading}>
+                    <summary class="kb-chunks-summary">
+                      Найденные фрагменты ({entry.results.length})
+                    </summary>
+                    {@render chunkList(entry)}
+                  </details>
+                {/if}
               {:else}
                 <div class="kb-chunks-section">
                   <div class="kb-chunks-head">
@@ -469,55 +511,7 @@ const entryMeta = (entry: KbHistoryEntry): string => {
                       {entry.loading ? 'Ищу совпадения…' : 'По этому запросу фрагментов не найдено.'}
                     </p>
                   {:else}
-                    <div class="kb-chunk-list">
-                      {#each entry.results as chunk, i (chunk.id)}
-                        {@const idx = i + 1}
-                        <div class="kb-chunk">
-                          <div class="kb-chunk-top">
-                            <div class="kb-chunk-title-row">
-                              <span class="kb-chunk-num">[{idx}]</span>
-                              <span class="kb-chunk-title" title={chunk.title || chunk.file}>
-                                {chunk.title || chunk.file}
-                              </span>
-                              {#if chunk.date}
-                                <span class="kb-chunk-meta">{chunk.date}</span>
-                              {/if}
-                              <span class="kb-chunk-time">
-                                {fmtClockShort(chunk.matched_time ?? chunk.time_start)}
-                              </span>
-                            </div>
-
-                            <button
-                              type="button"
-                              class="kb-open-btn"
-                              onclick={() =>
-                                openTranscript(
-                                  chunk.file,
-                                  undefined,
-                                  chunk.matched_time ?? chunk.time_start,
-                                  chunk.matched_turn ?? chunk.turn_start,
-                                )}
-                            >
-                              Открыть встречу
-                            </button>
-                          </div>
-
-                          <p class="kb-chunk-text">
-                            {#each highlightParts(chunk.text, entry.query) as part}
-                              {#if part.hit}
-                                <mark class="kb-mark">{part.text}</mark>
-                              {:else}
-                                {part.text}
-                              {/if}
-                            {/each}
-                          </p>
-
-                          {#if chunk.speakers.length > 0}
-                            <div class="kb-chunk-speakers">{chunk.speakers.join(', ')}</div>
-                          {/if}
-                        </div>
-                      {/each}
-                    </div>
+                    {@render chunkList(entry)}
                   {/if}
                 </div>
               {/if}
@@ -599,15 +593,15 @@ const entryMeta = (entry: KbHistoryEntry): string => {
   }
 
   .kb-btn-primary,
-  .kb-btn-secondary,
-  .kb-btn-stop,
-  .kb-btn-reindex,
-  .kb-btn-ghost {
+  .kb-btn-stop {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
     font: inherit;
     font-size: 12.5px;
-    font-weight: 500;
-    height: 34px;
-    padding: 0 14px;
+    font-weight: 600;
+    height: 36px;
+    padding: 0 16px;
     border-radius: var(--radius-pill);
     cursor: pointer;
     white-space: nowrap;
@@ -615,34 +609,14 @@ const entryMeta = (entry: KbHistoryEntry): string => {
   }
 
   .kb-btn-primary {
-    border: 1px solid var(--accent-blue);
-    background: var(--accent-blue);
+    border: 1px solid #0f172a;
+    background: #16233a;
     color: #fff;
   }
 
   .kb-btn-primary:hover:not(:disabled) {
-    background: #1d47a8;
-    border-color: #1d47a8;
-  }
-
-  .kb-btn-secondary,
-  .kb-btn-reindex {
-    border: 1px solid var(--border-card);
-    background: var(--bg-canvas);
-    color: var(--text-primary);
-  }
-
-  .kb-btn-reindex {
-    height: 28px;
-    padding: 0 10px;
-    font-size: 12px;
-    color: var(--text-muted);
-  }
-
-  .kb-btn-secondary:hover:not(:disabled),
-  .kb-btn-reindex:hover:not(:disabled) {
-    background: var(--bg-inset);
-    color: var(--text-primary);
+    background: #0b1526;
+    border-color: #0b1526;
   }
 
   .kb-btn-stop {
@@ -656,22 +630,29 @@ const entryMeta = (entry: KbHistoryEntry): string => {
   }
 
   .kb-btn-ghost {
-    height: 28px;
+    display: inline-flex;
+    align-items: center;
+    height: 30px;
     padding: 0 8px;
+    font: inherit;
     font-size: 12px;
+    font-weight: 500;
+    line-height: 1;
     border: 1px solid transparent;
+    border-radius: var(--radius-pill);
     background: transparent;
     color: var(--text-muted);
+    cursor: pointer;
+    white-space: nowrap;
+    transition: color 140ms ease;
   }
 
   .kb-btn-ghost:hover {
     color: var(--text-primary);
   }
 
-  .kb-btn-primary:disabled,
-  .kb-btn-secondary:disabled,
-  .kb-btn-reindex:disabled {
-    opacity: 0.5;
+  .kb-btn-primary:disabled {
+    opacity: 0.45;
     cursor: not-allowed;
   }
 
@@ -683,17 +664,35 @@ const entryMeta = (entry: KbHistoryEntry): string => {
     flex-wrap: wrap;
   }
 
-  .kb-filter-left,
-  .kb-status-group {
+  .kb-filter-left {
     display: inline-flex;
     align-items: center;
     gap: 8px;
     flex-wrap: wrap;
   }
 
+  .kb-ai-toggle,
+  .kb-speaker-trigger {
+    height: 30px;
+    padding: 0 12px;
+    line-height: 1;
+  }
+
+  .kb-ai-toggle.is-active {
+    background: #edf3ff;
+    border-color: #d5e2fc;
+    color: var(--accent-blue);
+  }
+
+  .kb-ai-toggle.is-active:hover {
+    background: #e3ecff;
+    border-color: var(--accent-blue);
+  }
+
   .kb-speaker-menu {
     position: relative;
     display: inline-flex;
+    align-items: center;
   }
 
   .kb-speaker-trigger {
@@ -707,6 +706,7 @@ const entryMeta = (entry: KbHistoryEntry): string => {
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
+    line-height: 1.2;
   }
 
   .kb-speaker-chevron {
@@ -749,16 +749,6 @@ const entryMeta = (entry: KbHistoryEntry): string => {
     font-size: 12px;
     color: var(--accent-blue);
     flex-shrink: 0;
-  }
-
-  .kb-status-pill {
-    font-size: 12px;
-    color: var(--text-muted);
-    background: var(--bg-inset);
-    border: 1px solid var(--border-soft);
-    border-radius: var(--radius-pill);
-    padding: 3px 10px;
-    white-space: nowrap;
   }
 
   .kb-index-progress {
@@ -1145,11 +1135,27 @@ const entryMeta = (entry: KbHistoryEntry): string => {
     color: var(--text-faint);
   }
 
+  .kb-chunks-details {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+
+  .kb-chunks-summary {
+    cursor: pointer;
+    font-size: 12.5px;
+    font-weight: 600;
+    color: var(--text-muted);
+  }
+
+  .kb-chunks-summary:hover {
+    color: var(--text-primary);
+  }
+
   .kb-btn-primary:focus-visible,
-  .kb-btn-secondary:focus-visible,
   .kb-btn-stop:focus-visible,
-  .kb-btn-reindex:focus-visible,
   .kb-btn-ghost:focus-visible,
+  .kb-ai-toggle:focus-visible,
   .kb-speaker-trigger:focus-visible,
   .kb-entry-head:focus-visible,
   .kb-copy-btn:focus-visible,

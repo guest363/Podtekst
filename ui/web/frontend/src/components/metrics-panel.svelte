@@ -49,6 +49,7 @@ const grouped = $derived(groupSpeakers(speakers))
 const participants = $derived(participantsFrom(grouped))
 
 let glossaryOpen = $state(false)
+let detailsOpen = $state(false)
 let resetting = $state(false)
 
 const doResetBaseline = async (): Promise<void> => {
@@ -130,43 +131,54 @@ const statusText = $derived(
       <InfoTip text={metricsTips.quality} />
       {gradeText(metrics)}
     </p>
-    <p class="metrics-muted">Метрики считаются на этом устройстве, аудио никуда не отправляется.</p>
 
     {#if speakers.length > 0}
       <MetricsParticipation {participants} />
     {/if}
 
-    <MetricsRhythm rows={rhythmRows(metrics, monoOnly)} {fewTurns} {onseek} />
-
-    <MetricsQuality
-      {usable}
-      reason={prosodyReason(qualityReasonText)}
-      baseline={baselineRows(speakers, participants, usable)}
-      hasBaseline={hasBaseline(speakers)}
-      {resetting}
-      onreset={resetBaseline}
-      rows={qualityRows(metrics)}
-      warnings={qualityWarnings(warningCodes)}
-      {noAudio}
-      {onseek}
-    />
-
-    <div class="metrics-glossary">
+    <div class="metrics-advanced-wrap">
       <MetricsToggle
-        label="Все определения"
-        open={glossaryOpen}
-        controls="metrics-glossary"
-        onclick={() => (glossaryOpen = !glossaryOpen)}
+        label="Подробная акустика и ритм"
+        open={detailsOpen}
+        controls="metrics-advanced-body"
+        onclick={() => (detailsOpen = !detailsOpen)}
       />
-      {#if glossaryOpen}
-        <dl id="metrics-glossary">
-          {#each metricsGlossary as [term, definition] (term)}
-            <div>
-              <dt>{term}</dt>
-              <dd>{definition}</dd>
-            </div>
-          {/each}
-        </dl>
+      {#if detailsOpen}
+        <div id="metrics-advanced-body" class="metrics-advanced-body">
+          <MetricsRhythm rows={rhythmRows(metrics, monoOnly)} {fewTurns} {onseek} />
+
+          <MetricsQuality
+            {usable}
+            reason={prosodyReason(qualityReasonText)}
+            baseline={baselineRows(speakers, participants, usable)}
+            hasBaseline={hasBaseline(speakers)}
+            {resetting}
+            onreset={resetBaseline}
+            rows={qualityRows(metrics)}
+            warnings={qualityWarnings(warningCodes)}
+            {noAudio}
+            {onseek}
+          />
+
+          <div class="metrics-glossary">
+            <MetricsToggle
+              label="Все определения"
+              open={glossaryOpen}
+              controls="metrics-glossary"
+              onclick={() => (glossaryOpen = !glossaryOpen)}
+            />
+            {#if glossaryOpen}
+              <dl id="metrics-glossary">
+                {#each metricsGlossary as [term, definition] (term)}
+                  <div>
+                    <dt>{term}</dt>
+                    <dd>{definition}</dd>
+                  </div>
+                {/each}
+              </dl>
+            {/if}
+          </div>
+        </div>
       {/if}
     </div>
   {/if}
@@ -258,19 +270,24 @@ const statusText = $derived(
     color: var(--accent-amber);
   }
 
-  .metrics-muted {
-    margin: 0;
-    font-size: 11.5px;
-    line-height: 1.5;
-    color: var(--text-muted);
-  }
-
   .metrics-glossary {
     margin-top: 0;
     padding-top: 14px;
     border-top: 1px solid var(--border-soft);
     font-size: 11.5px;
     color: var(--text-muted);
+  }
+  .metrics-advanced-wrap {
+    padding-top: 14px;
+    border-top: 1px solid var(--border-soft);
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+  .metrics-advanced-body {
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
   }
 
   .metrics-glossary dl {

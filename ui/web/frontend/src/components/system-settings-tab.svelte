@@ -1,6 +1,7 @@
 <script lang="ts">
 import { onMount } from 'svelte'
 import { fmtClock } from '../lib/api'
+import { kbState, loadKbStatus, reindexKb, stopStatusPoll } from '../lib/kb.svelte.ts'
 import { settings, statusBadge } from '../lib/settings.svelte.ts'
 import type { CheckFix, JournalSession, SystemCheck } from '../lib/system.svelte.ts'
 import {
@@ -73,10 +74,16 @@ const MODE_LABELS: Record<string, string> = {
   mix: '1 канал',
 }
 
+const indexingNow = $derived(kbState.reindexing || Boolean(kbState.status?.indexing))
+const indexDone = $derived(kbState.status?.index_done ?? 0)
+const indexTotal = $derived(kbState.status?.index_total ?? 0)
+
 onMount(() => {
   void loadSystem()
   void loadJournal(20)
   void loadCrashes()
+  void loadKbStatus()
+  return () => stopStatusPoll()
 })
 
 const refresh = (): void => {
@@ -194,8 +201,7 @@ const crashKind = (): string => {
   </div>
 {/snippet}
 
-<div class="settings-pane" aria-label="Система и логи">
-  <div class="card-title">Система и логи</div>
+<div class="settings-pane" aria-label="Диагностика">
   <div class="system-section">
     <div class="system-card-head">
       <span class="card-title">Состояние системы</span>
@@ -262,34 +268,54 @@ const crashKind = (): string => {
         <span class="system-val system-path" title={snap?.paths?.recordings}>
           {snap?.paths?.recordings || '—'}
         </span>
-        <button class="btn-secondary btn-xs" onclick={() => void openTarget('recordings')}>
-          Открыть
-        </button>
       </div>
       <div class="system-path-row">
         <span class="system-key">Данные</span>
         <span class="system-val system-path" title={snap?.paths?.data}>
           {snap?.paths?.data || '—'}
         </span>
-        <button class="btn-secondary btn-xs" onclick={() => void openTarget('data')}>
-          Открыть
-        </button>
       </div>
       {#if snap?.log?.path}
         <div class="system-path-row">
           <span class="system-key">Лог</span>
           <span class="system-val system-path" title={snap.log.path}>{snap.log.path}</span>
-          <button class="btn-secondary btn-xs" onclick={() => void openTarget('logs')}>
-            Открыть
-          </button>
         </div>
       {/if}
     </div>
     <div class="path-chips pt-1">
-      <button class="chip-btn" onclick={() => void openTarget('logs')}>Папка логов</button>
-      <button class="chip-btn" onclick={() => void openTarget('models')}>Папка моделей</button>
-      <button class="chip-btn" onclick={() => void openTarget('crashes')}>Папка сбоев</button>
+      <button class="chip-btn" onclick={() => void openTarget('recordings')}>Записи</button>
+      <button class="chip-btn" onclick={() => void openTarget('data')}>Данные</button>
+      <button class="chip-btn" onclick={() => void openTarget('logs')}>Логи</button>
+      <button class="chip-btn" onclick={() => void openTarget('models')}>Модели</button>
+      <button class="chip-btn" onclick={() => void openTarget('crashes')}>Сбои</button>
       <button class="chip-btn" onclick={() => void openTarget('diagnostics')}>Диагностика</button>
+    </div>
+  </div>
+
+  <div class="system-section">
+    <div class="system-card-head">
+      <span class="card-title">Индекс поиска</span>
+      <span class="disk-meta" aria-live="polite">
+        {#if indexingNow}
+          {indexTotal > 0 ? `Индексация: ${indexDone} из ${indexTotal}` : 'Обновление индекса…'}
+        {:else if kbState.status}
+          {kbState.status.indexed_meetings} встреч · {kbState.status.total_chunks} фрагментов
+        {:else if kbState.statusLoading}
+          Загрузка…
+        {:else}
+          Не загружен
+        {/if}
+      </span>
+    </div>
+    <div class="row-start">
+      <button
+        type="button"
+        class="btn-secondary btn-sm"
+        disabled={indexingNow}
+        onclick={() => void reindexKb()}
+      >
+        {indexingNow ? 'Обновляю…' : 'Обновить индекс'}
+      </button>
     </div>
   </div>
 
@@ -344,9 +370,6 @@ const crashKind = (): string => {
     <div class="row-start pt-2">
       <button class="btn-secondary btn-sm" onclick={() => void collectDiagnostics()}>
         Собрать отчёт для поддержки
-      </button>
-      <button class="btn-secondary btn-sm" onclick={() => void openTarget('logs')}>
-        Открыть папку логов
       </button>
     </div>
   </div>
@@ -423,16 +446,10 @@ const crashKind = (): string => {
   }
   .system-path-row {
     display: grid;
-    grid-template-columns: 70px minmax(0, 1fr) auto;
+    grid-template-columns: 70px minmax(0, 1fr);
     gap: 8px;
     align-items: center;
     font-size: 12px;
-  }
-  .btn-xs {
-    padding: 2px 8px;
-    font-size: 11px;
-    height: 24px;
-    border-radius: var(--radius-sm);
   }
   .path-chips {
     display: flex;

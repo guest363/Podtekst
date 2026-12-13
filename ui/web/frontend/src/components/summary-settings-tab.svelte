@@ -31,7 +31,6 @@ const reranker = $derived(summaryState.reranker)
 const rerankerPct = $derived(summaryRerankerPct())
 const gpu = $derived(summaryState.gpu)
 const gpuEnabled = $derived(settings?.gpu !== 'off')
-const detail = $derived(settings?.detail ?? 'normal')
 
 const gb = (bytes?: number | null): string =>
   bytes ? (bytes / 1073741824).toFixed(1).replace('.', ',') : ''
@@ -42,26 +41,6 @@ const mbText = (bytes?: number | null): string =>
 const modelSizeGb = $derived(gb(model?.total_size_bytes) || '…')
 const rerankerSizeMb = $derived(mbText(reranker?.total_size_bytes))
 const ramGib = $derived(gib(model?.ram_mb))
-
-const detailInfo = $derived.by(() => {
-  switch (detail) {
-    case 'short':
-      return {
-        title: 'Кратко:',
-        desc: 'только суть — 2–3 главных решения и ключевые задачи (~1 мин чтения).',
-      }
-    case 'long':
-      return {
-        title: 'Полный протокол:',
-        desc: 'подробный контекст каждого вопроса, позиции участников и цитаты (~5–7 мин чтения).',
-      }
-    default:
-      return {
-        title: 'Обычно:',
-        desc: 'ход встречи, задачи с ответственными и принятые решения (~2–3 мин чтения).',
-      }
-  }
-})
 
 const modelBadge = $derived(
   modelPct !== null
@@ -442,37 +421,8 @@ const downloadReranker = async (): Promise<void> => {
         </div>
       {/if}
 
-      <div class="summary-inline-settings">
-        <div class="row-between">
-          <span class="rec-name">Подробность итогов</span>
-          <div class="seg-bar summary-detail-seg" role="group" aria-label="Подробность итогов">
-            <button
-              class="seg-item {detail === 'short' ? 'active' : ''}"
-              disabled={saving}
-              onclick={() => void save({ detail: 'short' })}
-            >
-              Кратко
-            </button>
-            <button
-              class="seg-item {detail === 'normal' ? 'active' : ''}"
-              disabled={saving}
-              onclick={() => void save({ detail: 'normal' })}
-            >
-              Обычно
-            </button>
-            <button
-              class="seg-item {detail === 'long' ? 'active' : ''}"
-              disabled={saving}
-              onclick={() => void save({ detail: 'long' })}
-            >
-              Подробно
-            </button>
-          </div>
-        </div>
-        <div class="help-text">
-          <strong>{detailInfo.title}</strong> {detailInfo.desc}
-        </div>
-        {#if gpu?.installed && !gpu.has_update}
+      {#if gpu?.installed && !gpu.has_update}
+        <div class="summary-inline-settings">
           <div class="row-between summary-gpu-row">
             <label class="setting-check">
               <input
@@ -486,8 +436,8 @@ const downloadReranker = async (): Promise<void> => {
             </label>
             <span class="help-text">При ошибке переключится на CPU</span>
           </div>
-        {/if}
-      </div>
+        </div>
+      {/if}
     </div>
 
     {#if error}
@@ -535,16 +485,8 @@ const downloadReranker = async (): Promise<void> => {
     flex-direction: column;
     gap: 8px;
   }
-  .summary-detail-seg {
-    min-width: 260px;
-  }
-  .summary-detail-seg .seg-item {
-    padding: 6px 12px;
-    font-size: 12px;
-  }
   .summary-gpu-row {
-    padding-top: 8px;
-    border-top: 1px solid var(--border-soft);
+    padding-top: 0;
   }
   .summary-gpu-row .setting-check {
     padding-top: 0;
@@ -564,10 +506,5 @@ const downloadReranker = async (): Promise<void> => {
   }
   .summary-settings-warn {
     color: var(--accent-amber);
-  }
-  @media (max-width: 640px) {
-    .summary-detail-seg {
-      width: 100%;
-    }
   }
 </style>

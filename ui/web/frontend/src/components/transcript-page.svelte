@@ -32,12 +32,8 @@ const initialSpeakersDrawer =
 const initialPanelDrawer =
   typeof window !== 'undefined' && window.matchMedia('(max-width: 1400px)').matches
 
-let speakersOpen = $state(
-  typeof localStorage !== 'undefined'
-    ? localStorage.getItem('mr_speakers_open') !== 'false' && !initialSpeakersDrawer
-    : true,
-)
-let summaryTab = $state<'summary' | 'qa'>('summary')
+let speakersOpen = $state(false)
+let summaryTab = $state<'summary' | 'qa' | 'metrics'>('summary')
 
 // v2: старый ключ хранил «скрыто» по умолчанию и не должен отменять новый дефолт.
 const SUMMARY_OPEN_KEY = 'mr_summary_open_v2'
@@ -48,16 +44,24 @@ let summaryOpen = $state(
   storedSummaryOpen === null ? !initialPanelDrawer : storedSummaryOpen === 'true',
 )
 
-let metricsOpen = $state(false)
 let exportOpen = $state(false)
 let exportTrigger = $state<HTMLButtonElement | null>(null)
-let metricsBtn = $state<HTMLButtonElement | null>(null)
-let metricsPanelEl = $state<HTMLElement | null>(null)
 let summaryBtn = $state<HTMLButtonElement | null>(null)
 let summaryPanelEl = $state<HTMLElement | null>(null)
 let narrow = $state(false)
 let panelDrawer = $state(false)
-let drawerOpen = $derived(panelDrawer && (metricsOpen || summaryOpen))
+let summaryAvailable = $derived(
+  settings.summaryFeature !== false &&
+    transcript.hasText &&
+    summaryState.capabilities?.summary_supported !== false &&
+    !(
+      sameRecording(summaryState.file, ui.currentTranscriptPath) &&
+      summaryState.blockReason === 'no_text'
+    ),
+)
+let metricsAvailable = $derived(transcript.hasText)
+let rightPanelAvailable = $derived(summaryAvailable || metricsAvailable)
+let drawerOpen = $derived(panelDrawer && summaryOpen && rightPanelAvailable)
 
 $effect(() => {
   const query = window.matchMedia('(max-width: 720px)')
@@ -80,23 +84,21 @@ $effect(() => {
 })
 
 $effect(() => {
-  if (metricsOpen) {
-    void tick().then(() => {
-      const scrollable = metricsPanelEl?.querySelector<HTMLElement>('.metrics-panel')
-      ;(scrollable ?? metricsPanelEl)?.focus()
-    })
-  }
-})
-
-$effect(() => {
   if (summaryOpen && panelDrawer) {
     void tick().then(() => summaryPanelEl?.focus())
   }
 })
 
 $effect(() => {
+  if (!summaryAvailable && metricsAvailable && summaryTab !== 'metrics') {
+    summaryTab = 'metrics'
+  }
+})
+
+$effect(() => {
   if (
-    metricsOpen &&
+    summaryOpen &&
+    summaryTab === 'metrics' &&
     !transcript.metrics &&
     !transcript.metricsLoading &&
     !transcript.metricsError
@@ -113,19 +115,9 @@ $effect(() => {
   }
 })
 
-let summaryAvailable = $derived(
-  settings.summaryFeature !== false &&
-    transcript.hasText &&
-    summaryState.capabilities?.summary_supported !== false &&
-    !(
-      sameRecording(summaryState.file, ui.currentTranscriptPath) &&
-      summaryState.blockReason === 'no_text'
-    ),
-)
-let metricsAvailable = $derived(transcript.hasText)
-
 $effect(() => {
-  summaryState.panelOpen = ui.transcriptOpen && summaryOpen && summaryAvailable
+  summaryState.panelOpen =
+    ui.transcriptOpen && summaryOpen && summaryAvailable && summaryTab === 'summary'
   return () => {
     summaryState.panelOpen = false
   }
@@ -133,36 +125,15 @@ $effect(() => {
 
 const toggleSpeakers = (): void => {
   speakersOpen = !speakersOpen
-  try {
-    localStorage.setItem('mr_speakers_open', String(speakersOpen))
-  } catch {
-    /* ignore */
-  }
 }
 
 const toggleSummaryPanel = (): void => {
   summaryOpen = !summaryOpen
-  if (summaryOpen) {
-    metricsOpen = false
-  }
 }
 
 const closeSummaryPanel = (): void => {
   summaryOpen = false
   void tick().then(() => summaryBtn?.focus({ preventScroll: true }))
-}
-
-const toggleMetricsPanel = (): void => {
-  metricsOpen = !metricsOpen
-  if (metricsOpen) {
-    summaryOpen = false
-    ensureTranscriptMetrics()
-  }
-}
-
-const closeMetricsPanel = (): void => {
-  metricsOpen = false
-  void tick().then(() => metricsBtn?.focus())
 }
 
 let videoExpanded = $state(false)
@@ -263,8 +234,8 @@ const clearEvidence = (): void => {
 }
 
 const backToSummaryFromEvidence = (): void => {
+  summaryTab = 'summary'
   summaryOpen = true
-  metricsOpen = false
 }
 
 let thisRunning = $derived(engine.running && engine.file === ui.currentTranscriptPath)
@@ -274,10 +245,11 @@ $effect(() => {
   if (ui.transcriptOpen && ui.currentTranscriptPath) {
     videoExpanded = false
     playbackTime = 0
-    metricsOpen = false
+    speakersOpen = false
     selectedEvidence = null
     snippetQueue.stop()
     void openTranscriptFile(ui.currentTranscriptPath).then(() => {
+      speakersOpen = !narrow && hasUnmatchedSpeakers
       if (ui.pendingTurn !== null) {
         const turn = ui.pendingTurn
         ui.pendingTurn = null
@@ -325,8 +297,8 @@ $effect(() => {
     ((summaryState.generating && sameRecording(summaryState.file, ui.currentTranscriptPath)) ||
       (engine.summaryRunning && sameRecording(engine.summaryFile, ui.currentTranscriptPath)))
   ) {
+    summaryTab = 'summary'
     summaryOpen = true
-    metricsOpen = false
   }
 })
 
@@ -497,7 +469,7 @@ const goBack = (): void => {
 const onWindowKey = (e: KeyboardEvent): void => {
   if (!ui.transcriptOpen) return
   if (e.key === 'Tab' && panelDrawer) {
-    const root = metricsOpen ? metricsPanelEl : summaryOpen ? summaryPanelEl : null
+    const root = summaryOpen ? summaryPanelEl : null
     if (root) {
       const nodes = root.querySelectorAll<HTMLElement>(
         'button, [href], input, select, textarea, summary, audio[controls], [contenteditable="true"], [tabindex]:not([tabindex="-1"])',
@@ -522,10 +494,6 @@ const onWindowKey = (e: KeyboardEvent): void => {
   if (e.key === 'Escape') {
     if (exportOpen) {
       closeExport(true)
-      e.preventDefault()
-      e.stopPropagation()
-    } else if (metricsOpen) {
-      closeMetricsPanel()
       e.preventDefault()
       e.stopPropagation()
     } else if (panelDrawer && summaryOpen) {
@@ -599,47 +567,28 @@ const onWindowKey = (e: KeyboardEvent): void => {
           </button>
         {/if}
 
-        {#if summaryAvailable}
+        {#if rightPanelAvailable}
           <button
             class="btn-secondary btn-sm btn-summary-toggle {summaryOpen ? 'active' : ''}"
-            aria-label="ИИ-панель"
+            aria-label={summaryAvailable ? 'Панель ИИ и аналитики' : 'Аналитика встречи'}
             aria-expanded={summaryOpen}
             aria-controls="summary-panel"
-            title={summaryOpen ? 'Скрыть панель ИИ' : 'Показать панель ИИ (итоги и диалог)'}
+            title={summaryOpen
+              ? 'Скрыть панель анализа'
+              : summaryAvailable
+                ? 'Показать итоги, диалог и аналитику'
+                : 'Показать аналитику встречи'}
             bind:this={summaryBtn}
             onclick={toggleSummaryPanel}
           >
             <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
               <path d="M12 3l1.9 5.1L19 10l-5.1 1.9L12 17l-1.9-5.1L5 10l5.1-1.9L12 3z"></path>
             </svg>
-            <span>ИИ</span>
-            {#if summaryState.generating}
-              <span class="spk-notify-dot warn" aria-hidden="true" title="Идёт формирование итогов"></span>
+            <span>{summaryAvailable ? 'ИИ' : 'Аналитика'}</span>
+            {#if summaryState.generating || transcript.metricsLoading}
+              <span class="spk-notify-dot warn" aria-hidden="true" title="Идёт обработка"></span>
             {:else if summaryState.record}
               <span class="spk-notify-dot ok" aria-hidden="true" title="Итоги сформированы"></span>
-            {/if}
-          </button>
-        {/if}
-
-        {#if metricsAvailable}
-          <button
-            class="btn-secondary btn-sm btn-metrics-toggle {metricsOpen ? 'active' : ''}"
-            aria-label="Метрики встречи"
-            aria-expanded={metricsOpen}
-            aria-controls="metrics-panel"
-            bind:this={metricsBtn}
-            title={metricsOpen ? 'Скрыть панель метрик' : 'Показать панель метрик'}
-            onclick={toggleMetricsPanel}
-          >
-            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-              <line x1="4" y1="20" x2="4" y2="11"></line>
-              <line x1="10" y1="20" x2="10" y2="4"></line>
-              <line x1="16" y1="20" x2="16" y2="14"></line>
-              <line x1="21" y1="20" x2="3" y2="20"></line>
-            </svg>
-            <span>Метрики</span>
-            {#if transcript.metricsLoading}
-              <span class="spk-notify-dot warn" aria-hidden="true" title="Считаем метрики встречи"></span>
             {/if}
           </button>
         {/if}
@@ -879,7 +828,7 @@ const onWindowKey = (e: KeyboardEvent): void => {
     </div>
   {:else}
     <div
-      class="transcript-grid {speakersOpen ? 'sidebar-open' : ''} {summaryOpen && summaryAvailable ? 'summary-open' : ''} {metricsOpen && metricsAvailable ? 'metrics-open' : ''}"
+      class="transcript-grid {speakersOpen ? 'sidebar-open' : ''} {summaryOpen && rightPanelAvailable ? 'summary-open' : ''}"
     >
       {#if narrow && speakersOpen}
         <!-- svelte-ignore a11y_click_events_have_key_events -->
@@ -889,20 +838,12 @@ const onWindowKey = (e: KeyboardEvent): void => {
           onclick={() => (speakersOpen = false)}
         ></div>
       {/if}
-      {#if panelDrawer && summaryOpen && summaryAvailable}
+      {#if panelDrawer && summaryOpen && rightPanelAvailable}
         <!-- svelte-ignore a11y_click_events_have_key_events -->
         <div
           class="speakers-drawer-overlay summary-drawer-overlay"
           role="presentation"
           onclick={closeSummaryPanel}
-        ></div>
-      {/if}
-      {#if panelDrawer && metricsOpen && metricsAvailable}
-        <!-- svelte-ignore a11y_click_events_have_key_events -->
-        <div
-          class="speakers-drawer-overlay metrics-drawer-overlay"
-          role="presentation"
-          onclick={closeMetricsPanel}
         ></div>
       {/if}
 
@@ -934,6 +875,8 @@ const onWindowKey = (e: KeyboardEvent): void => {
         markdown={transcript.markdown}
         file={ui.currentTranscriptPath}
         speakers={transcript.speakers}
+        {speakersOpen}
+        metrics={transcript.metrics}
         currentTime={playbackTime}
         inert={drawerOpen}
         {selectedEvidence}
@@ -942,54 +885,68 @@ const onWindowKey = (e: KeyboardEvent): void => {
         showBackToSummary={panelDrawer && !summaryOpen}
         meta={transcriptMeta}
         onseek={seekTo}
+        onopenspeakers={() => (speakersOpen = true)}
         onbacktosummary={backToSummaryFromEvidence}
         onevidencecursor={stepEvidenceCursor}
         ontoggleplayevidence={toggleBarPlayEvidence}
         onclearevidence={clearEvidence}
       />
 
-      {#if summaryAvailable}
+      {#if rightPanelAvailable}
         <div
           id="summary-panel"
           class="transcript-summary-wrap {summaryOpen ? 'open drawer-open' : ''}"
           inert={!summaryOpen}
           role={panelDrawer && summaryOpen ? 'dialog' : 'region'}
           aria-modal={panelDrawer && summaryOpen ? 'true' : undefined}
-          aria-label="Панель ИИ"
+          aria-label="Панель анализа"
           tabindex="-1"
           bind:this={summaryPanelEl}
         >
           <div class="summary-drawer-top">
-            <div class="summary-panel-tabs" role="tablist" aria-label="Режим панели ИИ">
-              <button
-                type="button"
-                role="tab"
-                aria-selected={summaryTab === 'summary'}
-                class="summary-panel-tab {summaryTab === 'summary' ? 'active' : ''}"
-                onclick={() => (summaryTab = 'summary')}
-              >
-                Итоги
-              </button>
-              <button
-                type="button"
-                role="tab"
-                aria-selected={summaryTab === 'qa'}
-                class="summary-panel-tab {summaryTab === 'qa' ? 'active' : ''}"
-                onclick={() => (summaryTab = 'qa')}
-              >
-                Диалог
-              </button>
+            <div class="summary-panel-tabs" role="tablist" aria-label="Режим панели анализа">
+              {#if summaryAvailable}
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={summaryTab === 'summary'}
+                  class="summary-panel-tab {summaryTab === 'summary' ? 'active' : ''}"
+                  onclick={() => (summaryTab = 'summary')}
+                >
+                  Итоги
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={summaryTab === 'qa'}
+                  class="summary-panel-tab {summaryTab === 'qa' ? 'active' : ''}"
+                  onclick={() => (summaryTab = 'qa')}
+                >
+                  Диалог
+                </button>
+              {/if}
+              {#if metricsAvailable}
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={summaryTab === 'metrics'}
+                  class="summary-panel-tab {summaryTab === 'metrics' ? 'active' : ''}"
+                  onclick={() => (summaryTab = 'metrics')}
+                >
+                  Аналитика
+                </button>
+              {/if}
             </div>
             <button
               class="btn-close-page"
-              aria-label="Скрыть панель ИИ"
-              title="Скрыть панель ИИ"
+              aria-label="Скрыть панель анализа"
+              title="Скрыть панель анализа"
               onclick={closeSummaryPanel}
             >
               ✕
             </button>
           </div>
-          {#if summaryTab === 'summary'}
+          {#if summaryTab === 'summary' && summaryAvailable}
             <SummaryPanel
               file={ui.currentTranscriptPath}
               transcriptMarkdown={buildFullTranscriptMarkdown}
@@ -999,7 +956,7 @@ const onWindowKey = (e: KeyboardEvent): void => {
               onselectevidence={selectEvidence}
               ontoggleplay={togglePlayEvidence}
             />
-          {:else}
+          {:else if summaryTab === 'qa' && summaryAvailable}
             <QaPanel
               file={ui.currentTranscriptPath}
               utterances={transcript.utterances}
@@ -1008,40 +965,16 @@ const onWindowKey = (e: KeyboardEvent): void => {
               onselectevidence={selectEvidence}
               ontoggleplay={togglePlayEvidence}
             />
+          {:else if metricsAvailable}
+            <MetricsPanel
+              metrics={transcript.metrics}
+              loading={transcript.metricsLoading}
+              error={transcript.metricsError}
+              onseek={seekTo}
+              onretry={ensureTranscriptMetrics}
+              onreload={reloadTranscriptMetrics}
+            />
           {/if}
-        </div>
-      {/if}
-
-      {#if metricsAvailable}
-        <div
-          id="metrics-panel"
-          class="transcript-metrics-wrap {metricsOpen ? 'open drawer-open' : ''}"
-          inert={!metricsOpen}
-          role={panelDrawer && metricsOpen ? 'dialog' : 'region'}
-          aria-modal={panelDrawer && metricsOpen ? 'true' : undefined}
-          aria-labelledby="metrics-drawer-title"
-          tabindex="-1"
-          bind:this={metricsPanelEl}
-        >
-          <div class="summary-drawer-top">
-            <h2 id="metrics-drawer-title" class="card-title">Метрики встречи</h2>
-            <button
-              class="btn-close-page"
-              aria-label="Скрыть панель метрик"
-              title="Скрыть панель метрик"
-              onclick={closeMetricsPanel}
-            >
-              ✕
-            </button>
-          </div>
-          <MetricsPanel
-            metrics={transcript.metrics}
-            loading={transcript.metricsLoading}
-            error={transcript.metricsError}
-            onseek={seekTo}
-            onretry={ensureTranscriptMetrics}
-            onreload={reloadTranscriptMetrics}
-          />
         </div>
       {/if}
     </div>

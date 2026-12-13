@@ -1,8 +1,9 @@
 <script lang="ts">
-import type { SummaryClassification } from '../lib/api'
+import type { SummaryClassification, SummaryDetail } from '../lib/api'
 import {
   downloadSummaryModel,
   pickPreset,
+  saveSummarySettings,
   summaryModelPct,
   summaryState,
 } from '../lib/summary.svelte.ts'
@@ -21,6 +22,18 @@ type Props = {
   onopenpickerat: (e: MouseEvent) => void
 }
 let { classification, canGenerate, blockingText, onopenpickerat }: Props = $props()
+
+let savingDetail = $state(false)
+const detail = $derived<SummaryDetail>(summaryState.settings?.detail ?? 'normal')
+const setDetail = async (next: SummaryDetail): Promise<void> => {
+  if (savingDetail || next === detail) return
+  savingDetail = true
+  try {
+    await saveSummarySettings({ detail: next })
+  } finally {
+    savingDetail = false
+  }
+}
 
 const manualOnly = $derived(summaryState.capabilities?.classifier === 'manual_only')
 const recommendation = $derived(summaryRecommendation(classification, summaryState.presets))
@@ -64,6 +77,18 @@ const shortSource = $derived(
         <span>{primaryPreset?.label || 'Шаблон'}</span>
         <span class="arrow">▾</span>
       </button>
+    </div>
+    <div class="seg-bar summary-detail-mini" role="group" aria-label="Подробность итогов">
+      {#each [['short', 'Кратко'], ['normal', 'Обычно'], ['long', 'Подробно']] as const as [val, label] (val)}
+        <button
+          type="button"
+          class="seg-item {detail === val ? 'active' : ''}"
+          disabled={savingDetail}
+          onclick={() => void setDetail(val)}
+        >
+          {label}
+        </button>
+      {/each}
     </div>
   </div>
 
@@ -141,10 +166,6 @@ const shortSource = $derived(
       </p>
     </details>
   {/if}
-
-  <p class="summary-privacy">
-    Анализ выполняется на этом компьютере. Текст никуда не отправляется.
-  </p>
 </div>
 
 <style>
@@ -306,13 +327,13 @@ const shortSource = $derived(
     color: var(--text-faint);
   }
 
-  .summary-privacy {
-    margin: 0;
-    padding-top: 10px;
-    border-top: 1px solid var(--border-soft);
-    font-size: 11.5px;
-    line-height: 1.5;
-    color: var(--text-faint);
+  .summary-detail-mini {
+    flex-shrink: 0;
+  }
+  .summary-detail-mini .seg-item {
+    flex: 0 0 auto;
+    padding: 3px 8px;
+    font-size: 11px;
   }
 
   .summary-why summary:focus-visible,

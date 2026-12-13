@@ -2,6 +2,7 @@
 import { onMount, tick } from 'svelte'
 import type { OkResponse, RecordingItem } from '../lib/api'
 import {
+  baseName,
   displayRecTitle,
   fmtClock,
   formatRecDate,
@@ -11,17 +12,26 @@ import {
   readJsonSafe,
 } from '../lib/api'
 import { errText } from '../lib/guards.ts'
-import { getPosition, isActive, isQueued, removeFromQueue } from '../lib/queue.svelte.ts'
+import { askKb, kbState, searchKb } from '../lib/kb.svelte.ts'
+import {
+  clearQueue,
+  getPosition,
+  isActive,
+  isQueued,
+  queueState,
+  removeFromQueue,
+} from '../lib/queue.svelte.ts'
 import {
   deleteRecording,
-  handleFileUpload,
+  handleFilesUpload,
   loadRecordings,
   recordings,
 } from '../lib/recordings.svelte.ts'
+import { settings } from '../lib/settings.svelte.ts'
 import { sameRecording } from '../lib/summary.svelte.ts'
 import { toast } from '../lib/toast.svelte.ts'
-import { engine } from '../lib/transcript.svelte.ts'
-import { on, openTranscript } from '../lib/ui.svelte.ts'
+import { engine, startTranscription } from '../lib/transcript.svelte.ts'
+import { on, openTranscript, selectTab } from '../lib/ui.svelte.ts'
 import DatePickerPopover from './date-picker-popover.svelte'
 import SlimPlayer from './slim-player.svelte'
 
@@ -61,12 +71,50 @@ let mainRangeStart = $state<Date | null>(null)
 let mainRangeEnd = $state<Date | null>(null)
 let mainRangeLabel = $state('')
 let mainPickerOpen = $state(false)
+let unparsedOnly = $state(false)
+let enqueuingAll = $state(false)
+let queueExpanded = $state(false)
 
 const PAGE_SIZE = 25
 let visibleLimit = $state(PAGE_SIZE)
 let sentinelEl = $state<HTMLDivElement | null>(null)
 
 const items = $derived(recordings.items)
+const unparsedItems = $derived(
+  items.filter(
+    (r) => !r.has_transcript && r.path !== engine.file && !isQueued(r.path) && !isActive(r.path),
+  ),
+)
+
+$effect(() => {
+  if (unparsedItems.length === 0 && unparsedOnly) {
+    unparsedOnly = false
+  }
+})
+
+const enqueueAllUnparsed = async (): Promise<void> => {
+  if (enqueuingAll || unparsedItems.length === 0) return
+  enqueuingAll = true
+  try {
+    for (const r of unparsedItems) {
+      await startTranscription(r.path)
+    }
+  } finally {
+    enqueuingAll = false
+  }
+}
+
+const askInKb = (): void => {
+  const q = search.trim()
+  if (!q) return
+  kbState.query = q
+  selectTab('kb')
+  const aiReady =
+    settings.summaryFeature !== false &&
+    settings.models.some((m) => m.kind === 'summary' && m.is_installed)
+  if (aiReady) void askKb(q)
+  else void searchKb(q)
+}
 
 const filterByRange = (
   list: RecordingItem[],
@@ -137,10 +185,11 @@ $effect(() => {
 
 const mainFiltered = $derived.by(() => {
   const q = search.trim().toLowerCase()
+  const base = unparsedOnly ? items.filter((r) => !r.has_transcript) : items
   const list =
     q === ''
-      ? items
-      : items.filter(
+      ? base
+      : base.filter(
           (r) =>
             r.name.toLowerCase().includes(q) ||
             displayRecTitle(r.name).toLowerCase().includes(q) ||
@@ -161,6 +210,7 @@ $effect(() => {
   void search
   void mainRangeStart
   void mainRangeEnd
+  void unparsedOnly
   visibleLimit = PAGE_SIZE
 })
 
@@ -316,8 +366,8 @@ const confirmDelete = async (): Promise<void> => {
 const onDrop = (e: DragEvent): void => {
   e.preventDefault()
   dropCard?.classList.remove('dragover')
-  const f = e.dataTransfer?.files?.[0]
-  if (f && uploadBtn) void handleFileUpload(f, uploadBtn)
+  const files = e.dataTransfer?.files
+  if (files && files.length > 0 && uploadBtn) void handleFilesUpload(files, uploadBtn)
 }
 
 const startRename = (rec: RecordingItem): void => {
@@ -615,12 +665,6 @@ const saveRename = async (rec: RecordingItem): Promise<void> => {
                     {/if}
                 </button>
                 <button
-                    class="btn-secondary btn-sm"
-                    onclick={() => openTranscript(rec.path, rec.is_video)}
-                >
-                    Текст и спикеры
-                </button>
-                <button
                     class="rec-delete-icon"
                     title={rec.owned ? "Удалить запись" : "Убрать из приложения"}
                     aria-label={rec.owned
@@ -741,6 +785,25 @@ const saveRename = async (rec: RecordingItem): Promise<void> => {
                     />
                 {/if}
             </div>
+            {#if unparsedItems.length > 0}
+                <button
+                    type="button"
+                    class="rec-cal-btn {unparsedOnly ? 'active' : ''}"
+                    onclick={() => (unparsedOnly = !unparsedOnly)}
+                >
+                    Без текста ({unparsedItems.length})
+                </button>
+                {#if unparsedOnly}
+                    <button
+                        type="button"
+                        class="btn-secondary btn-sm"
+                        disabled={enqueuingAll}
+                        onclick={() => void enqueueAllUnparsed()}
+                    >
+                        {enqueuingAll ? "Добавляю…" : "Расшифровать все"}
+                    </button>
+                {/if}
+            {/if}
         </div>
         <div class="header-actions">
             {#if items.length > 2}
@@ -755,12 +818,16 @@ const saveRename = async (rec: RecordingItem): Promise<void> => {
             {/if}
             <input
                 type="file"
+                multiple
                 bind:this={uploadInput}
                 accept="audio/*,video/*,.mp4,.mkv,.mov,.avi,.webm,.m4v,.mp3,.wav,.m4a,.ogg,.flac"
                 hidden
                 onchange={() => {
-                    const f = uploadInput?.files?.[0];
-                    if (f && uploadBtn) void handleFileUpload(f, uploadBtn);
+                    const files = uploadInput?.files;
+                    if (files && files.length > 0 && uploadBtn) {
+                        void handleFilesUpload(files, uploadBtn);
+                    }
+                    if (uploadInput) uploadInput.value = "";
                 }}
             />
             <button
@@ -768,11 +835,61 @@ const saveRename = async (rec: RecordingItem): Promise<void> => {
                 bind:this={uploadBtn}
                 onclick={() => uploadInput?.click()}
             >
-                Выбрать файл
+                Выбрать файлы
             </button>
         </div>
     </div>
+    {#if queueState.items.length > 0}
+        <div class="queue-strip" role="region" aria-label="Очередь расшифровки">
+            <div class="queue-strip-head">
+                <span class="queue-strip-title">В очереди: {queueState.items.length}</span>
+                <div class="queue-strip-actions">
+                    <button
+                        type="button"
+                        class="btn-link"
+                        onclick={() => (queueExpanded = !queueExpanded)}
+                    >
+                        {queueExpanded ? "Свернуть ▴" : "Показать ▾"}
+                    </button>
+                    <button
+                        type="button"
+                        class="btn-link"
+                        onclick={() => void clearQueue()}
+                    >
+                        Очистить
+                    </button>
+                </div>
+            </div>
+            {#if queueExpanded}
+                <div class="queue-strip-list">
+                    {#each queueState.items as task, idx (task.file)}
+                        <div class="queue-strip-row">
+                            <span class="queue-strip-pos">#{idx + 2}</span>
+                            <span class="queue-strip-name" title={task.file}>
+                                {task.name || baseName(task.file)}
+                            </span>
+                            <button
+                                type="button"
+                                class="rec-delete-icon"
+                                title="Снять с очереди"
+                                aria-label={`Снять ${task.name || task.file} с очереди`}
+                                onclick={() => void removeFromQueue(task.file)}
+                            >
+                                ✕
+                            </button>
+                        </div>
+                    {/each}
+                </div>
+            {/if}
+        </div>
+    {/if}
     <div class="recordings-list" id="recordingsList">
+        {#if search.trim().length >= 2}
+            <button type="button" class="kb-bridge-btn" onclick={askInKb}>
+                <span>Искать по смыслу и спросить ИИ: «{search.trim()}»</span>
+                <span aria-hidden="true">→</span>
+            </button>
+        {/if}
         {#if recordings.error}
             <div class="empty-note" role="status">
                 Не удалось обновить список: {recordings.error}
@@ -783,7 +900,7 @@ const saveRename = async (rec: RecordingItem): Promise<void> => {
             <div class="empty-note">
                 Записей пока нет
                 <span class="empty-sub">
-                    Перетащите файл записи сюда или нажмите «Выбрать файл»
+                    Перетащите файл записи сюда или нажмите «Выбрать файлы»
                     (MP3, WAV, MP4, MKV, MOV).
                 </span>
             </div>
@@ -791,6 +908,8 @@ const saveRename = async (rec: RecordingItem): Promise<void> => {
             <div class="empty-note">
                 {#if search.trim() !== ""}
                     Ничего не найдено
+                {:else if unparsedOnly}
+                    Записей без расшифровки нет
                 {:else}
                     За выбранный период записей нет
                     <span class="empty-sub">
@@ -1046,5 +1165,81 @@ const saveRename = async (rec: RecordingItem): Promise<void> => {
         border: 1px solid var(--border-card);
         color: var(--text-faint);
         font-size: 11px;
+    }
+    .queue-strip {
+        display: flex;
+        flex-direction: column;
+        gap: 6px;
+        padding: 8px 12px;
+        background: var(--bg-inset);
+        border: 1px solid var(--border-soft);
+        border-radius: var(--radius-inner);
+        font-size: 12px;
+    }
+    .queue-strip-head {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 10px;
+        flex-wrap: wrap;
+    }
+    .queue-strip-title {
+        font-weight: 600;
+        color: var(--text-primary);
+    }
+    .queue-strip-actions {
+        display: inline-flex;
+        align-items: center;
+        gap: 12px;
+    }
+    .queue-strip-list {
+        display: flex;
+        flex-direction: column;
+        gap: 4px;
+        padding-top: 4px;
+        border-top: 1px solid var(--border-soft);
+    }
+    .queue-strip-row {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        min-width: 0;
+    }
+    .queue-strip-pos {
+        font-family: var(--font-mono);
+        font-size: 11px;
+        color: var(--text-faint);
+        flex-shrink: 0;
+    }
+    .queue-strip-name {
+        flex: 1;
+        min-width: 0;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+        color: var(--text-primary);
+    }
+    .kb-bridge-btn {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        width: 100%;
+        margin-bottom: 6px;
+        padding: 8px 12px;
+        border: 1px solid var(--border-card);
+        border-radius: var(--radius-inner);
+        background: var(--bg-inset);
+        color: var(--accent-blue);
+        font: inherit;
+        font-size: 12.5px;
+        font-weight: 600;
+        text-align: left;
+        cursor: pointer;
+        transition: border-color 140ms ease, background 140ms ease;
+    }
+    .kb-bridge-btn:hover {
+        background: #eef3fe;
+        border-color: var(--accent-blue);
     }
 </style>

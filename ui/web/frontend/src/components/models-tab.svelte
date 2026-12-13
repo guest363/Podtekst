@@ -22,7 +22,9 @@ import {
   engine,
   wasDownloadCancelled,
 } from '../lib/transcript.svelte.ts'
+import { selectTab, ui } from '../lib/ui.svelte.ts'
 import SummarySettingsTab from './summary-settings-tab.svelte'
+import SystemSettingsTab from './system-settings-tab.svelte'
 
 type PresetKey = 'min' | 'std' | 'full'
 
@@ -190,6 +192,13 @@ const ffmpegBadge = $derived(
           : statusBadge('ok', ffmpeg.version ? `Готов · ${ffmpeg.version}` : 'Готов'),
 )
 
+const anyTechActive = $derived(
+  Object.keys(engine.downloading).length > 0 ||
+    ffmpeg.downloading ||
+    Boolean(summaryState.gpu?.installing) ||
+    countedModels.some((m) => m.needs_reinstall || m.has_update),
+)
+
 void loadFfmpeg()
 if (!system.snapshot) void loadSystem()
 </script>
@@ -256,225 +265,242 @@ if (!system.snapshot) void loadSystem()
 {/snippet}
 
 <div class="settings-pane models-pane" role="tabpanel" tabindex="0" aria-label="Модели ИИ">
-  <div class="row-between">
-    <div class="models-head-copy">
-      <div class="card-title">
-        Модели ИИ и компоненты
-        {@html statusBadge(modelsBadgeKind, modelsBadgeLabel)}
-      </div>
-      <div class="help-text">
-        Работают полностью офлайн на вашем устройстве. Для старта достаточно базы (Silero VAD и GigaAM).
+  {#if ui.activeTab === 'system'}
+    <SystemSettingsTab />
+  {:else}
+    <div class="row-between">
+      <div class="models-head-copy">
+        <div class="card-title">
+          Модели ИИ и компоненты
+          {@html statusBadge(modelsBadgeKind, modelsBadgeLabel)}
+        </div>
+        <div class="help-text">
+          Для старта достаточно профиля «Минимум» (распознавание русской речи).
+        </div>
       </div>
     </div>
-    <div class="row-start">
-      <button class="btn-secondary btn-sm" onclick={() => void loadModels()}>Обновить список</button>
-      <button class="btn-secondary btn-sm" onclick={() => void openTarget('models')}>
-        Папка моделей
-      </button>
-    </div>
-  </div>
 
-  <div class="summary-strip">
-    <div class="strip-stats">
-      <span>Установлено: <b>{installedCount} из {countedModels.length}</b></span>
-      <span>На диске: <b>{diskUsedText}</b></span>
-      <span>ОЗУ: <b>{ramText}</b> · свободно на диске <b>{diskFreeText}</b></span>
-    </div>
-    {#if manifestDate}
-      <span class="strip-date">Манифест от {manifestDate}</span>
-    {/if}
-  </div>
-
-  {#if visibleModels.length > 0}
-    <div class="profiles-grid" class:two-cols={!summaryVisible}>
-      <div class="profile-card">
-        <div>
-          <div class="row-between">
-            <span class="section-title">Минимум</span>
-            <span class="preset-size">~{presetSizeText('min')}</span>
-          </div>
-          <div class="help-text">Только расшифровка русской речи (VAD + GigaAM).</div>
-        </div>
-        <div>
-          {#if presetPendingCount('min') === 0}
-            {@html statusBadge('ok', 'Установлен')}
-          {:else}
-            <button
-              class="btn-primary btn-sm"
-              disabled={activePreset !== null || presetBusy('min')}
-              onclick={() => void installPreset('min')}
-            >
-              {presetBusy('min') ? 'Установка…' : 'Установить базу'}
-            </button>
-          {/if}
-        </div>
-      </div>
-
-      <div class="profile-card">
-        <div>
-          <div class="row-between">
-            <span class="section-title">Стандарт</span>
-            <span class="preset-size">~{presetSizeText('std')}</span>
-          </div>
-          <div class="help-text">
-            Словарь терминов, узнавание спикеров и импорт видео.
-          </div>
-        </div>
-        <div>
-          {#if presetPendingCount('std') === 0}
-            {@html statusBadge('ok', 'Установлен')}
-          {:else}
-            <button
-              class="btn-primary btn-sm"
-              disabled={activePreset !== null || presetBusy('std')}
-              onclick={() => void installPreset('std')}
-            >
-              {presetBusy('std') ? 'Установка…' : `Докачать (${presetPendingCount('std')})`}
-            </button>
-          {/if}
-        </div>
-      </div>
-
-      {#if summaryVisible}
+    {#if visibleModels.length > 0}
+      <div class="profiles-grid" class:two-cols={!summaryVisible}>
         <div class="profile-card">
           <div>
             <div class="row-between">
-              <span class="section-title">Полный с ИИ-итогами</span>
-              <span class="preset-size">~{presetSizeText('full')}</span>
+              <span class="section-title">Минимум</span>
+              <span class="preset-size">~{presetSizeText('min')}</span>
             </div>
-            <div class="help-text">
-              Локальная LLM для протоколов встреч, векторный поиск и ускорение GPU.
-            </div>
+            <div class="help-text">Только расшифровка русской речи (VAD + GigaAM).</div>
           </div>
-          <div>
-            {#if presetPendingCount('full') === 0}
+          <div class="profile-card-foot">
+            {#if presetPendingCount('min') === 0}
               {@html statusBadge('ok', 'Установлен')}
             {:else}
               <button
                 class="btn-primary btn-sm"
-                disabled={activePreset !== null || presetBusy('full')}
-                onclick={() => void installPreset('full')}
+                disabled={activePreset !== null || presetBusy('min')}
+                onclick={() => void installPreset('min')}
               >
-                {presetBusy('full') ? 'Установка…' : `Докачать (${presetPendingCount('full')})`}
+                {presetBusy('min') ? 'Установка…' : 'Установить базу'}
               </button>
             {/if}
           </div>
         </div>
-      {/if}
-    </div>
-  {/if}
 
-  <div id="modelsListSettings" class="models-sections">
-    {#if visibleModels.length === 0}
-      <div class="empty-note">Не удалось загрузить модели</div>
-    {:else}
-      <div class="section-head">
-        <span class="section-title">1. Распознавание речи</span>
-        <span class="help-text">Silero VAD и GigaAM RNNT обязательны</span>
-      </div>
-      <div class="item-list">
-        {#each asrModels as m (m.id)}
-          {@render modelRow(m)}
-        {/each}
-      </div>
-
-      <div class="section-head">
-        <span class="section-title">2. Спикеры и медиа</span>
-        <span class="help-text">Разделение голосов и импорт видео</span>
-      </div>
-      <div class="item-list">
-        {#each speakerModels as m (m.id)}
-          {@render modelRow(m)}
-        {/each}
-        <div class="item-row">
-            <div class="item-main">
-              <div class="item-title-line">
-                <span class="rec-name">ffmpeg + ffprobe</span>
-                <span class="tag-pill">Видео и MP3</span>
-              </div>
-              <span class="rec-meta">
-                Запись экрана, импорт видео (MP4, MKV, MOV, WEBM) и экспорт MP3.
-              </span>
-              {#if ffmpeg.available}
-                <div class="system-facts">
-                  <span class="system-key">Версия</span>
-                  <span class="system-val">
-                    {ffmpeg.version || 'не определена'}{ffmpeg.ffprobeVersion
-                      ? ` · ffprobe ${ffmpeg.ffprobeVersion}`
-                      : ''}
-                  </span>
-                  <span class="system-key">Источник</span>
-                  <span class="system-val">{ffmpegSourceText}</span>
-                  {#if ffmpeg.pairOk !== null}
-                    <span class="system-key">ffmpeg и ffprobe</span>
-                    <span class="system-val">
-                      {ffmpeg.pairOk ? 'версии совпадают' : 'версии не совпадают'}
-                    </span>
-                  {/if}
-                </div>
-              {/if}
-              {#if ffmpeg.error && !ffmpeg.downloading}
-                <span class="rec-meta ffmpeg-error">
-                  {ffmpeg.error}
-                  {#if ffmpeg.manualUrl}
-                    <a href={ffmpeg.manualUrl} target="_blank" rel="noopener noreferrer">
-                      Страница загрузки
-                    </a>
-                  {/if}
-                </span>
-              {/if}
-              {#if ffmpeg.downloading}
-                <div
-                  class="vu-track progress-track"
-                  role="progressbar"
-                  aria-valuenow={ffmpeg.pct}
-                  aria-label="Прогресс установки ffmpeg"
-                >
-                  <div class="vu-bar" style={`width: ${ffmpeg.pct}%`}></div>
-                </div>
-              {/if}
+        <div class="profile-card">
+          <div>
+            <div class="row-between">
+              <span class="section-title">Стандарт</span>
+              <span class="preset-size">~{presetSizeText('std')}</span>
             </div>
-            <div class="rec-actions">
-              {@html ffmpegBadge}
-              {#if ffmpeg.known && !ffmpeg.available}
-                <button
-                  class="btn-primary btn-sm"
-                  disabled={ffmpeg.downloading}
-                  onclick={() => void downloadFfmpeg(ffmpeg.installed)}
-                >
-                  {ffmpeg.installed ? 'Переустановить' : 'Скачать'}
-                </button>
-              {:else if ffmpeg.canUpdate}
-                <button
-                  class="btn-primary btn-sm"
-                  disabled={ffmpeg.downloading}
-                  onclick={() => void downloadFfmpeg(ffmpeg.pairOk === false)}
-                >
-                  {ffmpeg.pairOk === false ? 'Переустановить' : 'Обновить'}
-                </button>
-              {/if}
+            <div class="help-text">
+              Словарь терминов, узнавание спикеров и импорт видео.
             </div>
           </div>
+          <div class="profile-card-foot">
+            {#if presetPendingCount('std') === 0}
+              {@html statusBadge('ok', 'Установлен')}
+            {:else}
+              <button
+                class="btn-primary btn-sm"
+                disabled={activePreset !== null || presetBusy('std')}
+                onclick={() => void installPreset('std')}
+              >
+                {presetBusy('std') ? 'Установка…' : `Докачать (${presetPendingCount('std')})`}
+              </button>
+            {/if}
+          </div>
+        </div>
+
+        {#if summaryVisible}
+          <div class="profile-card">
+            <div>
+              <div class="row-between">
+                <span class="section-title">Полный с ИИ-итогами</span>
+                <span class="preset-size">~{presetSizeText('full')}</span>
+              </div>
+              <div class="help-text">
+                Локальная LLM для протоколов встреч, векторный поиск и ускорение GPU.
+              </div>
+            </div>
+            <div class="profile-card-foot">
+              {#if presetPendingCount('full') === 0}
+                {@html statusBadge('ok', 'Установлен')}
+              {:else}
+                <button
+                  class="btn-primary btn-sm"
+                  disabled={activePreset !== null || presetBusy('full')}
+                  onclick={() => void installPreset('full')}
+                >
+                  {presetBusy('full') ? 'Установка…' : `Докачать (${presetPendingCount('full')})`}
+                </button>
+              {/if}
+              <button type="button" class="btn-secondary btn-sm" onclick={() => selectTab('templates')}>
+                Настроить шаблоны
+              </button>
+            </div>
+          </div>
+        {/if}
       </div>
     {/if}
-  </div>
 
-  {#if summaryVisible}
-    <SummarySettingsTab />
-  {/if}
+    <details class="models-advanced" open={anyTechActive}>
+      <summary class="models-advanced-summary">
+        <span>Технические компоненты, ffmpeg и GPU · установлено {installedCount} из {countedModels.length} ({diskUsedText})</span>
+      </summary>
+      <div class="models-advanced-body">
+        <div class="summary-strip">
+          <div class="strip-stats">
+            <span>Установлено: <b>{installedCount} из {countedModels.length}</b></span>
+            <span>На диске: <b>{diskUsedText}</b></span>
+            <span>ОЗУ: <b>{ramText}</b> · свободно на диске <b>{diskFreeText}</b></span>
+          </div>
+          <div class="row-start">
+            {#if manifestDate}
+              <span class="strip-date">Манифест от {manifestDate}</span>
+            {/if}
+            <button class="btn-secondary btn-sm" onclick={() => void loadModels()}>Обновить список</button>
+            <button class="btn-secondary btn-sm" onclick={() => void openTarget('models')}>
+              Папка моделей
+            </button>
+            <button type="button" class="btn-secondary btn-sm" onclick={() => selectTab('system')}>
+              Диагностика
+            </button>
+          </div>
+        </div>
 
-  {#if embedderModels.length > 0}
-    <div class="models-sections">
-      <div class="section-head">
-        <span class="section-title">{summaryVisible ? '4.' : '3.'} Поиск по встречам</span>
-        <span class="help-text">Опционально: векторный поиск по смыслу</span>
+        <div id="modelsListSettings" class="models-sections">
+          {#if visibleModels.length === 0}
+            <div class="empty-note">Не удалось загрузить модели</div>
+          {:else}
+            <div class="section-head">
+              <span class="section-title">1. Распознавание речи</span>
+              <span class="help-text">Silero VAD и GigaAM RNNT обязательны</span>
+            </div>
+            <div class="item-list">
+              {#each asrModels as m (m.id)}
+                {@render modelRow(m)}
+              {/each}
+            </div>
+
+            <div class="section-head">
+              <span class="section-title">2. Спикеры и медиа</span>
+              <span class="help-text">Разделение голосов и импорт видео</span>
+            </div>
+            <div class="item-list">
+              {#each speakerModels as m (m.id)}
+                {@render modelRow(m)}
+              {/each}
+              <div class="item-row">
+                <div class="item-main">
+                  <div class="item-title-line">
+                    <span class="rec-name">ffmpeg + ffprobe</span>
+                    <span class="tag-pill">Видео и MP3</span>
+                  </div>
+                  <span class="rec-meta">
+                    Запись экрана, импорт видео (MP4, MKV, MOV, WEBM) и экспорт MP3.
+                  </span>
+                  {#if ffmpeg.available}
+                    <div class="system-facts">
+                      <span class="system-key">Версия</span>
+                      <span class="system-val">
+                        {ffmpeg.version || 'не определена'}{ffmpeg.ffprobeVersion
+                          ? ` · ffprobe ${ffmpeg.ffprobeVersion}`
+                          : ''}
+                      </span>
+                      <span class="system-key">Источник</span>
+                      <span class="system-val">{ffmpegSourceText}</span>
+                      {#if ffmpeg.pairOk !== null}
+                        <span class="system-key">ffmpeg и ffprobe</span>
+                        <span class="system-val">
+                          {ffmpeg.pairOk ? 'версии совпадают' : 'версии не совпадают'}
+                        </span>
+                      {/if}
+                    </div>
+                  {/if}
+                  {#if ffmpeg.error && !ffmpeg.downloading}
+                    <span class="rec-meta ffmpeg-error">
+                      {ffmpeg.error}
+                      {#if ffmpeg.manualUrl}
+                        <a href={ffmpeg.manualUrl} target="_blank" rel="noopener noreferrer">
+                          Страница загрузки
+                        </a>
+                      {/if}
+                    </span>
+                  {/if}
+                  {#if ffmpeg.downloading}
+                    <div
+                      class="vu-track progress-track"
+                      role="progressbar"
+                      aria-valuenow={ffmpeg.pct}
+                      aria-label="Прогресс установки ffmpeg"
+                    >
+                      <div class="vu-bar" style={`width: ${ffmpeg.pct}%`}></div>
+                    </div>
+                  {/if}
+                </div>
+                <div class="rec-actions">
+                  {@html ffmpegBadge}
+                  {#if ffmpeg.known && !ffmpeg.available}
+                    <button
+                      class="btn-primary btn-sm"
+                      disabled={ffmpeg.downloading}
+                      onclick={() => void downloadFfmpeg(ffmpeg.installed)}
+                    >
+                      {ffmpeg.installed ? 'Переустановить' : 'Скачать'}
+                    </button>
+                  {:else if ffmpeg.canUpdate}
+                    <button
+                      class="btn-primary btn-sm"
+                      disabled={ffmpeg.downloading}
+                      onclick={() => void downloadFfmpeg(ffmpeg.pairOk === false)}
+                    >
+                      {ffmpeg.pairOk === false ? 'Переустановить' : 'Обновить'}
+                    </button>
+                  {/if}
+                </div>
+              </div>
+            </div>
+          {/if}
+        </div>
+
+        {#if summaryVisible}
+          <SummarySettingsTab />
+        {/if}
+
+        {#if embedderModels.length > 0}
+          <div class="models-sections">
+            <div class="section-head">
+              <span class="section-title">{summaryVisible ? '4.' : '3.'} Поиск по встречам</span>
+              <span class="help-text">Опционально: векторный поиск по смыслу</span>
+            </div>
+            <div class="item-list">
+              {#each embedderModels as m (m.id)}
+                {@render modelRow(m)}
+              {/each}
+            </div>
+          </div>
+        {/if}
       </div>
-      <div class="item-list">
-        {#each embedderModels as m (m.id)}
-          {@render modelRow(m)}
-        {/each}
-      </div>
-    </div>
+    </details>
   {/if}
 </div>
 
@@ -484,6 +510,24 @@ if (!system.snapshot) void loadSystem()
     flex-direction: column;
     gap: 14px;
     padding-top: 2px;
+  }
+  .models-advanced {
+    border: 1px solid var(--border-card);
+    border-radius: var(--radius-inner);
+    background: var(--bg-inset);
+    padding: 10px 14px;
+  }
+  .models-advanced-summary {
+    cursor: pointer;
+    font-size: 12.5px;
+    font-weight: 600;
+    color: var(--text-primary);
+  }
+  .models-advanced-body {
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+    margin-top: 12px;
   }
   .models-head-copy {
     display: flex;
@@ -544,6 +588,14 @@ if (!system.snapshot) void loadSystem()
     flex-direction: column;
     justify-content: space-between;
     gap: 10px;
+  }
+  .profile-card-foot {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    flex-wrap: wrap;
+    min-height: 30px;
   }
   .section-head {
     display: flex;

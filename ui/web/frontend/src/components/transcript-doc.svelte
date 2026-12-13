@@ -1,19 +1,22 @@
 <script lang="ts">
 import { tick } from 'svelte'
-import type { SpeakerInfo, Utterance } from '../lib/api'
+import type { SpeakerInfo, SpeechMetrics, Utterance } from '../lib/api'
 import { fmtClockShort, speakerColor } from '../lib/api'
 import { errText } from '../lib/guards.ts'
 import { escapeHtml, inline } from '../lib/markdown.ts'
+import { peopleState } from '../lib/people.svelte.ts'
 import { addHotword } from '../lib/settings.svelte.ts'
 import type { SelectedEvidence } from '../lib/summary-evidence.ts'
 import { toast } from '../lib/toast.svelte.ts'
-import { editTranscript } from '../lib/transcript.svelte.ts'
+import { editTranscript, saveSpeakerVoiceprint } from '../lib/transcript.svelte.ts'
 
 type Props = {
   utterances: Utterance[]
   markdown: string
   file?: string
   speakers?: SpeakerInfo[]
+  speakersOpen?: boolean
+  metrics?: SpeechMetrics | null
   currentTime?: number
   inert?: boolean
   selectedEvidence?: SelectedEvidence | null
@@ -27,6 +30,7 @@ type Props = {
     speakers?: string[]
   }
   onseek?: (sec: number) => void
+  onopenspeakers?: () => void
   onbacktosummary?: () => void
   onevidencecursor?: (cursor: number) => void
   ontoggleplayevidence?: () => void
@@ -37,6 +41,8 @@ let {
   markdown,
   file = '',
   speakers = [],
+  speakersOpen = true,
+  metrics = null,
   currentTime = 0,
   inert = false,
   selectedEvidence = null,
@@ -45,6 +51,7 @@ let {
   showBackToSummary = false,
   meta,
   onseek,
+  onopenspeakers,
   onbacktosummary,
   onevidencecursor,
   ontoggleplayevidence,
@@ -60,6 +67,8 @@ let editor: HTMLElement | null = $state(null)
 let saving = $state(false)
 let speakerMenu = $state<{ index: number; x: number; y: number } | null>(null)
 let renameValue = $state('')
+let rememberVoice = $state(false)
+let selectedPackId = $state<string | undefined>(undefined)
 let menuInput: HTMLInputElement | null = $state(null)
 let wordMenu = $state<{ index: number; word: string; x: number; y: number } | null>(null)
 let heardValue = $state('')
@@ -67,6 +76,8 @@ let correctValue = $state('')
 let menuWordInput: HTMLInputElement | null = $state(null)
 let wordMenuEl: HTMLElement | null = $state(null)
 let speakerMenuEl: HTMLElement | null = $state(null)
+let selectedPhrase = $state('')
+let selectionPos = $state<{ x: number; y: number; top: number; bottom: number } | null>(null)
 
 const fitIntoView = (
   el: HTMLElement | null,
@@ -240,6 +251,64 @@ const onEditorKey = (e: KeyboardEvent, index: number): void => {
   }
 }
 
+const menuSpeakerInfo = $derived.by((): SpeakerInfo | undefined => {
+  if (!speakerMenu) return undefined
+  const raw = (utterances[speakerMenu.index]?.speaker || '').trim().toLowerCase()
+  if (!raw) return undefined
+  return speakers.find(
+    (s) =>
+      (s.matched_name || '').trim().toLowerCase() === raw ||
+      (s.name || '').trim().toLowerCase() === raw,
+  )
+})
+
+const filteredMenuPeople = $derived.by(() => {
+  const q = renameValue.trim().toLowerCase()
+  const list = q
+    ? peopleState.list.filter(
+        (p) => p.name.toLowerCase().includes(q) || (p.role || '').toLowerCase().includes(q),
+      )
+    : peopleState.list
+  return list.slice(0, 6)
+})
+
+const stripSpeakers = $derived.by(() => {
+  const byKey = new Map<string, { name: string; matched: boolean; share: number; dur: number }>()
+  for (const spk of speakers) {
+    const name = (spk.matched_name || spk.name || 'Спикер').trim()
+    const key = name.toLowerCase()
+    const prev = byKey.get(key)
+    if (!prev) {
+      byKey.set(key, { name, matched: Boolean(spk.matched), share: 0, dur: 0 })
+    } else if (spk.matched) {
+      prev.matched = true
+    }
+  }
+  if (metrics?.speakers?.length) {
+    for (const ms of metrics.speakers) {
+      const entry = byKey.get(ms.name.trim().toLowerCase())
+      if (entry) entry.share += ms.share
+    }
+  } else {
+    let totalDur = 0
+    for (const u of utterances) {
+      const d = Math.max(0.2, (u.end ?? u.start) - u.start)
+      totalDur += d
+      const key = (u.speaker || 'Спикер').trim().toLowerCase()
+      const entry = byKey.get(key)
+      if (entry) entry.dur += d
+    }
+    if (totalDur > 0) {
+      for (const entry of byKey.values()) {
+        entry.share = entry.dur / totalDur
+      }
+    }
+  }
+  return [...byKey.values()]
+    .map((e) => ({ name: e.name, matched: e.matched, pct: Math.round(e.share * 100) }))
+    .sort((a, b) => b.pct - a.pct)
+})
+
 const openSpeakerMenu = async (e: MouseEvent, index: number): Promise<void> => {
   if (speakerMenu?.index === index) {
     speakerMenu = null
@@ -247,13 +316,22 @@ const openSpeakerMenu = async (e: MouseEvent, index: number): Promise<void> => {
   }
   const rect =
     e.currentTarget instanceof HTMLElement ? e.currentTarget.getBoundingClientRect() : new DOMRect()
-  const estW = 270
+  const estW = 280
   speakerMenu = {
     index,
     x: Math.max(8, Math.min(rect.left, window.innerWidth - estW - 8)),
     y: rect.bottom + 6,
   }
-  renameValue = utterances[index]?.speaker || 'Спикер'
+  const currentName = utterances[index]?.speaker || 'Спикер'
+  renameValue = currentName
+  selectedPackId = undefined
+  const raw = currentName.trim().toLowerCase()
+  const spk = speakers.find(
+    (s) =>
+      (s.matched_name || '').trim().toLowerCase() === raw ||
+      (s.name || '').trim().toLowerCase() === raw,
+  )
+  rememberVoice = Boolean(spk && !spk.matched)
   await tick()
   if (speakerMenu) {
     const fitted = fitIntoView(speakerMenuEl, { x: speakerMenu.x, y: speakerMenu.y }, rect)
@@ -264,9 +342,29 @@ const openSpeakerMenu = async (e: MouseEvent, index: number): Promise<void> => {
 }
 
 const renameSpeaker = async (): Promise<void> => {
-  if (!speakerMenu || !renameValue.trim()) return
-  if (await applyChange({ old_speaker: menuSpeaker, speaker: renameValue.trim() }))
-    speakerMenu = null
+  if (!speakerMenu || !renameValue.trim() || saving) return
+  const targetName = renameValue.trim()
+  const spk = menuSpeakerInfo
+  if (rememberVoice && spk) {
+    saving = true
+    try {
+      const sample = spk.samples?.[0] ?? spk.sample ?? undefined
+      const ok = await saveSpeakerVoiceprint({
+        oldName: spk.name || menuSpeaker,
+        name: targetName,
+        embedding: spk.embedding ?? null,
+        sample: sample
+          ? { start: sample.start, end: sample.end ?? sample.start, channel: sample.channel }
+          : undefined,
+        packId: selectedPackId ?? spk.matched_pack_id ?? undefined,
+      })
+      if (ok) speakerMenu = null
+    } finally {
+      saving = false
+    }
+    return
+  }
+  if (await applyChange({ old_speaker: menuSpeaker, speaker: targetName })) speakerMenu = null
 }
 
 const detachSpeaker = async (index: number): Promise<void> => {
@@ -357,14 +455,67 @@ const wordsHtml = (u: Utterance): string => {
   if (!ws || ws.length === 0 || ws.length !== plain.length) return escapeHtml(u.text || '')
   return ws
     .map((w) => {
-      const cls = w.needs_review ? 'w low' : 'w'
+      if (!w.needs_review) return escapeHtml(w.w)
       const conf = typeof w.conf === 'number' ? w.conf.toFixed(2) : '?'
-      const title = w.needs_review
-        ? `Уверенность ${conf} — клик: добавить в словарь`
-        : 'Клик: добавить в словарь'
-      return `<span class="${cls}" data-w="${escapeHtml(w.w)}" title="${escapeHtml(title)}">${escapeHtml(w.w)}</span>`
+      const title = `Уверенность ${conf} — клик: добавить в словарь`
+      return `<span class="w low" data-w="${escapeHtml(w.w)}" title="${escapeHtml(title)}">${escapeHtml(w.w)}</span>`
     })
     .join(' ')
+}
+
+const onSelectionChange = (): void => {
+  if (!doc || editingIndex >= 0) {
+    selectedPhrase = ''
+    selectionPos = null
+    return
+  }
+  const sel = window.getSelection()
+  if (!sel || sel.isCollapsed || sel.rangeCount === 0) {
+    selectedPhrase = ''
+    selectionPos = null
+    return
+  }
+  const range = sel.getRangeAt(0)
+  const container = range.commonAncestorContainer
+  const el = container instanceof HTMLElement ? container : container.parentElement
+  if (!el || !doc.contains(el) || el.closest('[contenteditable="true"]')) {
+    selectedPhrase = ''
+    selectionPos = null
+    return
+  }
+  const text = sel.toString().replace(/\s+/g, ' ').trim()
+  if (!text || text.length > 64 || text.split(' ').length > 4) {
+    selectedPhrase = ''
+    selectionPos = null
+    return
+  }
+  const r = range.getBoundingClientRect()
+  selectedPhrase = text
+  selectionPos = { x: r.left, y: r.bottom + 6, top: r.top, bottom: r.bottom }
+}
+
+const openSelectedToDict = async (): Promise<void> => {
+  const phrase = selectedPhrase.trim()
+  if (!phrase) return
+  const pos = selectionPos
+  const estW = 250
+  wordMenu = {
+    index: 0,
+    word: phrase,
+    x: pos ? Math.max(8, Math.min(pos.x, window.innerWidth - estW - 8)) : 24,
+    y: pos ? pos.y : 72,
+  }
+  heardValue = phrase
+  correctValue = ''
+  selectedPhrase = ''
+  selectionPos = null
+  window.getSelection()?.removeAllRanges()
+  await tick()
+  if (wordMenu && pos) {
+    const fitted = fitIntoView(wordMenuEl, { x: wordMenu.x, y: wordMenu.y }, pos)
+    wordMenu = { ...wordMenu, ...fitted }
+  }
+  menuWordInput?.focus()
 }
 
 type Block = {
@@ -496,39 +647,74 @@ $effect(() => {
 </script>
 
 <svelte:window onwheel={disableFollow} ontouchstart={disableFollow} onkeydown={onWindowKeydown} />
+<svelte:document onselectionchange={onSelectionChange} />
 
 <div class="transcript-doc" bind:this={doc} {inert}>
   <div class="transcript-doc-header">
     <div class="pane-title">Текст расшифровки</div>
-    <div class="doc-search-box">
-      <svg class="search-icon" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-        <circle cx="11" cy="11" r="8"></circle>
-        <line x1="21" y1="21" x2="16.65" y2="16.65"></line>
-      </svg>
-      <input
-        type="search"
-        class="doc-search-input"
-        placeholder="Поиск по тексту…"
-        autocomplete="off"
-        aria-label="Поиск по тексту расшифровки"
-        bind:value={search}
-      />
-      {#if search.trim()}
-        {#if uttTotal > 0}
-          <span class="doc-search-count">{hitCount} из {uttTotal}</span>
-        {/if}
+    <div class="doc-header-right">
+      {#if selectedPhrase}
         <button
           type="button"
-          class="doc-search-clear"
-          onclick={() => (search = '')}
-          aria-label="Очистить поиск"
-          title="Очистить"
+          class="btn-secondary btn-sm doc-dict-btn"
+          onmousedown={(e) => e.preventDefault()}
+          onclick={() => void openSelectedToDict()}
         >
-          ✕
+          + В словарь
         </button>
       {/if}
+      <div class="doc-search-box">
+        <svg class="search-icon" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <circle cx="11" cy="11" r="8"></circle>
+          <line x1="21" y1="21" x2="16.65" y2="16.65"></line>
+        </svg>
+        <input
+          type="search"
+          class="doc-search-input"
+          placeholder="Поиск по тексту…"
+          autocomplete="off"
+          aria-label="Поиск по тексту расшифровки"
+          bind:value={search}
+        />
+        {#if search.trim()}
+          {#if uttTotal > 0}
+            <span class="doc-search-count">{hitCount} из {uttTotal}</span>
+          {/if}
+          <button
+            type="button"
+            class="doc-search-clear"
+            onclick={() => (search = '')}
+            aria-label="Очистить поиск"
+            title="Очистить"
+          >
+            ✕
+          </button>
+        {/if}
+      </div>
     </div>
   </div>
+  {#if !speakersOpen && stripSpeakers.length > 0}
+    <div class="speakers-strip" role="region" aria-label="Участники встречи">
+      {#each stripSpeakers as spk (spk.name)}
+        <button
+          type="button"
+          class="speakers-strip-chip {spk.matched ? '' : 'is-unmatched'}"
+          title="Открыть панель спикеров"
+          onclick={() => onopenspeakers?.()}
+        >
+          <span
+            class="speakers-strip-dot"
+            style={`background: ${spk.matched ? speakerColor(spk.name) : 'var(--accent-amber)'}`}
+            aria-hidden="true"
+          ></span>
+          <span class="speakers-strip-name">{spk.name}</span>
+          {#if spk.pct > 0}
+            <span class="speakers-strip-pct">{spk.pct}%</span>
+          {/if}
+        </button>
+      {/each}
+    </div>
+  {/if}
   {#if selectedEvidence && selectedEvidence.turns.length > 0}
     <div class="evidence-bar" role="region" aria-label="Выбранная опора из итогов">
       {#if showBackToSummary}
@@ -758,7 +944,7 @@ $effect(() => {
       style={`left: ${speakerMenu.x}px; top: ${speakerMenu.y}px`}
       onkeydown={onMenuKey}
     >
-      <div class="speaker-rename-title">Переименовать во всей встрече</div>
+      <div class="speaker-rename-title">Спикер во всей встрече</div>
       <div class="speaker-rename-row">
         <input
           class="speaker-rename-input"
@@ -767,16 +953,46 @@ $effect(() => {
           maxlength="200"
           placeholder="Имя спикера"
           aria-label="Новое имя спикера"
+          oninput={() => (selectedPackId = undefined)}
         />
         <button
           type="button"
           class="btn-primary btn-sm"
-          disabled={saving || !renameValue.trim() || renameValue.trim() === menuSpeaker}
+          disabled={saving || !renameValue.trim() || (!rememberVoice && renameValue.trim() === menuSpeaker)}
           onclick={() => void renameSpeaker()}
         >
-          Готово
+          {rememberVoice ? 'Запомнить' : 'Готово'}
         </button>
       </div>
+      {#if menuSpeakerInfo}
+        <label class="speaker-remember-row">
+          <input type="checkbox" bind:checked={rememberVoice} />
+          <span>Запомнить голос в базе</span>
+        </label>
+      {/if}
+      {#if filteredMenuPeople.length > 0}
+        <div class="speaker-menu-list" role="listbox" aria-label="Участники из базы">
+          {#each filteredMenuPeople as p (`${p.name}\0${p.pack_id ?? ''}`)}
+            <button
+              type="button"
+              class="speaker-select-item"
+              onclick={() => {
+                renameValue = p.name
+                selectedPackId = p.pack_id
+                void renameSpeaker()
+              }}
+            >
+              <span class="speaker-select-item-left">
+                <span class="speaker-select-item-dot" style={`background: ${speakerColor(p.name)}`}></span>
+                <span class="speaker-select-item-name">{p.name}</span>
+              </span>
+              {#if p.role}
+                <span class="speaker-select-item-sub">{p.role}</span>
+              {/if}
+            </button>
+          {/each}
+        </div>
+      {/if}
     </div>
   {/if}
   {#if wordMenu}
@@ -814,16 +1030,84 @@ $effect(() => {
 
 <style>
   /* Классы живут в {@html}-строках: :global, иначе svelte-check сочтёт их мёртвыми. */
-  :global(.w) {
+  :global(.w.low) {
     cursor: pointer;
     border-radius: 3px;
     padding: 0 1px;
+    border-bottom: 1px dotted #b08d2e;
   }
-  :global(.w:hover) {
+  :global(.w.low:hover) {
     background: #faf6e9;
   }
-  :global(.w.low) {
-    border-bottom: 1px dotted #b08d2e;
+  .doc-header-right {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+  .doc-dict-btn {
+    padding: 4px 10px;
+    font-size: 11.5px;
+  }
+  .speakers-strip {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+    flex-shrink: 0;
+  }
+  .speakers-strip-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 3px 9px;
+    border-radius: var(--radius-pill);
+    border: 1px solid var(--border-card);
+    background: var(--bg-card);
+    color: var(--text-primary);
+    font: inherit;
+    font-size: 11.5px;
+    font-weight: 600;
+    cursor: pointer;
+    transition: border-color 140ms ease, background 140ms ease;
+  }
+  .speakers-strip-chip:hover {
+    background: var(--bg-inset);
+    border-color: #cbd5e1;
+  }
+  .speakers-strip-chip.is-unmatched {
+    border-color: rgba(138, 90, 0, 0.35);
+    background: var(--accent-amber-bg);
+  }
+  .speakers-strip-dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    flex-shrink: 0;
+  }
+  .speakers-strip-pct {
+    font-family: var(--font-mono);
+    font-size: 11px;
+    color: var(--text-faint);
+    font-weight: 500;
+  }
+  .speaker-remember-row {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 12px;
+    color: var(--text-muted);
+    cursor: pointer;
+    user-select: none;
+  }
+  .speaker-menu-list {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    max-height: 180px;
+    overflow-y: auto;
+    padding-top: 4px;
+    border-top: 1px solid var(--border-soft);
   }
   .utt-actions {
     position: absolute;

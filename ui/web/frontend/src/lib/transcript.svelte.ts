@@ -16,6 +16,7 @@ import {
   readJsonSafe,
 } from './api'
 import { errText, isAbortError } from './guards.ts'
+import { loadPeople } from './people.svelte.ts'
 import { loadQueue, type QueueItem, queueState } from './queue.svelte.ts'
 import { settings } from './settings.svelte.ts'
 import { summaryStageText } from './summary-ui.ts'
@@ -221,6 +222,57 @@ export const editTranscript = async (
   }
   if (!r.ok || !d.ok) throw new Error(d.error || `HTTP ${r.status}`)
   applyTranscriptState(d, rawPath)
+}
+
+export const saveSpeakerVoiceprint = async (params: {
+  oldName: string
+  name: string
+  embedding?: number[] | null
+  sample?: { start: number; end: number; channel?: number | null }
+  packId?: string
+}): Promise<boolean> => {
+  const finalName = params.name.trim()
+  if (!finalName) {
+    toast('Выберите человека из списка или впишите имя')
+    return false
+  }
+  try {
+    const hasEmb = Boolean(params.embedding && params.embedding.length > 0)
+    const r = await fetch('/api/voiceprints/save', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        name: finalName,
+        pack_id: params.packId || undefined,
+        embedding: hasEmb ? params.embedding : null,
+        audio_file: ui.currentTranscriptPath,
+        old_name: params.oldName,
+        sample_start: params.sample?.start,
+        sample_end: params.sample ? Math.max(params.sample.start, params.sample.end) : undefined,
+        sample_channel: params.sample?.channel,
+      }),
+    })
+    const d = await readJsonSafe<
+      TranscriptData & { ok?: boolean; error?: string; voiceprint_saved?: boolean }
+    >(r)
+    if (!d.ok) {
+      toast(`Не удалось сохранить: ${d.error || 'неизвестная ошибка'}`, 'error')
+      return false
+    }
+    if (d.voiceprint_saved || hasEmb) {
+      toast(`Голос спикера «${params.oldName}» привязан к «${finalName}». Текст обновлён.`)
+    } else {
+      toast(`Спикер «${params.oldName}» переименован в «${finalName}». Участник сохранён.`)
+    }
+    if (Array.isArray(d.utterances)) applyTranscriptState(d, ui.currentTranscriptPath)
+    else emit('transcript-reload')
+    emit('voiceprints-changed')
+    await loadPeople()
+    return true
+  } catch (e) {
+    toast(`Сетевая ошибка: ${errText(e)}`, 'error')
+    return false
+  }
 }
 
 export const emptyHint = (): string => {
