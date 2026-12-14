@@ -669,7 +669,7 @@ async def open_demo_transcript(client: CdpClient) -> None:
           const cards = [...document.querySelectorAll('.rec-card, .rec-item')];
           const target = cards.find(c => c.textContent.includes('2026-12-02_10-00_demo-meeting'));
           const scope = target || document;
-          const btn = [...scope.querySelectorAll('button')].find(b => b.textContent.trim() === 'Текст и спикеры');
+          const btn = scope.querySelector('.rec-row-hit') || [...scope.querySelectorAll('button')].find(b => b.textContent.trim() === 'Текст и спикеры');
           if (btn) btn.click();
         })()
         """
