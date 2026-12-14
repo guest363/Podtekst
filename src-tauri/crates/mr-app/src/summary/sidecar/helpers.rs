@@ -60,10 +60,16 @@ pub(super) fn reserve_port() -> Result<PortReservation, BackendError> {
     Ok(PortReservation { listener, port })
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(in crate::summary) enum EngineKind {
+    LlamaCpp,
+    RustingStrata,
+}
+
 #[derive(Clone, Copy)]
-pub(super) struct GpuArgs {
+pub(super) struct GpuArgs<'a> {
     pub layers: u32,
-    pub device: Option<u32>,
+    pub device: Option<&'a str>,
     pub integrated: Option<bool>,
 }
 
@@ -96,6 +102,11 @@ pub(super) fn build_args(
         ("1024", "256")
     } else {
         ("2048", "512")
+    };
+    let ngl_value = if gpu.layers > 0 {
+        "auto".to_string()
+    } else {
+        "0".to_string()
     };
     let mut args = vec![
         "--model".to_string(),
@@ -133,7 +144,7 @@ pub(super) fn build_args(
         token_path.to_string_lossy().to_string(),
         "--log-disable".to_string(),
         "--n-gpu-layers".to_string(),
-        gpu.layers.to_string(),
+        ngl_value,
         "--alias".to_string(),
         config::model_id().to_string(),
     ];
@@ -141,11 +152,48 @@ pub(super) fn build_args(
         args.push("--kv-unified".to_string());
     }
     if gpu.layers > 0 {
-        if let Some(index) = gpu.device {
-            args.extend(["--device".to_string(), format!("Vulkan{index}")]);
+        if let Some(device) = gpu.device.filter(|d| !d.is_empty() && *d != "Metal") {
+            args.extend(["--device".to_string(), device.to_string()]);
         }
         // При нехватке VRAM llama.cpp сам снизит число слоёв вместо падения.
         args.extend(["--fit".to_string(), "on".to_string()]);
+    }
+    args
+}
+
+pub(super) fn build_strata_args(
+    model_path: &Path,
+    port: u16,
+    token: &str,
+    n_ctx: u32,
+    use_gpu: bool,
+) -> Vec<String> {
+    let slots = parallel_slots(n_ctx);
+    let mut args = vec![
+        "serve".to_string(),
+        "--model".to_string(),
+        model_path.to_string_lossy().to_string(),
+        "--ctx".to_string(),
+        n_ctx.to_string(),
+        "--kv".to_string(),
+        "q8".to_string(),
+        "--addr".to_string(),
+        format!("127.0.0.1:{port}"),
+        "--alias".to_string(),
+        config::model_id().to_string(),
+        "--no-webui".to_string(),
+        "--parallel".to_string(),
+        slots.to_string(),
+        // shortcut: RustingStrata принимает ключ только через --api-key; перейти на файл/env, когда появится.
+        "--api-key".to_string(),
+        token.to_string(),
+        "--think".to_string(),
+        "false".to_string(),
+        "--reasoning-effort".to_string(),
+        "none".to_string(),
+    ];
+    if use_gpu {
+        args.extend(["--gpu".to_string(), "--device".to_string(), "0".to_string()]);
     }
     args
 }

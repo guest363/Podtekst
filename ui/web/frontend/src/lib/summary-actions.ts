@@ -10,11 +10,13 @@ import type {
 import { baseName } from './api'
 import { buildComposedMarkdown, downloadMarkdown } from './export.ts'
 import { errText } from './guards.ts'
+import { loadModels } from './settings.svelte.ts'
 import { apiJson, isMockMode, SummaryApiError } from './summary-api.ts'
 import {
   finishGenerating,
   loadSummary,
   loadSummaryPresets,
+  loadSummarySettings,
   sameRecording,
   startTicker,
 } from './summary-load.ts'
@@ -30,9 +32,25 @@ export const saveSummarySettings = async (patch: Partial<SummarySettings>): Prom
     body: JSON.stringify(patch),
   })
   summaryState.settings = d.settings
-  if (summaryState.file && summaryState.phase === 'suggest') {
+  if (patch.profile !== undefined) {
+    await loadSummarySettings()
+  }
+  if (summaryState.file && (patch.profile !== undefined || summaryState.phase === 'suggest')) {
     await loadSummary(summaryState.file, { silent: true })
   }
+}
+
+export const removeSummaryModel = async (modelId: string): Promise<void> => {
+  await apiJson<{ ok: boolean }>('/api/models/remove', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ model_id: modelId }),
+  })
+  await Promise.all([loadSummarySettings(), loadModels()])
+  if (summaryState.file) {
+    await loadSummary(summaryState.file, { silent: true })
+  }
+  toast('Модель удалена с диска')
 }
 
 export const refreshSummaryGpu = async (): Promise<void> => {

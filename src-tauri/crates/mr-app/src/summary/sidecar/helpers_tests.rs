@@ -4,7 +4,7 @@ fn test_args(
     threads_batch: u32,
     n_ctx: u32,
     layers: u32,
-    device: Option<u32>,
+    device: Option<&str>,
     integrated: Option<bool>,
 ) -> Vec<String> {
     build_args(
@@ -75,23 +75,26 @@ fn args_contain_pinned_flags() {
 
 #[test]
 fn gpu_args_add_fit_and_layers() {
-    let args = test_args(12, 16384, 99, Some(1), Some(false));
+    let args = test_args(12, 16384, 99, Some("Vulkan1"), Some(false));
     let ngl = args
         .iter()
         .position(|a| a == "--n-gpu-layers")
         .expect("нет --n-gpu-layers");
-    assert_eq!(args[ngl + 1], "99");
+    assert_eq!(args[ngl + 1], "auto");
     assert!(args.windows(2).any(|w| w == ["--fit", "on"]));
     assert!(args.windows(2).any(|w| w == ["--device", "Vulkan1"]));
     assert!(args.windows(2).any(|w| w == ["--parallel", "2"]));
     assert!(args.iter().any(|a| a == "--kv-unified"));
     assert!(args.windows(2).any(|w| w == ["-b", "2048"]));
     assert!(args.windows(2).any(|w| w == ["-ub", "512"]));
+
+    let cuda_args = test_args(12, 16384, 99, Some("CUDA0"), Some(false));
+    assert!(cuda_args.windows(2).any(|w| w == ["--device", "CUDA0"]));
 }
 
 #[test]
 fn integrated_gpu_uses_smaller_batch_to_avoid_hangcheck() {
-    let igpu = test_args(12, 16384, 99, Some(0), Some(true));
+    let igpu = test_args(12, 16384, 99, Some("Vulkan0"), Some(true));
     assert!(igpu.windows(2).any(|w| w == ["-b", "1024"]));
     assert!(igpu.windows(2).any(|w| w == ["-ub", "256"]));
 
@@ -116,4 +119,27 @@ fn sanitize_strips_thinking_and_tokens_without_touching_body() {
     ] {
         assert_eq!(sanitize_output(input), expected);
     }
+}
+
+#[test]
+fn strata_args_enable_gpu_q8_and_disable_thinking() {
+    let args = build_strata_args(Path::new("/models/q4.gguf"), 9123, "tok", 32768, true);
+    assert_eq!(args.first().map(String::as_str), Some("serve"));
+    for pair in [
+        ["--ctx", "32768"],
+        ["--kv", "q8"],
+        ["--addr", "127.0.0.1:9123"],
+        ["--parallel", "2"],
+        ["--think", "false"],
+        ["--reasoning-effort", "none"],
+        ["--device", "0"],
+    ] {
+        assert!(args.windows(2).any(|w| w == pair), "нет {pair:?}");
+    }
+    assert!(args.iter().any(|a| a == "--gpu"));
+    assert!(args.iter().any(|a| a == "--no-webui"));
+
+    let cpu_args = build_strata_args(Path::new("/models/q4.gguf"), 9123, "tok", 32768, false);
+    assert!(!cpu_args.iter().any(|a| a == "--gpu"));
+    assert!(!cpu_args.iter().any(|a| a == "--device"));
 }

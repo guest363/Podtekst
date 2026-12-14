@@ -35,9 +35,11 @@ type SummaryState = {
   notice: string
   error: { code: string; message: string; scope: 'load' | 'generate' } | null
   model: SummaryModelInfo | null
+  models: SummaryModelInfo[]
   reranker: SummaryRerankerInfo | null
   gpu: SummaryGpuStatus | null
   settings: SummarySettings | null
+  qualitySupported: boolean
   blockReason: SummaryBlockReason | null
   stateName: SummaryStateName
   capabilities: SummaryCapabilities | null
@@ -66,9 +68,11 @@ export const summaryState: SummaryState = $state({
   notice: '',
   error: null,
   model: null,
+  models: [],
   reranker: null,
   gpu: null,
   settings: null,
+  qualitySupported: false,
   blockReason: null,
   stateName: 'missing',
   capabilities: null,

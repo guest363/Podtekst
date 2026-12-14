@@ -209,9 +209,11 @@ export const loadSummarySettings = async (): Promise<void> => {
   summaryState.settings = d.settings
   summaryState.presets = Array.isArray(d.presets) ? d.presets : summaryState.presets
   summaryState.model = d.model
+  summaryState.models = Array.isArray(d.models) ? d.models : []
   summaryState.reranker = d.reranker ?? null
   summaryState.capabilities = d.capabilities
   summaryState.gpu = d.gpu
+  summaryState.qualitySupported = Boolean(d.quality_supported)
 }
 
 const pathKey = (file: string): string => {

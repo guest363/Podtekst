@@ -7,6 +7,9 @@ use super::SummaryJobError;
 use crate::config::app_data_dir;
 
 pub const RECOMMENDED_RAM_MB: u64 = 16384;
+pub const QUALITY_RAM_THRESHOLD_MB: u64 = 24_576;
+pub const COMPACT_MODEL_ID: &str = "sum-qwen35-9b-ud-q4kxl";
+pub const QUALITY_MODEL_ID: &str = "sum-qwen4-35b-ud-q4km";
 // На 16 ГБ и на встроенной графике (UMA) держим безопасный 16K контекст:
 // 81K-131K переполняли Vulkan UMA (13.4 GiB) и RSS CPU (12.7 GiB).
 pub const CONTEXT_STANDARD_RAM_TOKENS: u32 = 16_384;
@@ -22,15 +25,58 @@ pub const RUNTIME_COMMIT: &str = "fd27b2034";
 const KV_BYTES_PER_TOKEN_Q8: u64 = 32_768;
 const PEAK_HEADROOM_MB: u64 = 2048;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SummaryProfile {
+    #[default]
+    Compact,
+    Quality,
+}
+
+impl SummaryProfile {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Compact => "compact",
+            Self::Quality => "quality",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "compact" => Some(Self::Compact),
+            "quality" => Some(Self::Quality),
+            _ => None,
+        }
+    }
+
+    pub fn model_id(self) -> &'static str {
+        match self {
+            Self::Compact => COMPACT_MODEL_ID,
+            Self::Quality => QUALITY_MODEL_ID,
+        }
+    }
+}
+
+pub fn summary_model_for(profile: SummaryProfile) -> &'static mr_models::ModelEntry {
+    let models = &mr_models::bundled().models;
+    models
+        .iter()
+        .find(|m| m.kind == "summary" && m.id == profile.model_id())
+        .or_else(|| models.iter().find(|m| m.kind == "summary"))
+        .expect("манифест содержит модель итогов")
+}
+
 fn summary_model() -> &'static mr_models::ModelEntry {
-    static ENTRY: OnceLock<&'static mr_models::ModelEntry> = OnceLock::new();
-    ENTRY.get_or_init(|| {
-        mr_models::bundled()
-            .models
-            .iter()
-            .find(|m| m.kind == "summary")
-            .expect("манифест содержит модель итогов")
-    })
+    summary_model_for(load().profile)
+}
+
+pub fn quality_profile_supported() -> bool {
+    if !super::runtime_locator::strata_supported() {
+        return false;
+    }
+    let total_mb = crate::sysmem::total_bytes().map(|b| b / (1024 * 1024));
+    total_mb.is_some_and(|mb| mb >= QUALITY_RAM_THRESHOLD_MB)
+        && super::gpu::cached_integrated_uma() != Some(true)
 }
 
 pub fn model_id() -> &'static str {
@@ -242,6 +288,8 @@ pub struct Settings {
     pub enabled: bool,
     #[serde(default = "default_gpu")]
     pub gpu: GpuMode,
+    #[serde(default)]
+    pub profile: SummaryProfile,
 }
 
 fn default_detail() -> mr_summarize::Detail {
@@ -257,6 +305,7 @@ impl Default for Settings {
             classifier: default_classifier(),
             enabled: true,
             gpu: default_gpu(),
+            profile: SummaryProfile::default(),
         }
     }
 }
@@ -268,6 +317,7 @@ impl Settings {
             "default_preset": self.default_preset,
             "detail": self.detail,
             "gpu": self.gpu.as_str(),
+            "profile": self.profile.as_str(),
         })
     }
 }

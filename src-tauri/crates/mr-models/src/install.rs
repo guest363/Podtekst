@@ -281,6 +281,20 @@ pub fn download_or_update_model_cancellable(
     })
 }
 
+/// Удаляет установленный каталог модели и очищает её запись в `state.json`.
+pub fn remove_model(app_data: &Path, model_id: &str) -> Result<()> {
+    crate::manifest::check_id(model_id).map_err(ModelsError::Other)?;
+    let root = models_dir(app_data);
+    let _guards = begin_install(&root)?;
+    let target = root.join(model_id);
+    if target.exists() {
+        fs::remove_dir_all(&target)?;
+    }
+    update_state(&root, |state| {
+        state.installed.remove(model_id);
+    })
+}
+
 fn installed_info(spec: &ModelEntry) -> InstalledInfo {
     InstalledInfo {
         version: spec.version.clone(),
@@ -675,5 +689,25 @@ mod tests {
             std::io::ErrorKind::WouldBlock
         );
         server.join().unwrap();
+    }
+
+    #[test]
+    fn remove_model_deletes_dir_and_state() {
+        let _lock = INSTALL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let tmp = testdir::new("remove");
+        let root = models_dir(&tmp);
+        fs::create_dir_all(root.join("sum-test")).unwrap();
+        fs::write(root.join("sum-test").join("w.gguf"), b"weights").unwrap();
+        update_state(&root, |state| {
+            state
+                .installed
+                .insert("sum-test".to_string(), InstalledInfo::default());
+        })
+        .unwrap();
+
+        remove_model(&tmp, "sum-test").unwrap();
+        assert!(!root.join("sum-test").exists());
+        assert!(!load_state_in(&root).installed.contains_key("sum-test"));
+        assert!(remove_model(&tmp, "../escape").is_err());
     }
 }

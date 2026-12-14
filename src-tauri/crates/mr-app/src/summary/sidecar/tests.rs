@@ -60,6 +60,8 @@ fn props_mismatch_is_rejected() {
     .to_string();
     let (port, _) = serve("200 OK", dual);
     assert!(props_ok(port, "t", Path::new("/models/q.gguf"), 16384));
+    let (port, _) = serve("200 OK", r#"{"status":"ok","unloaded":true}"#);
+    assert!(!health_ok(port, "t"));
 }
 
 #[test]
@@ -159,12 +161,18 @@ fn completion_body_enables_prompt_cache() {
         stop: vec![],
         grammar: Some("root ::= \"ok\"".to_string()),
     };
-    let with_grammar = completion_body(&req, true);
+    let with_grammar = completion_body(&req, true, EngineKind::LlamaCpp);
     assert_eq!(with_grammar["cache_prompt"], true);
     assert_eq!(with_grammar["grammar"], "root ::= \"ok\"");
-    let without_grammar = completion_body(&req, false);
+    let without_grammar = completion_body(&req, false, EngineKind::LlamaCpp);
     assert_eq!(without_grammar["cache_prompt"], true);
     assert!(without_grammar.get("grammar").is_none());
+
+    let strata = completion_body(&req, true, EngineKind::RustingStrata);
+    assert!(strata.get("cache_prompt").is_none());
+    assert_eq!(strata["reasoning_effort"], "none");
+    assert_eq!(strata["chat_template_kwargs"]["enable_thinking"], false);
+    assert!(strata.get("stop").is_none());
 }
 
 #[test]
@@ -186,7 +194,7 @@ fn switch_to_cpu_caps_context_and_clears_gpu_state() {
         "sha".to_string(),
         4,
         99,
-        Some(0),
+        Some("Vulkan0".to_string()),
         Some(PathBuf::from("/lib/vk.so")),
         Some(true),
         Some(cpu_rt),

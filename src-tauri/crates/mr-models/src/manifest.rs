@@ -165,7 +165,7 @@ pub fn validate(manifest: &ModelsManifest) -> std::result::Result<(), String> {
     Ok(())
 }
 
-fn check_id(id: &str) -> std::result::Result<(), String> {
+pub(crate) fn check_id(id: &str) -> std::result::Result<(), String> {
     const RESERVED: [&str; 22] = [
         "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
         "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
@@ -272,17 +272,17 @@ mod tests {
     fn bundled_manifest_is_valid() {
         let bundled = bundled();
         validate(bundled).expect("вшитый манифест должен проходить проверку");
-        assert_eq!(bundled.models.len(), 9, "ожидается девять моделей");
+        assert_eq!(bundled.models.len(), 10, "ожидается десять моделей");
         let orders: Vec<u32> = bundled.models.iter().map(|m| m.order).collect();
-        assert_eq!(orders, (1..=9).collect::<Vec<u32>>(), "order по порядку");
+        assert_eq!(orders, (1..=10).collect::<Vec<u32>>(), "order по порядку");
         assert_eq!(
             bundled
                 .models
                 .iter()
                 .filter(|m| m.kind == "summary")
                 .count(),
-            1,
-            "модель итогов в манифесте ровно одна"
+            2,
+            "моделей итогов в манифесте две"
         );
         assert_eq!(
             bundled

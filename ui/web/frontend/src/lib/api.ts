@@ -29,6 +29,7 @@ export type Voicepack = {
 export type ModelInfo = {
   id: string
   kind?: string
+  tier?: string
   title: string
   version?: string
   installed_version?: string
@@ -76,6 +77,7 @@ export type SummaryPhase =
 export type SummaryStateName = 'missing' | 'fresh' | 'stale' | 'unsupported' | 'corrupt'
 export type Confidence = 'high' | 'medium' | 'low'
 export type SummaryDetail = 'short' | 'normal' | 'long'
+export type SummaryProfile = 'compact' | 'quality'
 export type Lang = 'ru' | 'en' | 'other'
 export type OutLang = 'ru' | 'en'
 export type SummaryRole = 'plain' | 'decision' | 'task' | 'status'
@@ -304,6 +306,7 @@ export type SummarySettings = {
   default_preset: string | null
   detail: SummaryDetail
   gpu: SummaryGpuMode
+  profile?: SummaryProfile
 }
 
 export type SummaryCapabilities = {
@@ -383,9 +386,11 @@ export type SummarySettingsResponse = {
   settings: SummarySettings
   presets: SummaryPreset[]
   model: SummaryModelInfo | null
+  models?: SummaryModelInfo[]
   reranker?: SummaryRerankerInfo | null
   capabilities: SummaryCapabilities
   gpu: SummaryGpuStatus
+  quality_supported?: boolean
 }
 
 export type SummaryClassifyResponse = {

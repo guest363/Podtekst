@@ -141,11 +141,31 @@ fn stage(pct: u8, text: &str) {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Device {
+    id: String,
     index: u32,
     name: String,
     free_mb: u64,
     /// `None` — тип неизвестен (старый runtime или Metal).
     integrated: Option<bool>,
+}
+
+fn parse_free_mb(rest: &str) -> u64 {
+    rest.rsplit_once(" MiB free")
+        .and_then(|(before, _)| {
+            before
+                .rsplit(|c: char| !c.is_ascii_digit())
+                .next()
+                .and_then(|n| n.parse().ok())
+        })
+        .unwrap_or(0)
+}
+
+fn parse_device_name(rest: &str) -> String {
+    rest.rsplit_once('(')
+        .map(|(name, _)| name)
+        .unwrap_or(rest)
+        .trim()
+        .to_string()
 }
 
 fn parse_devices(text: &str) -> Vec<Device> {
@@ -155,11 +175,26 @@ fn parse_devices(text: &str) -> Vec<Device> {
         let line = line.trim();
         if line.contains("Metal") {
             devices.push(Device {
+                id: "Metal".to_string(),
                 index: 0,
                 name: "Metal".to_string(),
                 free_mb: u64::MAX,
                 integrated: None,
             });
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("CUDA") {
+            if let Some((index, rest)) = rest.split_once(':') {
+                if let Ok(index) = index.trim().parse::<u32>() {
+                    devices.push(Device {
+                        id: format!("CUDA{index}"),
+                        index,
+                        name: parse_device_name(rest),
+                        free_mb: parse_free_mb(rest),
+                        integrated: Some(false),
+                    });
+                }
+            }
             continue;
         }
         let Some(rest) = line.strip_prefix("Vulkan") else {
@@ -171,25 +206,11 @@ fn parse_devices(text: &str) -> Vec<Device> {
         let Ok(index) = index.trim().parse::<u32>() else {
             continue;
         };
-        let free_mb = rest
-            .rsplit_once(" MiB free")
-            .and_then(|(before, _)| {
-                before
-                    .rsplit(|c: char| !c.is_ascii_digit())
-                    .next()
-                    .and_then(|n| n.parse().ok())
-            })
-            .unwrap_or(0);
-        let name = rest
-            .rsplit_once('(')
-            .map(|(name, _)| name)
-            .unwrap_or(rest)
-            .trim()
-            .to_string();
         devices.push(Device {
+            id: format!("Vulkan{index}"),
             index,
-            name,
-            free_mb,
+            name: parse_device_name(rest),
+            free_mb: parse_free_mb(rest),
             integrated: integrated
                 .iter()
                 .find(|(device, _)| *device == index)
@@ -251,7 +272,7 @@ fn is_discrete_name(name: &str) -> bool {
 pub struct GpuRuntime {
     pub runtime: RuntimeInfo,
     pub backend: Option<PathBuf>,
-    pub device_index: Option<u32>,
+    pub device_id: Option<String>,
     /// Признак встроенной графики с общей памятью (UMA) для выбора батчей Vulkan.
     pub integrated: Option<bool>,
 }
@@ -280,17 +301,19 @@ fn probe_installed_runtime() -> Option<GpuRuntime> {
         return None;
     }
     let info = runtime_locator::locate().ok()?;
-    if bundled() {
-        let devices = runtime_locator::list_devices(&info.exe, &info.dir).ok()?;
-        return choose_device(&parse_devices(&devices)).map(|device| {
+    if let Ok(devices) = runtime_locator::list_devices(&info.exe, &info.dir) {
+        if let Some(device) = choose_device(&parse_devices(&devices)) {
             set_last_integrated(device.integrated);
-            GpuRuntime {
+            return Some(GpuRuntime {
                 runtime: info.clone(),
                 backend: None,
-                device_index: None,
+                device_id: Some(device.id.clone()),
                 integrated: device.integrated,
-            }
-        });
+            });
+        }
+    }
+    if bundled() {
+        return None;
     }
     let pack = pack_for_target()?;
     let mut state = read_state()?;
@@ -320,7 +343,7 @@ fn probe_installed_runtime() -> Option<GpuRuntime> {
     Some(GpuRuntime {
         runtime: info.clone(),
         backend: Some(library),
-        device_index: Some(device.index),
+        device_id: Some(device.id.clone()),
         integrated: device.integrated,
     })
 }

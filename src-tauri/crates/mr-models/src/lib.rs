@@ -10,7 +10,9 @@ mod state;
 mod status;
 
 pub use download::{download_asset, ProgressEvent};
-pub use install::{check_space, download_or_update_model, download_or_update_model_cancellable};
+pub use install::{
+    check_space, download_or_update_model, download_or_update_model_cancellable, remove_model,
+};
 pub use manifest::{
     bundled, load_bundled_manifest, manifest_updated_at, validate, ModelEntry, ModelFile,
     ModelsManifest, Upstream,

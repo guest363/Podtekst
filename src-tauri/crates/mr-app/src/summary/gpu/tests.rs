@@ -6,6 +6,8 @@ fn device_lines_are_parsed_and_discrete_is_preferred() {
     let devices = parse_devices(text);
     assert_eq!(devices.len(), 2);
     assert_eq!(devices[0].index, 0);
+    assert_eq!(devices[0].id, "Vulkan0");
+    assert_eq!(devices[1].id, "Vulkan1");
     assert_eq!(devices[1].free_mb, 7000);
     assert_eq!(choose_device(&devices).map(|d| d.index), Some(1));
     assert_eq!(
@@ -14,6 +16,17 @@ fn device_lines_are_parsed_and_discrete_is_preferred() {
     );
     assert!(devices[0].integrated.is_none());
     assert!(devices[1].integrated.is_none());
+
+    let cuda_text =
+        "Available devices:\n  CUDA0: NVIDIA GeForce RTX 3080 (10239 MiB, 8900 MiB free)\n";
+    let cuda_devices = parse_devices(cuda_text);
+    assert_eq!(cuda_devices.len(), 1);
+    assert_eq!(cuda_devices[0].id, "CUDA0");
+    assert_eq!(cuda_devices[0].integrated, Some(false));
+    assert_eq!(
+        choose_device(&cuda_devices).map(|d| d.id.as_str()),
+        Some("CUDA0")
+    );
 }
 
 #[test]

@@ -11,8 +11,8 @@ use super::backend::{
 use super::config;
 use super::runtime_locator::RuntimeInfo;
 use helpers::{
-    api_key_path, build_args, hide_window, map_ureq, new_token, parallel_slots, prepend_lib_path,
-    reserve_port, sanitize_output, write_token, GpuArgs,
+    api_key_path, build_args, build_strata_args, hide_window, map_ureq, new_token, parallel_slots,
+    prepend_lib_path, reserve_port, sanitize_output, write_token, EngineKind, GpuArgs,
 };
 
 pub(super) mod helpers;
@@ -21,6 +21,8 @@ const IDLE_KILL: Duration = Duration::from_secs(120);
 /// Холодная загрузка 2.4 ГБ на занятой машине не укладывается в 10 с;
 /// 30 с — запас, после которого сломанный runtime уже не ждём.
 const HEALTH_WAIT: Duration = Duration::from_secs(30);
+/// Крупная 35B MoE модель в RustingStrata требует больше времени на mmap и GPU-инициализацию.
+const STRATA_HEALTH_WAIT: Duration = Duration::from_secs(180);
 /// Жёсткий потолок SSE: даже бесконечный поток не съест память.
 const STREAM_CEILING: usize = 4 * 1024 * 1024;
 /// Байт SSE на один токен с запасом на UTF-8 и служебный JSON.
@@ -34,8 +36,8 @@ impl TokenGuard {
         self.0.as_deref().expect("token guard active")
     }
 
-    fn disarm(mut self) -> PathBuf {
-        self.0.take().expect("token guard active")
+    fn disarm(mut self) -> Option<PathBuf> {
+        self.0.take()
     }
 }
 
@@ -50,12 +52,13 @@ impl Drop for TokenGuard {
 struct SidecarState {
     child: Child,
     port: u16,
+    engine: EngineKind,
     model_sha: String,
     gpu_layers: u32,
-    gpu_device: Option<u32>,
+    gpu_device: Option<String>,
     gpu_backend: Option<PathBuf>,
     token: String,
-    token_path: PathBuf,
+    token_path: Option<PathBuf>,
 }
 
 static SIDECAR: OnceLock<Mutex<Option<SidecarState>>> = OnceLock::new();
@@ -89,12 +92,18 @@ fn auth(token: &str) -> String {
 }
 
 fn health_ok(port: u16, token: &str) -> bool {
-    probe_agent()
+    let Ok(response) = probe_agent()
         .get(&format!("http://127.0.0.1:{port}/health"))
         .set("Authorization", &auth(token))
         .call()
-        .map(|response| response.status() == 200)
-        .unwrap_or(false)
+    else {
+        return false;
+    };
+    if response.status() != 200 {
+        return false;
+    }
+    let body = response.into_string().unwrap_or_default();
+    !body.replace(' ', "").contains("\"unloaded\":true")
 }
 
 /// `/props` подтверждает, что на порту именно наш alias, файл модели и
@@ -138,10 +147,11 @@ fn wait_health(
     child: &mut Child,
     port: u16,
     token: &str,
+    timeout: Duration,
     cancel: &CancelToken,
 ) -> Result<(), BackendError> {
     let started = Instant::now();
-    while started.elapsed() < HEALTH_WAIT {
+    while started.elapsed() < timeout {
         cancel.check()?;
         if health_ok(port, token) {
             return Ok(());
@@ -158,13 +168,14 @@ fn wait_health(
 }
 
 pub struct SidecarBackend {
+    engine: EngineKind,
     runtime: RuntimeInfo,
     fallback: Option<RuntimeInfo>,
     model_sha: String,
     threads: u32,
     threads_batch: u32,
     gpu_layers: u32,
-    gpu_device: Option<u32>,
+    gpu_device: Option<String>,
     gpu_backend: Option<PathBuf>,
     gpu_integrated: Option<bool>,
     /// Потолок контекста после аварийного переключения с GPU на CPU.
@@ -184,12 +195,57 @@ impl SidecarBackend {
         model_sha: String,
         threads: u32,
         gpu_layers: u32,
-        gpu_device: Option<u32>,
+        gpu_device: Option<String>,
+        gpu_backend: Option<PathBuf>,
+        gpu_integrated: Option<bool>,
+        fallback: Option<RuntimeInfo>,
+    ) -> Self {
+        Self::new_with_engine(
+            EngineKind::LlamaCpp,
+            runtime,
+            model_sha,
+            threads,
+            gpu_layers,
+            gpu_device,
+            gpu_backend,
+            gpu_integrated,
+            fallback,
+        )
+    }
+
+    pub fn new_strata(
+        runtime: &RuntimeInfo,
+        model_sha: String,
+        threads: u32,
+        use_gpu: bool,
+    ) -> Self {
+        Self::new_with_engine(
+            EngineKind::RustingStrata,
+            runtime,
+            model_sha,
+            threads,
+            if use_gpu { 99 } else { 0 },
+            None,
+            None,
+            Some(false),
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn new_with_engine(
+        engine: EngineKind,
+        runtime: &RuntimeInfo,
+        model_sha: String,
+        threads: u32,
+        gpu_layers: u32,
+        gpu_device: Option<String>,
         gpu_backend: Option<PathBuf>,
         gpu_integrated: Option<bool>,
         fallback: Option<RuntimeInfo>,
     ) -> Self {
         Self {
+            engine,
             runtime: runtime.clone(),
             fallback,
             model_sha,
@@ -261,6 +317,7 @@ impl SidecarBackend {
             Some(state) => {
                 let alive = state.child.try_wait().ok().flatten().is_none();
                 if !alive
+                    || state.engine != self.engine
                     || state.model_sha != self.model_sha
                     || state.gpu_layers != self.gpu_layers
                     || state.gpu_device != self.gpu_device
@@ -272,7 +329,8 @@ impl SidecarBackend {
                 }) {
                     true
                 } else if health_ok(state.port, &state.token)
-                    && props_ok(state.port, &state.token, &req.model_path, n_ctx)
+                    && (self.engine == EngineKind::RustingStrata
+                        || props_ok(state.port, &state.token, &req.model_path, n_ctx))
                 {
                     self.probed = Some((state.port, req.model_path.clone(), n_ctx));
                     true
@@ -293,31 +351,44 @@ impl SidecarBackend {
         let port_guard = reserve_port()?;
         let port = port_guard.port();
         let token = new_token();
-        let token_path = api_key_path();
-        write_token(&token_path, &token)?;
-        let token_guard = TokenGuard(Some(token_path));
-        let args = build_args(
-            &req.model_path,
-            port,
-            token_guard.path(),
-            req.threads,
-            self.threads_batch,
-            n_ctx,
-            GpuArgs {
-                layers: self.gpu_layers,
-                device: self.gpu_device,
-                integrated: self.gpu_integrated,
-            },
-        );
+        let token_guard = if self.engine == EngineKind::LlamaCpp {
+            let token_path = api_key_path();
+            write_token(&token_path, &token)?;
+            TokenGuard(Some(token_path))
+        } else {
+            TokenGuard(None)
+        };
+        let args = match self.engine {
+            EngineKind::LlamaCpp => build_args(
+                &req.model_path,
+                port,
+                token_guard.path(),
+                req.threads,
+                self.threads_batch,
+                n_ctx,
+                GpuArgs {
+                    layers: self.gpu_layers,
+                    device: self.gpu_device.as_deref(),
+                    integrated: self.gpu_integrated,
+                },
+            ),
+            EngineKind::RustingStrata => {
+                build_strata_args(&req.model_path, port, &token, n_ctx, self.gpu_layers > 0)
+            }
+        };
         let mut cmd = Command::new(&self.runtime.exe);
         cmd.args(&args)
             .current_dir(&self.runtime.dir)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
-        prepend_lib_path(&mut cmd, &self.runtime.dir, self.gpu_backend.as_deref());
-        if let Some(backend) = self.gpu_backend.as_deref() {
-            cmd.env("GGML_BACKEND_PATH", backend);
+        if self.engine == EngineKind::LlamaCpp {
+            prepend_lib_path(&mut cmd, &self.runtime.dir, self.gpu_backend.as_deref());
+            if let Some(backend) = self.gpu_backend.as_deref() {
+                cmd.env("GGML_BACKEND_PATH", backend);
+            }
+        } else {
+            cmd.env("STRATA_NO_UPDATE_CHECK", "1").env("NO_COLOR", "1");
         }
         hide_window(&mut cmd);
         let load_started = Instant::now();
@@ -325,22 +396,30 @@ impl SidecarBackend {
         let mut child = cmd.spawn().map_err(|e| BackendError::Load(e.to_string()))?;
         let pid = child.id();
         let start = super::process::start_time(pid).unwrap_or_default();
-        if let Err(e) = wait_health(&mut child, port, &token, cancel) {
+        let health_wait = match self.engine {
+            EngineKind::LlamaCpp => HEALTH_WAIT,
+            EngineKind::RustingStrata => STRATA_HEALTH_WAIT,
+        };
+        if let Err(e) = wait_health(&mut child, port, &token, health_wait, cancel) {
             let _ = child.kill();
             let _ = child.wait();
             return Err(e);
         }
-        if !props_ok(port, &token, &req.model_path, n_ctx) {
+        if self.engine == EngineKind::LlamaCpp && !props_ok(port, &token, &req.model_path, n_ctx) {
             let _ = child.kill();
             let _ = child.wait();
             return Err(BackendError::Load("props mismatch".to_string()));
         }
         self.load_ms += load_started.elapsed().as_millis() as u64;
-        if let Err(error) = super::memory::check_peak(pid, n_ctx) {
-            let _ = child.kill();
-            let _ = child.wait();
-            crate::note!("summary: post-load peak {} MiB", error_peak(&error));
-            return Err(BackendError::Oom);
+        if self.engine == EngineKind::LlamaCpp {
+            if let Err(error) = super::memory::check_peak(pid, n_ctx) {
+                let _ = child.kill();
+                let _ = child.wait();
+                crate::note!("summary: post-load peak {} MiB", error_peak(&error));
+                return Err(BackendError::Oom);
+            }
+        } else if let Some(peak) = crate::sysmem::peak_mb(pid) {
+            crate::note!("summary: post-load peak {:.0} MiB", peak);
         }
         let record = super::process::PidRecord {
             pid,
@@ -352,9 +431,10 @@ impl SidecarBackend {
         *cell = Some(SidecarState {
             child,
             port,
+            engine: self.engine,
             model_sha: self.model_sha.clone(),
             gpu_layers: self.gpu_layers,
-            gpu_device: self.gpu_device,
+            gpu_device: self.gpu_device.clone(),
             gpu_backend: self.gpu_backend.clone(),
             token,
             token_path: token_guard.disarm(),
@@ -383,12 +463,18 @@ impl SidecarBackend {
         on_event: &mut dyn FnMut(BackendEvent),
     ) -> Result<String, BackendError> {
         let (port, token) = self.connection(req, cancel)?;
-        let (text, truncated) =
-            send_completion(&self.http_generate, port, &token, req, cancel, on_event).inspect_err(
-                |_| {
-                    self.probed = None;
-                },
-            )?;
+        let (text, truncated) = send_completion(
+            &self.http_generate,
+            port,
+            &token,
+            req,
+            self.engine,
+            cancel,
+            on_event,
+        )
+        .inspect_err(|_| {
+            self.probed = None;
+        })?;
         self.record_truncation(truncated);
         Ok(text)
     }
@@ -407,6 +493,7 @@ impl SidecarBackend {
             port,
             &token,
             req,
+            self.engine,
             cancel,
             &mut noop,
             Some(on_prefill),
@@ -433,10 +520,13 @@ fn send_completion(
     port: u16,
     token: &str,
     req: &GenerateRequest,
+    engine: EngineKind,
     cancel: &CancelToken,
     on_event: &mut dyn FnMut(BackendEvent),
 ) -> Result<(String, bool), BackendError> {
-    send_completion_with_delta(agent, port, token, req, cancel, on_event, None, None)
+    send_completion_with_delta(
+        agent, port, token, req, engine, cancel, on_event, None, None,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -445,6 +535,7 @@ fn send_completion_with_delta(
     port: u16,
     token: &str,
     req: &GenerateRequest,
+    engine: EngineKind,
     cancel: &CancelToken,
     on_event: &mut dyn FnMut(BackendEvent),
     on_prefill: Option<&mut dyn FnMut(u64, u64)>,
@@ -454,7 +545,7 @@ fn send_completion_with_delta(
         .post(&format!("http://127.0.0.1:{port}/v1/chat/completions"))
         .set("Content-Type", "application/json")
         .set("Authorization", &auth(token))
-        .send_string(&completion_body(req, true).to_string())
+        .send_string(&completion_body(req, true, engine).to_string())
         .map_err(map_ureq)?;
     on_event(BackendEvent {
         phase: Phase::Generate,
@@ -483,7 +574,11 @@ fn stream_cap(max_tokens: u32) -> usize {
         .clamp(256 * 1024, STREAM_CEILING)
 }
 
-fn completion_body(req: &GenerateRequest, include_grammar: bool) -> serde_json::Value {
+fn completion_body(
+    req: &GenerateRequest,
+    include_grammar: bool,
+    engine: EngineKind,
+) -> serde_json::Value {
     let mut body = serde_json::json!({
         "model": config::model_id(),
         "messages": [
@@ -495,13 +590,20 @@ fn completion_body(req: &GenerateRequest, include_grammar: bool) -> serde_json::
         "top_p": req.top_p,
         "repeat_penalty": req.repeat_penalty,
         "seed": req.seed,
-        "stop": req.stop,
         "stream": true,
-        // Переиспользование KV-кэша общего системного промпта и списка спикеров между чанками.
-        "cache_prompt": true,
-        "return_progress": true,
-        "sse_ping_interval": 30,
     });
+    if !req.stop.is_empty() || engine == EngineKind::LlamaCpp {
+        body["stop"] = serde_json::json!(req.stop);
+    }
+    if engine == EngineKind::LlamaCpp {
+        // Переиспользование KV-кэша общего системного промпта и списка спикеров между чанками.
+        body["cache_prompt"] = serde_json::json!(true);
+        body["return_progress"] = serde_json::json!(true);
+        body["sse_ping_interval"] = serde_json::json!(30);
+    } else {
+        body["reasoning_effort"] = serde_json::json!("none");
+        body["chat_template_kwargs"] = serde_json::json!({"enable_thinking": false});
+    }
     if let Some(pp) = req.presence_penalty {
         body["presence_penalty"] = serde_json::json!(pp);
     }
@@ -546,7 +648,7 @@ fn read_stream_inner<R: BufRead>(
         if bytes > cap {
             return Err(BackendError::Crashed);
         }
-        let Some(payload) = line.strip_prefix("data: ") else {
+        let Some(payload) = line.strip_prefix("data:").map(str::trim_start) else {
             continue;
         };
         if payload.trim() == "[DONE]" {
@@ -619,9 +721,15 @@ fn error_peak(error: &super::memory::MemoryError) -> u64 {
 
 impl SummaryBackend for SidecarBackend {
     fn probe(&mut self) -> Result<BackendInfo, BackendError> {
-        let suffix = if self.gpu_layers > 0 { "-gpu" } else { "" };
+        let runtime = match self.engine {
+            EngineKind::RustingStrata => format!("rustingstrata/{}", self.runtime.version),
+            EngineKind::LlamaCpp => {
+                let suffix = if self.gpu_layers > 0 { "-gpu" } else { "" };
+                format!("llama.cpp/{}{suffix}", self.runtime.version)
+            }
+        };
         Ok(BackendInfo {
-            runtime: format!("llama.cpp/{}{suffix}", self.runtime.version),
+            runtime,
             version: self.runtime.version.clone(),
             commit: self.runtime.commit.clone(),
             model_id: config::model_id().to_string(),
@@ -641,6 +749,26 @@ impl SummaryBackend for SidecarBackend {
         }
 
         let (port, token) = self.connection(req, cancel)?;
+        if self.engine == EngineKind::RustingStrata {
+            let content = format!("{}\n{}", req.system, req.prompt);
+            let body = serde_json::json!({ "content": content, "add_special": true });
+            if let Ok(response) = self
+                .http_tokens
+                .post(&format!("http://127.0.0.1:{port}/tokenize"))
+                .set("Content-Type", "application/json")
+                .set("Authorization", &auth(&token))
+                .send_string(&body.to_string())
+            {
+                if let Ok(val) =
+                    serde_json::from_reader::<_, serde_json::Value>(response.into_reader())
+                {
+                    if let Some(arr) = val.get("tokens").and_then(|v| v.as_array()) {
+                        return Ok(arr.len() as u32 + 12);
+                    }
+                }
+            }
+            return Ok((content.chars().count() / 3) as u32 + 16);
+        }
         let response = self
             .http_tokens
             .post(&format!(
@@ -648,7 +776,7 @@ impl SummaryBackend for SidecarBackend {
             ))
             .set("Content-Type", "application/json")
             .set("Authorization", &auth(&token))
-            .send_string(&completion_body(req, false).to_string())
+            .send_string(&completion_body(req, false, self.engine).to_string())
             .map_err(|e| {
                 self.probed = None;
                 map_ureq(e)
@@ -713,6 +841,7 @@ impl SummaryBackend for SidecarBackend {
             }
             let agent = &self.http_generate;
             let token_ref = token.as_str();
+            let engine = self.engine;
             let wave_res: Vec<Result<(String, bool), BackendError>> = std::thread::scope(|scope| {
                 let (tx, rx) = std::sync::mpsc::channel::<BackendEvent>();
                 let handles: Vec<_> = wave
@@ -723,7 +852,15 @@ impl SummaryBackend for SidecarBackend {
                             let mut forward = |ev: BackendEvent| {
                                 let _ = tx.send(ev);
                             };
-                            send_completion(agent, port, token_ref, req, cancel, &mut forward)
+                            send_completion(
+                                agent,
+                                port,
+                                token_ref,
+                                req,
+                                engine,
+                                cancel,
+                                &mut forward,
+                            )
                         })
                     })
                     .collect();
@@ -798,7 +935,9 @@ fn kill_state(state: Option<SidecarState>) {
     };
     let _ = state.child.kill();
     let _ = state.child.wait();
-    let _ = std::fs::remove_file(&state.token_path);
+    if let Some(path) = &state.token_path {
+        let _ = std::fs::remove_file(path);
+    }
 }
 
 pub fn kill_current() {
@@ -863,12 +1002,13 @@ pub(super) fn install_test_child(program: &str, args: &[&str]) -> u32 {
     *cell = Some(SidecarState {
         child,
         port: 1,
+        engine: EngineKind::LlamaCpp,
         model_sha: "test".to_string(),
         gpu_layers: 0,
         gpu_device: None,
         gpu_backend: None,
         token: "test".to_string(),
-        token_path,
+        token_path: Some(token_path),
     });
     pid
 }

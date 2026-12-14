@@ -9,10 +9,25 @@ fn old_config_without_new_fields_loads() {
     assert!(s.enabled);
     assert!(s.default_preset.is_none());
     assert_eq!(s.gpu, GpuMode::Auto);
+    assert_eq!(s.profile, SummaryProfile::Compact);
+    assert_eq!(
+        summary_model_for(SummaryProfile::Compact).id,
+        COMPACT_MODEL_ID
+    );
+    assert_eq!(
+        summary_model_for(SummaryProfile::Quality).id,
+        QUALITY_MODEL_ID
+    );
+    assert_eq!(
+        SummaryProfile::parse("quality"),
+        Some(SummaryProfile::Quality)
+    );
+    assert_eq!(SummaryProfile::parse("unknown"), None);
 }
 
 #[test]
 fn context_and_ram_scale_by_system_memory() {
+    let _env = crate::TempDataDir::new("summary-config-scale");
     assert_eq!(context_tokens_for_ram_mb_and_uma(None, None), 16_384);
     assert_eq!(
         context_tokens_for_ram_mb_and_uma(Some(12_288), None),

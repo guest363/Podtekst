@@ -228,7 +228,7 @@ mod tests {
 
     #[test]
     fn valid_token_runs_ping_and_token_file_is_private() {
-        let env = crate::TempDataDir::new("ipc-ok");
+        let _env = crate::TempDataDir::new("ipc-ok");
         let _reset = TokenReset;
 
         let token = init_ipc_token().expect("токен IPC должен записаться");
@@ -236,7 +236,7 @@ mod tests {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let mode = std::fs::metadata(env.path().join("ipc.token"))
+            let mode = std::fs::metadata(_env.path().join("ipc.token"))
                 .unwrap()
                 .permissions()
                 .mode()

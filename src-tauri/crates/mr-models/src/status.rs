@@ -11,6 +11,7 @@ use crate::state::{load_state_in, InstalledInfo, ModelsState};
 pub struct ModelStatus {
     pub id: String,
     pub kind: String,
+    pub tier: String,
     pub title: String,
     pub version: String,
     pub installed_version: Option<String>,
@@ -81,6 +82,7 @@ fn status_for(root: &Path, state: &ModelsState, m: &ModelEntry) -> ModelStatus {
     ModelStatus {
         id: m.id.clone(),
         kind: m.kind.clone(),
+        tier: m.tier.clone(),
         title: m.title.clone(),
         version: m.version.clone(),
         installed_version: record.map(|i| i.version.clone()),

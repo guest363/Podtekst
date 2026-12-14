@@ -136,8 +136,18 @@ pub(super) fn open_backend(
     model_sha: String,
     threads: u32,
 ) -> Result<sidecar::SidecarBackend, String> {
+    let settings = super::config::load();
+    if settings.profile == super::config::SummaryProfile::Quality {
+        let strata = super::runtime_locator::ensure_strata_installed()?;
+        return Ok(sidecar::SidecarBackend::new_strata(
+            &strata,
+            model_sha,
+            threads,
+            settings.gpu != super::config::GpuMode::Off,
+        ));
+    }
     let cpu = super::runtime_locator::locate().map_err(|e| format!("Runtime не найден: {e:?}"))?;
-    let gpu = if super::config::load().gpu == super::config::GpuMode::Auto {
+    let gpu = if settings.gpu == super::config::GpuMode::Auto {
         super::gpu::installed_runtime()
     } else {
         None
@@ -146,7 +156,7 @@ pub(super) fn open_backend(
         Some(gpu) => (
             gpu.runtime,
             99,
-            gpu.device_index,
+            gpu.device_id,
             gpu.backend,
             gpu.integrated,
             Some(cpu.clone()),

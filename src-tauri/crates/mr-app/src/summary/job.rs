@@ -332,17 +332,29 @@ pub fn generate(input: &GenerateInput, recording: bool) -> Result<StartOutcome, 
             "Эта версия не поддерживает формат итогов.",
         ));
     }
+    let fake = super::backend::fake_mode().is_some();
+    let active_model_sha = if fake {
+        Some(config::model_sha256().to_string())
+    } else {
+        model_path().and_then(|path| verified_model_sha(&path))
+    };
     if let Some(artifact) = loaded.artifact.as_ref() {
         if loaded.state == store::State::Fresh
             && !input.force
-            && cache_matches(artifact, input, &preset)
+            && cache_matches(
+                artifact,
+                input,
+                &preset,
+                active_model_sha
+                    .as_deref()
+                    .unwrap_or(config::model_sha256()),
+            )
         {
             return Ok(StartOutcome::Cached {
                 summary_id: artifact.id.clone(),
             });
         }
     }
-    let fake = super::backend::fake_mode().is_some();
     let model_sha = if fake {
         config::model_sha256().to_string()
     } else {
@@ -353,14 +365,14 @@ pub fn generate(input: &GenerateInput, recording: bool) -> Result<StartOutcome, 
                 "Итоги недоступны: локальный движок не найден.",
             ));
         }
-        let Some(path) = model_path() else {
+        if model_path().is_none() {
             return Err(ApiError::new(
                 503,
                 "model_missing",
                 "Модель итогов не скачана.",
             ));
-        };
-        let Some(sha) = verified_model_sha(&path) else {
+        }
+        let Some(sha) = active_model_sha else {
             return Err(ApiError::new(
                 503,
                 "model_missing",
@@ -487,11 +499,12 @@ fn cache_matches(
     artifact: &mr_summarize::SummaryArtifact,
     input: &GenerateInput,
     preset: &mr_summarize::Preset,
+    model_sha: &str,
 ) -> bool {
     artifact.preset.id == input.preset_id
         && artifact.preset.version == mr_summarize::preset::PRESET_VERSION
         && artifact.detail.as_str() == input.detail
-        && artifact.generator.model_sha256 == config::model_sha256()
+        && artifact.generator.model_sha256 == model_sha
         && artifact.generator.context == config::context_tokens()
         && artifact.generator.prompt_version == preset.prompt_version.as_ref()
 }

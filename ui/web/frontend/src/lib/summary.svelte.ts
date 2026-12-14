@@ -14,6 +14,7 @@ export {
   rebuildInOldFormat,
   refreshSummaryGpu,
   removeSummaryGpu,
+  removeSummaryModel,
   retryLoad,
   retrySummary,
   saveCustomTemplate,

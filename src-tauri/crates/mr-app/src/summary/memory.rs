@@ -74,32 +74,64 @@ pub fn required_free_mb_with_reranker(context_tokens: u32, include_reranker: boo
     }
 }
 
-/// Предзапуск: жёсткий total и свободная память. Если тот же sidecar уже
-/// загружен, свободную память не проверяем — иначе второй job на 16 ГиБ
-/// получал бы low_memory при живом sidecar в RSS.
-pub fn precheck(sidecar_loaded: bool) -> Result<GuardInfo, MemoryError> {
-    let cores = logical_cores();
-    let total_mb = crate::sysmem::total_bytes().map(|b| b / (1024 * 1024));
-    let available_mb = crate::sysmem::available_bytes().map(|b| b / (1024 * 1024));
+fn check_precheck_ram(
+    profile: config::SummaryProfile,
+    total_mb: Option<u64>,
+    available_mb: Option<u64>,
+    min_system_mb: u64,
+    required_mb: u64,
+    context_tokens: u32,
+) -> Result<(), MemoryError> {
     if let Some(total) = total_mb {
-        if total < config::min_system_ram_mb() {
+        if total < min_system_mb {
             return Err(MemoryError::LowSystem { total_mb: total });
         }
     }
-    if !sidecar_loaded {
-        let context_tokens = config::context_tokens_for_ram_mb_and_uma(
-            total_mb,
-            super::gpu::cached_integrated_uma(),
-        );
-        let required_mb = config::required_free_mb_for(context_tokens);
-        if let Some(available) = available_mb {
-            if available < required_mb {
+    if let Some(available) = available_mb {
+        if available < required_mb {
+            if profile == config::SummaryProfile::Quality {
+                // На дискретной GPU часть весов уходит в VRAM и mmap, поэтому
+                // MemAvailable ниже оценки полной модели в ОЗУ не фатален.
+                log::warn!(
+                    target: "summary.memory",
+                    available_mb = available,
+                    required_mb = required_mb,
+                    context_tokens = context_tokens;
+                    "ev=summary.memory.low_free_ram_gpu_offload"
+                );
+            } else {
                 return Err(MemoryError::LowFree {
                     available_mb: available,
                     required_mb,
                     context_tokens,
                 });
             }
+        }
+    }
+    Ok(())
+}
+
+/// Предзапуск: жёсткий total и свободная память. Если тот же sidecar уже
+/// загружен, свободную память не проверяем — иначе второй job на 16 ГиБ
+/// получал бы low_memory при живом sidecar в RSS.
+pub fn precheck(sidecar_loaded: bool) -> Result<GuardInfo, MemoryError> {
+    let cores = logical_cores();
+    let profile = config::load().profile;
+    let total_mb = crate::sysmem::total_bytes().map(|b| b / (1024 * 1024));
+    let available_mb = crate::sysmem::available_bytes().map(|b| b / (1024 * 1024));
+    let context_tokens =
+        config::context_tokens_for_ram_mb_and_uma(total_mb, super::gpu::cached_integrated_uma());
+    let required_mb = config::required_free_mb_for(context_tokens);
+    check_precheck_ram(
+        profile,
+        total_mb,
+        (!sidecar_loaded).then_some(available_mb).flatten(),
+        config::min_system_ram_mb(),
+        required_mb,
+        context_tokens,
+    )?;
+    if !sidecar_loaded {
+        if let Some(available) = available_mb {
             let reranker_ready = super::catalog::reranker_dir().is_some();
             let with_reranker = required_free_mb_with_reranker(context_tokens, reranker_ready);
             if reranker_ready && available < with_reranker {
@@ -111,7 +143,6 @@ pub fn precheck(sidecar_loaded: bool) -> Result<GuardInfo, MemoryError> {
                 );
             }
         }
-        // Память неизвестна — отказывать не за что, поэтому только warning.
     }
     Ok(GuardInfo {
         threads: threads(cores),

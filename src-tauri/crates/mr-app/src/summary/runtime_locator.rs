@@ -7,6 +7,8 @@ use std::time::{Duration, Instant};
 use serde::Deserialize;
 
 const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
+const STRATA_VERSION: &str = "1.8.4";
+const STRATA_COMMIT: &str = "strata";
 
 #[derive(Debug, Deserialize)]
 struct Manifest {
@@ -167,6 +169,100 @@ pub fn locate() -> Result<&'static RuntimeInfo, RuntimeError> {
             Err(err)
         }
     }
+}
+
+fn strata_asset() -> Option<(&'static str, &'static str, u64, &'static str)> {
+    match target_key() {
+        "windows-x86_64" => Some((
+            "rustingstrata-windows-x86_64.exe",
+            "https://github.com/RustingStudio/RustingStrata/releases/download/v1.8.4/rustingstrata-windows-x86_64.exe",
+            34_115_072,
+            "b0f52cd6fe551bc9214e6596a5f6a39a9a4083674b90c2667db1a6de01c22307",
+        )),
+        "linux-x86_64" => Some((
+            "rustingstrata-linux-x86_64",
+            "https://github.com/RustingStudio/RustingStrata/releases/download/v1.8.4/rustingstrata-linux-x86_64",
+            34_410_032,
+            "8b20b1b455b3f9b879aac91d858952d66b8186b7cfc9d8a2bb2c240d57a2f6d7",
+        )),
+        _ => None,
+    }
+}
+
+pub fn strata_supported() -> bool {
+    strata_asset().is_some()
+}
+
+fn strata_install_dir() -> PathBuf {
+    crate::config::app_data_dir()
+        .join("runtime")
+        .join("rustingstrata")
+        .join(triple())
+}
+
+pub fn locate_strata() -> Result<RuntimeInfo, RuntimeError> {
+    let Some((bin, _, _, _)) = strata_asset() else {
+        return Err(RuntimeError::NotFound);
+    };
+    let mut candidates = Vec::new();
+    for key in ["PODTEKST_STRATA_EXE", "MR_STRATA_EXE"] {
+        if let Ok(value) = std::env::var(key) {
+            if !value.trim().is_empty() {
+                let path = PathBuf::from(value);
+                if path.is_file() {
+                    return Ok(RuntimeInfo {
+                        dir: path.parent().unwrap_or(Path::new(".")).to_path_buf(),
+                        exe: path,
+                        version: STRATA_VERSION.to_string(),
+                        commit: STRATA_COMMIT.to_string(),
+                    });
+                }
+                candidates.push(path);
+            }
+        }
+    }
+    candidates.push(strata_install_dir());
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(parent) = exe.parent() {
+            candidates.push(parent.join("runtime").join("rustingstrata").join(triple()));
+            candidates.push(parent.join("runtime").join("rustingstrata"));
+        }
+    }
+    for dir in candidates {
+        let path = dir.join(bin);
+        if path.is_file() {
+            return Ok(RuntimeInfo {
+                dir,
+                exe: path,
+                version: STRATA_VERSION.to_string(),
+                commit: STRATA_COMMIT.to_string(),
+            });
+        }
+    }
+    Err(RuntimeError::NotFound)
+}
+
+pub fn ensure_strata_installed() -> Result<RuntimeInfo, String> {
+    if let Ok(info) = locate_strata() {
+        return Ok(info);
+    }
+    let Some((bin, url, size_bytes, sha256)) = strata_asset() else {
+        return Err("RustingStrata поддерживается только на Windows x64 и Linux x64".to_string());
+    };
+    let dir = strata_install_dir();
+    let exe = mr_models::download_asset(&dir, bin, url, size_bytes, sha256, &|| false, &|_| {})
+        .map_err(|e| format!("не удалось скачать RustingStrata: {e}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755));
+    }
+    Ok(RuntimeInfo {
+        dir,
+        exe,
+        version: "1.8.4".to_string(),
+        commit: "strata".to_string(),
+    })
 }
 
 fn discover() -> Result<RuntimeInfo, RuntimeError> {
@@ -347,10 +443,14 @@ fn probe(exe: &Path, dir: &Path) -> Result<Probe, RuntimeError> {
     if version_text.trim().is_empty() {
         return Err(RuntimeError::Probe("--version не ответил".to_string()));
     }
-    let (_, build) = version_text
+    let build = version_text
         .split_once("build ")
-        .ok_or_else(|| RuntimeError::Probe("нет номера сборки".to_string()))?;
-    let build: String = build.chars().take_while(|c| c.is_ascii_digit()).collect();
+        .map(|(_, tail)| {
+            tail.chars()
+                .take_while(|c| c.is_ascii_digit())
+                .collect::<String>()
+        })
+        .unwrap_or_default();
     let commit = version_text
         .split("commit ")
         .nth(1)
@@ -386,7 +486,9 @@ fn probe(exe: &Path, dir: &Path) -> Result<Probe, RuntimeError> {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
     use super::*;
+    #[cfg(unix)]
     use crate::summary::config::RUNTIME_COMMIT;
 
     #[cfg(unix)]

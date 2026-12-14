@@ -550,6 +550,74 @@ pub(super) fn handle_models_cancel(request: tiny_http::Request, body: serde_json
     json_response(request, json!({"ok": true, "cancelled": cancelled}), 200);
 }
 
+pub(super) fn handle_models_remove(request: tiny_http::Request, body: serde_json::Value) {
+    let model_id = body
+        .get("model_id")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    if model_id.is_empty() {
+        json_response(
+            request,
+            json!({"ok": false, "error": "model_id не указан"}),
+            400,
+        );
+        return;
+    }
+    let manifest = mr_models::load_bundled_manifest();
+    let Some(entry) = manifest.models.iter().find(|m| m.id == model_id) else {
+        json_response(
+            request,
+            json!({"ok": false, "error": "Модель не найдена в манифесте", "error_code": "unknown_model"}),
+            400,
+        );
+        return;
+    };
+    let kind = entry.kind.clone();
+    if let Some((code, message)) = install_blocker() {
+        json_response(
+            request,
+            json!({"ok": false, "error": message, "error_code": code, "retryable": true}),
+            409,
+        );
+        return;
+    }
+    if !active_model_downloads()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .is_empty()
+    {
+        json_response(
+            request,
+            json!({"ok": false, "error": "Идёт скачивание модели. Дождитесь окончания и повторите.", "error_code": "busy_download", "retryable": true}),
+            409,
+        );
+        return;
+    }
+    if kind == "summary" {
+        crate::summary::shutdown();
+    }
+    match mr_models::remove_model(&app_data_dir(), &model_id) {
+        Ok(()) => {
+            if kind == "summary" || kind == "reranker" || kind == "embedder" {
+                crate::summary::invalidate_model_cache();
+            } else {
+                #[cfg(feature = "onnx")]
+                crate::transcribe::invalidate_models_cache();
+            }
+            json_response(request, json!({"ok": true, "removed": model_id}), 200);
+        }
+        Err(error) => {
+            json_response(
+                request,
+                json!({"ok": false, "error": error.to_string(), "error_code": "remove_failed"}),
+                500,
+            );
+        }
+    }
+}
+
 pub(super) fn handle_models_update(request: tiny_http::Request, body: serde_json::Value) {
     let model_id = body
         .get("model_id")
@@ -653,6 +721,13 @@ pub(super) fn handle_models_update(request: tiny_http::Request, body: serde_json
                 }));
             },
         );
+        let res = if res.is_ok() && model_id == crate::summary::config::QUALITY_MODEL_ID {
+            crate::summary::runtime_locator::ensure_strata_installed()
+                .map(|_| ())
+                .map_err(mr_models::ModelsError::Other)
+        } else {
+            res
+        };
         finish_model_download(&model_id, &kind, res);
     });
     json_response(

@@ -9,6 +9,7 @@ import {
   loadSummarySettings,
   refreshSummaryGpu,
   removeSummaryGpu,
+  removeSummaryModel,
   saveSummarySettings,
   summaryModelPct,
   summaryRerankerPct,
@@ -31,6 +32,7 @@ const reranker = $derived(summaryState.reranker)
 const rerankerPct = $derived(summaryRerankerPct())
 const gpu = $derived(summaryState.gpu)
 const gpuEnabled = $derived(settings?.gpu !== 'off')
+const profile = $derived(settings?.profile ?? 'compact')
 
 const gb = (bytes?: number | null): string =>
   bytes ? (bytes / 1073741824).toFixed(1).replace('.', ',') : ''
@@ -177,6 +179,14 @@ const confirmRemoveGpu = (): void => {
   )
 }
 
+const confirmRemoveModel = (id: string, title: string): void => {
+  toastConfirm(`Удалить «${title}» с диска?`, 'Удалить', () => {
+    void removeSummaryModel(id).catch((e) => {
+      toast(`Не удалось удалить модель: ${errText(e)}`, 'error')
+    })
+  })
+}
+
 const toggleGpu = (): void => {
   void save({ gpu: gpuEnabled ? 'off' : 'auto' })
 }
@@ -247,7 +257,7 @@ const downloadReranker = async (): Promise<void> => {
             <span class="tag-pill">Генерация итогов</span>
           </div>
           <span class="rec-meta">
-            {modelSizeGb} ГБ · локальная LLM (UD-Q4_K_XL)
+            {modelSizeGb} ГБ · {profile === 'quality' ? 'локальная MoE LLM · RustingStrata' : 'локальная LLM (UD-Q4_K_XL)'}
             {#if model?.license_url}
               · <a class="summary-link" href={model.license_url} target="_blank" rel="noopener noreferrer">
                 {model.license || 'Лицензия'}
@@ -282,6 +292,15 @@ const downloadReranker = async (): Promise<void> => {
             {:else if model?.needs_reinstall || model?.has_update}
               <button class="btn-primary btn-sm" onclick={() => void download()}>
                 {model.has_update ? 'Обновить' : 'Переустановить'}
+              </button>
+            {/if}
+            {#if model?.is_installed}
+              <button
+                class="btn-secondary btn-sm"
+                disabled={summaryState.generating}
+                onclick={() => confirmRemoveModel(model.id, model.title || 'Модель итогов')}
+              >
+                Удалить
               </button>
             {/if}
           {/if}

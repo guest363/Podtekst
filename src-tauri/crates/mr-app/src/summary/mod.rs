@@ -13,7 +13,7 @@ mod pipeline;
 mod process;
 pub mod qa;
 mod runner;
-mod runtime_locator;
+pub(crate) mod runtime_locator;
 mod sidecar;
 mod store;
 pub mod templates;
@@ -177,6 +177,9 @@ pub fn supported() -> bool {
 pub fn runtime_ready() -> bool {
     if backend::fake_mode().is_some() {
         return true;
+    }
+    if config::load().profile == config::SummaryProfile::Quality {
+        return runtime_locator::strata_supported();
     }
     runtime_locator::locate().is_ok()
 }

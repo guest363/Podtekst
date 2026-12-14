@@ -6,17 +6,43 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
 use super::config::{
-    self, ClassifierMode, GpuMode, MAX_CHARS, MAX_SECONDS, RECOMMENDED_RAM_MB, WARN_CHARS,
+    self, ClassifierMode, GpuMode, SummaryProfile, MAX_CHARS, MAX_SECONDS, RECOMMENDED_RAM_MB,
+    WARN_CHARS,
 };
 use super::{runtime_ready, ApiError};
 
 pub fn model_status() -> Option<mr_models::ModelStatus> {
+    let target_id = config::model_id();
     mr_models::get_models_status(
         &crate::config::app_data_dir(),
         &mr_models::load_bundled_manifest(),
     )
     .into_iter()
-    .find(|m| m.kind == "summary")
+    .find(|m| m.kind == "summary" && m.id == target_id)
+}
+
+fn summary_models_status_json() -> Vec<Value> {
+    let n_ctx = config::context_tokens();
+    mr_models::get_models_status(
+        &crate::config::app_data_dir(),
+        &mr_models::load_bundled_manifest(),
+    )
+    .into_iter()
+    .filter(|m| m.kind == "summary")
+    .map(|mut status| {
+        let profile = if status.id == config::QUALITY_MODEL_ID {
+            SummaryProfile::Quality
+        } else {
+            SummaryProfile::Compact
+        };
+        let entry = config::summary_model_for(profile);
+        let eff_ctx = n_ctx.min(entry.context_tokens.max(8192));
+        status.context_tokens = eff_ctx;
+        status.ram_mb = entry.ram_mb;
+        status.required_free_mb = entry.required_free_mb;
+        status_value(status)
+    })
+    .collect()
 }
 
 pub fn reranker_status() -> Option<mr_models::ModelStatus> {
@@ -31,6 +57,7 @@ pub fn reranker_status() -> Option<mr_models::ModelStatus> {
 fn status_value(status: mr_models::ModelStatus) -> Value {
     json!({
         "id": status.id,
+        "tier": status.tier,
         "title": status.title,
         "kind": status.kind,
         "version": status.version,
@@ -198,10 +225,16 @@ pub fn model_path() -> Option<std::path::PathBuf> {
             }
         }
     }
-    let path = mr_models::models_dir(&crate::config::app_data_dir())
-        .join(config::model_id())
-        .join(config::model_file());
-    path.is_file().then_some(path)
+    let dir = mr_models::models_dir(&crate::config::app_data_dir()).join(config::model_id());
+    let profile = config::load().profile;
+    let entry = config::summary_model_for(profile);
+    let all_present = !entry.files.is_empty()
+        && entry
+            .files
+            .iter()
+            .filter(|f| !f.optional)
+            .all(|f| dir.join(&f.filename).is_file());
+    all_present.then(|| dir.join(config::model_file()))
 }
 
 pub fn reranker_dir() -> Option<(std::path::PathBuf, bool)> {
@@ -359,19 +392,23 @@ pub fn delete_template(id: &str) -> Result<Value, ApiError> {
 pub fn settings_view() -> Value {
     let settings = config::load();
     let pj = presets_json();
+    let gpu = super::gpu::status_json();
     json!({
         "settings": settings.public_json(),
         "presets": pj["presets"],
         "model": model_status_json(),
+        "models": summary_models_status_json(),
         "reranker": reranker_status_json(),
         "capabilities": capabilities(),
-        "gpu": super::gpu::status_json(),
+        "gpu": gpu,
+        "quality_supported": config::quality_profile_supported(),
     })
 }
 
 pub fn update_settings(body: &Value) -> Result<Value, ApiError> {
     let effective = config::load();
     let mut settings = config::stored();
+    let mut profile_changed = false;
     if let Some(auto) = body.get("auto_suggest").and_then(Value::as_bool) {
         if effective.classifier == ClassifierMode::ManualOnly && auto {
             return Err(ApiError::new(
@@ -400,6 +437,14 @@ pub fn update_settings(body: &Value) -> Result<Value, ApiError> {
         settings.gpu = GpuMode::parse(gpu)
             .ok_or_else(|| ApiError::new(400, "invalid_gpu_mode", "Неизвестный режим GPU."))?;
     }
+    if let Some(profile_raw) = body.get("profile").and_then(Value::as_str) {
+        let parsed = SummaryProfile::parse(profile_raw)
+            .ok_or_else(|| ApiError::new(400, "invalid_profile", "Неизвестный профиль модели."))?;
+        if parsed != settings.profile {
+            settings.profile = parsed;
+            profile_changed = true;
+        }
+    }
     config::save(&settings).map_err(|_| {
         ApiError::new(
             500,
@@ -407,6 +452,10 @@ pub fn update_settings(body: &Value) -> Result<Value, ApiError> {
             "Внутренняя ошибка итогов. Повторите и проверьте лог.",
         )
     })?;
+    if profile_changed {
+        super::sidecar::kill_current();
+        super::invalidate_model_cache();
+    }
     Ok(json!({ "settings": config::load().public_json() }))
 }
 

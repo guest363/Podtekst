@@ -1,6 +1,7 @@
 <script lang="ts">
-import type { ModelInfo } from '../lib/api'
+import type { ModelInfo, SummaryProfile } from '../lib/api'
 import { remainingMb } from '../lib/api'
+import { errText } from '../lib/guards.ts'
 import {
   downloadFfmpeg,
   ffmpeg,
@@ -13,9 +14,12 @@ import {
   installSummaryGpu,
   loadSummarySettings,
   refreshSummaryGpu,
+  removeSummaryModel,
+  saveSummarySettings,
   summaryState,
 } from '../lib/summary.svelte.ts'
 import { fmtBytes, loadSystem, openTarget, system } from '../lib/system.svelte.ts'
+import { toast, toastConfirm } from '../lib/toast.svelte.ts'
 import {
   cancelModelDownload,
   downloadModel,
@@ -29,8 +33,16 @@ import SystemSettingsTab from './system-settings-tab.svelte'
 type PresetKey = 'min' | 'std' | 'full'
 
 let activePreset = $state<PresetKey | null>(null)
+let switchingProfile = $state(false)
 
 const summaryVisible = $derived(settings.summaryFeature === true)
+const summaryProfile = $derived<SummaryProfile>(summaryState.settings?.profile ?? 'compact')
+const showSummaryPicker = $derived(
+  summaryVisible && (summaryState.qualitySupported || summaryProfile === 'quality'),
+)
+const summaryModels = $derived(settings.models.filter((m) => m.kind === 'summary'))
+const compactSummaryModel = $derived(summaryModels.find((m) => m.tier !== 'desktop') ?? null)
+const qualitySummaryModel = $derived(summaryModels.find((m) => m.tier === 'desktop') ?? null)
 const coreReady = $derived(system.snapshot?.models?.core_ready === true)
 const embedderModels = $derived(settings.models.filter((m) => m.kind === 'embedder'))
 const visibleModels = $derived(
@@ -41,7 +53,9 @@ const visibleModels = $derived(
 const asrModels = $derived(visibleModels.filter((m) => !m.id.startsWith('diar-')))
 const speakerModels = $derived(visibleModels.filter((m) => m.id.startsWith('diar-')))
 const countedModels = $derived(
-  summaryVisible ? settings.models : [...visibleModels, ...embedderModels],
+  summaryVisible
+    ? settings.models.filter((m) => m.tier !== 'desktop' || m.is_installed)
+    : [...visibleModels, ...embedderModels],
 )
 const allInstalled = $derived(
   Boolean(
@@ -105,7 +119,10 @@ const presetModels = (key: PresetKey): ModelInfo[] => {
   return [
     ...visibleModels.filter(isStdModel),
     ...settings.models.filter(
-      (m) => m.kind === 'summary' || m.kind === 'reranker' || m.kind === 'embedder',
+      (m) =>
+        (m.kind === 'summary' && m.tier !== 'desktop') ||
+        m.kind === 'reranker' ||
+        m.kind === 'embedder',
     ),
   ]
 }
@@ -192,6 +209,41 @@ const ffmpegBadge = $derived(
           : statusBadge('ok', ffmpeg.version ? `Готов · ${ffmpeg.version}` : 'Готов'),
 )
 
+const selectSummaryProfile = async (
+  target: SummaryProfile,
+  model: ModelInfo | null,
+  autoDownload = false,
+): Promise<void> => {
+  if (switchingProfile || summaryState.generating) return
+  switchingProfile = true
+  try {
+    if (summaryProfile !== target) {
+      await saveSummarySettings({ profile: target })
+    }
+    if (
+      autoDownload &&
+      model &&
+      needsDownload(model) &&
+      engine.downloading[model.id] === undefined
+    ) {
+      const ok = await downloadModel(model)
+      if (ok) await loadSummarySettings().catch(() => {})
+    }
+  } catch (e) {
+    toast(`Не удалось переключить модель: ${errText(e)}`, 'error')
+  } finally {
+    switchingProfile = false
+  }
+}
+
+const confirmRemoveSummaryModel = (model: ModelInfo): void => {
+  toastConfirm(`Удалить «${model.title}» с диска?`, 'Удалить', () => {
+    void removeSummaryModel(model.id).catch((e) => {
+      toast(`Не удалось удалить модель: ${errText(e)}`, 'error')
+    })
+  })
+}
+
 const anyTechActive = $derived(
   Object.keys(engine.downloading).length > 0 ||
     ffmpeg.downloading ||
@@ -202,6 +254,86 @@ const anyTechActive = $derived(
 void loadFfmpeg()
 if (!system.snapshot) void loadSystem()
 </script>
+
+{#snippet summaryModelCard(
+  target: SummaryProfile,
+  label: string,
+  subtitle: string,
+  m: ModelInfo | null,
+)}
+  {@const isActive = summaryProfile === target}
+  {@const pct = m ? engine.downloading[m.id] : undefined}
+  {@const sizeText = m?.total_size_bytes ? fmtBytes(m.total_size_bytes) : '—'}
+  {@const badge = pct !== undefined
+    ? statusBadge('info', `Скачивание ${pct}%`)
+    : m?.is_installed
+      ? m.needs_reinstall
+        ? statusBadge('warn', 'Переустановить')
+        : m.has_update
+          ? statusBadge('warn', 'Есть обновление')
+          : isActive
+            ? statusBadge('ok', 'Активна')
+            : statusBadge('info', 'Установлена')
+      : isActive
+        ? statusBadge('warn', 'Не скачана')
+        : statusBadge('info', 'Не скачана')}
+  <div class="profile-card" class:active={isActive}>
+    <div>
+      <div class="row-between">
+        <span class="section-title">{label}</span>
+        <span class="preset-size">~{sizeText}</span>
+      </div>
+      <div class="help-text">{subtitle}</div>
+      {#if pct !== undefined}
+        <div
+          class="vu-track progress-track card-progress"
+          role="progressbar"
+          aria-valuemin={0}
+          aria-valuemax={100}
+          aria-valuenow={pct}
+          aria-label={`Скачивание ${label}`}
+        >
+          <div class="vu-bar" style={`width: ${pct}%`}></div>
+        </div>
+      {/if}
+    </div>
+    <div class="profile-card-foot">
+      {@html badge}
+      <div class="card-actions">
+        {#if pct !== undefined && m}
+          <button class="btn-secondary btn-sm" onclick={() => void cancelModelDownload(m.id)}>
+            Отменить
+          </button>
+        {:else if !isActive}
+          <button
+            class="btn-primary btn-sm"
+            disabled={switchingProfile || summaryState.generating || !m}
+            onclick={() => void selectSummaryProfile(target, m, !m?.is_installed)}
+          >
+            {m?.is_installed ? 'Выбрать' : 'Выбрать и скачать'}
+          </button>
+        {:else if m && needsDownload(m)}
+          <button
+            class="btn-primary btn-sm"
+            disabled={switchingProfile || summaryState.generating}
+            onclick={() => void selectSummaryProfile(target, m, true)}
+          >
+            {m.has_update ? 'Обновить' : m.needs_reinstall ? 'Переустановить' : 'Скачать'}
+          </button>
+        {/if}
+        {#if m?.is_installed && pct === undefined}
+          <button
+            class="btn-secondary btn-sm"
+            disabled={switchingProfile || summaryState.generating}
+            onclick={() => confirmRemoveSummaryModel(m)}
+          >
+            Удалить
+          </button>
+        {/if}
+      </div>
+    </div>
+  </div>
+{/snippet}
 
 {#snippet modelRow(m: ModelInfo)}
   {@const sizeMb = remainingMb(m)}
@@ -359,6 +491,29 @@ if (!system.snapshot) void loadSystem()
             </div>
           </div>
         {/if}
+      </div>
+    {/if}
+
+    {#if showSummaryPicker}
+      <div class="models-sections">
+        <div class="section-head">
+          <span class="section-title">Модель для разбора встреч</span>
+          <span class="help-text">Локальная LLM для итогов и вопросов по встречам</span>
+        </div>
+        <div class="profiles-grid two-cols">
+          {@render summaryModelCard(
+            'compact',
+            'Стандарт · Qwen3.5-9B',
+            'Быстрая компактная модель для повседневных встреч · от 16 ГиБ ОЗУ.',
+            compactSummaryModel,
+          )}
+          {@render summaryModelCard(
+            'quality',
+            'Улучшенная · Qwen4-35B',
+            'Точнее роли и сложные обсуждения (RustingStrata) · дискретная GPU, от 24 ГиБ ОЗУ.',
+            qualitySummaryModel,
+          )}
+        </div>
       </div>
     {/if}
 
@@ -588,6 +743,19 @@ if (!system.snapshot) void loadSystem()
     flex-direction: column;
     justify-content: space-between;
     gap: 10px;
+  }
+  .profile-card.active {
+    border-color: var(--accent-blue);
+    background: color-mix(in srgb, var(--accent-blue) 4%, #fff);
+  }
+  .card-progress {
+    margin-top: 8px;
+  }
+  .card-actions {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
   }
   .profile-card-foot {
     display: flex;
