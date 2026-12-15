@@ -204,3 +204,11 @@ fn fits_respects_effective_backend_context_cap() {
     };
     assert!(fits(&mut fast, &small, &CancelToken::new(), 0).unwrap());
 }
+
+#[test]
+fn quality_100k_enables_single_pass_without_changing_compact_32k() {
+    assert_eq!(single_pass_max_chars(102_400, Detail::Long), 120_000);
+    assert_eq!(single_pass_max_chars(102_400, Detail::Normal), 120_000);
+    assert_eq!(single_pass_max_chars(32_768, Detail::Long), 14_000);
+    assert_eq!(single_pass_max_chars(32_768, Detail::Short), 24_000);
+}

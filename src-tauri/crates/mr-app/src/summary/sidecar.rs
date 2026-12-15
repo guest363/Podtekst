@@ -276,6 +276,14 @@ impl SidecarBackend {
             .map_or(requested, |ceiling| requested.min(ceiling))
     }
 
+    fn slots_for(&self, n_ctx: u32) -> usize {
+        let eff = self.effective_n_ctx(n_ctx);
+        match self.engine {
+            EngineKind::RustingStrata => helpers::strata_parallel_slots(eff) as usize,
+            EngineKind::LlamaCpp => helpers::parallel_slots(eff) as usize,
+        }
+    }
+
     fn switch_to_cpu(&mut self, requested_ctx: u32) {
         self.runtime = self.fallback.take().expect("fallback checked");
         self.gpu_layers = 0;
@@ -810,7 +818,7 @@ impl SummaryBackend for SidecarBackend {
     }
 
     fn parallel_slots(&self) -> usize {
-        parallel_slots(self.effective_n_ctx(config::context_tokens())) as usize
+        self.slots_for(config::context_tokens())
     }
 
     fn generate_batch(
@@ -822,7 +830,7 @@ impl SummaryBackend for SidecarBackend {
         if reqs.is_empty() {
             return Vec::new();
         }
-        let slots = parallel_slots(self.effective_n_ctx(reqs[0].n_ctx)) as usize;
+        let slots = self.slots_for(reqs[0].n_ctx);
         if reqs.len() == 1 || slots <= 1 {
             return reqs
                 .iter()

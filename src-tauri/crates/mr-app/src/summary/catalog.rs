@@ -22,7 +22,8 @@ pub fn model_status() -> Option<mr_models::ModelStatus> {
 }
 
 fn summary_models_status_json() -> Vec<Value> {
-    let n_ctx = config::context_tokens();
+    let total_mb = crate::sysmem::total_bytes().map(|b| b / (1024 * 1024));
+    let integrated = super::gpu::cached_integrated_uma();
     mr_models::get_models_status(
         &crate::config::app_data_dir(),
         &mr_models::load_bundled_manifest(),
@@ -36,7 +37,8 @@ fn summary_models_status_json() -> Vec<Value> {
             SummaryProfile::Compact
         };
         let entry = config::summary_model_for(profile);
-        let eff_ctx = n_ctx.min(entry.context_tokens.max(8192));
+        let eff_ctx = config::context_tokens_for_profile(profile, total_mb, integrated)
+            .min(entry.context_tokens.max(8192));
         status.context_tokens = eff_ctx;
         status.ram_mb = entry.ram_mb;
         status.required_free_mb = entry.required_free_mb;

@@ -59,6 +59,18 @@ fn context_and_ram_scale_by_system_memory() {
     );
     assert_eq!(cpu_fallback_context_tokens_for(32_768, Some(4_000)), 8_192);
     assert_eq!(cpu_fallback_context_tokens_for(131_072, None), 16_384);
+    assert_eq!(
+        context_tokens_for_profile(SummaryProfile::Quality, Some(32_768), Some(false)),
+        CONTEXT_QUALITY_TOKENS
+    );
+    assert_eq!(
+        context_tokens_for_profile(SummaryProfile::Quality, Some(24_576), Some(true)),
+        CONTEXT_QUALITY_TOKENS
+    );
+    assert_eq!(
+        context_tokens_for_profile(SummaryProfile::Compact, Some(32_768), Some(false)),
+        CONTEXT_HIGH_RAM_TOKENS
+    );
 }
 
 #[test]

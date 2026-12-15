@@ -142,4 +142,9 @@ fn strata_args_enable_gpu_q8_and_disable_thinking() {
     let cpu_args = build_strata_args(Path::new("/models/q4.gguf"), 9123, "tok", 32768, false);
     assert!(!cpu_args.iter().any(|a| a == "--gpu"));
     assert!(!cpu_args.iter().any(|a| a == "--device"));
+
+    let args_100k = build_strata_args(Path::new("/models/q4.gguf"), 9123, "tok", 102_400, true);
+    assert!(args_100k.windows(2).any(|w| w == ["--ctx", "102400"]));
+    assert!(args_100k.windows(2).any(|w| w == ["--kv", "q8"]));
+    assert!(args_100k.windows(2).any(|w| w == ["--parallel", "1"]));
 }

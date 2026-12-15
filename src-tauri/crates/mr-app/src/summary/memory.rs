@@ -120,7 +120,7 @@ pub fn precheck(sidecar_loaded: bool) -> Result<GuardInfo, MemoryError> {
     let total_mb = crate::sysmem::total_bytes().map(|b| b / (1024 * 1024));
     let available_mb = crate::sysmem::available_bytes().map(|b| b / (1024 * 1024));
     let context_tokens =
-        config::context_tokens_for_ram_mb_and_uma(total_mb, super::gpu::cached_integrated_uma());
+        config::context_tokens_for_profile(profile, total_mb, super::gpu::cached_integrated_uma());
     let required_mb = config::required_free_mb_for(context_tokens);
     check_precheck_ram(
         profile,

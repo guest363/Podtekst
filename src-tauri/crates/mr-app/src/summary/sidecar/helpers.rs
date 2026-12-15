@@ -161,6 +161,16 @@ pub(super) fn build_args(
     args
 }
 
+/// В RustingStrata каждый слот `--parallel` держит собственный KV на `--ctx` токенов;
+/// на 100K-окне держим 1 слот, чтобы укладываться в 10 ГБ VRAM.
+pub(super) fn strata_parallel_slots(n_ctx: u32) -> u32 {
+    if n_ctx > config::CONTEXT_HIGH_RAM_TOKENS {
+        1
+    } else {
+        parallel_slots(n_ctx)
+    }
+}
+
 pub(super) fn build_strata_args(
     model_path: &Path,
     port: u16,
@@ -168,7 +178,7 @@ pub(super) fn build_strata_args(
     n_ctx: u32,
     use_gpu: bool,
 ) -> Vec<String> {
-    let slots = parallel_slots(n_ctx);
+    let slots = strata_parallel_slots(n_ctx);
     let mut args = vec![
         "serve".to_string(),
         "--model".to_string(),

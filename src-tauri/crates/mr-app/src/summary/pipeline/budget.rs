@@ -7,8 +7,12 @@ use super::{
 };
 
 pub(super) const REPAIR_RESERVE: u32 = 256;
+const QUALITY_SINGLE_PASS_MAX_CHARS: usize = 120_000;
 
 fn single_pass_max_chars(n_ctx: u32, detail: Detail) -> usize {
+    if n_ctx >= crate::summary::config::CONTEXT_QUALITY_TOKENS {
+        return QUALITY_SINGLE_PASS_MAX_CHARS;
+    }
     // 30K-симв. потолок проверен корпусом для Normal/Long: задачи проседали (-5 из 31),
     // поэтому для них держим 14K (map-reduce). Short ограничен 5 тезисами и помещается в 24K.
     let cap = match detail {
@@ -115,10 +119,18 @@ fn single_pass(
         return Ok(None);
     };
     let grammar = structured::single_pass_grammar(preset, ctx.detail, transcript.total_chars());
-    let max_tokens = match ctx.detail {
-        Detail::Short => 1024,
-        Detail::Normal => ctx.max_tokens.min(1792),
-        Detail::Long => ctx.max_tokens.max(2048),
+    let max_tokens = if ctx.info.n_ctx >= crate::summary::config::CONTEXT_QUALITY_TOKENS {
+        match ctx.detail {
+            Detail::Short => 1280,
+            Detail::Normal => 2816,
+            Detail::Long => 8000,
+        }
+    } else {
+        match ctx.detail {
+            Detail::Short => 1024,
+            Detail::Normal => ctx.max_tokens.min(1792),
+            Detail::Long => ctx.max_tokens.max(2048),
+        }
     };
     let mut candidate = request(ctx.info, prompt, max_tokens, grammar);
     candidate.req.temperature = 0.15;

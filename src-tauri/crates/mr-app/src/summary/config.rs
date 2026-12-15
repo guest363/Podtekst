@@ -15,6 +15,7 @@ pub const QUALITY_MODEL_ID: &str = "sum-qwen4-35b-ud-q4km";
 pub const CONTEXT_STANDARD_RAM_TOKENS: u32 = 16_384;
 pub const CONTEXT_UMA_TOKENS: u32 = 24_576;
 pub const CONTEXT_HIGH_RAM_TOKENS: u32 = 32_768;
+pub const CONTEXT_QUALITY_TOKENS: u32 = 102_400;
 pub const CPU_FALLBACK_LOW_RAM_TOKENS: u32 = 8_192;
 pub const MAX_CHARS: usize = 180_000;
 pub const MAX_SECONDS: u64 = 7200;
@@ -128,9 +129,24 @@ pub fn context_tokens_for_ram_mb_and_uma(
     }
 }
 
+pub fn context_tokens_for_profile(
+    profile: SummaryProfile,
+    total_mb: Option<u64>,
+    integrated_uma: Option<bool>,
+) -> u32 {
+    if profile == SummaryProfile::Quality {
+        return CONTEXT_QUALITY_TOKENS;
+    }
+    context_tokens_for_ram_mb_and_uma(total_mb, integrated_uma)
+}
+
 pub fn context_tokens() -> u32 {
     let total_mb = crate::sysmem::total_bytes().map(|b| b / (1024 * 1024));
-    context_tokens_for_ram_mb_and_uma(total_mb, super::gpu::cached_integrated_uma())
+    context_tokens_for_profile(
+        load().profile,
+        total_mb,
+        super::gpu::cached_integrated_uma(),
+    )
 }
 
 pub fn estimate_peak_mb_for(n_ctx: u32) -> u64 {

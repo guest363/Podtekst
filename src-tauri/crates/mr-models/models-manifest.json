@@ -351,7 +351,7 @@
       "license_url": "https://huggingface.co/Qwen",
       "source_url": "https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF",
       "description": "Локальные итоги встреч повышенного качества (Qwen4-35B-A3B + RustingStrata). 32,8 ГиБ на диске. Для ПК с дискретной видеокартой и ОЗУ от 24 ГиБ.",
-      "context_tokens": 32768,
+      "context_tokens": 102400,
       "ram_mb": 21504,
       "required_free_mb": 16384,
       "min_system_ram_mb": 24576
