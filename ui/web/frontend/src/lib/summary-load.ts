@@ -301,6 +301,15 @@ const handleSummaryEvent = (evt: unknown): void => {
 const markStaleFromTranscript = (): void => {
   if (transcript.rev) summaryState.sourceRev = transcript.rev
   else summaryState.sourceRev = ''
+  if (
+    summaryState.file &&
+    (summaryState.blockReason === 'no_text' ||
+      summaryState.blockReason === 'too_short' ||
+      summaryState.blockReason === 'transcribing')
+  ) {
+    void loadSummary(summaryState.file, { silent: true })
+    return
+  }
   if (summaryState.record) {
     summaryState.stale = true
     return
@@ -319,9 +328,13 @@ const markStaleFromTranscript = (): void => {
 on('summary-event', handleSummaryEvent)
 on('transcript-edited', markStaleFromTranscript)
 on('models-changed', () => {
+  if (settings.summaryFeature === true) {
+    void loadSummarySettings().catch(() => {})
+  }
   if (!summaryState.file) return
   if (
     summaryState.blockReason === 'model_missing' ||
+    summaryState.blockReason === 'model_download' ||
     summaryState.model?.is_installed === false ||
     summaryState.reranker?.is_installed === false
   ) {

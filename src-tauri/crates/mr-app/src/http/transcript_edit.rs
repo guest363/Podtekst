@@ -4,7 +4,7 @@ use serde_json::{json, Value};
 
 use super::json_response;
 use super::media::inside_save_dir;
-use super::people::same_name;
+use super::people::{consolidate_speakers_info, same_name};
 use crate::config::save_dir;
 use crate::transcribe::{report, Utterance};
 
@@ -350,57 +350,7 @@ fn apply_edit(data: &mut Value, body: &Value) -> Result<(), String> {
             }));
         }
     }
-    for info in speakers_info {
-        let name = info["name"].as_str().unwrap_or("");
-        let matching: Vec<&Value> = utterances
-            .iter()
-            .filter(|u| u["speaker"].as_str() == Some(name))
-            .collect();
-        let count = matching.len();
-        let speech: f64 = matching
-            .iter()
-            .map(|u| {
-                let start = u["start"].as_f64().unwrap_or(0.0);
-                (u["end"].as_f64().unwrap_or(start) - start).max(0.0)
-            })
-            .sum();
-        info["utterances_count"] = json!(count);
-        info["total_speech_sec"] = json!(speech);
-
-        // У откреплённого спикера генерируем сэмплы из его реплик для прослушивания и биометрии
-        let has_samples = info
-            .get("samples")
-            .and_then(|s| s.as_array())
-            .is_some_and(|a| !a.is_empty())
-            || info.get("sample").is_some();
-        if !has_samples && !matching.is_empty() {
-            let samples: Vec<Value> = matching
-                .iter()
-                .take(3)
-                .map(|u| {
-                    let start = u["start"].as_f64().unwrap_or(0.0);
-                    let end = u["end"].as_f64().unwrap_or(start);
-                    let dur = (end - start).max(0.0);
-                    let text = u["text"].as_str().unwrap_or("");
-                    let ch = u.get("channel").and_then(|c| c.as_i64());
-                    json!({
-                        "start": start,
-                        "end": end,
-                        "dur": dur,
-                        "text": text,
-                        "full_text": text,
-                        "channel": ch,
-                    })
-                })
-                .collect();
-            if !samples.is_empty() {
-                if info.get("sample").is_none() {
-                    info["sample"] = samples[0].clone();
-                }
-                info["samples"] = json!(samples);
-            }
-        }
-    }
+    consolidate_speakers_info(speakers_info, utterances);
     // Null/отсутствие — как у meta: IndexMut у Value авто-создаёт объект только
     // для Null, а число/строка в stats у чужого файла роняли поток запроса.
     if data.get("stats").is_none_or(Value::is_null) {
@@ -437,7 +387,8 @@ mod tests {
         .unwrap();
         assert_eq!(data["utterances"][0]["text"], "Новый\nтекст");
         assert_eq!(data["meta"]["speakers"], json!(["Спикер 2"]));
-        assert_eq!(data["meta"]["speakers_info"][1]["utterances_count"], 2);
+        assert_eq!(data["meta"]["speakers_info"].as_array().unwrap().len(), 1);
+        assert_eq!(data["meta"]["speakers_info"][0]["utterances_count"], 2);
 
         apply_edit(
             &mut data,
@@ -450,17 +401,65 @@ mod tests {
             .iter()
             .all(|u| u["speaker"] == "Ведущий"));
         assert_eq!(data["stats"]["words"], 3);
-        assert_eq!(data["meta"]["speakers_info"][1]["total_speech_sec"], 5.0);
+        assert_eq!(data["meta"]["speakers_info"][0]["total_speech_sec"], 5.0);
 
-        data["meta"]["speakers_info"][1]["matched"] = json!(true);
-        data["meta"]["speakers_info"][1]["matched_name"] = json!("Ведущий");
+        data["meta"]["speakers_info"][0]["matched"] = json!(true);
+        data["meta"]["speakers_info"][0]["matched_name"] = json!("Ведущий");
         apply_edit(
             &mut data,
             &json!({"old_speaker": "Ведущий", "speaker": "Ведущий", "unmatch": true}),
         )
         .unwrap();
-        assert_eq!(data["meta"]["speakers_info"][1]["matched"], json!(false));
-        assert!(data["meta"]["speakers_info"][1]["matched_name"].is_null());
+        assert_eq!(data["meta"]["speakers_info"][0]["matched"], json!(false));
+        assert!(data["meta"]["speakers_info"][0]["matched_name"].is_null());
+    }
+
+    #[test]
+    fn global_rename_merges_duplicate_cards_without_double_count() {
+        for matched_first in [true, false] {
+            let cards = if matched_first {
+                vec![
+                    json!({"name": "Участник 1", "matched": true, "matched_name": "Участник 1", "utterances_count": 1, "total_speech_sec": 2.0}),
+                    json!({"name": "Собеседник 1", "matched": false, "utterances_count": 1, "total_speech_sec": 3.0}),
+                    json!({"name": "Собеседник 2", "matched": false, "utterances_count": 1, "total_speech_sec": 1.0}),
+                ]
+            } else {
+                vec![
+                    json!({"name": "Собеседник 1", "matched": false, "utterances_count": 1, "total_speech_sec": 3.0}),
+                    json!({"name": "Участник 1", "matched": true, "matched_name": "Участник 1", "utterances_count": 1, "total_speech_sec": 2.0}),
+                    json!({"name": "Собеседник 2", "matched": false, "utterances_count": 1, "total_speech_sec": 1.0}),
+                ]
+            };
+            let mut data = json!({
+                "meta": {
+                    "speakers": ["Участник 1", "Собеседник 1", "Собеседник 2"],
+                    "speakers_info": cards
+                },
+                "stats": {},
+                "utterances": [
+                    {"start": 0.0, "end": 2.0, "speaker": "Участник 1", "text": "один"},
+                    {"start": 2.0, "end": 5.0, "speaker": "Собеседник 1", "text": "два"},
+                    {"start": 5.0, "end": 6.0, "speaker": "Собеседник 2", "text": "три"}
+                ]
+            });
+
+            apply_edit(
+                &mut data,
+                &json!({"old_speaker": "Собеседник 1", "speaker": "Участник 1"}),
+            )
+            .unwrap();
+
+            let merged = data["meta"]["speakers_info"].as_array().unwrap();
+            assert_eq!(merged.len(), 2, "matched_first={matched_first}: {merged:?}");
+            let u1 = merged
+                .iter()
+                .find(|c| c["name"] == "Участник 1")
+                .expect("карточка Участник 1");
+            assert_eq!(u1["matched"], true);
+            assert_eq!(u1["matched_name"], "Участник 1");
+            assert_eq!(u1["utterances_count"], 2);
+            assert_eq!(u1["total_speech_sec"], 5.0);
+        }
     }
 
     #[test]

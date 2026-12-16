@@ -224,7 +224,7 @@ const removePerson = async (name: string, packId: string): Promise<void> => {
           <span class="count-badge">{peopleState.list.length}</span>
         {/if}
       </div>
-      {#if settings.packs.length > 1}
+      {#if peopleState.packs.length > 1}
         <div class="seg-bar people-seg" role="tablist" aria-label="Подразделы участников">
           <button
             type="button"
@@ -242,13 +242,13 @@ const removePerson = async (name: string, packId: string): Promise<void> => {
             aria-selected={subTab === 'packs'}
             onclick={() => (subTab = 'packs')}
           >
-            Голосовые пакеты ({settings.packs.length})
+            Голосовые пакеты ({peopleState.packs.length})
           </button>
         </div>
       {/if}
     </div>
     <div class="row-start">
-      {#if settings.packs.length <= 1}
+      {#if peopleState.packs.length <= 1}
         <button
           type="button"
           class="btn-secondary"
@@ -592,10 +592,10 @@ const removePerson = async (name: string, packId: string): Promise<void> => {
         />
       </div>
       <div class="recordings-list" id="packsListSettings">
-        {#if settings.packs.length === 0}
+        {#if peopleState.packs.length === 0}
           <div class="empty-note">Пакетов пока нет. Создайте первый кнопкой выше.</div>
         {:else}
-          {#each settings.packs as p (p.id)}
+          {#each peopleState.packs as p (p.id)}
             <div class="rec-item">
               <div class="rec-info">
                 <span class="rec-name">{p.name}</span>

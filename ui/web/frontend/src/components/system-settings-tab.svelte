@@ -32,7 +32,7 @@ const problemChecks = $derived(
   system.checks.filter((check) => check.status === 'warn' || check.status === 'error'),
 )
 const visibleJournal = $derived(journalExpanded ? system.journal : system.journal.slice(0, 5))
-const unacknowledged = $derived(system.unacknowledged || snap?.crashes?.count || 0)
+const unacknowledged = $derived(system.unacknowledged)
 const journalTotal = $derived(system.journalTotal || snap?.journal?.count || 0)
 const freeBytes = $derived(snap?.disk?.free_bytes ?? 0)
 const totalBytes = $derived(snap?.disk?.total_bytes ?? 0)

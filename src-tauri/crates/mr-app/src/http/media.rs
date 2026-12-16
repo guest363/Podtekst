@@ -110,32 +110,7 @@ fn speakers_count_cached(path: &Path, len: u64, mtime: u64) -> u64 {
                     return 0.0;
                 }
             };
-            let meta = data.get("meta");
-            let count = meta
-                .and_then(|m| m.get("speakers_info"))
-                .and_then(|s| s.as_array())
-                .map(|a| a.len())
-                .unwrap_or(0)
-                .max(
-                    meta.and_then(|m| m.get("speakers"))
-                        .and_then(|s| s.as_array())
-                        .map(|a| a.len())
-                        .unwrap_or(0),
-                );
-            if count > 0 {
-                count as f64
-            } else {
-                data.get("utterances")
-                    .and_then(|u| u.as_array())
-                    .map(|arr| {
-                        let set: std::collections::HashSet<_> = arr
-                            .iter()
-                            .filter_map(|x| x.get("speaker").and_then(|s| s.as_str()))
-                            .collect();
-                        set.len()
-                    })
-                    .unwrap_or(0) as f64
-            }
+            super::people::count_unique_speakers(&data) as f64
         },
     ) as u64
 }

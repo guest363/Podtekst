@@ -347,16 +347,143 @@ fn rename_updates_both_cards_and_skips_missing_source() {
         .map(|u| u["speaker"].as_str().unwrap_or(""))
         .collect();
     assert_eq!(speakers, vec!["Сергей Петров", "Сергей Петров"]);
-    assert!(state["speakers_info"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .all(|c| c["name"] == "Сергей Петров"));
+    let cards = state["speakers_info"].as_array().unwrap();
+    assert_eq!(cards.len(), 1);
+    assert_eq!(cards[0]["name"], "Сергей Петров");
+    assert_eq!(cards[0]["utterances_count"], 2);
     let md = std::fs::read_to_string(dir.join("meeting.md")).unwrap();
     assert!(
         md.contains("Сергей Петров") && !md.contains("Собеседник 1"),
         "{md}"
     );
+}
+
+#[test]
+fn rename_merges_three_unrecognized_into_two_recognized() {
+    let env = crate::TempDataDir::new("rename-3-to-2");
+    let dir = env.path();
+    let audio = dir.join("meeting.wav");
+    std::fs::write(&audio, b"").unwrap();
+    let data = json!({
+        "meta": {
+            "speakers": ["Собеседник 1", "Собеседник 2", "Собеседник 3"],
+            "speakers_info": [
+                {
+                    "name": "Собеседник 1",
+                    "matched": false,
+                    "utterances_count": 1,
+                    "total_speech_sec": 2.0,
+                    "samples": [{"start": 0.0, "end": 2.0, "dur": 2.0, "text": "фраза один", "channel": 1}]
+                },
+                {
+                    "name": "Собеседник 2",
+                    "matched": false,
+                    "utterances_count": 1,
+                    "total_speech_sec": 3.0,
+                    "samples": [
+                        {"start": 2.0, "end": 5.0, "dur": 3.0, "text": "фраза два", "channel": 1},
+                        {"start": 0.0, "end": 2.0, "dur": 2.0, "text": "фраза один", "channel": 1}
+                    ]
+                },
+                {
+                    "name": "Собеседник 3",
+                    "matched": false,
+                    "utterances_count": 1,
+                    "total_speech_sec": 4.0,
+                    "samples": [{"start": 5.0, "end": 9.0, "dur": 4.0, "text": "фраза три", "channel": 0}]
+                }
+            ]
+        },
+        "utterances": [
+            {"start": 0.0, "end": 2.0, "text": "фраза один", "speaker": "Собеседник 1", "channel": 1},
+            {"start": 2.0, "end": 5.0, "text": "фраза два", "speaker": "Собеседник 2", "channel": 1},
+            {"start": 5.0, "end": 9.0, "text": "фраза три", "speaker": "Собеседник 3", "channel": 0}
+        ],
+        "stats": {}
+    });
+    std::fs::write(
+        dir.join("meeting.transcript.json"),
+        serde_json::to_string_pretty(&data).unwrap(),
+    )
+    .unwrap();
+
+    let state = rename_speaker_in_files(&audio, "Участник 1", Some("Собеседник 1"))
+        .expect("первое переименование");
+    assert_eq!(state["speakers_info"].as_array().unwrap().len(), 3);
+
+    let state = rename_speaker_in_files(&audio, "Участник 1", Some("Собеседник 2"))
+        .expect("слияние двух кластеров");
+    assert_eq!(state["speakers_info"].as_array().unwrap().len(), 2);
+
+    let state = rename_speaker_in_files(&audio, "Участник 2", Some("Собеседник 3"))
+        .expect("третий кластер");
+    let cards = state["speakers_info"].as_array().unwrap();
+    assert_eq!(cards.len(), 2);
+    assert!(cards.iter().all(|c| c["matched"] == true));
+    assert_eq!(cards[0]["name"], "Участник 1");
+    assert_eq!(cards[0]["utterances_count"], 2);
+    assert_eq!(cards[0]["total_speech_sec"], 5.0);
+    assert_eq!(cards[0]["samples"].as_array().unwrap().len(), 2);
+    assert_eq!(cards[1]["name"], "Участник 2");
+    assert_eq!(cards[1]["utterances_count"], 1);
+    assert_eq!(cards[1]["total_speech_sec"], 4.0);
+
+    let saved: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(dir.join("meeting.transcript.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        saved["meta"]["speakers"],
+        json!(["Участник 1", "Участник 2"])
+    );
+}
+
+#[test]
+fn count_unique_speakers_dedupes_and_skips_empty_cards() {
+    let dupes = json!({
+        "meta": {
+            "speakers": ["Участник 1", "Участник 2"],
+            "speakers_info": [
+                {"name": "Участник 1", "matched": true, "matched_name": "Участник 1", "utterances_count": 2},
+                {"name": "Спикер 2", "matched": true, "matched_name": "Участник 1", "utterances_count": 1},
+                {"name": "Участник 2", "matched": false, "utterances_count": 1}
+            ]
+        },
+        "utterances": [
+            {"start": 0.0, "end": 1.0, "speaker": "Участник 1", "text": "а"}
+        ]
+    });
+    assert_eq!(super::count_unique_speakers(&dupes), 2);
+
+    let with_empty = json!({
+        "meta": {
+            "speakers_info": [
+                {"name": "Участник 1", "utterances_count": 2},
+                {"name": "Пустой", "utterances_count": 0},
+                {"name": "Участник 2", "utterances_count": 1}
+            ]
+        },
+        "utterances": [
+            {"start": 0.0, "end": 1.0, "speaker": "Участник 1", "text": "а"}
+        ]
+    });
+    assert_eq!(super::count_unique_speakers(&with_empty), 2);
+
+    let speakers_only = json!({
+        "meta": {"speakers": ["Участник 1", "участник 1", "Участник 2"]},
+        "utterances": []
+    });
+    assert_eq!(super::count_unique_speakers(&speakers_only), 2);
+
+    let utts_only = json!({
+        "meta": {},
+        "utterances": [
+            {"speaker": "Участник 1", "text": "а"},
+            {"speaker": "участник 1", "text": "б"},
+            {"speaker": "Участник 2", "text": "в"}
+        ]
+    });
+    assert_eq!(super::count_unique_speakers(&utts_only), 2);
 }
 
 #[test]

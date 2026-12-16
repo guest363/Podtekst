@@ -296,8 +296,9 @@ export const loadSystem = async (): Promise<void> => {
     const snap = d.system ?? d.snapshot ?? d
     system.snapshot = snap
     const crashes = snap.crashes
-    if (crashes && typeof crashes.unacknowledged === 'number') {
-      system.unacknowledged = crashes.unacknowledged
+    const unacked = crashes?.unacknowledged ?? crashes?.count
+    if (typeof unacked === 'number') {
+      system.unacknowledged = unacked
     }
   } catch (e) {
     system.error = isAbortError(e) ? 'Сервер не ответил вовремя' : errText(e)
@@ -422,6 +423,12 @@ export const ackCrash = async (id: string | null = null): Promise<void> => {
     } else {
       system.crashes = []
       system.unacknowledged = 0
+    }
+    if (system.snapshot?.crashes) {
+      system.snapshot.crashes.count = system.unacknowledged
+    }
+    if (system.summary) {
+      void runChecks(false)
     }
   } catch (e) {
     toast(`Не удалось скрыть сбой: ${errText(e)}`, 'error')

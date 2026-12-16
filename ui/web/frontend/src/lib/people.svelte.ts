@@ -90,7 +90,17 @@ export const loadVoiceDetail = async (name: string): Promise<boolean> => {
     const d = await readJsonSafe<VoiceDetailResponse>(r)
     if (!d.ok) {
       // 404 — штатное состояние «голосов больше нет» после удаления образцов.
-      if (r.status !== 404) toast(d.error || 'Не удалось загрузить голоса', 'error')
+      if (r.status === 404) {
+        peopleState.voiceDetail = {
+          name,
+          pack_id: '',
+          samples_count: 0,
+          prototypes: [],
+        }
+      } else {
+        peopleState.voiceDetailName = ''
+        toast(d.error || 'Не удалось загрузить голоса', 'error')
+      }
       return false
     }
     peopleState.voiceDetail = {
@@ -101,6 +111,7 @@ export const loadVoiceDetail = async (name: string): Promise<boolean> => {
     }
     return true
   } catch (e) {
+    peopleState.voiceDetailName = ''
     toast(`Не удалось загрузить голоса: ${errText(e)}`, 'error')
     return false
   }

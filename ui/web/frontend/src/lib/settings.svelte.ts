@@ -1,8 +1,9 @@
 import type { ModelInfo, SummarySettingsResponse, Voicepack } from './api'
 import { readJsonSafe } from './api'
 import { errText, isRecord } from './guards.ts'
-import { loadPeople } from './people.svelte.ts'
+import { loadPeople, peopleState } from './people.svelte.ts'
 import { summaryState } from './summary-state.svelte.ts'
+import { loadSystem, runChecks, system } from './system.svelte.ts'
 import { toast, toastConfirm } from './toast.svelte.ts'
 
 export type AutoDetectMode = 'off' | 'notify' | 'auto'
@@ -48,7 +49,6 @@ type ImportPackResponse = { ok?: boolean; pack?: { name?: string }; error?: stri
 type OkResponse = { ok?: boolean; error?: string; code?: string }
 
 type SettingsState = {
-  packs: Voicepack[]
   models: ModelInfo[]
   newPackName: string
   recordMode: 'split' | 'mix'
@@ -71,7 +71,6 @@ type SettingsState = {
 }
 
 export const settings: SettingsState = $state({
-  packs: [],
   models: [],
   newPackName: '',
   recordMode: 'split',
@@ -430,6 +429,8 @@ export const downloadFfmpeg = async (force = false): Promise<void> => {
     failCount = 0
     if (!ffmpeg.downloading) {
       stopPoll()
+      void loadSystem()
+      if (system.summary) void runChecks(false)
       if (ffmpeg.available && !ffmpeg.error) toast('ffmpeg готов к работе')
       return
     }
@@ -451,7 +452,7 @@ export const loadVoicePacks = async (): Promise<void> => {
     const r = await fetch('/api/voicepacks')
     const d = await readJsonSafe<VoicepacksResponse>(r)
     // Ошибку чтения не превращаем в «пакетов нет»: список остаётся прежним.
-    if (d.ok && d.packs) settings.packs = d.packs
+    if (d.ok && d.packs) peopleState.packs = d.packs
   } catch {}
 }
 
@@ -602,6 +603,9 @@ export const deletePack = (p: Voicepack): void => {
             return
           }
           toast(`Пакет «${p.name}» удалён`)
+          if (peopleState.selectedPackFilter === p.id) {
+            peopleState.selectedPackFilter = 'all'
+          }
           await loadVoicePacks()
           await loadPeople()
         } catch (e) {

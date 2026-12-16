@@ -1,6 +1,7 @@
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
-use serde_json::json;
+use serde_json::{json, Value};
 
 use super::lists::{people_json_files, same_name};
 use super::lock_voiceprints;
@@ -116,6 +117,241 @@ pub(super) fn clear_matched_in_transcript(audio: &Path, name: &str) {
     }
 }
 
+fn non_empty_str<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
+    value
+        .get(key)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+fn speaker_card_key(info: &Value) -> Option<String> {
+    non_empty_str(info, "matched_name")
+        .or_else(|| non_empty_str(info, "name"))
+        .map(str::to_lowercase)
+}
+
+fn card_samples(info: &Value) -> Vec<Value> {
+    if let Some(arr) = info.get("samples").and_then(Value::as_array) {
+        if !arr.is_empty() {
+            return arr.clone();
+        }
+    }
+    if let Some(sample) = info.get("sample").filter(|v| !v.is_null()) {
+        return vec![sample.clone()];
+    }
+    Vec::new()
+}
+
+fn push_alias(aliases: &mut Vec<String>, candidate: Option<&str>) {
+    let Some(name) = candidate.map(str::trim).filter(|s| !s.is_empty()) else {
+        return;
+    };
+    if !aliases.iter().any(|existing| same_name(existing, name)) {
+        aliases.push(name.to_string());
+    }
+}
+
+fn merge_speaker_card(dst: &mut Value, src: &Value) {
+    let mut merged_samples = card_samples(dst);
+    let mut seen_texts: HashSet<String> = merged_samples
+        .iter()
+        .filter_map(|s| non_empty_str(s, "text").map(str::to_lowercase))
+        .collect();
+    for sample in card_samples(src) {
+        let text = non_empty_str(&sample, "text").map(str::to_lowercase);
+        if text.as_ref().is_some_and(|t| seen_texts.contains(t)) {
+            continue;
+        }
+        if let Some(t) = text {
+            seen_texts.insert(t);
+        }
+        merged_samples.push(sample);
+    }
+    if !merged_samples.is_empty() {
+        if dst.get("sample").is_none_or(Value::is_null) {
+            dst["sample"] = merged_samples[0].clone();
+        }
+        dst["samples"] = json!(merged_samples);
+    }
+
+    if src.get("matched").and_then(Value::as_bool) == Some(true) {
+        dst["matched"] = json!(true);
+        for key in ["matched_name", "matched_pack_id", "matched_pack_name"] {
+            if non_empty_str(dst, key).is_none() {
+                if let Some(val) = non_empty_str(src, key) {
+                    dst[key] = json!(val);
+                }
+            }
+        }
+        let dst_sim = dst.get("similarity").and_then(Value::as_f64).unwrap_or(0.0);
+        let src_sim = src.get("similarity").and_then(Value::as_f64).unwrap_or(0.0);
+        if src_sim > dst_sim {
+            dst["similarity"] = json!(src_sim);
+        }
+    }
+
+    if dst
+        .get("embedding")
+        .and_then(Value::as_array)
+        .is_none_or(Vec::is_empty)
+    {
+        if let Some(emb) = src
+            .get("embedding")
+            .filter(|v| v.as_array().is_some_and(|arr| !arr.is_empty()))
+        {
+            dst["embedding"] = emb.clone();
+        }
+    }
+    if dst
+        .get("candidates")
+        .and_then(Value::as_array)
+        .is_none_or(Vec::is_empty)
+    {
+        if let Some(candidates) = src
+            .get("candidates")
+            .filter(|v| v.as_array().is_some_and(|arr| !arr.is_empty()))
+        {
+            dst["candidates"] = candidates.clone();
+        }
+    }
+
+    if dst.get("channel") != src.get("channel") {
+        dst["channel"] = Value::Null;
+    }
+}
+
+pub(crate) fn consolidate_speakers_info(speakers_info: &mut Vec<Value>, utterances: &[Value]) {
+    let mut order: Vec<String> = Vec::new();
+    let mut grouped: HashMap<String, (Value, Vec<String>)> = HashMap::new();
+
+    for info in speakers_info.drain(..) {
+        let key = speaker_card_key(&info).unwrap_or_else(|| "спикер".to_string());
+        let name = non_empty_str(&info, "name").map(str::to_string);
+        let matched_name = non_empty_str(&info, "matched_name").map(str::to_string);
+        if let Some((dst, aliases)) = grouped.get_mut(&key) {
+            merge_speaker_card(dst, &info);
+            push_alias(aliases, name.as_deref());
+            push_alias(aliases, matched_name.as_deref());
+        } else {
+            let mut aliases = Vec::new();
+            push_alias(&mut aliases, name.as_deref());
+            push_alias(&mut aliases, matched_name.as_deref());
+            order.push(key.clone());
+            grouped.insert(key, (info, aliases));
+        }
+    }
+
+    for key in order {
+        let Some((mut info, aliases)) = grouped.remove(&key) else {
+            continue;
+        };
+        if utterances.is_empty() {
+            speakers_info.push(info);
+            continue;
+        }
+        let matching: Vec<&Value> = utterances
+            .iter()
+            .filter(|u| {
+                u.get("speaker")
+                    .and_then(Value::as_str)
+                    .is_some_and(|spk| aliases.iter().any(|alias| same_name(spk, alias)))
+            })
+            .collect();
+        if matching.is_empty() {
+            continue;
+        }
+        let speech: f64 = matching
+            .iter()
+            .map(|u| {
+                let start = u.get("start").and_then(Value::as_f64).unwrap_or(0.0);
+                let end = u.get("end").and_then(Value::as_f64).unwrap_or(start);
+                (end - start).max(0.0)
+            })
+            .sum();
+        info["utterances_count"] = json!(matching.len());
+        info["total_speech_sec"] = json!((speech * 10.0).round() / 10.0);
+
+        if card_samples(&info).is_empty() {
+            let samples: Vec<Value> = matching
+                .iter()
+                .take(3)
+                .map(|u| {
+                    let start = u.get("start").and_then(Value::as_f64).unwrap_or(0.0);
+                    let end = u.get("end").and_then(Value::as_f64).unwrap_or(start);
+                    let dur = (end - start).max(0.0);
+                    let text = u.get("text").and_then(Value::as_str).unwrap_or("");
+                    let ch = u.get("channel").and_then(Value::as_i64);
+                    json!({
+                        "start": start,
+                        "end": end,
+                        "dur": dur,
+                        "text": text,
+                        "full_text": text,
+                        "channel": ch,
+                    })
+                })
+                .collect();
+            if !samples.is_empty() {
+                if info.get("sample").is_none_or(Value::is_null) {
+                    info["sample"] = samples[0].clone();
+                }
+                info["samples"] = json!(samples);
+            }
+        }
+        speakers_info.push(info);
+    }
+}
+
+pub(crate) fn count_unique_speakers(data: &Value) -> usize {
+    let has_utterances = data
+        .get("utterances")
+        .and_then(Value::as_array)
+        .is_some_and(|u| !u.is_empty());
+    if let Some(arr) = data
+        .get("meta")
+        .and_then(|m| m.get("speakers_info"))
+        .and_then(Value::as_array)
+    {
+        let keys: HashSet<String> = arr
+            .iter()
+            .filter(|info| {
+                !has_utterances || info.get("utterances_count").and_then(Value::as_u64) != Some(0)
+            })
+            .filter_map(speaker_card_key)
+            .collect();
+        if !keys.is_empty() {
+            return keys.len();
+        }
+    }
+    if let Some(arr) = data
+        .get("meta")
+        .and_then(|m| m.get("speakers"))
+        .and_then(Value::as_array)
+    {
+        let keys: HashSet<String> = arr
+            .iter()
+            .filter_map(Value::as_str)
+            .map(|s| s.trim().to_lowercase())
+            .filter(|s| !s.is_empty())
+            .collect();
+        if !keys.is_empty() {
+            return keys.len();
+        }
+    }
+    data.get("utterances")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|u| u.get("speaker").and_then(Value::as_str))
+                .map(|s| s.trim().to_lowercase())
+                .filter(|s| !s.is_empty())
+                .collect::<HashSet<String>>()
+                .len()
+        })
+        .unwrap_or(0)
+}
+
 pub(super) fn rename_speaker_in_files(
     audio: &Path,
     new_name: &str,
@@ -198,7 +434,12 @@ pub(super) fn rename_speaker_in_files(
         }
         let mut deduped: Vec<serde_json::Value> = Vec::new();
         for s in list.drain(..) {
-            if !deduped.contains(&s) {
+            let dup = s.as_str().is_some_and(|name| {
+                deduped
+                    .iter()
+                    .any(|prev| prev.as_str().is_some_and(|p| same_name(p, name)))
+            });
+            if !dup {
                 deduped.push(s);
             }
         }
@@ -214,6 +455,18 @@ pub(super) fn rename_speaker_in_files(
                 u["speaker"] = json!(new_name);
             }
         }
+    }
+    let utterances_snapshot = data
+        .get("utterances")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    if let Some(arr) = data
+        .get_mut("meta")
+        .and_then(|m| m.get_mut("speakers_info"))
+        .and_then(Value::as_array_mut)
+    {
+        consolidate_speakers_info(arr, &utterances_snapshot);
     }
     let _ = write_atomic(
         &json_p,

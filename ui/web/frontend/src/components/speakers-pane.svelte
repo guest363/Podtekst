@@ -1,6 +1,6 @@
 <script lang="ts">
 import { onDestroy, tick } from 'svelte'
-import type { SpeakerInfo, SpeakerSample, SpeechMetrics, TranscriptData } from '../lib/api'
+import type { SpeakerSample, SpeechMetrics, TranscriptData } from '../lib/api'
 import { baseName, encPath, fmtClockShort, readJsonSafe, speakerColor } from '../lib/api'
 import { errText } from '../lib/guards.ts'
 import { peopleState } from '../lib/people.svelte.ts'
@@ -8,76 +8,18 @@ import { toast } from '../lib/toast.svelte.ts'
 import {
   applyTranscriptState,
   editTranscript,
+  type NormalizedSpeaker,
   saveSpeakerVoiceprint,
   transcript,
 } from '../lib/transcript.svelte.ts'
 import { emit, ui } from '../lib/ui.svelte.ts'
 
 type Props = {
-  speakers: SpeakerInfo[]
+  speakers: NormalizedSpeaker[]
   metrics?: SpeechMetrics | null
   onseek?: (sec: number) => void
 }
 let { speakers, metrics = null, onseek }: Props = $props()
-
-type MergedSpeaker = Omit<SpeakerInfo, 'samples'> & { key: string; samples: SpeakerSample[] }
-
-// Один человек — одна карточка: кластеры с одинаковым именем (микрофон/система)
-// объединяем, семплы склеиваем без дублей.
-let mergedSpeakers = $derived.by((): MergedSpeaker[] => {
-  const byKey = new Map<string, MergedSpeaker>()
-  for (const spk of speakers) {
-    const key = String(spk.matched_name || spk.name || 'Спикер')
-      .trim()
-      .toLowerCase()
-    let own = spk.samples?.length ? spk.samples : spk.sample ? [spk.sample] : []
-    if (own.length === 0 && transcript.utterances.length > 0) {
-      own = transcript.utterances
-        .filter((u) => (u.speaker || '') === (spk.name || ''))
-        .slice(0, 3)
-        .map((u) => {
-          const end = u.end ?? u.start
-          return {
-            start: u.start,
-            end,
-            dur: Math.max(0, end - u.start),
-            text: u.text,
-            full_text: u.text,
-            channel: u.channel,
-          }
-        })
-    }
-    const cur = byKey.get(key)
-    if (!cur) {
-      byKey.set(key, { ...spk, key, samples: [...own] })
-      continue
-    }
-    // Одинаковые фразы приходят из микрофона и системы с разбегом в доли секунды.
-    const seen = new Set(
-      cur.samples.map((s) => (s.text || '').trim().toLowerCase()).filter(Boolean),
-    )
-    for (const s of own) {
-      const text = (s.text || '').trim().toLowerCase()
-      if (text && seen.has(text)) continue
-      cur.samples.push(s)
-      if (text) seen.add(text)
-    }
-    cur.utterances_count = (cur.utterances_count || 0) + (spk.utterances_count || 0)
-    if (spk.matched) {
-      cur.matched = true
-      cur.matched_name = spk.matched_name || cur.matched_name
-      cur.matched_pack_id = spk.matched_pack_id || cur.matched_pack_id
-      cur.matched_pack_name = spk.matched_pack_name || cur.matched_pack_name
-    }
-    if (!cur.embedding && spk.embedding) cur.embedding = spk.embedding
-    if ((!cur.candidates || cur.candidates.length === 0) && spk.candidates?.length) {
-      cur.candidates = spk.candidates
-    }
-  }
-  return [...byKey.values()].filter(
-    (spk) => (spk.utterances_count ?? 0) > 0 || (spk.samples?.length ?? 0) > 0,
-  )
-})
 
 let playingKey = $state('')
 let sampleAudio: HTMLAudioElement | null = null
@@ -101,7 +43,7 @@ let shareById = $derived.by((): Map<string, number> => {
   return out
 })
 
-const speechShare = (spk: MergedSpeaker, displayName: string): number | null => {
+const speechShare = (spk: NormalizedSpeaker, displayName: string): number | null => {
   const byName = shareByName.get(displayName.trim().toLowerCase())
   if (byName !== undefined) return byName
   if (spk.id) {
@@ -212,7 +154,7 @@ const unmatchSpeaker = async (speakerName: string, spkKey: string): Promise<void
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
-        audio_file: ui.currentTranscriptPath,
+        file: ui.currentTranscriptPath,
         old_speaker: speakerName,
         speaker: speakerName,
         unmatch: true,
@@ -291,9 +233,9 @@ $effect(() => {
   showAltCandidates = {}
 })
 
-const isCardExpanded = (spk: MergedSpeaker): boolean => expandedCards[spk.key] ?? !spk.matched
+const isCardExpanded = (spk: NormalizedSpeaker): boolean => expandedCards[spk.key] ?? !spk.matched
 
-const toggleCardExpanded = (spk: MergedSpeaker): void => {
+const toggleCardExpanded = (spk: NormalizedSpeaker): void => {
   const next = !isCardExpanded(spk)
   expandedCards[spk.key] = next
   if (!next) {
@@ -308,7 +250,7 @@ const toggleAltCandidates = (key: string): void => {
 
 type VisibleCandidate = { name: string; packId?: string; label: string }
 
-const getVisibleCandidates = (spk: MergedSpeaker, displayName: string): VisibleCandidate[] => {
+const getVisibleCandidates = (spk: NormalizedSpeaker, displayName: string): VisibleCandidate[] => {
   const list = (spk.candidates ?? []).slice(0, 4).map((c) => {
     const name = Array.isArray(c) ? String(c[0]) : c.name
     const sim = Array.isArray(c) ? Number(c[1]) : c.similarity
@@ -384,7 +326,7 @@ const closeDropdown = (): void => {
 let currentInputVal = $derived.by(() => {
   if (!activeDropdown) return ''
   const k = activeDropdown.spkKey
-  return (inputValues[k] ?? mergedSpeakers.find((s) => s.key === k)?.matched_name ?? '').trim()
+  return (inputValues[k] ?? speakers.find((s) => s.key === k)?.matched_name ?? '').trim()
 })
 
 let filteredPeople = $derived.by(() => {
@@ -401,7 +343,7 @@ let otherSpeakersInMeeting = $derived.by(() => {
   const activeKey = activeDropdown.spkKey
   const q = currentInputVal.toLowerCase()
   const peopleNames = new Set(peopleState.list.map((p) => p.name.toLowerCase()))
-  return mergedSpeakers
+  return speakers
     .filter((s) => s.key !== activeKey)
     .filter((s) => {
       const name = (s.matched_name || s.name || 'Спикер').trim()
@@ -493,10 +435,10 @@ const onInputKey = (e: KeyboardEvent, btn: HTMLButtonElement | null): void => {
 <aside class="transcript-speakers">
   <div class="pane-title">Спикеры</div>
   <div class="speakers-deck">
-    {#if mergedSpeakers.length === 0}
+    {#if speakers.length === 0}
       <div class="empty-note">Спикеры появятся после расшифровки</div>
     {:else}
-      {#each mergedSpeakers as spk (spk.key)}
+      {#each speakers as spk (spk.key)}
         {@const matchedName = spk.matched_name || ''}
         {@const displayName = spk.matched_name || spk.name || 'Спикер'}
         {@const cardVal = getCardValue(spk.key, matchedName)}

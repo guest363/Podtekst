@@ -181,7 +181,11 @@ onMount(() => {
   initRouting()
   on('recordings-changed', () => void loadRecordings())
   on('support-changed', () => void loadSupportInfo())
-  on('models-changed', () => void loadModels())
+  on('models-changed', () => {
+    void loadModels()
+    void loadSystem()
+    if (system.summary) void runChecks(false)
+  })
   // Привязка/удаление голоса меняет содержимое пакетов — счётчики в «Голосах»
   // должны перечитаться, а не ждать следующего запуска приложения.
   on('voiceprints-changed', () => void loadVoicePacks())

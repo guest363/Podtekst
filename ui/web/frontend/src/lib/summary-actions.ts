@@ -22,6 +22,7 @@ import {
 } from './summary-load.ts'
 import { summaryState } from './summary-state.svelte.ts'
 import { summaryErrorText, summaryPreset } from './summary-ui.ts'
+import { loadSystem, runChecks, system } from './system.svelte.ts'
 import { copyText, toast, toastConfirm } from './toast.svelte.ts'
 import { downloadModel, engine, ensureStream } from './transcript.svelte.ts'
 
@@ -47,6 +48,8 @@ export const removeSummaryModel = async (modelId: string): Promise<void> => {
     body: JSON.stringify({ model_id: modelId }),
   })
   await Promise.all([loadSummarySettings(), loadModels()])
+  void loadSystem()
+  if (system.summary) void runChecks(false)
   if (summaryState.file) {
     await loadSummary(summaryState.file, { silent: true })
   }

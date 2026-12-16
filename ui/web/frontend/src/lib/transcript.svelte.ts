@@ -2,6 +2,7 @@ import type {
   ModelInfo,
   OkResponse,
   SpeakerInfo,
+  SpeakerSample,
   SpeechMetrics,
   TranscriptData,
   Utterance,
@@ -50,8 +51,13 @@ type EngineEvent = {
   chunks?: number
 }
 
+export type NormalizedSpeaker = Omit<SpeakerInfo, 'samples'> & {
+  key: string
+  samples: SpeakerSample[]
+}
+
 type TranscriptState = {
-  speakers: SpeakerInfo[]
+  speakers: NormalizedSpeaker[]
   utterances: Utterance[]
   markdown: string
   rev: string
@@ -151,6 +157,96 @@ export const reloadTranscriptMetrics = (): void => {
   if (ui.currentTranscriptPath) void loadMetrics(ui.currentTranscriptPath)
 }
 
+// Один человек — одна карточка: при слиянии/старых файлах склеиваем дубли
+// и пересчитываем реплики по факту, чтобы шапка и панель совпадали мгновенно.
+const normalizeSpeakers = (
+  speakers: SpeakerInfo[],
+  utterances: Utterance[],
+): NormalizedSpeaker[] => {
+  const byKey = new Map<string, { item: NormalizedSpeaker; aliases: Set<string> }>()
+  for (const spk of speakers) {
+    const rawName = (spk.name || '').trim()
+    const matchedName = (spk.matched_name || '').trim()
+    const key = (matchedName || rawName || 'Спикер').toLowerCase()
+    let own = spk.samples?.length ? spk.samples : spk.sample ? [spk.sample] : []
+    if (own.length === 0 && utterances.length > 0) {
+      own = utterances
+        .filter((u) => (u.speaker || '') === (spk.name || ''))
+        .slice(0, 3)
+        .map((u) => {
+          const end = u.end ?? u.start
+          return {
+            start: u.start,
+            end,
+            dur: Math.max(0, end - u.start),
+            text: u.text,
+            full_text: u.text,
+            channel: u.channel,
+          }
+        })
+    }
+    const existing = byKey.get(key)
+    if (!existing) {
+      const aliases = new Set<string>()
+      if (rawName) aliases.add(rawName.toLowerCase())
+      if (matchedName) aliases.add(matchedName.toLowerCase())
+      byKey.set(key, {
+        item: { ...spk, key, samples: [...own] },
+        aliases,
+      })
+      continue
+    }
+    const { item: cur, aliases } = existing
+    if (rawName) aliases.add(rawName.toLowerCase())
+    if (matchedName) aliases.add(matchedName.toLowerCase())
+
+    const seen = new Set(
+      cur.samples.map((s) => (s.text || '').trim().toLowerCase()).filter(Boolean),
+    )
+    for (const s of own) {
+      const text = (s.text || '').trim().toLowerCase()
+      if (text && seen.has(text)) continue
+      cur.samples.push(s)
+      if (text) seen.add(text)
+    }
+    cur.utterances_count = (cur.utterances_count || 0) + (spk.utterances_count || 0)
+    if (spk.matched) {
+      cur.matched = true
+      cur.matched_name = spk.matched_name || cur.matched_name
+      cur.matched_pack_id = spk.matched_pack_id || cur.matched_pack_id
+      cur.matched_pack_name = spk.matched_pack_name || cur.matched_pack_name
+    }
+    if (!cur.embedding && spk.embedding) cur.embedding = spk.embedding
+    if ((!cur.candidates || cur.candidates.length === 0) && spk.candidates?.length) {
+      cur.candidates = spk.candidates
+    }
+  }
+
+  if (utterances.length > 0) {
+    const uttCounts = new Map<string, number>()
+    for (const u of utterances) {
+      const spk = (u.speaker || 'Спикер').trim().toLowerCase()
+      if (!spk) continue
+      uttCounts.set(spk, (uttCounts.get(spk) ?? 0) + 1)
+    }
+    const out: NormalizedSpeaker[] = []
+    for (const { item, aliases } of byKey.values()) {
+      let count = 0
+      for (const alias of aliases) {
+        count += uttCounts.get(alias) ?? 0
+      }
+      if (count === 0) continue
+      item.utterances_count = count
+      out.push(item)
+    }
+    return out
+  }
+
+  return [...byKey.values()]
+    .map((v) => v.item)
+    .filter((spk) => (spk.utterances_count ?? 0) > 0 || spk.samples.length > 0)
+}
+
 export const openTranscriptFile = async (rawPath: string): Promise<void> => {
   const seq = ++openSeq
   openAbort?.abort()
@@ -184,7 +280,7 @@ export const openTranscriptFile = async (rawPath: string): Promise<void> => {
   if (seq !== openSeq) return
 
   transcript.utterances = d.utterances || []
-  transcript.speakers = d.speakers_info || []
+  transcript.speakers = normalizeSpeakers(d.speakers_info || [], transcript.utterances)
   transcript.markdown = d.markdown || ''
   transcript.rev = typeof d.rev === 'string' ? d.rev : ''
   transcript.hasText = Boolean(d.markdown?.trim() || transcript.utterances.length > 0)
@@ -195,13 +291,21 @@ export const openTranscriptFile = async (rawPath: string): Promise<void> => {
 // `rawPath` обязателен: поздний ответ правки не должен подменить другую запись.
 export const applyTranscriptState = (d: TranscriptData, rawPath: string): void => {
   if (rawPath !== ui.currentTranscriptPath) return
+  const prevSpeakersCount = transcript.speakers.length
   if (Array.isArray(d.utterances)) transcript.utterances = d.utterances
-  if (Array.isArray(d.speakers_info)) transcript.speakers = d.speakers_info
+  if (Array.isArray(d.speakers_info)) {
+    transcript.speakers = normalizeSpeakers(d.speakers_info, transcript.utterances)
+  } else if (Array.isArray(d.utterances)) {
+    transcript.speakers = normalizeSpeakers(transcript.speakers, transcript.utterances)
+  }
   if (typeof d.markdown === 'string') transcript.markdown = d.markdown
   if (typeof d.rev === 'string') transcript.rev = d.rev
   transcript.hasText = Boolean(transcript.markdown.trim() || transcript.utterances.length)
   resetMetrics()
   emit('transcript-edited')
+  if (transcript.speakers.length !== prevSpeakersCount) {
+    emit('recordings-changed')
+  }
 }
 
 export const editTranscript = async (
@@ -458,7 +562,7 @@ const finishEngine = (donePath: string): void => {
   emit('support-changed')
   if (!ui.transcriptOpen) toast(`Расшифровка «${baseName(donePath)}» завершена`)
   if (ui.transcriptOpen && donePath && donePath === ui.currentTranscriptPath) {
-    void openTranscriptFile(donePath)
+    void openTranscriptFile(donePath).then(() => emit('transcript-edited'))
   }
 }
 
@@ -534,6 +638,7 @@ export const syncEngineFromStatus = (
     engine.file = file
     engine.msg = 'Обработка…'
     if (engine.pct >= 100 || engine.pct === 0) engine.pct = 5
+    void loadQueue()
     ensureStream()
   } else if (!running && engine.running) {
     finishEngine(engine.file)

@@ -4,6 +4,9 @@ mod lists;
 #[cfg(test)]
 mod tests;
 mod transcript_names;
+#[cfg(feature = "onnx")]
+pub(super) use transcript_names::consolidate_speakers_info;
+pub(super) use transcript_names::count_unique_speakers;
 mod voiceprints;
 
 pub(super) use lists::{

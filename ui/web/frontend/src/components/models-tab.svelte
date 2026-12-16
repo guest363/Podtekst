@@ -1,6 +1,6 @@
 <script lang="ts">
 import type { ModelInfo, SummaryProfile } from '../lib/api'
-import { remainingMb } from '../lib/api'
+import { isCoreModel, remainingMb } from '../lib/api'
 import { errText } from '../lib/guards.ts'
 import {
   downloadFfmpeg,
@@ -43,7 +43,8 @@ const showSummaryPicker = $derived(
 const summaryModels = $derived(settings.models.filter((m) => m.kind === 'summary'))
 const compactSummaryModel = $derived(summaryModels.find((m) => m.tier !== 'desktop') ?? null)
 const qualitySummaryModel = $derived(summaryModels.find((m) => m.tier === 'desktop') ?? null)
-const coreReady = $derived(system.snapshot?.models?.core_ready === true)
+const coreModels = $derived(settings.models.filter(isCoreModel))
+const coreReady = $derived(coreModels.length > 0 && coreModels.every((m) => m.is_installed))
 const embedderModels = $derived(settings.models.filter((m) => m.kind === 'embedder'))
 const visibleModels = $derived(
   settings.models.filter(
@@ -532,7 +533,15 @@ if (!system.snapshot) void loadSystem()
             {#if manifestDate}
               <span class="strip-date">Манифест от {manifestDate}</span>
             {/if}
-            <button class="btn-secondary btn-sm" onclick={() => void loadModels()}>Обновить список</button>
+            <button
+              class="btn-secondary btn-sm"
+              onclick={() => {
+                void loadModels()
+                void loadFfmpeg()
+                void loadSystem()
+                if (summaryVisible) void loadSummarySettings().catch(() => {})
+              }}
+            >Обновить список</button>
             <button class="btn-secondary btn-sm" onclick={() => void openTarget('models')}>
               Папка моделей
             </button>
