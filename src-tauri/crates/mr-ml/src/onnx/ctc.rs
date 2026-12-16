@@ -344,8 +344,17 @@ pub fn decode_ctc_greedy_timed(
     vocab: &[String],
     blank: usize,
 ) -> (CtcHypothesis, Vec<FrameSpan>) {
+    decode_ctc_greedy_timed_penalized(logprobs, vocab, blank, 0.0)
+}
+
+pub fn decode_ctc_greedy_timed_penalized(
+    logprobs: &[Vec<f32>],
+    vocab: &[String],
+    blank: usize,
+    blank_penalty: f32,
+) -> (CtcHypothesis, Vec<FrameSpan>) {
     let rows: Vec<Vec<f32>> = logprobs.iter().map(|row| to_log_row(row)).collect();
-    decode_ctc_greedy_rows(&rows, vocab, blank)
+    decode_ctc_greedy_rows_penalized(&rows, vocab, blank, blank_penalty)
 }
 
 /// Жадный декодер по уже посчитанным лог-строкам: beam-ветка не должна
@@ -355,16 +364,26 @@ fn decode_ctc_greedy_rows(
     vocab: &[String],
     blank: usize,
 ) -> (CtcHypothesis, Vec<FrameSpan>) {
+    decode_ctc_greedy_rows_penalized(rows, vocab, blank, 0.0)
+}
+
+fn decode_ctc_greedy_rows_penalized(
+    rows: &[Vec<f32>],
+    vocab: &[String],
+    blank: usize,
+    blank_penalty: f32,
+) -> (CtcHypothesis, Vec<FrameSpan>) {
     let mut ids = Vec::new();
     let mut probs = Vec::new();
     let mut id_frames: Vec<(usize, usize)> = Vec::new();
     let mut prev: i64 = -1;
     let unk_id = unk_token_id(vocab);
     for (frame, lp) in rows.iter().enumerate() {
-        let (mut best, mut bl) = (0usize, f32::NEG_INFINITY);
+        let (mut best, mut best_score) = (0usize, f32::NEG_INFINITY);
         for (i, &x) in lp.iter().enumerate() {
-            if x > bl {
-                bl = x;
+            let score = if i == blank { x - blank_penalty } else { x };
+            if score > best_score {
+                best_score = score;
                 best = i;
             }
         }
@@ -389,7 +408,8 @@ fn decode_ctc_greedy_rows(
         prev = id;
         ids.push(id);
         id_frames.push((frame, frame));
-        probs.push(bl.exp() as f64);
+        // Уверенность берём из исходного лог-логита, чтобы штраф на blank не завышал conf.
+        probs.push(lp[best].exp() as f64);
     }
     let (words, spans) = render_words_timed(&ids, &probs, &id_frames, vocab, blank);
     (
@@ -1206,6 +1226,15 @@ impl GigaCTC {
         mel: &[Vec<f32>],
         hotwords: &[String],
     ) -> Result<TimedCtcHypothesis, String> {
+        self.transcribe_mel_timed_penalized(mel, hotwords, 0.0)
+    }
+
+    pub fn transcribe_mel_timed_penalized(
+        &mut self,
+        mel: &[Vec<f32>],
+        hotwords: &[String],
+        blank_penalty: f32,
+    ) -> Result<TimedCtcHypothesis, String> {
         if mel.is_empty() {
             return Ok((
                 CtcHypothesis {
@@ -1289,7 +1318,9 @@ impl GigaCTC {
         }
         // Без хотвордов CTC поставляет только уверенность и таймкоды слов:
         // жадный декодер даёт их напрямую без beam-перебора и выравнивания.
-        let (hypothesis, spans) = if self.hw_cache_ids.is_empty() {
+        let (hypothesis, spans) = if blank_penalty > 0.0 {
+            decode_ctc_greedy_timed_penalized(&frames, &self.vocab, self.blank, blank_penalty)
+        } else if self.hw_cache_ids.is_empty() {
             decode_ctc_greedy_timed(&frames, &self.vocab, self.blank)
         } else {
             decode_ctc_beam_with_trie(
@@ -1689,5 +1720,24 @@ mod tests {
                 tied_first
             );
         }
+    }
+
+    #[test]
+    fn blank_penalty_recovers_suppressed_tokens_without_inflating_confidence() {
+        let v = vocab4();
+        let blank = 4;
+        // Нормированные лог-вероятности: blank=-0.25 (~0.78), ▁а=-1.60 (~0.20), ▁б=-1.70 (~0.18)
+        let row_a = vec![-5.0, -5.0, -1.60, -5.0, -0.25];
+        let row_b = vec![-5.0, -5.0, -5.0, -1.70, -0.25];
+        let frames = vec![row_a, row_b];
+
+        let plain = decode_ctc_greedy_timed(&frames, &v, blank).0;
+        assert!(plain.words.is_empty(), "{plain:?}");
+
+        let rescued = decode_ctc_greedy_timed_penalized(&frames, &v, blank, 2.0).0;
+        assert_eq!(rescued.text, "а б");
+        assert_eq!(rescued.words.len(), 2);
+        assert!(rescued.words[0].confidence < 0.25, "{:?}", rescued.words[0]);
+        assert!(rescued.words[1].confidence < 0.25, "{:?}", rescued.words[1]);
     }
 }

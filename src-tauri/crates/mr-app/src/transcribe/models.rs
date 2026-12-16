@@ -180,12 +180,18 @@ fn source_channel(channel: Option<i32>, channels: usize) -> Result<usize, String
     }
 }
 
+pub(crate) struct ExtractedVoiceprint {
+    pub(crate) embedding: Vec<f64>,
+    pub(crate) quality: f64,
+    pub(crate) f0_median_hz: Option<f64>,
+}
+
 pub(crate) fn extract_utterance_embedding(
     audio: &Path,
     start: f64,
     end: f64,
     channel: Option<i32>,
-) -> Result<(Vec<f64>, f64, f64), String> {
+) -> Result<ExtractedVoiceprint, String> {
     let is_wav = audio
         .extension()
         .is_some_and(|ext| ext.eq_ignore_ascii_case("wav"));
@@ -258,7 +264,13 @@ pub(crate) fn extract_utterance_embedding(
         ((raw_rms / 0.05).clamp(0.3, 1.2) * (clean_dur / (end - start).max(0.4)).min(1.0) * 1000.0)
             .round()
             / 1000.0;
-    Ok((emb, clean_dur, quality))
+    let f0_median_hz =
+        mr_metrics::estimate_f0_median_hz(&clean_samples).map(|v| (v * 10.0).round() / 10.0);
+    Ok(ExtractedVoiceprint {
+        embedding: emb,
+        quality,
+        f0_median_hz,
+    })
 }
 
 pub(super) fn load_vad() -> Result<SileroVad, String> {

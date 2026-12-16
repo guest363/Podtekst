@@ -38,6 +38,11 @@ const MIN_MATCH_MARGIN_FLOOR: f64 = 0.015;
 /// AMI/VoxConverse/Golos/FLEURS (29 дикторов + 80 дистракторов) порог 0.55
 /// снижает FAR с 2.99% до 0.51% при FRR=0.0% на кластерах (от 2 реплик).
 pub const SINGLE_PROFILE_THRESHOLD: f64 = 0.55;
+/// Профиль с единственным прототипом без внутрипрофильного разброса чаще ложно матчится в группе.
+pub const SINGLE_PROTOTYPE_THRESHOLD: f64 = 0.55;
+/// Порог сходства, ниже которого резкий разрыв F0 блокирует ложное совпадение чужого регистра.
+pub const F0_MISMATCH_MAX_SIM: f64 = 0.65;
+pub const F0_MISMATCH_SEMITONES: f64 = 6.0;
 /// При 2–3 профилях cohort z-score ещё выключен (включается с 4): порог 0.50
 /// снижает FAR вдвое (4.82%→2.30% и 7.96%→3.78%) при FRR=0.0% на кластерах.
 const SMALL_COHORT_THRESHOLD: f64 = 0.50;
@@ -144,6 +149,8 @@ pub struct Prototype {
     #[serde(default, deserialize_with = "deserialize_as_string")]
     pub created_at: String,
     pub snippet_relpath: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub f0_median_hz: Option<f64>,
 }
 
 fn default_dur() -> f64 {
@@ -168,6 +175,48 @@ pub struct SpeakerProfile {
     pub updated_at: String,
     #[serde(default)]
     pub prototypes: Vec<Prototype>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub f0_median_hz: Option<f64>,
+}
+
+/// Профиль с одним прототипом требует повышенный порог сходства.
+pub fn is_single_sample_profile(profile: &SpeakerProfile) -> bool {
+    profile.prototypes.len() == 1
+}
+
+/// Разрыв F0 более чем на пол-октавы при умеренном сходстве отсекает чужой голосовой регистр.
+pub fn f0_incompatible(cluster_f0: Option<f64>, profile_f0: Option<f64>, similarity: f64) -> bool {
+    let (Some(cf), Some(pf)) = (cluster_f0, profile_f0) else {
+        return false;
+    };
+    if !cf.is_finite() || !pf.is_finite() || cf <= 1.0 || pf <= 1.0 {
+        return false;
+    }
+    if similarity >= F0_MISMATCH_MAX_SIM {
+        return false;
+    }
+    let semitones = (12.0 * (cf / pf).log2()).abs();
+    semitones > F0_MISMATCH_SEMITONES
+}
+
+/// Агрегирует валидные значения F0 прототипов в медиану с точностью 0.1 Гц.
+pub fn median_f0_hz(values: impl IntoIterator<Item = Option<f64>>) -> Option<f64> {
+    let mut vals: Vec<f64> = values
+        .into_iter()
+        .flatten()
+        .filter(|v| v.is_finite() && *v > 1.0)
+        .collect();
+    if vals.is_empty() {
+        return None;
+    }
+    vals.sort_by(f64::total_cmp);
+    let mid = vals.len() / 2;
+    let raw = if vals.len() % 2 == 1 {
+        vals[mid]
+    } else {
+        (vals[mid - 1] + vals[mid]) * 0.5
+    };
+    Some((raw * 10.0).round() / 10.0)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -425,15 +474,28 @@ fn cohort_z_score(row: &[f64], candidate: usize, score: f64) -> f64 {
     (score - mean) / variance.sqrt().max(MIN_COHORT_SIGMA)
 }
 
-fn pair_eligible(row: &[f64], col: usize, threshold: f64, min_margin: f64) -> Option<(f64, f64)> {
+fn pair_eligible(
+    row: &[f64],
+    col: usize,
+    profile: &SpeakerProfile,
+    cluster_f0: Option<f64>,
+    threshold: f64,
+    min_margin: f64,
+) -> Option<(f64, f64)> {
     let s = row[col];
     let n_profiles = row.len();
-    let min_sim = match n_profiles {
+    let mut min_sim = match n_profiles {
         1 => threshold.max(SINGLE_PROFILE_THRESHOLD),
         2 | 3 => threshold.max(SMALL_COHORT_THRESHOLD),
         _ => threshold,
     };
+    if is_single_sample_profile(profile) {
+        min_sim = min_sim.max(SINGLE_PROTOTYPE_THRESHOLD);
+    }
     if !s.is_finite() || s < min_sim {
+        return None;
+    }
+    if f0_incompatible(cluster_f0, profile.f0_median_hz, s) {
         return None;
     }
     let other_max = if n_profiles > 1 {
@@ -473,6 +535,18 @@ pub fn match_voiceprints_matrix(
     threshold: f64,
     min_margin: f64,
 ) -> Vec<ClusterMatch> {
+    match_voiceprints_matrix_with_f0(cluster_embeddings, &[], profiles, threshold, min_margin)
+}
+
+/// Сопоставление кластеров с профилями с учётом медианы F0 спикеров.
+pub fn match_voiceprints_matrix_with_f0(
+    cluster_embeddings: &[Vec<f64>],
+    cluster_f0: &[Option<f64>],
+    profiles: &[SpeakerProfile],
+    threshold: f64,
+    min_margin: f64,
+) -> Vec<ClusterMatch> {
+    let f0_at = |r: usize| -> Option<f64> { cluster_f0.get(r).copied().flatten() };
     let n = cluster_embeddings.len();
     let mut results: Vec<ClusterMatch> = (0..n)
         .map(|_| ClusterMatch {
@@ -520,15 +594,21 @@ pub fn match_voiceprints_matrix(
     // с неподходящей парой способна отдать имя чужому кластеру.
     let eligible_sim: Vec<Vec<f64>> = sim
         .iter()
-        .map(|row| {
+        .enumerate()
+        .map(|(r, row)| {
             (0..profiles.len())
-                .map(|col| pair_eligible(row, col, threshold, min_margin).map_or(0.0, |(s, _)| s))
+                .map(|col| {
+                    pair_eligible(row, col, &profiles[col], f0_at(r), threshold, min_margin)
+                        .map_or(0.0, |(s, _)| s)
+                })
                 .collect()
         })
         .collect();
     let mut assigned: std::collections::HashMap<usize, usize> = std::collections::HashMap::new();
     for (r, c) in linear_sum_assignment_max(&eligible_sim) {
-        let Some((s, margin)) = pair_eligible(&sim[r], c, threshold, min_margin) else {
+        let Some((s, margin)) =
+            pair_eligible(&sim[r], c, &profiles[c], f0_at(r), threshold, min_margin)
+        else {
             continue;
         };
         assigned.insert(c, r);
@@ -541,7 +621,8 @@ pub fn match_voiceprints_matrix(
         }
         let best = (0..profiles.len())
             .filter_map(|pi| {
-                pair_eligible(&sim[i], pi, threshold, min_margin).map(|(s, m)| (pi, s, m))
+                pair_eligible(&sim[i], pi, &profiles[pi], f0_at(i), threshold, min_margin)
+                    .map(|(s, m)| (pi, s, m))
             })
             .max_by(|a, b| a.1.total_cmp(&b.1));
         if let Some((pi, best_s, margin)) = best {
@@ -593,6 +674,7 @@ mod tests {
             quality,
             created_at: String::new(),
             snippet_relpath: None,
+            f0_median_hz: None,
         }
     }
 
@@ -605,6 +687,7 @@ mod tests {
             samples_count: 1,
             updated_at: String::new(),
             prototypes: vec![proto("p1", v, 4.0, 1.0)],
+            f0_median_hz: None,
         }
     }
 
@@ -858,5 +941,80 @@ mod tests {
         assert_eq!(p.name, "B");
         assert!((best - 0.9).abs() < 1e-9);
         assert!((second - 0.75).abs() < 1e-9);
+    }
+
+    #[test]
+    fn single_prototype_profile_uses_elevated_threshold_in_cohort() {
+        let single_a = profile("A", unit(4, 0));
+        let other_b = profile("B", unit(4, 1));
+        let q = l2(vec![0.52, 0.10, (1.0f64 - 0.52 * 0.52 - 0.01).sqrt(), 0.0]);
+        let res_single = match_voiceprints_matrix(
+            std::slice::from_ref(&q),
+            &[single_a.clone(), other_b.clone()],
+            0.45,
+            0.015,
+        );
+        assert!(!res_single[0].matched);
+
+        let mut multi_a = single_a;
+        multi_a.samples_count = 2;
+        multi_a.prototypes.push(proto("p2", unit(4, 0), 4.0, 1.0));
+        let res_multi = match_voiceprints_matrix(&[q], &[multi_a, other_b], 0.45, 0.015);
+        assert!(res_multi[0].matched);
+        assert_eq!(res_multi[0].name.as_deref(), Some("A"));
+    }
+
+    #[test]
+    fn f0_register_gate_blocks_cross_register_mid_sim_allows_high_sim() {
+        let mut female = profile("A", unit(4, 0));
+        female.f0_median_hz = Some(215.0);
+        let mut male = profile("B", unit(4, 1));
+        male.f0_median_hz = Some(128.0);
+        let q_mid = l2(vec![
+            0.58,
+            0.05,
+            (1.0f64 - 0.58 * 0.58 - 0.0025).sqrt(),
+            0.0,
+        ]);
+        let blocked = match_voiceprints_matrix_with_f0(
+            &[q_mid],
+            &[Some(125.0)],
+            &[female.clone(), male.clone()],
+            0.45,
+            0.015,
+        );
+        assert!(!blocked[0].matched);
+
+        let q_high = l2(vec![
+            0.72,
+            0.05,
+            (1.0f64 - 0.72 * 0.72 - 0.0025).sqrt(),
+            0.0,
+        ]);
+        let allowed_high = match_voiceprints_matrix_with_f0(
+            &[q_high],
+            &[Some(125.0)],
+            &[female.clone(), male.clone()],
+            0.45,
+            0.015,
+        );
+        assert!(allowed_high[0].matched);
+        assert_eq!(allowed_high[0].name.as_deref(), Some("A"));
+
+        let q_same_reg = l2(vec![
+            0.05,
+            0.58,
+            (1.0f64 - 0.58 * 0.58 - 0.0025).sqrt(),
+            0.0,
+        ]);
+        let allowed_reg = match_voiceprints_matrix_with_f0(
+            &[q_same_reg],
+            &[Some(125.0)],
+            &[female, male],
+            0.45,
+            0.015,
+        );
+        assert!(allowed_reg[0].matched);
+        assert_eq!(allowed_reg[0].name.as_deref(), Some("B"));
     }
 }

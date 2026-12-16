@@ -6,10 +6,12 @@ use mr_ml::dictionary::Dictionary;
 use mr_ml::hotwords::confidence_threshold;
 use mr_ml::onnx::ctc::{align_to_reference_timed, GigaCTC, TimedCtcHypothesis};
 use mr_ml::onnx::rnnt::{DecodeStats, GigaAM};
+use mr_ml::onnx::vad::VAD_WINDOW;
 use mr_ml::onnx::whisper::Whisper;
 
 use super::super::diag::{
     asr_loop_metrics, mel_stats, metrics_look_like_loop, percentile, stage_begin, stage_end,
+    VAD_THRESHOLD,
 };
 use super::super::diarize;
 use super::super::perf;
@@ -54,6 +56,18 @@ fn asr_parallel_enabled() -> bool {
 }
 
 const ASR_PARALLEL_BATCH: usize = 32;
+// Калибровка на дальней гулкой речи: RNNT v4 уходит в blank при >=1.5 с речи по VAD и RMS>=0.002.
+const FAR_FIELD_RESCUE_MIN_RMS: f32 = 0.002;
+const FAR_FIELD_RESCUE_MIN_VAD_SEC: f64 = 1.5;
+const FAR_FIELD_SPARSE_MIN_SEG_SEC: f64 = 4.0;
+const FAR_FIELD_SPARSE_MIN_VAD_SEC: f64 = 2.0;
+const FAR_FIELD_SPARSE_WPS: f64 = 0.95;
+const FAR_FIELD_CTC_TARGET_WPS: f64 = 1.0;
+const FAR_FIELD_CTC_PENALTY_WPS: f64 = 1.1;
+const FAR_FIELD_CTC_BLANK_PENALTY: f32 = 2.0;
+const FAR_FIELD_CTC_MIN_MEAN_CONF: f64 = 0.22;
+const FAR_FIELD_REPLACE_MIN_GAIN_WORDS: usize = 4;
+const FAR_FIELD_REPLACE_MIN_RATIO: f64 = 1.6;
 
 struct SegmentPrep<'a> {
     seg_index: usize,
@@ -61,13 +75,32 @@ struct SegmentPrep<'a> {
     label: &'a str,
     a: f64,
     b: f64,
+    raw_chunk: &'a [f32],
     chunk_buf: Cow<'a, [f32]>,
     rms_raw: f32,
     rms: f32,
+    vad_speech_sec: f64,
     mel: Option<Vec<Vec<f32>>>,
     mel_frames: usize,
     gigaam_is_v4: bool,
     blank_penalty: f32,
+}
+
+fn vad_speech_sec_for_span(vad_probs: Option<&[f32]>, start_sec: f64, end_sec: f64) -> f64 {
+    let Some(probs) = vad_probs else {
+        return 0.0;
+    };
+    let win_sec = VAD_WINDOW as f64 / 16_000.0;
+    let lo = (start_sec.max(0.0) / win_sec).floor().max(0.0) as usize;
+    let hi = ((end_sec.max(0.0) / win_sec).ceil().max(0.0) as usize).min(probs.len());
+    let Some(slice) = probs.get(lo..hi) else {
+        return 0.0;
+    };
+    let active = slice
+        .iter()
+        .filter(|&&prob| prob.is_finite() && prob >= VAD_THRESHOLD)
+        .count();
+    active as f64 * win_sec
 }
 
 fn prepare_segment<'a>(
@@ -76,6 +109,7 @@ fn prepare_segment<'a>(
     label: &'a str,
     (s, e): (f64, f64),
     samples: &'a [f32],
+    vad_probs: Option<&[f32]>,
     gigaam: Option<&GigaAM>,
 ) -> Result<Option<SegmentPrep<'a>>, String> {
     let a = s;
@@ -92,6 +126,7 @@ fn prepare_segment<'a>(
     let lo = (a * 16000.0) as usize;
     let hi = ((b * 16000.0) as usize).min(samples.len());
     let raw_chunk = &samples[lo..hi];
+    let vad_speech_sec = vad_speech_sec_for_span(vad_probs, a, b);
 
     let (chunk_buf, rms_raw) = normalize_asr_chunk(raw_chunk);
     let chunk: &[f32] = chunk_buf.as_ref();
@@ -147,14 +182,279 @@ fn prepare_segment<'a>(
         label,
         a,
         b,
+        raw_chunk,
         chunk_buf,
         rms_raw,
         rms,
+        vad_speech_sec,
         mel,
         mel_frames,
         gigaam_is_v4,
         blank_penalty,
     }))
+}
+
+fn is_substantive_word(token: &str) -> bool {
+    token.chars().filter(|c| c.is_alphabetic()).count() >= 2
+}
+
+fn substantive_word_count(text: &str) -> usize {
+    text.split_whitespace()
+        .filter(|tok| is_substantive_word(tok))
+        .count()
+}
+
+fn needs_far_field_rescue(
+    gigaam_is_v4: bool,
+    rms_raw: f32,
+    seg_dur: f64,
+    vad_speech_sec: f64,
+    rnnt_text: &str,
+    looped: bool,
+) -> bool {
+    if !gigaam_is_v4
+        || rms_raw < FAR_FIELD_RESCUE_MIN_RMS
+        || vad_speech_sec < FAR_FIELD_RESCUE_MIN_VAD_SEC
+    {
+        return false;
+    }
+    let rnnt_words = rnnt_text.split_whitespace().count();
+    rnnt_words == 0
+        || looped
+        || (seg_dur >= FAR_FIELD_SPARSE_MIN_SEG_SEC
+            && vad_speech_sec >= FAR_FIELD_SPARSE_MIN_VAD_SEC
+            && (rnnt_words as f64) < seg_dur * FAR_FIELD_SPARSE_WPS)
+}
+
+fn valid_ctc_candidate_words(
+    candidate: &TimedCtcHypothesis,
+    gigaam_is_v4: bool,
+    language: &str,
+    rms_raw: f32,
+) -> Option<(usize, f64)> {
+    let (hyp, _) = candidate;
+    let text = hyp.text.trim();
+    if text.is_empty() || metrics_look_like_loop(asr_loop_metrics(text)) {
+        return None;
+    }
+    let conf_min = hyp
+        .words
+        .iter()
+        .map(|w| w.confidence as f32)
+        .fold(f32::INFINITY, f32::min);
+    let conf_min = if conf_min.is_finite() { conf_min } else { 0.0 };
+    if is_gigaam_quiet_latin_hallucination(gigaam_is_v4, language, rms_raw, true, conf_min, text) {
+        return None;
+    }
+    let substantive = hyp
+        .words
+        .iter()
+        .filter(|w| is_substantive_word(&w.text))
+        .count();
+    if substantive < 2 {
+        return None;
+    }
+    let mean_conf =
+        hyp.words.iter().map(|w| w.confidence).sum::<f64>() / hyp.words.len().max(1) as f64;
+    if !mean_conf.is_finite() || mean_conf < FAR_FIELD_CTC_MIN_MEAN_CONF {
+        return None;
+    }
+    Some((substantive, mean_conf))
+}
+
+fn ctc_outcome_from_hypothesis(
+    hyp_timed: TimedCtcHypothesis,
+    seg_start: f64,
+    final_text: &mut String,
+) -> CtcOutcome {
+    let (hyp, times) = hyp_timed;
+    let threshold = confidence_threshold();
+    let mut conf_min = f32::INFINITY;
+    let words: Vec<WordConf> = hyp
+        .words
+        .into_iter()
+        .zip(times.into_iter().chain(std::iter::repeat(None)))
+        .map(|(word, time)| {
+            conf_min = conf_min.min(word.confidence as f32);
+            let (start_sec, end_sec) = match time {
+                Some((s, e)) if e > s => (seg_start + s, seg_start + e),
+                _ => (0.0, 0.0),
+            };
+            WordConf {
+                w: word.text,
+                conf: (word.confidence * 1000.0).round() / 1000.0,
+                needs_review: word.confidence < threshold,
+                start_sec,
+                end_sec,
+            }
+        })
+        .collect();
+    *final_text = words
+        .iter()
+        .map(|w| w.w.as_str())
+        .collect::<Vec<_>>()
+        .join(" ");
+    let n = words.len();
+    CtcOutcome {
+        applied: 1,
+        skipped: 0,
+        changed: n,
+        hyp_chars: final_text.chars().count(),
+        conf_min: if conf_min.is_finite() { conf_min } else { 0.0 },
+        words,
+        used: true,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn rescue_far_field_segment(
+    prep: &SegmentPrep<'_>,
+    final_text: &mut String,
+    looped: &mut bool,
+    precomputed_ctc: &mut Option<Result<TimedCtcHypothesis, String>>,
+    gigaam_model: Option<&mut GigaAM>,
+    mut ctc_model: Option<&mut GigaCTC>,
+    opts: &TranscribeOptions,
+) -> Option<CtcOutcome> {
+    let mut eq_mel: Option<Vec<Vec<f32>>> = None;
+    let mut eq_ctc_attempted = false;
+
+    if let Some(gigaam) = gigaam_model {
+        let eq_samples = mr_audio::dsp::far_field_clarity_16k(prep.raw_chunk);
+        let mel = gigaam.compute_mel(&eq_samples);
+        if let Ok(eq_raw) = gigaam.transcribe_mel_penalized(&mel, 0.0) {
+            let eq_text = eq_raw.split_whitespace().collect::<Vec<_>>().join(" ");
+            let eq_looped = metrics_look_like_loop(asr_loop_metrics(&eq_text));
+            let cur_words = if *looped {
+                0
+            } else {
+                final_text.split_whitespace().count()
+            };
+            let eq_words = eq_text.split_whitespace().count();
+            if !eq_looped && eq_words > cur_words {
+                *final_text = eq_text;
+                *looped = false;
+                if let Some(ctc) = ctc_model.as_deref_mut() {
+                    if opts.ctc_enabled {
+                        let _perf_ctc = perf::stage("asr_ctc");
+                        *precomputed_ctc =
+                            Some(ctc.transcribe_mel_timed_penalized(&mel, &opts.hotwords, 0.0));
+                        eq_ctc_attempted = true;
+                    }
+                }
+            }
+        }
+        eq_mel = Some(mel);
+    }
+
+    let seg_dur = (prep.b - prep.a).max(0.0);
+    let best_rnnt_words = if *looped {
+        0
+    } else {
+        final_text.split_whitespace().count()
+    };
+    let rnnt_substantive = if *looped {
+        0
+    } else {
+        substantive_word_count(final_text)
+    };
+    let still_sparse = best_rnnt_words == 0
+        || *looped
+        || (best_rnnt_words as f64) < seg_dur * FAR_FIELD_CTC_TARGET_WPS;
+
+    if !still_sparse || !opts.ctc_enabled {
+        log::debug!(
+            target: "asr",
+            i = prep.seg_index,
+            vad_sec = prep.vad_speech_sec,
+            rnnt_words = best_rnnt_words,
+            ctc_fallback = false;
+            "ev=asr.far_field_rescue"
+        );
+        return None;
+    }
+
+    let mut best: Option<(usize, f64, f64, Option<TimedCtcHypothesis>)> = None;
+    let consider =
+        |candidate: &TimedCtcHypothesis,
+         owned: Option<TimedCtcHypothesis>,
+         best: &mut Option<(usize, f64, f64, Option<TimedCtcHypothesis>)>| {
+            let Some((substantive, mean_conf)) = valid_ctc_candidate_words(
+                candidate,
+                prep.gigaam_is_v4,
+                &opts.language,
+                prep.rms_raw,
+            ) else {
+                return;
+            };
+            if rnnt_substantive > 0
+                && (substantive < rnnt_substantive + FAR_FIELD_REPLACE_MIN_GAIN_WORDS
+                    || (substantive as f64)
+                        < (rnnt_substantive as f64) * FAR_FIELD_REPLACE_MIN_RATIO)
+            {
+                return;
+            }
+            let score = (substantive as f64) * mean_conf.sqrt();
+            let replace = best.as_ref().is_none_or(|(_, bc, bs, _)| {
+                score > *bs || ((score - *bs).abs() <= 1e-12 && mean_conf > *bc)
+            });
+            if replace {
+                *best = Some((substantive, mean_conf, score, owned));
+            }
+        };
+
+    if let Some(Ok(existing)) = precomputed_ctc.as_ref() {
+        consider(existing, None, &mut best);
+    }
+    if let Some(ctc) = ctc_model {
+        let raw_mel = prep.mel.as_deref().unwrap_or(&[]);
+        if !eq_ctc_attempted {
+            if let Some(em) = eq_mel.as_deref().filter(|m| !m.is_empty()) {
+                let _perf_ctc = perf::stage("asr_ctc");
+                if let Ok(eq_ctc) = ctc.transcribe_mel_timed_penalized(em, &opts.hotwords, 0.0) {
+                    consider(&eq_ctc, Some(eq_ctc.clone()), &mut best);
+                }
+            }
+        }
+        let best_words = best.as_ref().map_or(0, |(w, _, _, _)| *w);
+        if (best_words as f64) < seg_dur * FAR_FIELD_CTC_PENALTY_WPS {
+            for mel in [
+                (!raw_mel.is_empty()).then_some(raw_mel),
+                eq_mel.as_deref().filter(|m| !m.is_empty()),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                let _perf_ctc = perf::stage("asr_ctc");
+                if let Ok(penalized) = ctc.transcribe_mel_timed_penalized(
+                    mel,
+                    &opts.hotwords,
+                    FAR_FIELD_CTC_BLANK_PENALTY,
+                ) {
+                    consider(&penalized, Some(penalized.clone()), &mut best);
+                }
+            }
+        }
+    }
+
+    let chosen = best.and_then(|(_, _, _, maybe_owned)| {
+        maybe_owned.or_else(|| precomputed_ctc.take().and_then(Result::ok))
+    });
+    let ctc_words = chosen.as_ref().map_or(0, |(h, _)| h.words.len());
+    log::debug!(
+        target: "asr",
+        i = prep.seg_index,
+        vad_sec = prep.vad_speech_sec,
+        rnnt_words = best_rnnt_words,
+        ctc_words = ctc_words,
+        ctc_fallback = chosen.is_some();
+        "ev=asr.far_field_rescue"
+    );
+
+    chosen.map(|hyp_timed| {
+        *looped = false;
+        ctc_outcome_from_hypothesis(hyp_timed, prep.a, final_text)
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -163,8 +463,9 @@ fn finish_segment(
     text: String,
     infer_ms: u64,
     decode_stats: Option<DecodeStats>,
-    precomputed_ctc: Option<Result<TimedCtcHypothesis, String>>,
-    ctc_model: Option<&mut GigaCTC>,
+    mut precomputed_ctc: Option<Result<TimedCtcHypothesis, String>>,
+    gigaam_model: Option<&mut GigaAM>,
+    mut ctc_model: Option<&mut GigaCTC>,
     use_gigaam: bool,
     opts: &TranscribeOptions,
     dictionary: &Dictionary,
@@ -179,7 +480,7 @@ fn finish_segment(
     let seg_index = prep.seg_index;
     let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
     let metrics = asr_loop_metrics(&text);
-    let looped = metrics_look_like_loop(metrics);
+    let mut looped = metrics_look_like_loop(metrics);
     if looped {
         log::warn!(
             target: "asr",
@@ -230,8 +531,34 @@ fn finish_segment(
     );
     let mut ctc = CtcOutcome::default();
     let mut final_text = text;
-    // Зацикленный вывод жадного декодера на шуме — не речь.
-    if !final_text.is_empty() && !looped {
+    let rescued_ctc = if use_gigaam
+        && needs_far_field_rescue(
+            prep.gigaam_is_v4,
+            prep.rms_raw,
+            prep.b - prep.a,
+            prep.vad_speech_sec,
+            &final_text,
+            looped,
+        ) {
+        rescue_far_field_segment(
+            prep,
+            &mut final_text,
+            &mut looped,
+            &mut precomputed_ctc,
+            gigaam_model,
+            ctc_model.as_deref_mut(),
+            opts,
+        )
+    } else {
+        None
+    };
+
+    if let Some(outcome) = rescued_ctc {
+        ctc = outcome;
+        *ctc_used_any |= ctc.used;
+        drop(precomputed_ctc);
+    } else if !final_text.is_empty() && !looped {
+        // Зацикленный вывод жадного декодера на шуме — не речь.
         if use_gigaam && opts.ctc_enabled {
             let ctc_result = match precomputed_ctc {
                 Some(res) => Some(res),
@@ -255,6 +582,11 @@ fn finish_segment(
             );
             *ctc_used_any |= ctc.used;
         }
+    } else {
+        drop(precomputed_ctc);
+    }
+
+    if !final_text.is_empty() && !looped {
         if is_gigaam_quiet_latin_hallucination(
             prep.gigaam_is_v4,
             &opts.language,
@@ -279,8 +611,6 @@ fn finish_segment(
                 *dictionary_words += replaced;
             }
         }
-    } else {
-        drop(precomputed_ctc);
     }
     // Калибровка диаризации: эмбеддинги шума без текста создают ложные кластеры дикторов.
     let words_count = final_text.split_whitespace().count();
@@ -361,9 +691,11 @@ fn finish_segment(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn run(
     channel_grouped: &HashMap<usize, Vec<(f64, f64)>>,
     channel_samples: &HashMap<usize, Vec<f32>>,
+    channel_vad: &HashMap<usize, Vec<f32>>,
     chan_list: &[(usize, String)],
     opts: &TranscribeOptions,
     use_gigaam: bool,
@@ -402,6 +734,7 @@ pub(super) fn run(
         && models.gigaam.is_some();
     for (ch, label) in chan_list.iter() {
         let samples = &channel_samples[ch];
+        let vad_probs = channel_vad.get(ch).map(Vec::as_slice);
         let mut utts = vec![];
         if parallel_ctc {
             for raw_batch in channel_grouped[ch].chunks(ASR_PARALLEL_BATCH) {
@@ -409,7 +742,7 @@ pub(super) fn run(
                 let g = models.gigaam.as_ref().ok_or("нет GigaAM-модели")?;
                 for &(s, e) in raw_batch {
                     if let Some(prep) =
-                        prepare_segment(seg_index, *ch, label, (s, e), samples, Some(g))?
+                        prepare_segment(seg_index, *ch, label, (s, e), samples, vad_probs, Some(g))?
                     {
                         batch.push(prep);
                     }
@@ -482,7 +815,8 @@ pub(super) fn run(
                         infer_ms,
                         Some(stats),
                         Some(ctc_res),
-                        None,
+                        models.gigaam.as_mut(),
+                        models.ctc.as_mut(),
                         true,
                         opts,
                         &dictionary,
@@ -499,7 +833,8 @@ pub(super) fn run(
         } else if use_gigaam {
             for &(s, e) in channel_grouped[ch].iter() {
                 let g = models.gigaam.as_ref().ok_or("нет GigaAM-модели")?;
-                let Some(prep) = prepare_segment(seg_index, *ch, label, (s, e), samples, Some(g))?
+                let Some(prep) =
+                    prepare_segment(seg_index, *ch, label, (s, e), samples, vad_probs, Some(g))?
                 else {
                     seg_index += 1;
                     continue;
@@ -529,6 +864,7 @@ pub(super) fn run(
                     infer_ms,
                     decode_stats,
                     None,
+                    models.gigaam.as_mut(),
                     models.ctc.as_mut(),
                     true,
                     opts,
@@ -546,7 +882,9 @@ pub(super) fn run(
         } else {
             let mut ready = Vec::with_capacity(channel_grouped[ch].len());
             for &(s, e) in channel_grouped[ch].iter() {
-                if let Some(prep) = prepare_segment(seg_index, *ch, label, (s, e), samples, None)? {
+                if let Some(prep) =
+                    prepare_segment(seg_index, *ch, label, (s, e), samples, vad_probs, None)?
+                {
                     ready.push(prep);
                 }
                 seg_index += 1;
@@ -614,6 +952,7 @@ pub(super) fn run(
                         cur,
                         text,
                         infer_ms,
+                        None,
                         None,
                         None,
                         None,
@@ -906,6 +1245,7 @@ fn is_gigaam_quiet_latin_hallucination(
     text: &str,
 ) -> bool {
     const QUIET_HALLUCINATION_RMS: f32 = 0.004;
+    const QUIET_MULTI_LATIN_RMS: f32 = 0.015;
     // Порог калиброван по замеру на стереозаписях с GigaAM-v4 + CTC:
     // ложные одиночные Okay./Yeah. на шуме и обрывках эха держат conf 0.49–0.57.
     const LATIN_FILLER_CTC_CONF: f32 = 0.65;
@@ -913,7 +1253,8 @@ fn is_gigaam_quiet_latin_hallucination(
         return false;
     }
     let trimmed = text.trim();
-    if trimmed.is_empty() || trimmed.split_whitespace().count() != 1 {
+    let word_count = trimmed.split_whitespace().count();
+    if trimmed.is_empty() || word_count > 6 {
         return false;
     }
     let mut has_ascii_alpha = false;
@@ -926,6 +1267,10 @@ fn is_gigaam_quiet_latin_hallucination(
     }
     if !has_ascii_alpha {
         return false;
+    }
+    if word_count > 1 {
+        return rms_raw < QUIET_MULTI_LATIN_RMS
+            && (!ctc_used || ctc_conf_min < confidence_threshold() as f32);
     }
     let token = trimmed.trim_matches(|c: char| !c.is_alphanumeric() && c != '-');
     if ["mm-hmm", "uh-huh", "mhm", "hmm"]
@@ -998,6 +1343,26 @@ mod tests {
             (true, "auto", 0.001, false, 0.0, "Да.", false),
             (false, "auto", 0.001, false, 0.0, "Okay.", false),
             (true, "auto", 0.001, false, 0.0, "Okay тест", false),
+            (true, "auto", 0.011, true, 0.0, "sample text phrase.", true),
+            (
+                true,
+                "auto",
+                0.011,
+                true,
+                0.85,
+                "sample text phrase.",
+                false,
+            ),
+            (true, "en", 0.011, true, 0.0, "sample text phrase.", false),
+            (
+                true,
+                "auto",
+                0.030,
+                false,
+                0.0,
+                "sample text phrase.",
+                false,
+            ),
         ] {
             assert_eq!(
                 is_gigaam_quiet_latin_hallucination(v4, lang, rms, ctc, conf, text),
@@ -1005,6 +1370,39 @@ mod tests {
                 "v4={v4} lang={lang} rms={rms} ctc={ctc} conf={conf} text={text}"
             );
         }
+    }
+
+    #[test]
+    fn needs_far_field_rescue_only_on_collapsed_vad_speech() {
+        assert!(!needs_far_field_rescue(false, 0.01, 10.0, 8.0, "", false));
+        assert!(!needs_far_field_rescue(true, 0.001, 10.0, 8.0, "", false));
+        assert!(!needs_far_field_rescue(true, 0.01, 2.0, 1.0, "", false));
+        assert!(!needs_far_field_rescue(
+            true,
+            0.01,
+            10.0,
+            7.0,
+            "раз два три четыре пять шесть семь восемь девять десять",
+            false
+        ));
+        assert!(needs_far_field_rescue(true, 0.01, 3.0, 2.0, "", false));
+        assert!(needs_far_field_rescue(
+            true,
+            0.01,
+            10.0,
+            3.0,
+            "два слова",
+            false
+        ));
+        assert!(needs_far_field_rescue(
+            true,
+            0.01,
+            4.0,
+            2.0,
+            "слово слово слово слово слово",
+            true
+        ));
+        assert_eq!(substantive_word_count("т а 1 раз два"), 2);
     }
 
     #[test]

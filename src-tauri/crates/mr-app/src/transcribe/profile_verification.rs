@@ -3,8 +3,9 @@ use std::collections::{HashMap, HashSet};
 use mr_ml::onnx::embed::EmbeddingExtractor;
 use mr_ml::onnx::segmentation::Segmentation;
 use mr_ml::{
-    cosine_similarity, match_voiceprints_matrix, score_speaker_similarity, weighted_centroid,
-    ClusterMatch, SpeakerProfile,
+    cosine_similarity, f0_incompatible, is_single_sample_profile, match_voiceprints_matrix_with_f0,
+    score_speaker_similarity, weighted_centroid, ClusterMatch, SpeakerProfile,
+    SINGLE_PROTOTYPE_THRESHOLD,
 };
 
 use super::clean_speech::SpeechSupport;
@@ -36,6 +37,13 @@ const MIN_CLUSTER_KEEP_SIM: f64 = 0.30;
 /// Одиночный короткий сплит без совпадения с профилем (шум/перекрытие на стыке)
 /// не должен рождать новую анонимную карточку, если других его реплик не нашлось.
 const MAX_ANON_ORPHAN_SPLIT_SEC: f64 = 5.0;
+const SHORT_NEW_CARD_MIN_WORDS: usize = 5;
+const SHORT_NEW_CARD_MIN_SIM: f64 = 0.60;
+
+fn may_open_new_profile_card(utterance: &Utterance, similarity: f64) -> bool {
+    let words = utterance.text.split_whitespace().count();
+    words == 0 || words >= SHORT_NEW_CARD_MIN_WORDS || similarity >= SHORT_NEW_CARD_MIN_SIM
+}
 
 struct ChannelNeighbor {
     speaker: String,
@@ -190,9 +198,14 @@ fn verification_chunk(
     Some(chunk)
 }
 
-fn match_single_embedding(embedding: &[f64], profiles: &[SpeakerProfile]) -> ClusterMatch {
-    match_voiceprints_matrix(
+fn match_single_embedding(
+    embedding: &[f64],
+    f0: Option<f64>,
+    profiles: &[SpeakerProfile],
+) -> ClusterMatch {
+    match_voiceprints_matrix_with_f0(
         &[embedding.to_vec()],
+        &[f0],
         profiles,
         mr_ml::DEFAULT_MATCH_THRESHOLD,
         mr_ml::DEFAULT_MIN_MARGIN,
@@ -203,12 +216,13 @@ fn match_single_embedding(embedding: &[f64], profiles: &[SpeakerProfile]) -> Clu
 // Подтверждённая локальная карточка этой записи снимает ложный отсев по глобальному cohort z-score без ослабления порогов.
 fn match_verified_embedding(
     embedding: &[f64],
+    f0: Option<f64>,
     profiles: &[SpeakerProfile],
     infos: &[SpeakerInfo],
     changed: &HashSet<String>,
     verified: &HashMap<String, Vec<(Vec<f64>, f64)>>,
 ) -> ClusterMatch {
-    let mut result = match_single_embedding(embedding, profiles);
+    let mut result = match_single_embedding(embedding, f0, profiles);
     // Fallback снимает только отсев по глобальному cohort z-score (работает с 4 профилей),
     // чтобы не обходить усиленные пороги для 1–3 профилей.
     if result.matched
@@ -221,7 +235,13 @@ fn match_verified_embedding(
     let Some((candidate, best, second)) = mr_ml::best_profile_match(embedding, profiles) else {
         return result;
     };
-    if best < mr_ml::DEFAULT_MATCH_THRESHOLD
+    let min_sim = if is_single_sample_profile(candidate) {
+        mr_ml::DEFAULT_MATCH_THRESHOLD.max(SINGLE_PROTOTYPE_THRESHOLD)
+    } else {
+        mr_ml::DEFAULT_MATCH_THRESHOLD
+    };
+    if best < min_sim
+        || f0_incompatible(f0, candidate.f0_median_hz, best)
         || (profiles.len() > 1 && best - second < mr_ml::DEFAULT_MIN_MARGIN)
     {
         return result;
@@ -403,6 +423,7 @@ fn verify_matched_card(
     verified: &HashMap<String, Vec<(Vec<f64>, f64)>>,
     next_unknown: &mut usize,
     embedding: &[f64],
+    f0: Option<f64>,
     duration: f64,
     profiles: &[SpeakerProfile],
 ) -> Option<bool> {
@@ -414,7 +435,7 @@ fn verify_matched_card(
     if !contradicts(embedding, &utterance.speaker, profiles, flip_margin) {
         return None;
     }
-    let result = match_verified_embedding(embedding, profiles, infos, changed, verified);
+    let result = match_verified_embedding(embedding, f0, profiles, infos, changed, verified);
     if !should_split_matched_card(
         embedding,
         &utterance.speaker,
@@ -431,9 +452,10 @@ fn verify_matched_card(
                 .iter()
                 .any(|info| info.name == *matched_name && info.matched)
         });
-    // Новое имя профиля требует 2 с чистого аудио; в уже подтверждённую
+    // Новое имя профиля требует 2 с и 5+ слов (или sim >= 0.60); в уже подтверждённую
     // на этом звонке карточку разрешаем переход уверенно с 1.5 с.
-    let claim_name = may_claim_name(duration) || has_matched_card;
+    let claim_name = has_matched_card
+        || (may_claim_name(duration) && may_open_new_profile_card(utterance, result.similarity));
     let name = if claim_name {
         result.name.clone()
     } else {
@@ -466,6 +488,7 @@ fn verify_unmatched_utterance(
     chain_prev: Option<&ChannelNeighbor>,
     verify_unmatched_remote: bool,
     embedding: &[f64],
+    f0: Option<f64>,
     duration: f64,
     profiles: &[SpeakerProfile],
     reassigned: &mut usize,
@@ -473,14 +496,17 @@ fn verify_unmatched_utterance(
 ) -> bool {
     let mut direct_matched = false;
     if verify_unmatched_remote && may_claim_name(duration) {
-        let result = match_verified_embedding(embedding, profiles, infos, changed, verified);
+        let result = match_verified_embedding(embedding, f0, profiles, infos, changed, verified);
         if result.matched {
             if let Some(name) = result.name.clone() {
-                direct_matched = true;
-                if reassign_utterance(
-                    utterance, infos, names, changed, name, true, result, embedding,
-                ) {
-                    *reassigned += 1;
+                let has_matched_card = infos.iter().any(|info| info.name == name && info.matched);
+                if has_matched_card || may_open_new_profile_card(utterance, result.similarity) {
+                    direct_matched = true;
+                    if reassign_utterance(
+                        utterance, infos, names, changed, name, true, result, embedding,
+                    ) {
+                        *reassigned += 1;
+                    }
                 }
             }
         }
@@ -520,7 +546,7 @@ fn update_verified_cards(
                         (score_speaker_similarity(&embedding, profile) * 1000.0).round() / 1000.0;
                 }
             }
-            info.candidates = match_single_embedding(&embedding, profiles)
+            info.candidates = match_single_embedding(&embedding, None, profiles)
                 .candidates
                 .into_iter()
                 .map(|candidate| (candidate.name, candidate.similarity))
@@ -614,8 +640,11 @@ pub(super) fn run(
         queued_chunks.push(chunk);
         queued_durs.push(duration);
     }
-    let mut precomputed: HashMap<usize, Option<(Vec<f64>, f64)>> =
-        HashMap::with_capacity(queued_idx.len());
+    let queued_f0: Vec<Option<f64>> = queued_chunks
+        .iter()
+        .map(|chunk| mr_metrics::estimate_f0_median_hz(chunk))
+        .collect();
+    let mut precomputed: PrecomputedEmbeddings = HashMap::with_capacity(queued_idx.len());
     const VERIFY_BATCH: usize = 64;
     for base in (0..queued_chunks.len()).step_by(VERIFY_BATCH) {
         let end = (base + VERIFY_BATCH).min(queued_chunks.len());
@@ -627,12 +656,13 @@ pub(super) fn run(
                 .map(|chunk| extractor.embed(chunk).ok().flatten())
                 .collect(),
         };
-        for ((&idx, &dur), emb) in queued_idx[base..end]
+        for (((&idx, &dur), &f0), emb) in queued_idx[base..end]
             .iter()
             .zip(&queued_durs[base..end])
+            .zip(&queued_f0[base..end])
             .zip(embs)
         {
-            precomputed.insert(idx, emb.map(|v| (v, dur)));
+            precomputed.insert(idx, emb.map(|v| (v, dur, f0)));
         }
     }
     run_with_precomputed(
@@ -652,7 +682,7 @@ fn embed_utterance(
     utterance: &Utterance,
     embed: &mut impl FnMut(&[f32]) -> Option<Vec<f64>>,
     failures: &mut usize,
-) -> Option<(Vec<f64>, f64)> {
+) -> Option<(Vec<f64>, f64, Option<f64>)> {
     let samples = audio.samples.get(&channel)?;
     let support = SpeechSupport {
         vad_probs: audio.vad.get(&channel).map(Vec::as_slice),
@@ -674,7 +704,8 @@ fn embed_utterance(
         *failures += 1;
         return None;
     };
-    Some((embedding, duration))
+    let f0 = mr_metrics::estimate_f0_median_hz(&chunk);
+    Some((embedding, duration, f0))
 }
 
 struct VerificationSplitTracker {
@@ -770,13 +801,15 @@ fn run_with_embedder(
     );
 }
 
+type PrecomputedEmbeddings = HashMap<usize, Option<(Vec<f64>, f64, Option<f64>)>>;
+
 fn run_with_precomputed(
     utterances: &mut Vec<Utterance>,
     infos: &mut Vec<SpeakerInfo>,
     channels: &HashMap<usize, Vec<f32>>,
     audio: VerificationInput<'_>,
     profiles: &[SpeakerProfile],
-    precomputed: &mut HashMap<usize, Option<(Vec<f64>, f64)>>,
+    precomputed: &mut PrecomputedEmbeddings,
     mut embed: impl FnMut(&[f32]) -> Option<Vec<f64>>,
 ) {
     let mut names: HashSet<String> = infos.iter().map(|info| info.name.clone()).collect();
@@ -813,7 +846,7 @@ fn run_with_precomputed(
             }
             None => embed_utterance(audio, channel, utterance, &mut embed, &mut failures),
         };
-        let Some((embedding, duration)) = embedded else {
+        let Some((embedding, duration, f0)) = embedded else {
             continue;
         };
         let inherited = if verify_card {
@@ -827,6 +860,7 @@ fn run_with_precomputed(
                 &verified,
                 &mut next_unknown,
                 &embedding,
+                f0,
                 duration,
                 profiles,
             ) {
@@ -851,6 +885,7 @@ fn run_with_precomputed(
                 chain_prev,
                 verify_unmatched_remote,
                 &embedding,
+                f0,
                 duration,
                 profiles,
                 &mut reassigned,
@@ -1362,7 +1397,7 @@ mod tests {
     #[test]
     fn noisy_below_threshold_matched_cluster_is_not_split_into_phantom() {
         let mild_noise = vec![profile("A", 0.43), profile("B", 0.41)];
-        let unmatched = match_single_embedding(&[1.0, 0.0], &mild_noise);
+        let unmatched = match_single_embedding(&[1.0, 0.0], None, &mild_noise);
         assert!(!unmatched.matched);
         assert!(!should_split_matched_card(
             &[1.0, 0.0],
@@ -1373,7 +1408,7 @@ mod tests {
         ));
 
         let unsupported = vec![profile("A", 0.2)];
-        let empty = match_single_embedding(&[1.0, 0.0], &unsupported);
+        let empty = match_single_embedding(&[1.0, 0.0], None, &unsupported);
         assert!(should_split_matched_card(
             &[1.0, 0.0],
             "A",
@@ -1395,7 +1430,7 @@ mod tests {
             &ambiguous_alt,
             mr_ml::DEFAULT_MIN_MARGIN
         ));
-        let tied = match_single_embedding(&[1.0, 0.0], &ambiguous_alt);
+        let tied = match_single_embedding(&[1.0, 0.0], None, &ambiguous_alt);
         assert!(!tied.matched && tied.name.is_none());
         assert!(should_split_matched_card(
             &[1.0, 0.0],
@@ -1592,14 +1627,21 @@ mod tests {
         profiles: &[SpeakerProfile],
         infos: &[SpeakerInfo],
     ) -> ClusterMatch {
-        match_verified_embedding(embedding, profiles, infos, &HashSet::new(), &HashMap::new())
+        match_verified_embedding(
+            embedding,
+            None,
+            profiles,
+            infos,
+            &HashSet::new(),
+            &HashMap::new(),
+        )
     }
 
     #[test]
     fn cohort_rejected_candidate_is_confirmed_by_local_matched_card() {
         let profiles = cohort_rejected_profiles();
         let query = axis_vec(1.0, 0);
-        assert!(!match_single_embedding(&query, &profiles).matched);
+        assert!(!match_single_embedding(&query, None, &profiles).matched);
 
         let infos = vec![info("A", true, axis_vec(0.71, 1))];
         let fallback = match_verified(&query, &profiles, &infos);
@@ -1654,11 +1696,13 @@ mod tests {
         let changed = HashSet::from(["A".to_string()]);
         let infos = vec![info("A", true, a_local.clone())];
         assert!(
-            !match_verified_embedding(&query, &profiles, &infos, &changed, &HashMap::new()).matched
+            !match_verified_embedding(&query, None, &profiles, &infos, &changed, &HashMap::new())
+                .matched
         );
         let active_verified = HashMap::from([("A".to_string(), vec![(a_local.clone(), 3.0)])]);
         assert!(
-            match_verified_embedding(&query, &profiles, &infos, &changed, &active_verified).matched
+            match_verified_embedding(&query, None, &profiles, &infos, &changed, &active_verified)
+                .matched
         );
 
         let mut utterances = vec![
@@ -1837,5 +1881,61 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec!["A", "Собеседник 1", "Собеседник 1"]
         );
+    }
+
+    #[test]
+    fn short_phrase_mid_sim_does_not_open_new_profile_card() {
+        let a_vec = vec![1.0, 0.0, 0.0, 0.0];
+        let b_mid = vec![0.0, 0.52, (1.0f64 - 0.52 * 0.52).sqrt(), 0.0];
+        let b_high = vec![0.0, 0.65, (1.0f64 - 0.65 * 0.65).sqrt(), 0.0];
+        let q_b = vec![0.0, 1.0, 0.0, 0.0];
+
+        let run_case = |b_emb: Vec<f64>, text: &str, existing_b: bool| -> String {
+            let profiles = vec![base_profile("A", a_vec.clone()), base_profile("B", b_emb)];
+            let mut utterances = vec![
+                base_utt(
+                    0.0,
+                    6.0,
+                    "A",
+                    Some(0),
+                    "длинная первая реплика основного спикера",
+                ),
+                base_utt(8.0, 14.0, "A", Some(0), text),
+            ];
+            let mut infos = vec![info("A", true, a_vec.clone())];
+            if existing_b {
+                infos.push(info("B", true, q_b.clone()));
+            }
+            let mut samples = vec![0.2f32; 16000 * 15];
+            samples[16000 * 8..].fill(-0.2);
+            let a_copy = a_vec.clone();
+            let q_copy = q_b.clone();
+            run_synthetic(
+                &mut utterances,
+                &mut infos,
+                0,
+                samples,
+                &profiles,
+                move |chunk| {
+                    if chunk[0] < 0.0 {
+                        Some(q_copy.clone())
+                    } else {
+                        Some(a_copy.clone())
+                    }
+                },
+            );
+            utterances[1].speaker.clone()
+        };
+
+        assert_eq!(
+            run_case(b_mid.clone(), "раз два три", false),
+            "Собеседник 1"
+        );
+        assert_eq!(
+            run_case(b_mid.clone(), "раз два три четыре пять шесть", false),
+            "B"
+        );
+        assert_eq!(run_case(b_high, "раз два три", false), "B");
+        assert_eq!(run_case(b_mid, "раз два три", true), "B");
     }
 }

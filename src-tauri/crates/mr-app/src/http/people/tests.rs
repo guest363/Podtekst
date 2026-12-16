@@ -550,3 +550,45 @@ fn rename_voiceprint_preserves_foreign_space_and_skips_collision() {
         .iter()
         .any(|p| p["name"] == "Спикер 2"));
 }
+
+#[test]
+fn store_voiceprint_persists_and_aggregates_f0_median_hz() {
+    let _env = crate::TempDataDir::new("vp-f0");
+    let mut v1 = vec![0.0; EMBEDDING_DIM];
+    v1[0] = 1.0;
+    let mut v2 = vec![0.0; EMBEDDING_DIM];
+    v2[1] = 1.0;
+    store_voiceprint(
+        "Спикер-F0",
+        Some("default"),
+        v1,
+        PrototypeSample {
+            start: Some(0.0),
+            end: Some(2.0),
+            f0_median_hz: Some(204.24),
+            ..Default::default()
+        },
+    )
+    .expect("первый прототип с F0");
+    store_voiceprint(
+        "Спикер-F0",
+        Some("default"),
+        v2,
+        PrototypeSample {
+            start: Some(2.5),
+            end: Some(4.5),
+            f0_median_hz: Some(216.04),
+            ..Default::default()
+        },
+    )
+    .expect("второй прототип с F0");
+
+    let vp = load_all_voiceprints()
+        .into_iter()
+        .find(|v| same_name(v["name"].as_str().unwrap_or(""), "Спикер-F0"))
+        .expect("профиль");
+    assert_eq!(vp["f0_median_hz"].as_f64(), Some(210.1));
+    let protos = vp["prototypes"].as_array().expect("prototypes");
+    assert_eq!(protos[0]["f0_median_hz"].as_f64(), Some(204.2));
+    assert_eq!(protos[1]["f0_median_hz"].as_f64(), Some(216.0));
+}

@@ -189,6 +189,18 @@ fn refined_tau(normalized: &[f32], tau: usize) -> f32 {
     tau as f32 + 0.5 * (low - high) / curvature
 }
 
+/// Медиана частоты основного тона (F0, Гц) по фрагменту 16 кГц.
+/// Короткие или глухие участки дают `None`, чтобы не искажать сверку спикеров.
+pub fn estimate_f0_median_hz(samples_16k: &[f32]) -> Option<f64> {
+    let mut acc = Acc::default();
+    analyze_turn(samples_16k, &mut acc);
+    if acc.voiced_sec < 0.4 || acc.f0_hz.len() < 10 {
+        return None;
+    }
+    let vals: Vec<f64> = acc.f0_hz.iter().copied().map(f64::from).collect();
+    median(&vals)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -213,5 +225,23 @@ mod tests {
         analyze_turn(&vec![0.0; 16_000], &mut acc);
         assert_eq!(acc.voiced_sec, 0.0);
         assert!(acc.pause_sec > 0.5);
+    }
+
+    #[test]
+    fn estimate_f0_median_hz_distinguishes_registers() {
+        let synth = |hz: f32| -> Vec<f32> {
+            (0..24_000)
+                .map(|i| {
+                    let t = i as f32 / 16_000.0;
+                    0.2 * (std::f32::consts::TAU * hz * t).sin()
+                        + 0.1 * (std::f32::consts::TAU * 2.0 * hz * t).sin()
+                })
+                .collect()
+        };
+        let low = estimate_f0_median_hz(&synth(125.0)).expect("f0 для низкого тона");
+        let high = estimate_f0_median_hz(&synth(210.0)).expect("f0 для высокого тона");
+        assert!((118.0..=132.0).contains(&low), "low f0={low}");
+        assert!((200.0..=220.0).contains(&high), "high f0={high}");
+        assert_eq!(estimate_f0_median_hz(&vec![0.0; 16_000]), None);
     }
 }

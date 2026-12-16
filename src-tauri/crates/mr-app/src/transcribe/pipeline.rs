@@ -256,6 +256,7 @@ fn transcribe_file_inner(
             let asr_res = asr::run(
                 &channel_grouped,
                 &channel_samples,
+                &channel_vad,
                 &chan_list,
                 opts,
                 use_gigaam,
@@ -275,6 +276,7 @@ fn transcribe_file_inner(
         let asr_res = asr::run(
             &channel_grouped,
             &channel_samples,
+            &channel_vad,
             &chan_list,
             opts,
             use_gigaam,

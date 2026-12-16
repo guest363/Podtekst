@@ -5,6 +5,8 @@ mod interaction;
 mod prosody;
 mod quality;
 
+pub use prosody::estimate_f0_median_hz;
+
 use std::collections::HashMap;
 use std::path::Path;
 

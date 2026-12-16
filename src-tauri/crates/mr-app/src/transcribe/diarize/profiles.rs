@@ -144,6 +144,24 @@ pub(crate) fn read_profiles_file(file: &std::path::Path) -> Vec<SpeakerProfile> 
                 .collect();
             prof.embedding = mr_ml::weighted_centroid(&vecs, &ws);
         }
+        if prof.f0_median_hz.is_none() {
+            prof.f0_median_hz = mr_ml::median_f0_hz(prof.prototypes.iter().map(|x| x.f0_median_hz));
+        }
+        // Для старых профилей без сохранённого F0 оцениваем регистр по WAV-сниппетам прототипов.
+        if prof.f0_median_hz.is_none() {
+            if let Some(pack_dir) = file.parent() {
+                let snippet_f0s = prof.prototypes.iter().map(|proto| {
+                    let rel = proto.snippet_relpath.as_deref()?;
+                    let path = packs::safe_snippet_path(pack_dir, rel)?;
+                    if !path.is_file() {
+                        return None;
+                    }
+                    let samples = mr_audio::decode::decode_to_mono_16k(&path).ok()?;
+                    mr_metrics::estimate_f0_median_hz(&samples)
+                });
+                prof.f0_median_hz = mr_ml::median_f0_hz(snippet_f0s);
+            }
+        }
         if prof.embedding.len() == mr_ml::EMBEDDING_DIM
             && prof.embedding.iter().any(|x| x.abs() > 1e-12)
         {

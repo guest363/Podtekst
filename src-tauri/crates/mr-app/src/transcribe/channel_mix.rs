@@ -10,6 +10,11 @@ const MIN_ECHO_DELAY_SAMPLES: usize = MAX_DUP_LAG as usize;
 const MAX_ROOM_LAG: i64 = 32;
 const ROOM_CHUNK_SAMPLES: usize = 15 * SAMPLE_RATE;
 const ROOM_FULL_SLICE_MAX: usize = 60 * SAMPLE_RATE;
+// Калибровка на диктофонных записях и звонках: в помещении |медиана баланса| <= 8 дБ,
+// а пик GCC-PHAT у нулевого лага >= 20 и вдвое выше любого дальнего пика.
+const ROOM_NEAR_ZERO_PROMINENCE: f32 = 20.0;
+const ROOM_MAX_MEDIAN_DB: f32 = 8.0;
+const ROOM_ECHO_DOMINANCE: f32 = 2.0;
 
 fn envelope(samples: &[f32]) -> Vec<f32> {
     samples
@@ -180,13 +185,14 @@ fn low_band_peak_corr(a: &[f32], b: &[f32]) -> Option<f64> {
     };
     let a_slice = &a_lb[skip..];
     let b_slice = &b_lb[skip..];
-    let mut best = f64::NEG_INFINITY;
+    let mut best = 0.0f64;
     for lag in -MAX_ROOM_LAG..=MAX_ROOM_LAG {
         let corr = sample_correlation_at_lag(a_slice, b_slice, lag);
         if !corr.is_finite() {
             return None;
         }
-        best = best.max(corr);
+        // Модуль сохраняет НЧ-связь при противофазных капсюлях стереодиктофона.
+        best = best.max(corr.abs());
     }
     best.is_finite().then_some(best)
 }
@@ -246,14 +252,17 @@ fn active_room_chunks(env0: &[f32], env1: &[f32], thresh: f32, len: usize) -> Ve
         .collect()
 }
 
-fn is_room_stereo_mix(a: &[f32], b: &[f32], stats: &MixStats) -> bool {
-    // Калибровка на 59 стереозаписях: комната держит баланс <= 15 дБ и НЧ-связь у нулевого лага.
+fn is_room_stereo_mix(
+    a: &[f32],
+    b: &[f32],
+    stats: &MixStats,
+    echo_prominence: Option<f32>,
+) -> bool {
+    // Калибровка на стереозаписях: комната держит баланс <= 15 дБ, |медиану| <= 8 дБ и связь у нуля.
     if !stats.corr.is_finite()
         || !stats.containment.is_finite()
-        || !stats.jaccard.is_finite()
         || stats.corr < 0.80
         || stats.containment < 0.85
-        || stats.jaccard < 0.80
     {
         return false;
     }
@@ -274,7 +283,12 @@ fn is_room_stereo_mix(a: &[f32], b: &[f32], stats: &MixStats) -> bool {
         return false;
     }
     let spread_db = percentile(&diffs_db, 0.90) - percentile(&diffs_db, 0.10);
-    if !spread_db.is_finite() || spread_db > 15.0 {
+    let median_db = percentile(&diffs_db, 0.50);
+    if !spread_db.is_finite()
+        || spread_db > 15.0
+        || !median_db.is_finite()
+        || median_db.abs() > ROOM_MAX_MEDIAN_DB
+    {
         return false;
     }
     let chunks = active_room_chunks(&env0, &env1, thresh, a.len().min(b.len()));
@@ -282,7 +296,7 @@ fn is_room_stereo_mix(a: &[f32], b: &[f32], stats: &MixStats) -> bool {
         return false;
     }
     let mut chunk_corrs = Vec::with_capacity(chunks.len());
-    for (start, end) in chunks {
+    for &(start, end) in &chunks {
         let Some(corr) = low_band_peak_corr(&a[start..end], &b[start..end]) else {
             return false;
         };
@@ -295,11 +309,36 @@ fn is_room_stereo_mix(a: &[f32], b: &[f32], stats: &MixStats) -> bool {
     } else {
         0.5 * (chunk_corrs[mid - 1] + chunk_corrs[mid])
     };
-    let matched = lb_corr.is_finite() && lb_corr >= 0.65;
+    let lb_matched = lb_corr.is_finite() && lb_corr >= 0.65;
+    let mut nz_prom = 0.0f32;
+    let phat_matched = if !lb_matched || echo_prominence.is_some() {
+        nz_prom = chunks
+            .iter()
+            .filter_map(|&(start, end)| {
+                mr_audio::echo::delay::near_zero_prominence(
+                    &a[start..end],
+                    &b[start..end],
+                    MAX_ROOM_LAG as usize,
+                )
+                .map(|(_, prom)| prom)
+            })
+            .fold(0.0f32, f32::max);
+        nz_prom >= ROOM_NEAR_ZERO_PROMINENCE
+            && echo_prominence.is_none_or(|ep| nz_prom > ep * ROOM_ECHO_DOMINANCE)
+    } else {
+        false
+    };
+    let matched = if echo_prominence.is_some() {
+        phat_matched
+    } else {
+        lb_matched || phat_matched
+    };
     log::info!(
         target: "audio",
         spread_db = spread_db,
+        median_db = median_db,
         lb_corr = lb_corr,
+        nz_prom = nz_prom,
         chunks = chunk_corrs.len(),
         matched = matched;
         "ev=audio.mix_room"
@@ -333,40 +372,53 @@ pub(crate) fn mixed_stereo_with_stats(channels: &[Vec<f32>]) -> (Option<usize>, 
     let active_count1 = active1.iter().filter(|&&b| b).count();
     let min_active = active_count0.min(active_count1);
     let max_active = active_count0.max(active_count1);
-    if min_active < active0.len() / 20 || min_active * 5 < max_active * 4 {
+    if min_active < active0.len() / 20 {
         return (None, stats);
     }
     stats.containment = overlap as f64 / min_active.max(1) as f64;
-    let union =
-        active0.iter().filter(|&&a| a).count() + active1.iter().filter(|&&b| b).count() - overlap;
+    let union = active_count0 + active_count1 - overlap;
     stats.jaccard = overlap as f64 / union.max(1) as f64;
-    // shortcut: 0.70/0.85/0.75 — стартовые огибающие пороги отсечения независимой активности.
-    if !envelope_gate(stats.corr, stats.containment, stats.jaccard) {
-        return (None, stats);
-    }
     let probe = len.min(BLEED_PROBE_SEC * 16000);
-    if let Some((delay, prominence)) =
-        mr_audio::echo::delay::estimate(&channels[0][..probe], &channels[1][..probe], 8000)
+    let echo_prom = if stats.corr.is_finite()
+        && stats.containment.is_finite()
+        && stats.corr >= 0.70
+        && stats.containment >= 0.85
     {
-        // shortcut: delay >= 64 (4 мс) и prominence >= 8.0 фиксируют акустическое
-        // эхо из динамиков в микрофон (не моно-дубль); каналы сохраняются для suppress_mic_bleed.
-        if prominence >= 8.0 && delay >= MIN_ECHO_DELAY_SAMPLES {
+        mr_audio::echo::delay::estimate(&channels[0][..probe], &channels[1][..probe], 8000)
+            .and_then(|(delay, prominence)| {
+                // shortcut: delay >= 64 (4 мс) и prominence >= 8.0 фиксируют акустическое
+                // эхо из динамиков в микрофон; сохраняем для разделения комнаты и спикерфона.
+                (prominence.is_finite() && prominence >= 8.0 && delay >= MIN_ECHO_DELAY_SAMPLES)
+                    .then_some(prominence)
+            })
+    } else {
+        None
+    };
+
+    if min_active * 5 >= max_active * 4
+        && envelope_gate(stats.corr, stats.containment, stats.jaccard)
+        && echo_prom.is_none()
+    {
+        // Нулевой лаг не ловит цифровой дубль со сдвигом в несколько сэмплов:
+        // ищем максимум в пределах 4 мс, дальше это уже акустическое эхо.
+        let (sample_corr, lag) =
+            best_lag_sample_correlation(&channels[0][..len], &channels[1][..len]);
+        stats.sample_corr = sample_corr;
+        stats.lag = lag;
+        if !sample_corr.is_finite() {
             return (None, stats);
         }
+        if sample_corr >= DUP_SAMPLE_CORR {
+            stats.chosen = Some(if stats.th1 > stats.th0 { 1 } else { 0 });
+            return (stats.chosen, stats);
+        }
     }
-    // Нулевой лаг не ловит цифровой дубль со сдвигом в несколько сэмплов:
-    // ищем максимум в пределах 4 мс, дальше это уже акустическое эхо.
-    let (sample_corr, lag) = best_lag_sample_correlation(&channels[0][..len], &channels[1][..len]);
-    stats.sample_corr = sample_corr;
-    stats.lag = lag;
-    if !sample_corr.is_finite()
-        || (sample_corr < DUP_SAMPLE_CORR
-            && !is_room_stereo_mix(&channels[0][..len], &channels[1][..len], &stats))
-    {
-        return (None, stats);
+
+    if is_room_stereo_mix(&channels[0][..len], &channels[1][..len], &stats, echo_prom) {
+        stats.chosen = Some(if stats.th1 > stats.th0 { 1 } else { 0 });
+        return (stats.chosen, stats);
     }
-    stats.chosen = Some(if stats.th1 > stats.th0 { 1 } else { 0 });
-    (stats.chosen, stats)
+    (None, stats)
 }
 
 const VAD_FRAME: usize = 512;
@@ -806,5 +858,43 @@ mod tests {
         assert!(stats.prominence >= 8.0, "{stats:?}");
         assert_eq!(stats.suppressed, 0);
         assert!(probs.iter().all(|&p| (p - 1.0).abs() < f32::EPSILON));
+    }
+
+    #[test]
+    fn inverted_asymmetric_room_stereo_collapses() {
+        let len = 16_000 * 10;
+        let mut ch0 = vec![0.0f32; len];
+        let mut ch1 = vec![0.0f32; len];
+        let mut phase = 0.0f64;
+        for i in 0..len {
+            let t = i as f64 / 16_000.0;
+            let near = (2.0..4.0).contains(&t);
+            let far = (4.5..9.5).contains(&t);
+            if near || far {
+                let freq = 350.0 + 2800.0 * ((t * 1.7) % 1.0);
+                phase += std::f64::consts::TAU * freq / 16_000.0;
+                let s = phase.sin() as f32;
+                ch0[i] = s * if near { 0.30 } else { 0.04 };
+                if i >= 3 {
+                    ch1[i - 3] = -s * if near { 0.25 } else { 0.035 };
+                }
+            }
+        }
+        let (chosen, stats) = mixed_stereo_with_stats(&[ch0, ch1]);
+        assert!(chosen.is_some(), "{stats:?}");
+    }
+
+    #[test]
+    fn split_stereo_with_acoustic_echo_stays_separate() {
+        let len = 16_000 * 8;
+        let system = chirp_bursts(len, &[(0.5, 2.5), (3.0, 5.0), (5.5, 7.5)], 0.3);
+        let mut mic = delayed_signal(&system, 600, 0.45);
+        for (i, sample) in mic.iter_mut().enumerate() {
+            if (1.0..1.8).contains(&(i as f64 / 16_000.0)) {
+                *sample += 0.25 * (std::f32::consts::TAU * 600.0 * i as f32 / 16_000.0).sin();
+            }
+        }
+        let (chosen, stats) = mixed_stereo_with_stats(&[mic, system]);
+        assert_eq!(chosen, None, "{stats:?}");
     }
 }

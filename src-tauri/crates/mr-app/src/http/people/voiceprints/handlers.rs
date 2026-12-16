@@ -48,6 +48,8 @@ pub(crate) fn handle_voiceprint_save(request: tiny_http::Request, body: serde_js
         .map(|v| v as usize);
 
     let mut extracted_quality: Option<f64> = None;
+    #[allow(unused_mut)]
+    let mut extracted_f0: Option<f64> = None;
     #[cfg(feature = "onnx")]
     if emb.is_empty() && !audio_file.is_empty() {
         if let (Some(start), Some(end)) = (sample_start, sample_end) {
@@ -65,9 +67,10 @@ pub(crate) fn handle_voiceprint_save(request: tiny_http::Request, body: serde_js
                     end,
                     channel_i32,
                 ) {
-                    Ok((e, _dur, q)) => {
-                        emb = e;
-                        extracted_quality = Some(q);
+                    Ok(extracted) => {
+                        emb = extracted.embedding;
+                        extracted_quality = Some(extracted.quality);
+                        extracted_f0 = extracted.f0_median_hz;
                     }
                     Err(error) => {
                         json_response(request, json!({"ok": false, "error": error}), 422);
@@ -114,6 +117,7 @@ pub(crate) fn handle_voiceprint_save(request: tiny_http::Request, body: serde_js
                 end: sample_end,
                 channel: sample_channel,
                 quality: extracted_quality,
+                f0_median_hz: extracted_f0,
             },
         ) {
             json_response(request, json!({"ok": false, "error": error}), 422);
@@ -286,7 +290,7 @@ pub(crate) fn handle_voiceprint_learn_sample(request: tiny_http::Request, body: 
             return;
         }
     };
-    let (emb, _clean_dur, quality) =
+    let extracted =
         match crate::transcribe::extract_utterance_embedding(&audio, start, end, channel) {
             Ok(res) => res,
             Err(e) => {
@@ -294,6 +298,7 @@ pub(crate) fn handle_voiceprint_learn_sample(request: tiny_http::Request, body: 
                 return;
             }
         };
+    let emb = extracted.embedding;
     if emb.len() != EMBEDDING_DIM {
         json_response(
             request,
@@ -326,7 +331,8 @@ pub(crate) fn handle_voiceprint_learn_sample(request: tiny_http::Request, body: 
             start: Some(start),
             end: Some(end),
             channel: channel.map(|c| c.max(0) as usize),
-            quality: Some(quality),
+            quality: Some(extracted.quality),
+            f0_median_hz: extracted.f0_median_hz,
         },
     ) {
         json_response(request, json!({"ok": false, "error": error}), 422);

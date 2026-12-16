@@ -1,4 +1,4 @@
-struct HighPassFilter {
+struct Biquad {
     b0: f32,
     b1: f32,
     b2: f32,
@@ -10,29 +10,64 @@ struct HighPassFilter {
     y2: f32,
 }
 
-impl HighPassFilter {
-    fn new(cutoff_hz: f32, sample_rate_hz: f32) -> Self {
-        let w0 = 2.0 * std::f32::consts::PI * cutoff_hz / sample_rate_hz;
-        let cos_w0 = w0.cos();
-        let alpha = w0.sin() / (2.0 * std::f32::consts::FRAC_1_SQRT_2);
-        let a0 = 1.0 + alpha;
-        let b0 = (1.0 + cos_w0) / 2.0 / a0;
-        let b1 = -(1.0 + cos_w0) / a0;
-        let b2 = (1.0 + cos_w0) / 2.0 / a0;
-        let a1 = -2.0 * cos_w0 / a0;
-        let a2 = (1.0 - alpha) / a0;
-
+impl Biquad {
+    fn from_coeffs(b0: f32, b1: f32, b2: f32, a0: f32, a1: f32, a2: f32) -> Self {
         Self {
-            b0,
-            b1,
-            b2,
-            a1,
-            a2,
+            b0: b0 / a0,
+            b1: b1 / a0,
+            b2: b2 / a0,
+            a1: a1 / a0,
+            a2: a2 / a0,
             x1: 0.0,
             x2: 0.0,
             y1: 0.0,
             y2: 0.0,
         }
+    }
+
+    fn high_pass(cutoff_hz: f32, sample_rate_hz: f32) -> Self {
+        let w0 = 2.0 * std::f32::consts::PI * cutoff_hz / sample_rate_hz;
+        let cos_w0 = w0.cos();
+        let alpha = w0.sin() / (2.0 * std::f32::consts::FRAC_1_SQRT_2);
+        Self::from_coeffs(
+            (1.0 + cos_w0) * 0.5,
+            -(1.0 + cos_w0),
+            (1.0 + cos_w0) * 0.5,
+            1.0 + alpha,
+            -2.0 * cos_w0,
+            1.0 - alpha,
+        )
+    }
+
+    fn peaking_eq(freq_hz: f32, q: f32, gain_db: f32, sample_rate_hz: f32) -> Self {
+        let a = 10.0_f32.powf(gain_db / 40.0);
+        let w0 = 2.0 * std::f32::consts::PI * freq_hz / sample_rate_hz;
+        let cos_w0 = w0.cos();
+        let alpha = w0.sin() / (2.0 * q);
+        Self::from_coeffs(
+            1.0 + alpha * a,
+            -2.0 * cos_w0,
+            1.0 - alpha * a,
+            1.0 + alpha / a,
+            -2.0 * cos_w0,
+            1.0 - alpha / a,
+        )
+    }
+
+    fn high_shelf(freq_hz: f32, q: f32, gain_db: f32, sample_rate_hz: f32) -> Self {
+        let a = 10.0_f32.powf(gain_db / 40.0);
+        let w0 = 2.0 * std::f32::consts::PI * freq_hz / sample_rate_hz;
+        let cos_w0 = w0.cos();
+        let alpha = w0.sin() / (2.0 * q);
+        let two_sqrt_a_alpha = 2.0 * a.sqrt() * alpha;
+        Self::from_coeffs(
+            a * ((a + 1.0) + (a - 1.0) * cos_w0 + two_sqrt_a_alpha),
+            -2.0 * a * ((a - 1.0) + (a + 1.0) * cos_w0),
+            a * ((a + 1.0) + (a - 1.0) * cos_w0 - two_sqrt_a_alpha),
+            (a + 1.0) - (a - 1.0) * cos_w0 + two_sqrt_a_alpha,
+            2.0 * ((a - 1.0) - (a + 1.0) * cos_w0),
+            (a + 1.0) - (a - 1.0) * cos_w0 - two_sqrt_a_alpha,
+        )
     }
 
     fn push(&mut self, x: f32) -> f32 {
@@ -58,6 +93,9 @@ pub struct AgcStats {
 
 const WINDOW: usize = 1600;
 const BLOCK_FRAMES: usize = 200;
+const BRIDGE_MAX_GAP: usize = 5;
+const ACTIVE_FLOOR_MULT: f32 = 1.8;
+const SPEECH_GATE_MULT: f32 = 2.5;
 pub const TARGET_RMS: f32 = 0.1;
 pub const MAX_GAIN: f32 = 100.0;
 
@@ -75,22 +113,40 @@ pub struct AgcPlan {
     active: Vec<bool>,
 }
 
+fn bridge_internal_gaps(active: &mut [bool], max_gap: usize) {
+    let mut last_on: Option<usize> = None;
+    for idx in 0..active.len() {
+        if !active[idx] {
+            continue;
+        }
+        if let Some(prev) = last_on {
+            let gap = idx - prev - 1;
+            if (1..=max_gap).contains(&gap) {
+                active[prev + 1..idx].fill(true);
+            }
+        }
+        last_on = Some(idx);
+    }
+}
+
 fn agc_plan(levels: &[f32]) -> AgcPlan {
     let mut sorted = levels.to_vec();
     sorted.sort_unstable_by(f32::total_cmp);
     let noise_floor = percentile(&sorted, 0.1);
     let speech_rms = percentile(&sorted, 0.9);
     if levels.len() <= BLOCK_FRAMES {
-        let gate = noise_floor * 2.5;
+        let gate = noise_floor * SPEECH_GATE_MULT;
         let desired = (TARGET_RMS / speech_rms.max(f32::EPSILON)).clamp(1.0, MAX_GAIN);
+        let mut active: Vec<bool> = levels
+            .iter()
+            .map(|&rms| rms > gate && rms > f32::EPSILON)
+            .collect();
+        bridge_internal_gaps(&mut active, BRIDGE_MAX_GAP);
         return AgcPlan {
             noise_floor,
             speech_rms,
             desired: vec![desired; levels.len()],
-            active: levels
-                .iter()
-                .map(|&rms| rms > gate && rms > f32::EPSILON)
-                .collect(),
+            active,
         };
     }
 
@@ -130,16 +186,18 @@ fn agc_plan(levels: &[f32]) -> AgcPlan {
         bsorted.sort_unstable_by(f32::total_cmp);
         let bp10 = percentile(&bsorted, 0.1);
         let bp90 = percentile(&bsorted, 0.9);
-        let bnoise = if global_floor > 0.0 && bp90 > global_floor * 2.5 {
+        let bnoise = if global_floor > 0.0 && bp90 > global_floor * SPEECH_GATE_MULT {
             bp10.min(global_floor)
         } else {
             bp10
         };
-        let bgate = bnoise * 2.5;
-        for i in s..e {
-            active[i] = levels[i] > bgate && levels[i] > f32::EPSILON;
-        }
+        let bgate = bnoise * SPEECH_GATE_MULT;
         if bp90 > bgate && bp90 > f32::EPSILON {
+            // Защита от пампинга Silero VAD: внутри речевого блока мягче порог и мост через короткие паузы.
+            let active_gate = bnoise * ACTIVE_FLOOR_MULT;
+            for i in s..e {
+                active[i] = levels[i] > active_gate && levels[i] > f32::EPSILON;
+            }
             let bdesired = if (bp90 - speech_rms).abs() <= speech_rms * 0.20 {
                 global_desired
             } else {
@@ -148,6 +206,7 @@ fn agc_plan(levels: &[f32]) -> AgcPlan {
             anchors.push(((s + e) as f32 * 0.5, bdesired));
         }
     }
+    bridge_internal_gaps(&mut active, BRIDGE_MAX_GAP);
 
     let desired = if anchors.is_empty() {
         vec![1.0; levels.len()]
@@ -179,7 +238,7 @@ fn agc_plan(levels: &[f32]) -> AgcPlan {
 }
 
 fn filtered_levels(samples: &[f32]) -> Vec<f32> {
-    let mut filter = HighPassFilter::new(80.0, 16_000.0);
+    let mut filter = Biquad::high_pass(80.0, 16_000.0);
     samples
         .chunks(WINDOW)
         .map(|chunk| {
@@ -247,7 +306,7 @@ pub fn agc_analysis_16k(samples: &[f32]) -> (AgcPlan, AgcStats) {
 }
 
 pub fn agc_apply_16k(samples: &mut [f32], plan: &AgcPlan) {
-    let mut filter = HighPassFilter::new(80.0, 16_000.0);
+    let mut filter = Biquad::high_pass(80.0, 16_000.0);
     for (index, chunk) in samples.chunks_mut(WINDOW).enumerate() {
         let len = chunk.len();
         for (position, sample) in chunk.iter_mut().enumerate() {
@@ -268,13 +327,64 @@ pub fn agc_rms_16k(samples: &mut [f32]) -> AgcStats {
     stats
 }
 
+/// Коррекция гулкой дальней речи перед аварийным перераспознаванием сегмента.
+pub fn far_field_clarity_16k(samples: &[f32]) -> Vec<f32> {
+    if samples.is_empty() {
+        return Vec::new();
+    }
+    let mut hp = Biquad::high_pass(120.0, 16_000.0);
+    let mut eq_boom = Biquad::peaking_eq(240.0, 1.0, -10.0, 16_000.0);
+    let mut eq_box = Biquad::peaking_eq(450.0, 1.5, -5.0, 16_000.0);
+    let mut shelf = Biquad::high_shelf(1500.0, std::f32::consts::FRAC_1_SQRT_2, 8.0, 16_000.0);
+
+    let mut out = Vec::with_capacity(samples.len());
+    let mut peak = 0.0f32;
+    for &raw in samples {
+        let clean = if raw.is_finite() { raw } else { 0.0 };
+        let y = shelf.push(eq_box.push(eq_boom.push(hp.push(clean))));
+        peak = peak.max(y.abs());
+        out.push(y);
+    }
+
+    let active_rms = if out.len() < WINDOW {
+        (out.iter().map(|&x| x * x).sum::<f32>() / out.len().max(1) as f32).sqrt()
+    } else {
+        let mut frame_rms: Vec<f32> = out
+            .chunks(WINDOW)
+            .map(|c| (c.iter().map(|&x| x * x).sum::<f32>() / c.len().max(1) as f32).sqrt())
+            .collect();
+        frame_rms.sort_unstable_by(f32::total_cmp);
+        percentile(&frame_rms, 0.9)
+    };
+
+    let gain = if active_rms > 1e-4 {
+        (TARGET_RMS / active_rms).min(MAX_GAIN)
+    } else {
+        1.0
+    };
+    let soft_clip = gain * peak > 1.0;
+    for sample in out.iter_mut() {
+        let scaled = *sample * gain;
+        *sample = if soft_clip {
+            scaled.tanh()
+        } else {
+            scaled.clamp(-1.0, 1.0)
+        };
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn rms_of(samples: &[f32]) -> f32 {
+        (samples.iter().map(|x| x * x).sum::<f32>() / samples.len().max(1) as f32).sqrt()
+    }
+
     #[test]
     fn high_pass_attenuates_dc_and_preserves_1khz() {
-        let mut dc_filter = HighPassFilter::new(80.0, 16_000.0);
+        let mut dc_filter = Biquad::high_pass(80.0, 16_000.0);
         let dc_tail: Vec<f32> = (0..16_000)
             .map(|_| dc_filter.push(1.0))
             .skip(12_000)
@@ -282,7 +392,7 @@ mod tests {
         let dc_peak = dc_tail.iter().fold(0.0f32, |acc, &x| acc.max(x.abs()));
         assert!(dc_peak < 1e-3, "DC не подавлен: {dc_peak}");
 
-        let mut tone_filter = HighPassFilter::new(80.0, 16_000.0);
+        let mut tone_filter = Biquad::high_pass(80.0, 16_000.0);
         let tone_tail: Vec<f32> = (0..16_000)
             .map(|i| {
                 let s = (std::f32::consts::TAU * 1_000.0 * i as f32 / 16_000.0).sin();
@@ -346,5 +456,60 @@ mod tests {
             "{:?}",
             split.desired[259]
         );
+    }
+
+    #[test]
+    fn agc_bridges_brief_internal_dip_without_amplifying_outer_pauses() {
+        let mut levels = vec![0.001f32; 250];
+        levels[30..70].fill(0.02);
+        levels[70..74].fill(0.0012);
+        levels[74..120].fill(0.02);
+        let plan = agc_plan(&levels);
+        assert!(plan.active[70..74].iter().all(|&v| v));
+        assert!(plan.active[..30].iter().all(|&v| !v));
+        assert!(plan.active[120..].iter().all(|&v| !v));
+    }
+
+    #[test]
+    fn far_field_clarity_attenuates_low_boom_and_boosts_presence() {
+        let mut mixed = vec![0.0f32; 32_000];
+        for (i, sample) in mixed.iter_mut().enumerate() {
+            let t = i as f32 / 16_000.0;
+            *sample = 0.02 * (std::f32::consts::TAU * 240.0 * t).sin()
+                + 0.005 * (std::f32::consts::TAU * 2_500.0 * t).sin();
+        }
+        let low_only: Vec<f32> = (0..32_000)
+            .map(|i| 0.02 * (std::f32::consts::TAU * 240.0 * i as f32 / 16_000.0).sin())
+            .collect();
+        let hi_only: Vec<f32> = (0..32_000)
+            .map(|i| 0.02 * (std::f32::consts::TAU * 2_500.0 * i as f32 / 16_000.0).sin())
+            .collect();
+
+        let out_mixed = far_field_clarity_16k(&mixed);
+        assert!(out_mixed.iter().all(|x| x.is_finite() && x.abs() <= 1.0));
+
+        let mut hp = Biquad::high_pass(120.0, 16_000.0);
+        let mut eq_boom = Biquad::peaking_eq(240.0, 1.0, -10.0, 16_000.0);
+        let mut eq_box = Biquad::peaking_eq(450.0, 1.5, -5.0, 16_000.0);
+        let mut shelf = Biquad::high_shelf(1500.0, std::f32::consts::FRAC_1_SQRT_2, 8.0, 16_000.0);
+        let low_filtered: Vec<f32> = low_only
+            .iter()
+            .map(|&x| shelf.push(eq_box.push(eq_boom.push(hp.push(x)))))
+            .collect();
+
+        let mut hp2 = Biquad::high_pass(120.0, 16_000.0);
+        let mut eq_boom2 = Biquad::peaking_eq(240.0, 1.0, -10.0, 16_000.0);
+        let mut eq_box2 = Biquad::peaking_eq(450.0, 1.5, -5.0, 16_000.0);
+        let mut shelf2 = Biquad::high_shelf(1500.0, std::f32::consts::FRAC_1_SQRT_2, 8.0, 16_000.0);
+        let hi_filtered: Vec<f32> = hi_only
+            .iter()
+            .map(|&x| shelf2.push(eq_box2.push(eq_boom2.push(hp2.push(x)))))
+            .collect();
+
+        let low_gain = rms_of(&low_filtered[16_000..]) / rms_of(&low_only[16_000..]);
+        let hi_gain = rms_of(&hi_filtered[16_000..]) / rms_of(&hi_only[16_000..]);
+        assert!(low_gain < 0.4, "low_gain={low_gain}");
+        assert!(hi_gain > 2.0, "hi_gain={hi_gain}");
+        assert!(hi_gain / low_gain > 5.0);
     }
 }

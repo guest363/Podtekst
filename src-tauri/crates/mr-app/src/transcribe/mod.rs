@@ -225,6 +225,7 @@ pub(super) mod test_support {
             samples_count: 1,
             updated_at: String::new(),
             prototypes: Vec::new(),
+            f0_median_hz: None,
         }
     }
 

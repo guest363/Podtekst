@@ -114,6 +114,7 @@ pub(crate) struct PrototypeSample<'a> {
     pub(crate) end: Option<f64>,
     pub(crate) channel: Option<usize>,
     pub(crate) quality: Option<f64>,
+    pub(crate) f0_median_hz: Option<f64>,
 }
 
 /// Битый файл или чужое пространство — ошибка, а не пустой список: иначе
@@ -181,6 +182,10 @@ pub(crate) fn store_voiceprint(
     profiles.retain(voiceprint_usable);
     let duration_sec = prototype_duration(sample.start, sample.end);
     let quality_val = sample.quality.unwrap_or(1.0).clamp(0.1, 2.0);
+    let clean_f0 = sample
+        .f0_median_hz
+        .filter(|v| v.is_finite() && *v > 1.0)
+        .map(|v| (v * 10.0).round() / 10.0);
     let mut duplicate = false;
     if let Some(p) = profiles.iter_mut().find(|p| {
         p.get("name")
@@ -230,14 +235,18 @@ pub(crate) fn store_voiceprint(
             }
         }
         if !duplicate {
-            protos.push(json!({
+            let mut proto = json!({
                 "id": new_id,
                 "embedding": norm,
                 "duration_sec": duration_sec,
                 "quality": quality_val,
                 "created_at": now_iso.clone(),
                 "snippet_relpath": snippet_rel.clone(),
-            }));
+            });
+            if let Some(f0) = clean_f0 {
+                proto["f0_median_hz"] = json!(f0);
+            }
+            protos.push(proto);
         }
         while protos.len() > MAX_PROTOTYPES {
             let worst_idx = protos
@@ -268,24 +277,43 @@ pub(crate) fn store_voiceprint(
             p["embedding"] = json!(centroid);
             p["samples_count"] = json!(count as u64);
         }
+        if let Some(f0) = mr_ml::median_f0_hz(
+            protos
+                .iter()
+                .map(|x| x.get("f0_median_hz").and_then(|v| v.as_f64())),
+        ) {
+            p["f0_median_hz"] = json!(f0);
+        } else if p.get("f0_median_hz").is_none() {
+            if let Some(f0) = clean_f0 {
+                p["f0_median_hz"] = json!(f0);
+            }
+        }
         p["name"] = json!(name);
         p["prototypes"] = json!(protos);
         p["updated_at"] = json!(now_iso.clone());
     } else {
-        profiles.push(json!({
+        let mut proto = json!({
+            "id": new_id,
+            "embedding": norm,
+            "duration_sec": duration_sec,
+            "quality": quality_val,
+            "created_at": now_iso.clone(),
+            "snippet_relpath": snippet_rel.clone(),
+        });
+        if let Some(f0) = clean_f0 {
+            proto["f0_median_hz"] = json!(f0);
+        }
+        let mut prof = json!({
             "name": name,
             "embedding": norm.clone(),
             "samples_count": 1,
-            "updated_at": now_iso.clone(),
-            "prototypes": [{
-                "id": new_id,
-                "embedding": norm,
-                "duration_sec": duration_sec,
-                "quality": quality_val,
-                "created_at": now_iso,
-                "snippet_relpath": snippet_rel.clone(),
-            }],
-        }));
+            "updated_at": now_iso,
+            "prototypes": [proto],
+        });
+        if let Some(f0) = clean_f0 {
+            prof["f0_median_hz"] = json!(f0);
+        }
+        profiles.push(prof);
     }
     let payload = serde_json::to_string_pretty(&vp_v3(profiles))
         .map_err(|e| format!("Не удалось сериализовать голосовые отпечатки: {e}"))?;

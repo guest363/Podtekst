@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 
 use mr_ml::onnx::embed::EmbeddingExtractor;
 use mr_ml::onnx::segmentation::Segmentation;
-use mr_ml::{match_voiceprints_matrix, ClusterMatch, SpeakerProfile};
+use mr_ml::{match_voiceprints_matrix_with_f0, ClusterMatch, SpeakerProfile};
 
 use super::constraint_links::{cannot_link_units, pairs_above_sim};
 use super::profiles::{eligible_clusters, empty_match, pick_samples, reassign_short_replies};
@@ -814,6 +814,35 @@ pub(crate) fn diarize_channel(
         members_centroid(&members, &embs, &durs, &quals)
             .unwrap_or_else(|| vec![0.0; mr_ml::EMBEDDING_DIM])
     };
+    let cluster_f0_median = |c: usize| -> Option<f64> {
+        const MAX_F0_SAMPLES: usize = 16_000 * 15;
+        const GAP_ZERO_SAMPLES: usize = 1_600;
+        let mut spans: Vec<(f64, f64, f64)> = label_of
+            .iter()
+            .filter(|(_, &l)| l == c)
+            .filter_map(|(&idx, _)| utterances.get(idx))
+            .map(|u| ((u.end - u.start).max(0.0), u.start.max(0.0), u.end.max(0.0)))
+            .collect();
+        spans.sort_by(|a, b| b.0.total_cmp(&a.0));
+        let mut buf = Vec::with_capacity(MAX_F0_SAMPLES.min(samples.len()));
+        for (_, s, e) in spans {
+            if buf.len() >= MAX_F0_SAMPLES {
+                break;
+            }
+            let lo = (s * 16_000.0).floor().max(0.0) as usize;
+            let hi = ((e * 16_000.0).ceil().max(0.0) as usize).min(samples.len());
+            if hi <= lo {
+                continue;
+            }
+            if !buf.is_empty() {
+                buf.resize((buf.len() + GAP_ZERO_SAMPLES).min(MAX_F0_SAMPLES), 0.0);
+            }
+            let remain = MAX_F0_SAMPLES.saturating_sub(buf.len());
+            let take = (hi - lo).min(remain);
+            buf.extend_from_slice(&samples[lo..lo + take]);
+        }
+        mr_metrics::estimate_f0_median_hz(&buf)
+    };
     let eligible = eligible_clusters(&raw_clusters, &label_of, &embs, &durs);
     let (long, short): (Vec<_>, Vec<_>) = eligible
         .into_iter()
@@ -826,8 +855,13 @@ pub(crate) fn diarize_channel(
         .iter()
         .map(|&(k, _)| cluster_centroid(raw_clusters[k]))
         .collect();
-    let matched_long = match_voiceprints_matrix(
+    let long_f0: Vec<Option<f64>> = long
+        .iter()
+        .map(|&(k, _)| cluster_f0_median(raw_clusters[k]))
+        .collect();
+    let matched_long = match_voiceprints_matrix_with_f0(
         &long_centroids,
+        &long_f0,
         profiles,
         mr_ml::DEFAULT_MATCH_THRESHOLD,
         mr_ml::DEFAULT_MIN_MARGIN,
@@ -839,8 +873,13 @@ pub(crate) fn diarize_channel(
         .iter()
         .map(|&(k, _)| cluster_centroid(raw_clusters[k]))
         .collect();
-    let matched_short = match_voiceprints_matrix(
+    let short_f0: Vec<Option<f64>> = short
+        .iter()
+        .map(|&(k, _)| cluster_f0_median(raw_clusters[k]))
+        .collect();
+    let matched_short = match_voiceprints_matrix_with_f0(
         &short_centroids,
+        &short_f0,
         profiles,
         SHORT_NAME_MIN_SIM,
         SHORT_NAME_MIN_MARGIN,

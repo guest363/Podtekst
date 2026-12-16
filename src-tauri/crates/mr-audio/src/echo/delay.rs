@@ -2,7 +2,7 @@ use super::fft::{self, Cx};
 
 const FRAME: usize = 1 << 14;
 
-pub fn estimate(mic: &[f32], reference: &[f32], max_delay: usize) -> Option<(usize, f32)> {
+fn gcc_phat_curve(mic: &[f32], reference: &[f32]) -> Option<Vec<f32>> {
     let n = mic.len().min(reference.len());
     if n < FRAME {
         return None;
@@ -78,11 +78,13 @@ pub fn estimate(mic: &[f32], reference: &[f32], max_delay: usize) -> Option<(usi
         acc[spectrum_len - k] = acc[spectrum_len - k].scale(w);
     }
     fft::ifft(&mut acc);
-    let search_end = max_delay.min(spectrum_len / 2);
-    let vals: Vec<f32> = acc[..search_end]
-        .iter()
-        .map(|x| x.re / frames as f32)
-        .collect();
+    Some(acc.into_iter().map(|x| x.re / frames as f32).collect())
+}
+
+pub fn estimate(mic: &[f32], reference: &[f32], max_delay: usize) -> Option<(usize, f32)> {
+    let curve = gcc_phat_curve(mic, reference)?;
+    let search_end = max_delay.min(FRAME / 2);
+    let vals = &curve[..search_end];
     let (best_idx, &peak) = vals
         .iter()
         .enumerate()
@@ -91,8 +93,31 @@ pub fn estimate(mic: &[f32], reference: &[f32], max_delay: usize) -> Option<(usi
     if peak <= 0.0 {
         return None;
     }
-    let mean_abs = vals.iter().map(|v| v.abs()).sum::<f32>() / vals.len() as f32;
+    let mean_abs = vals.iter().map(|v| v.abs()).sum::<f32>() / vals.len().max(1) as f32;
     Some((best_idx, peak / mean_abs.max(1e-9)))
+}
+
+/// Двусторонний GCC-PHAT у нулевого лага: ловит стереопару одного помещения даже при инверсии фазы.
+pub fn near_zero_prominence(a: &[f32], b: &[f32], max_lag: usize) -> Option<(i32, f32)> {
+    let curve = gcc_phat_curve(a, b)?;
+    let baseline_end = 8_000.clamp(1, FRAME / 2);
+    let mean_abs = curve[..baseline_end].iter().map(|v| v.abs()).sum::<f32>() / baseline_end as f32;
+    let bound = max_lag.min(FRAME / 2 - 1);
+    let mut best: Option<(i32, f32)> = None;
+    for lag in 0..=bound {
+        let pos_abs = curve[lag].abs();
+        if best.is_none_or(|(_, prev)| pos_abs > prev) {
+            best = Some((lag as i32, pos_abs));
+        }
+        if lag > 0 {
+            let neg_abs = curve[FRAME - lag].abs();
+            if best.is_none_or(|(_, prev)| neg_abs > prev) {
+                best = Some((-(lag as i32), neg_abs));
+            }
+        }
+    }
+    best.filter(|&(_, peak)| peak > 0.0)
+        .map(|(lag, peak)| (lag, peak / mean_abs.max(1e-9)))
 }
 
 fn frame_power(spectrum: &[Cx]) -> f32 {
@@ -193,5 +218,16 @@ mod tests {
             "задержка {delay_found} вместо {delay}"
         );
         assert!(prom > 10.0, "проминентность {prom}");
+    }
+
+    #[test]
+    fn near_zero_prominence_detects_inverted_polarity_small_lag() {
+        let a = chirp(FRAME * 3, 200.0, 4000.0);
+        let lag = 3usize;
+        let mut b = vec![0.0f32; lag];
+        b.extend(a[..a.len() - lag].iter().map(|&x| -0.6 * x));
+        let (found_lag, prom) = near_zero_prominence(&a, &b, 32).expect("близкий лаг");
+        assert!((found_lag - -(lag as i32)).abs() <= 1, "lag={found_lag}");
+        assert!(prom > 20.0, "prom={prom}");
     }
 }
