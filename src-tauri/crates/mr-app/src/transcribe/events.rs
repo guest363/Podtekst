@@ -311,14 +311,18 @@ pub fn enqueue_transcription(audio_path: PathBuf, opts: TranscribeOptions) -> (b
             });
             match result {
                 Ok(rep) => {
-                    crate::journal::transcription_finish(&path, "ok", rep.duration_sec);
+                    crate::journal::transcription_finish(&path, "ok", rep.duration_sec, None);
                     emit(
                         serde_json::json!({"type": "stage", "pct": 100, "message": "Расшифровка завершена", "file": file_str}),
                     );
                     emit(serde_json::json!({"type": "done", "code": 0, "file": file_str}));
                 }
                 Err(e) => {
-                    crate::journal::transcription_finish(&path, "error", 0.0);
+                    crate::journal::transcription_finish(&path, "error", 0.0, Some(&e));
+                    crate::note!(
+                        "transcribe error ({}): {e}",
+                        crate::logging::file_token(&path)
+                    );
                     emit(serde_json::json!({"type": "error", "message": e, "file": file_str}));
                 }
             }

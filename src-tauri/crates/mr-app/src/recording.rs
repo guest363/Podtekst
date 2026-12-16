@@ -1130,7 +1130,7 @@ pub(crate) mod shutdown {
         }
         std::thread::spawn(move || loop {
             if PENDING.load(Ordering::SeqCst) {
-                crate::note!("\nЗавершение по сигналу: финализирую запись…");
+                crate::note!("Завершение по сигналу: финализирую запись…");
                 crate::auto_detect::stop();
                 let recording = state.lock().unwrap_or_else(|e| e.into_inner()).is_recording;
                 if recording {

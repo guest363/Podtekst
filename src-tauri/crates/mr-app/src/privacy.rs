@@ -30,7 +30,9 @@ const TECHNICAL_WORDS: [&str; 14] = [
 
 /// Пунктуация, которой путь может быть облеплен в логе: `"…"`, `(…)`, `-> …`.
 const LEAD_JUNK: [char; 8] = ['"', '\'', '(', '[', '{', '<', '=', '«'];
-const TAIL_JUNK: [char; 9] = ['"', '\'', ')', ']', '}', '>', ',', ';', '»'];
+const TAIL_JUNK: [char; 13] = [
+    '"', '\'', ')', ']', '}', '>', ',', ';', '»', ':', '.', '!', '?',
+];
 /// Путь с пробелами в имени: не больше шести слов, иначе это уже не путь.
 const MAX_PATH_WORDS: usize = 6;
 
@@ -259,6 +261,11 @@ mod tests {
         assert!(!redacted.contains("/home/u"), "{redacted}");
         assert!(redacted.contains("recording-"), "{redacted}");
         assert!(redacted.contains(".wav\""), "{redacted}");
+        for text in ["(/home/u/file-123.wav): err", "/home/u/file-123.wav:"] {
+            let out = redact_text(text);
+            assert!(!out.contains("file-123"), "{out}");
+            assert!(out.contains("recording-"), "{out}");
+        }
     }
 
     #[test]

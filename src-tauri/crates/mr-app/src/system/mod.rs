@@ -137,6 +137,23 @@ pub(crate) fn snapshot_for_report() -> Value {
 pub(crate) fn redacted(mut value: Value) -> Value {
     mask_devices(&mut value);
     redact_value(&mut value);
+    if let (Some(logs), Some(log)) = (
+        value
+            .pointer("/paths/logs")
+            .and_then(Value::as_str)
+            .map(str::to_string),
+        value.get_mut("log").and_then(Value::as_object_mut),
+    ) {
+        if log.get("path").and_then(Value::as_str).is_some() {
+            log.insert(
+                "path".into(),
+                json!(Path::new(&logs)
+                    .join("app.log")
+                    .to_string_lossy()
+                    .into_owned()),
+            );
+        }
+    }
     value
 }
 
@@ -268,11 +285,14 @@ fn mask_devices(value: &mut Value) {
         return;
     };
     let mut masked_ids = std::collections::HashMap::new();
+    let mut counter = 0usize;
     for key in ["inputs", "system"] {
         let Some(list) = devices.get_mut(key).and_then(Value::as_array_mut) else {
             continue;
         };
-        for (index, item) in list.iter_mut().enumerate() {
+        for item in list.iter_mut() {
+            let index = counter;
+            counter += 1;
             let Some(obj) = item.as_object_mut() else {
                 continue;
             };

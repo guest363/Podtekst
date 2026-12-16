@@ -89,20 +89,27 @@ pub(crate) fn error(session: Option<&str>, stage: &str, code: &str, message: &st
     append_event(&journal_dir(), error_event(session, stage, code, message));
 }
 
-pub(crate) fn transcription_finish(file: &Path, status: &str, duration_sec: f64) {
-    append_event(
-        &journal_dir(),
-        json!({
-            "schema": SCHEMA,
-            "at": now(),
-            "event": "transcription_finish",
-            "file": privacy::redact_path(file),
-            "file_id": file_id(file),
-            "ext": extension(file),
-            "status": status,
-            "duration_sec": duration_sec,
-        }),
-    );
+pub(crate) fn transcription_finish(
+    file: &Path,
+    status: &str,
+    duration_sec: f64,
+    error: Option<&str>,
+) {
+    let mut entry = json!({
+        "schema": SCHEMA,
+        "at": now(),
+        "event": "transcription_finish",
+        "file": privacy::redact_path(file),
+        "file_id": file_id(file),
+        "ext": extension(file),
+        "status": status,
+        "duration_sec": duration_sec,
+    });
+    if let Some(message) = error {
+        let trimmed: String = message.chars().take(MAX_MESSAGE_CHARS).collect();
+        entry["error"] = json!(privacy::redact_text(&trimmed));
+    }
+    append_event(&journal_dir(), entry);
 }
 
 pub(crate) fn list(limit: usize) -> Vec<Value> {
@@ -323,7 +330,7 @@ fn redacted_file_name(id: &str, ext: &str) -> String {
 
 fn extension(path: &Path) -> String {
     path.extension()
-        .map(|ext| ext.to_string_lossy().to_string())
+        .map(|ext| ext.to_string_lossy().to_ascii_lowercase())
         .unwrap_or_default()
 }
 

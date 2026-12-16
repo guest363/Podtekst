@@ -305,10 +305,7 @@ pub fn run_cli() {
     }) {
         Ok(f) => f,
         Err(e) => {
-            crate::note!(
-                "Подтекст уже запущен (lock {}): {e}",
-                crate::logging::file_token(&lock_path)
-            );
+            crate::note!("Подтекст уже запущен (lock podtekst.lock): {e}");
             exit_now(1);
         }
     };
@@ -318,6 +315,16 @@ pub fn run_cli() {
     system::cleanup_stale();
     summary::init();
     crash::begin_run();
+    let mode = if cfg!(feature = "tauri-ui") && !cli.web && !cli.browser && !cli.no_browser {
+        "ui"
+    } else {
+        "headless"
+    };
+    crate::note!(
+        "ev=app.start version={} pid={} mode={mode}",
+        env!("CARGO_PKG_VERSION"),
+        std::process::id()
+    );
     crate::auto_detect::start(state.clone());
 
     if start_on_launch {
