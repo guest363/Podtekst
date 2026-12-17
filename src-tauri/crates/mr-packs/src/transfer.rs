@@ -335,6 +335,7 @@ fn import_zip(
         vp_val.unwrap_or_else(|| json!({"version": 3, "profiles": []})),
         embedding_space,
     );
+    ensure_has_pack_data(manifest_val.as_ref(), &people_val, &vp_val)?;
 
     if merge_into_default {
         let target = packs_root_dir(app_data).join("default");
@@ -347,17 +348,7 @@ fn import_zip(
         return pack_info_of(app_data, "default");
     }
 
-    let hint = manifest_val
-        .as_ref()
-        .and_then(|m| m.get("id").or_else(|| m.get("name")))
-        .and_then(|v| v.as_str())
-        .map(|s| s.to_string())
-        .unwrap_or_else(|| {
-            source
-                .file_stem()
-                .map(|s| s.to_string_lossy().to_string())
-                .unwrap_or_else(|| "imported-pack".to_string())
-        });
+    let hint = pack_id_hint(manifest_val.as_ref(), source);
     let pid = unique_pid(app_data, &hint);
     let root = packs_root_dir(app_data);
     let target = root.join(&pid);
@@ -421,23 +412,14 @@ fn import_json(
             .unwrap_or_else(|| json!({"version": 3, "profiles": []})),
         embedding_space,
     );
+    ensure_has_pack_data(raw.get("manifest"), &people_val, &vp_val)?;
     if merge_into_default {
         let target = packs_root_dir(app_data).join("default");
         merge_people(&target, &people_val)?;
         merge_voiceprints(&target, &vp_val, embedding_space)?;
         return pack_info_of(app_data, "default");
     }
-    let hint = raw
-        .get("manifest")
-        .and_then(|m| m.get("id").or_else(|| m.get("name")))
-        .and_then(|v| v.as_str())
-        .map(|s| s.to_string())
-        .unwrap_or_else(|| {
-            source
-                .file_stem()
-                .map(|s| s.to_string_lossy().to_string())
-                .unwrap_or_else(|| "imported-pack".to_string())
-        });
+    let hint = pack_id_hint(raw.get("manifest"), source);
     let pid = unique_pid(app_data, &hint);
     let root = packs_root_dir(app_data);
     let target = root.join(&pid);
@@ -463,6 +445,44 @@ fn import_json(
     fs::rename(&staging, &target)?;
     guard.disarm();
     pack_info_of(app_data, &pid)
+}
+
+fn non_empty_str(val: Option<&Value>) -> Option<&str> {
+    val.and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+fn pack_id_hint(manifest: Option<&Value>, source: &Path) -> String {
+    manifest
+        .and_then(|m| non_empty_str(m.get("id")).or_else(|| non_empty_str(m.get("name"))))
+        .map(str::to_string)
+        .or_else(|| {
+            source
+                .file_stem()
+                .map(|s| s.to_string_lossy().into_owned())
+                // Временные файлы HTTP-загрузки (`.import-*`) не должны становиться именем пакета.
+                .filter(|s| !s.starts_with('.'))
+        })
+        .unwrap_or_else(|| "imported-pack".to_string())
+}
+
+/// Файл без манифеста, людей и отпечатков - не пакет (файл из распакованного
+/// архива, чужой JSON): успех создал бы пустой пакет с именем временного файла.
+fn ensure_has_pack_data(manifest: Option<&Value>, people: &Value, vp: &Value) -> Result<()> {
+    let has_manifest = manifest.is_some_and(|m| {
+        non_empty_str(m.get("id")).is_some() || non_empty_str(m.get("name")).is_some()
+    });
+    let has_data = has_manifest
+        || people.as_array().is_some_and(|a| !a.is_empty())
+        || vp["profiles"].as_array().is_some_and(|a| !a.is_empty());
+    if has_data {
+        return Ok(());
+    }
+    Err(PacksError::Other(
+        "в файле нет данных голосового пакета - выберите файл .voicepack.zip целиком, без распаковки"
+            .to_string(),
+    ))
 }
 
 fn unique_pid(app_data: &Path, hint: &str) -> String {
@@ -598,11 +618,76 @@ mod tests {
             r#"[{"name": "Тестовый Голос", "role": "Роль"}]"#,
         )
         .unwrap();
+        std::fs::write(
+            app.join("packs").join("default").join("voiceprints.json"),
+            r#"{"version": 3, "embedding_space": "test-space-192d", "profiles": [{"name": "Тестовый Голос"}]}"#,
+        )
+        .unwrap();
         let out = app.join("export.voicepack.zip");
         export_pack(&app, "default", &out, false).unwrap();
         assert!(out.exists());
         let imported = import_pack(&app, &out, false).unwrap();
         assert_ne!(imported.id, "default");
+        assert_eq!((imported.people_count, imported.voiceprints_count), (1, 1));
+    }
+
+    #[test]
+    fn import_rejects_file_without_pack_data() {
+        let (_g, app) = tmp_app("import-no-data");
+        let src = app.join("src");
+        fs::create_dir_all(&src).unwrap();
+        write_zip(
+            &src.join("wrapped.voicepack.zip"),
+            &[
+                ("default.voicepack.zip", &b"PK\x05\x06"[..]),
+                ("readme.txt", &b"not a pack"[..]),
+            ],
+        );
+        write_zip(
+            &src.join("empty-manifest.voicepack.zip"),
+            &[("manifest.json", &b"{}"[..])],
+        );
+        for (name, text) in [
+            ("foreign.json", r#"{"manifest": {}}"#),
+            ("people.json", r#"[{"name": "Спикер 1"}]"#),
+            (
+                "voiceprints.json",
+                r#"{"version": 3, "profiles": [{"name": "Спикер 1"}]}"#,
+            ),
+            (
+                "manifest.json",
+                r#"{"id": "default", "name": "Профиль", "version": 2, "enabled": true}"#,
+            ),
+        ] {
+            fs::write(src.join(name), text).unwrap();
+        }
+        let mut files: Vec<PathBuf> = fs::read_dir(&src)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .collect();
+        files.sort();
+        assert_eq!(files.len(), 6);
+        for path in files {
+            for merge in [false, true] {
+                let error = import_pack(&app, &path, merge).unwrap_err();
+                assert!(
+                    error.to_string().contains("нет данных"),
+                    "{path:?}: {error}"
+                );
+            }
+        }
+
+        let packs = crate::list_packs(&app).unwrap();
+        assert_eq!(packs.len(), 1);
+        assert_eq!(packs[0].id, "default");
+        assert_eq!(packs[0].people_count, 0);
+
+        let entries: Vec<String> = fs::read_dir(packs_root_dir(&app))
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .collect();
+        assert_eq!(entries, vec!["default".to_string()]);
     }
 
     #[test]
@@ -711,6 +796,8 @@ mod tests {
         write_zip(
             &src,
             &[
+                // Данные пакета - иначе импорт отвергается до записи сниппетов.
+                ("people.json", r#"[{"name": "Спикер 1"}]"#.as_bytes()),
                 ("snippets/../../escaped.wav", &b"RIFF"[..]),
                 ("snippets/C:\\Users\\Public\\escaped.wav", &b"RIFF"[..]),
                 ("../escaped.wav", &b"RIFF"[..]),
@@ -771,9 +858,14 @@ mod tests {
         assert_eq!(v["embedding_space"], "space-a");
         assert_eq!(v["profiles"].as_array().unwrap().len(), 1);
 
-        let src2 = app.join("pack2.json");
-        std::fs::write(&src2, r#"{"voiceprints":{"version":2,"profiles":[]}}"#).unwrap();
+        let src2 = app.join(".import-123-tmp.json");
+        std::fs::write(
+            &src2,
+            r#"{"voiceprints":{"version":2,"profiles":[{"name":"A"}]}}"#,
+        )
+        .unwrap();
         let pack2 = import_pack_with_space(&app, &src2, false, "space-b").unwrap();
+        assert_eq!(pack2.id, "imported-pack");
         let v2: Value = serde_json::from_str(
             &std::fs::read_to_string(
                 crate::packs_root_dir(&app)
@@ -785,6 +877,7 @@ mod tests {
         .unwrap();
         assert_eq!(v2["version"], 3);
         assert_eq!(v2["embedding_space"], "space-b");
+        assert_eq!(v2["profiles"].as_array().unwrap().len(), 1);
     }
 
     #[test]

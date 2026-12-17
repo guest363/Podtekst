@@ -625,7 +625,7 @@ mod live_api_tests {
                 v["limit"].as_u64(),
                 v["presets"].as_array().map(Vec::len)
             ),
-            (200, Some(500), Some(3))
+            (200, Some(500), Some(4))
         );
         assert_eq!(v["active_presets"].as_array().map(Vec::len), Some(0));
         let (st, v) = srv.post(

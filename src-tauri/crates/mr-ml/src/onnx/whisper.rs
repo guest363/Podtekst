@@ -409,10 +409,8 @@ impl WhisperDecoder {
         let mut tokens = Vec::new();
         if let Some(text) = prompt.map(str::trim).filter(|s| !s.is_empty()) {
             if let Ok(sot_prev) = self.bpe.special("<|startofprev|>") {
-                // Ведущий пробел — контракт Whisper ByteLevel BPE для первого слова подсказки.
-                let mut prompt_ids = self.bpe.encode(&format!(" {text}"));
+                let prompt_ids = self.bpe.encode_prompt_bounded(text, MAX_PROMPT_TOKENS);
                 if !prompt_ids.is_empty() {
-                    prompt_ids.truncate(MAX_PROMPT_TOKENS);
                     tokens.push(sot_prev);
                     tokens.extend(prompt_ids);
                 }
@@ -831,6 +829,38 @@ impl Gpt2Bpe {
         out
     }
 
+    fn encode_prompt_bounded(&self, text: &str, max_tokens: usize) -> Vec<i64> {
+        if max_tokens == 0 {
+            return Vec::new();
+        }
+        // Ведущий пробел — контракт Whisper ByteLevel BPE для первого слова подсказки.
+        let mut ids = self.encode(&format!(" {text}"));
+        if ids.len() <= max_tokens {
+            return ids;
+        }
+        // Запас под точку на границе списка удерживает декодер от зацикливания.
+        let dot = self.token_to_id.get(".").copied();
+        let limit = if dot.is_some() {
+            max_tokens - 1
+        } else {
+            max_tokens
+        };
+        ids.truncate(limit);
+        if let Some(comma) = self.token_to_id.get(",").copied() {
+            if let Some(last_comma) = ids.iter().rposition(|&id| id == comma) {
+                if last_comma > 0 {
+                    ids.truncate(last_comma);
+                }
+            }
+        }
+        if let Some(dot) = dot {
+            if ids.last().copied() != Some(dot) {
+                ids.push(dot);
+            }
+        }
+        ids
+    }
+
     pub fn decode(&self, ids: &[i64]) -> String {
         let mut bytes: Vec<u8> = Vec::new();
         for &id in ids {
@@ -913,7 +943,7 @@ mod tests {
             "model": {
                 "vocab": {
                     "Ġ": 1, "a": 2, "b": 3, "c": 4, "d": 5, ",": 6,
-                    "Ġa": 7, "bc": 8, "Ġabc": 9, "Ġb": 10
+                    "Ġa": 7, "bc": 8, "Ġabc": 9, "Ġb": 10, ".": 11
                 },
                 "merges": ["Ġ a", "b c", "Ġa bc", "Ġ b"]
             },
@@ -925,6 +955,12 @@ mod tests {
         let ids = bpe.encode(" abc, bd");
         assert_eq!(ids, vec![9, 6, 10, 5]);
         assert_eq!(bpe.decode(&ids), "abc, bd");
+        let bounded = bpe.encode_prompt_bounded("abc, bd, abc.", 5);
+        assert!(bounded.len() <= 5);
+        assert_eq!(bpe.decode(&bounded), "abc.");
+        let bounded6 = bpe.encode_prompt_bounded("abc, bd, abc.", 6);
+        assert!(bounded6.len() <= 6);
+        assert_eq!(bpe.decode(&bounded6), "abc, bd.");
         assert_eq!(
             gpt2_pretokenize("don't  test!"),
             vec!["don", "'t", " ", " test", "!"]
