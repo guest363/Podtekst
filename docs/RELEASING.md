@@ -83,8 +83,8 @@ git push origin v0.8.0
 После push:
 
 1. Откройте **Actions** → workflow **release**.
-2. Дождитесь завершения `meta`, `build-tauri`, трёх
-   смоуков `smoke-*`, `manifest`, `publish` и `verify-published`.
+2. Дождитесь завершения `meta`, `build-tauri` (со смоуком macOS),
+   `smoke-linux`, `smoke-windows`, `manifest`, `publish` и `verify-published`.
 3. Проверьте **Releases**: тег, заметки, артефакты, `latest.json` и
    `SHA256SUMS`.
 4. Сверьте тело релиза с `.github/release-notes/<тег>.md`: оно публикуется

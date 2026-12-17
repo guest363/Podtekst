@@ -155,6 +155,61 @@ jobs:
             exit 1
           fi
           ls -la bundle-pkg/
+      # Один macOS-раннер для сборки и смоука: второй macos-26 часто отменяется очередью GitHub.
+      - name: Smoke .app from dmg
+        if: matrix.target_key == 'macos-arm64'
+        shell: bash
+        env:
+          VERSION: ${{ needs.meta.outputs.version }}
+        run: |
+          cd "$GITHUB_WORKSPACE"
+          dmg="$(find src-tauri/bundle-pkg -name '*.dmg' -print -quit)"
+          if [ -z "$dmg" ]; then
+            echo "::error::dmg не найден"
+            exit 1
+          fi
+          mount="$RUNNER_TEMP/podtekst-dmg"
+          appdir="$RUNNER_TEMP/podtekst-app"
+          mkdir -p "$mount" "$appdir"
+          hdiutil attach -nobrowse -readonly -mountpoint "$mount" "$dmg"
+          app="$(find "$mount" -maxdepth 1 -name '*.app' -print -quit)"
+          if [ -z "$app" ]; then
+            hdiutil detach "$mount"
+            echo "::error::.app не найден в dmg"
+            exit 1
+          fi
+          ditto "$app" "$appdir/Podtekst.app"
+          hdiutil detach "$mount"
+          # Gatekeeper не проверяем: релиз без Apple Developer ID.
+          xattr -dr com.apple.quarantine "$appdir/Podtekst.app" || true
+          exe="$appdir/Podtekst.app/Contents/MacOS/podtekst"
+          if [ ! -x "$exe" ]; then
+            echo "::error::нет исполняемого файла $exe"
+            exit 1
+          fi
+          runtime="$appdir/Podtekst.app/Contents/Resources/runtime/aarch64-apple-darwin"
+          test -x "$runtime/llama-server" || {
+            echo "::error::в .app нет runtime/llama-server"; exit 1; }
+          if [ -n "$(find "$appdir/Podtekst.app" -name '*.gguf' -print -quit)" ]; then
+            echo "::error::в .app попали веса модели"; exit 1
+          fi
+          DYLD_LIBRARY_PATH="$runtime" "$runtime/llama-server" --version
+          for file in "$runtime"/*.dylib "$runtime/llama-server"; do
+            case "$(otool -L "$file" 2>&1)" in
+              *"not found"*) echo "::error::otool не нашёл зависимости $file"; exit 1 ;;
+            esac
+          done
+          # Политика проекта — без Developer ID; фиксируем статус в логе.
+          codesign --verify --deep --strict "$appdir/Podtekst.app" \
+            && echo "codesign: valid" || echo "codesign: unsigned/ad-hoc"
+          du -sk "$runtime"
+          python3 .github/scripts/smoke_http.py \
+            --exe "$exe" \
+            --expected-version "$VERSION" \
+            --expected-os macos \
+            --expected-arch arm64 \
+            --static-dir ui/web/static \
+            --expect-summary-runtime bundled
       - name: Upload bundles as workflow artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
@@ -264,68 +319,6 @@ jobs:
             --expected-version "$VERSION" \
             --expected-os linux \
             --expected-arch x86_64 \
-            --static-dir ui/web/static \
-            --expect-summary-runtime bundled
-
-  smoke-macos:
-    needs: [meta, build-tauri]
-    runs-on: macos-26
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
-        with:
-          name: tauri-bundles-macos-26
-          path: pkg
-      - name: Smoke .app from dmg
-        shell: bash
-        env:
-          VERSION: ${{ needs.meta.outputs.version }}
-        run: |
-          dmg="$(find pkg -name '*.dmg' -print -quit)"
-          if [ -z "$dmg" ]; then
-            echo "::error::dmg не найден"
-            exit 1
-          fi
-          mount="$RUNNER_TEMP/podtekst-dmg"
-          appdir="$RUNNER_TEMP/podtekst-app"
-          mkdir -p "$mount" "$appdir"
-          hdiutil attach -nobrowse -readonly -mountpoint "$mount" "$dmg"
-          app="$(find "$mount" -maxdepth 1 -name '*.app' -print -quit)"
-          if [ -z "$app" ]; then
-            hdiutil detach "$mount"
-            echo "::error::.app не найден в dmg"
-            exit 1
-          fi
-          ditto "$app" "$appdir/Podtekst.app"
-          hdiutil detach "$mount"
-          # Gatekeeper не проверяем: релиз без Apple Developer ID.
-          xattr -dr com.apple.quarantine "$appdir/Podtekst.app" || true
-          exe="$appdir/Podtekst.app/Contents/MacOS/podtekst"
-          if [ ! -x "$exe" ]; then
-            echo "::error::нет исполняемого файла $exe"
-            exit 1
-          fi
-          runtime="$appdir/Podtekst.app/Contents/Resources/runtime/aarch64-apple-darwin"
-          test -x "$runtime/llama-server" || {
-            echo "::error::в .app нет runtime/llama-server"; exit 1; }
-          if [ -n "$(find "$appdir/Podtekst.app" -name '*.gguf' -print -quit)" ]; then
-            echo "::error::в .app попали веса модели"; exit 1
-          fi
-          DYLD_LIBRARY_PATH="$runtime" "$runtime/llama-server" --version
-          for file in "$runtime"/*.dylib "$runtime/llama-server"; do
-            case "$(otool -L "$file" 2>&1)" in
-              *"not found"*) echo "::error::otool не нашёл зависимости $file"; exit 1 ;;
-            esac
-          done
-          # Политика проекта — без Developer ID; фиксируем статус в логе.
-          codesign --verify --deep --strict "$appdir/Podtekst.app" \
-            && echo "codesign: valid" || echo "codesign: unsigned/ad-hoc"
-          du -sk "$runtime"
-          python3 .github/scripts/smoke_http.py \
-            --exe "$exe" \
-            --expected-version "$VERSION" \
-            --expected-os macos \
-            --expected-arch arm64 \
             --static-dir ui/web/static \
             --expect-summary-runtime bundled
 
@@ -450,7 +443,7 @@ jobs:
           path: dist/*
 
   publish:
-    needs: [meta, manifest, no-dev-logs, smoke-linux, smoke-macos, smoke-windows]
+    needs: [meta, manifest, no-dev-logs, build-tauri, smoke-linux, smoke-windows]
     if: github.event_name == 'push'
     runs-on: ubuntu-24.04
     permissions:
