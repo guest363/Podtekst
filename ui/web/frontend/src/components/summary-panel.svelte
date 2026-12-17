@@ -17,6 +17,7 @@ import {
 } from '../lib/summary.svelte.ts'
 import { summaryPreset } from '../lib/summary-ui.ts'
 import { engine, transcript } from '../lib/transcript.svelte.ts'
+import Notice from './notice.svelte'
 import SummaryPresetPicker from './summary-preset-picker.svelte'
 import SummaryResult from './summary-result.svelte'
 import SummaryStage from './summary-stage.svelte'
@@ -204,10 +205,10 @@ const onWindowKey = (e: KeyboardEvent): void => {
   >
     <div class="summary-body" id="summary-body">
       {#if summaryState.notice && summaryState.phase !== 'generating'}
-        <div class="summary-notice">{summaryState.notice}</div>
+        <Notice tone="info">{summaryState.notice}</Notice>
       {/if}
       {#if softBlock && summaryState.phase === 'result'}
-        <div class="summary-blocked">{softBlockText}</div>
+        <Notice tone="warn">{softBlockText}</Notice>
       {/if}
       {#if summaryState.phase === 'result' && summaryState.record}
         <SummaryResult
@@ -311,15 +312,6 @@ const onWindowKey = (e: KeyboardEvent): void => {
     max-height: min(38vh, 420px); overflow-y: auto; padding-right: 2px; min-height: 0;
   }
   .summary-body > :global(.summary-result) { max-width: 78ch; }
-  .summary-notice {
-    font-size: 12px; color: var(--text-muted); background: var(--bg-inset);
-    border: 1px solid var(--border-soft); border-radius: var(--radius-sm); padding: 6px 9px;
-  }
-  .summary-blocked {
-    font-size: 12px; color: var(--accent-amber); background: var(--accent-amber-bg);
-    border: 1px solid #e8d6a8; border-radius: var(--radius-inner); padding: 8px 12px;
-    line-height: 1.45;
-  }
   .sr-only {
     position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px;
     overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; border: 0;

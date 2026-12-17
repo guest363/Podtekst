@@ -82,12 +82,22 @@ export const voiceprintCount = (name: string): number | undefined => {
   return typeof n === 'number' ? n : undefined
 }
 
+let voiceDetailSeq = 0
+
+export const clearVoiceDetail = (): void => {
+  voiceDetailSeq += 1
+  peopleState.voiceDetail = null
+  peopleState.voiceDetailName = ''
+}
+
 export const loadVoiceDetail = async (name: string): Promise<boolean> => {
+  const seq = ++voiceDetailSeq
   peopleState.voiceDetail = null
   peopleState.voiceDetailName = name
   try {
     const r = await fetch(`/api/voiceprints/detail?name=${encodeURIComponent(name)}`)
     const d = await readJsonSafe<VoiceDetailResponse>(r)
+    if (seq !== voiceDetailSeq) return false
     if (!d.ok) {
       // 404 — штатное состояние «голосов больше нет» после удаления образцов.
       if (r.status === 404) {
@@ -112,6 +122,7 @@ export const loadVoiceDetail = async (name: string): Promise<boolean> => {
     }
     return true
   } catch (e) {
+    if (seq !== voiceDetailSeq) return false
     peopleState.voiceDetailName = ''
     toast(`Не удалось загрузить голоса: ${errText(e)}`, 'error')
     return false
@@ -139,8 +150,7 @@ export const deleteVoice = async (name: string): Promise<boolean> => {
     toast(`Голос «${clean}» удалён из базы`)
     await loadPeople()
     // Перезапрашивать детали незачем: голосов у имени больше нет.
-    peopleState.voiceDetail = null
-    peopleState.voiceDetailName = ''
+    clearVoiceDetail()
     return true
   } catch (e) {
     toast(`Не удалось удалить голос: ${errText(e)}`, 'error')
@@ -171,30 +181,6 @@ export const deleteVoiceSample = async (
     return true
   } catch (e) {
     toast(`Не удалось удалить образец: ${errText(e)}`, 'error')
-    return false
-  }
-}
-
-export const addPerson = async (name: string, role: string, packId?: string): Promise<boolean> => {
-  const cleanName = name.trim()
-  if (!cleanName) return false
-  const cleanRole = role.trim() || 'Участник'
-  try {
-    const r = await fetch('/api/people/add', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ name: cleanName, role: cleanRole, pack_id: packId || 'default' }),
-    })
-    const d = await readJsonSafe<OkResponse>(r)
-    if (!d.ok) {
-      toast(d.error || 'Не удалось добавить участника', 'error')
-      return false
-    }
-    toast(`Участник «${cleanName}» добавлен`)
-    await loadPeople()
-    return true
-  } catch (e) {
-    toast(`Не удалось добавить участника: ${errText(e)}`, 'error')
     return false
   }
 }

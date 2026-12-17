@@ -9,6 +9,7 @@ import {
   summaryItemConfidenceNote,
   summaryWarnings,
 } from '../lib/summary-ui.ts'
+import Notice from './notice.svelte'
 
 type Props = {
   record: SummaryRecord
@@ -117,10 +118,10 @@ const turnsByKey = $derived.by(() => {
   </div>
 
   {#if stale}
-    <div class="summary-stale">
+    <Notice tone="warn">
       <span>Итоги собраны до правки расшифровки.</span>
       <button class="btn-secondary btn-sm" disabled={regenerateDisabled} onclick={onupdate}>Обновить итоги</button>
-    </div>
+    </Notice>
   {/if}
 
 {#snippet itemBody(
@@ -327,19 +328,6 @@ const turnsByKey = $derived.by(() => {
   .summary-badge.draft {
     color: var(--accent-amber);
     border-color: #d9b45c;
-  }
-  .summary-stale {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 8px;
-    background: var(--accent-amber-bg);
-    border: 1px solid #e8d6a8;
-    border-radius: var(--radius-inner);
-    padding: 8px 10px;
-    color: var(--accent-amber);
-    font-size: 12px;
-    line-height: 1.45;
   }
   .summary-warnings-details {
     border: 1px solid var(--border-soft);

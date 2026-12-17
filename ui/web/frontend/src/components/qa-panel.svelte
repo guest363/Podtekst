@@ -7,6 +7,7 @@ import { askQa, clearQa, loadQaForFile, qaState, stopQa } from '../lib/qa.svelte
 import { summaryState } from '../lib/summary.svelte.ts'
 import { copyText } from '../lib/toast.svelte.ts'
 import { engine } from '../lib/transcript.svelte.ts'
+import Notice from './notice.svelte'
 
 type Props = {
   file: string
@@ -204,7 +205,7 @@ const onKeydown = (e: KeyboardEvent): void => {
 
 <section class="qa-panel" aria-label="Диалог с записью">
   {#if blockNotice}
-    <div class="qa-blocked">{blockNotice}</div>
+    <Notice tone="warn">{blockNotice}</Notice>
   {/if}
 
   <div class="qa-feed" bind:this={feedEl}>
@@ -364,15 +365,6 @@ const onKeydown = (e: KeyboardEvent): void => {
     height: 100%;
     flex: 1;
     min-height: 0;
-  }
-  .qa-blocked {
-    font-size: 12px;
-    color: var(--accent-amber);
-    background: var(--accent-amber-bg);
-    border: 1px solid #e8d6a8;
-    border-radius: var(--radius-inner);
-    padding: 8px 10px;
-    line-height: 1.45;
   }
   .qa-feed {
     flex: 1;

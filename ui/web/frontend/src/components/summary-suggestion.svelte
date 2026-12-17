@@ -14,6 +14,7 @@ import {
   summarySignals,
 } from '../lib/summary-ui.ts'
 import { transcript } from '../lib/transcript.svelte.ts'
+import Notice from './notice.svelte'
 
 type Props = {
   classification: SummaryClassification | null
@@ -93,9 +94,7 @@ const shortSource = $derived(
   </div>
 
   {#if blockingText}
-    <div class="summary-callout" role="status">
-      <span class="summary-callout-text">{blockingText}</span>
-    </div>
+    <Notice tone="warn">{blockingText}</Notice>
   {:else if shortSource}
     <p class="summary-note">Запись короткая — формулировки могут быть краткими.</p>
   {/if}
@@ -217,23 +216,6 @@ const shortSource = $derived(
   }
   .summary-preset-chip:hover .arrow {
     color: var(--accent-blue);
-  }
-
-  .summary-callout {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    padding: 8px 12px;
-    border: 1px solid #e8d6a8;
-    border-radius: var(--radius-inner);
-    background: var(--accent-amber-bg);
-    color: var(--accent-amber);
-    font-size: 12px;
-    line-height: 1.45;
-  }
-  .summary-callout-text {
-    font-size: 12px;
-    line-height: 1.45;
   }
 
   .summary-note {
