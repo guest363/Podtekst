@@ -1273,9 +1273,12 @@ fn is_gigaam_quiet_latin_hallucination(
             && (!ctc_used || ctc_conf_min < confidence_threshold() as f32);
     }
     let token = trimmed.trim_matches(|c: char| !c.is_alphanumeric() && c != '-');
-    if ["mm-hmm", "uh-huh", "mhm", "hmm"]
-        .iter()
-        .any(|f| token.eq_ignore_ascii_case(f))
+    // Английская голова v4 пишет вздохи и междометия латиницей с высокой conf CTC — отсеваем без порогов.
+    if [
+        "mm-hmm", "uh-huh", "mhm", "hmm", "oh", "ohh", "ooh", "ah", "ahh", "huh",
+    ]
+    .iter()
+    .any(|f| token.eq_ignore_ascii_case(f))
     {
         return true;
     }
@@ -1337,6 +1340,11 @@ mod tests {
             (true, "auto", 0.030, true, 0.493, "Yeah.", true),
             (true, "ru", 0.019, true, 0.681, "Mm-hmm.", true),
             (true, "en", 0.019, true, 0.681, "Mm-hmm.", false),
+            (true, "auto", 0.011, true, 0.910, "Ohh.", true),
+            (true, "auto", 0.019, true, 0.681, "Oh.", true),
+            (true, "auto", 0.019, true, 0.681, "Ahh.", true),
+            (true, "en", 0.019, true, 0.681, "Ohh.", false),
+            (true, "auto", 0.019, true, 0.681, "Oh тест", false),
             (true, "auto", 0.002, true, 0.75, "Okay.", false),
             (true, "auto", 0.01, false, 0.0, "Okay.", false),
             (true, "auto", 0.030, true, 0.918, "No.", false),

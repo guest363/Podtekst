@@ -6,6 +6,7 @@ use mr_ml::{cosine_similarity, weighted_centroid, HIGH_CONFIDENCE_THRESHOLD};
 
 use crate::transcribe::{SpeakerInfo, Utterance};
 
+use super::super::core::POST_ASSIGN_MERGE_SIM;
 use super::super::pick_samples;
 
 const MIN_CARD_SPEECH_SEC: f64 = 1.5;
@@ -22,11 +23,9 @@ struct Target {
     similarity: f64,
 }
 
-/// После сверки реплик один голос бывает раздроблен на карточки с разными
-/// слабыми профилями; хвост ≤10% речи группы крепим по косинусу с её
-/// крупнейшей карточкой только для слабого кандидата, а более крупные и
-/// уверенные — по полной связи. Анонимную группу без профиля не склеиваем,
-/// иначе два равных незнакомых голоса сливаются.
+/// Полная связь идёт по `POST_ASSIGN_MERGE_SIM` (порог реплик), а не `CENTROID_MERGE_SIM`:
+/// на репликах центроиды разных голосов одного канала доходят до 0.70–0.76.
+/// Анонимную группу без профиля не склеиваем, чтобы не сливать два равных незнакомых голоса.
 pub(crate) fn merge_verified_cards(
     infos: &mut Vec<SpeakerInfo>,
     utterances: &mut [Utterance],
@@ -187,29 +186,47 @@ fn group_cards(infos: &[SpeakerInfo], stats: &[CardStats], order: &[usize]) -> V
         };
         let channel = stats[index].dominant;
         if let Some(group) = groups.iter_mut().find(|group| {
-            if stats[group[0]].dominant != channel {
-                return false;
-            }
-            let anchor_matches = infos[group[0]]
-                .embedding
-                .as_deref()
-                .is_some_and(|anchor| cosine_similarity(embedding, anchor) >= CENTROID_MERGE_SIM);
-            if !anchor_matches {
-                return false;
-            }
-            let group_speech: f64 = group.iter().map(|&member| stats[member].speech).sum();
-            let weak_tail =
-                !infos[index].matched || infos[index].similarity < HIGH_CONFIDENCE_THRESHOLD;
-            (weak_tail && stats[index].speech <= 0.10 * group_speech)
-                || group.iter().all(|&member| {
+            stats[group[0]].dominant == channel
+                && group.iter().all(|&member| {
                     infos[member].embedding.as_deref().is_some_and(|other| {
-                        cosine_similarity(embedding, other) >= CENTROID_MERGE_SIM
+                        cosine_similarity(embedding, other) >= POST_ASSIGN_MERGE_SIM
                     })
                 })
         }) {
             group.push(index);
         } else {
             groups.push(vec![index]);
+        }
+    }
+    // Вторым проходом, чтобы слабый хвост (0.70) не блокировал полную связь (0.89) уверенной карточки.
+    for i in 1..groups.len() {
+        if groups[i].len() != 1 {
+            continue;
+        }
+        let index = groups[i][0];
+        let weak_tail =
+            !infos[index].matched || infos[index].similarity < HIGH_CONFIDENCE_THRESHOLD;
+        if !weak_tail {
+            continue;
+        }
+        let Some(embedding) = infos[index].embedding.as_deref() else {
+            continue;
+        };
+        let channel = stats[index].dominant;
+        if let Some(target) = (0..i).find(|&j| {
+            !groups[j].is_empty()
+                && stats[groups[j][0]].dominant == channel
+                && infos[groups[j][0]]
+                    .embedding
+                    .as_deref()
+                    .is_some_and(|anchor| {
+                        cosine_similarity(embedding, anchor) >= CENTROID_MERGE_SIM
+                    })
+                && stats[index].speech
+                    <= 0.10 * groups[j].iter().map(|&m| stats[m].speech).sum::<f64>()
+        }) {
+            groups[target].push(index);
+            groups[i].clear();
         }
     }
     groups.retain(|group| group.len() >= 2);
@@ -473,11 +490,11 @@ mod tests {
     #[test]
     fn weak_conflicting_profile_names_collapse_to_one_anonymous_card() {
         let mut infos = vec![
-            card("a", "A", sim_vector(0, 5, 0.8), true, 0.495, 0.5),
-            card("b", "B", sim_vector(1, 5, 0.8), true, 0.512, 0.5),
-            card("c", "C", sim_vector(2, 5, 0.8), true, 0.552, 0.5),
-            card("d", "D", sim_vector(3, 5, 0.8), true, 0.558, 0.5),
-            card("e", "Собеседник 1", sim_vector(4, 5, 0.8), false, 0.0, 0.5),
+            card("a", "A", sim_vector(0, 5, 0.9), true, 0.495, 0.5),
+            card("b", "B", sim_vector(1, 5, 0.9), true, 0.512, 0.5),
+            card("c", "C", sim_vector(2, 5, 0.9), true, 0.552, 0.5),
+            card("d", "D", sim_vector(3, 5, 0.9), true, 0.558, 0.5),
+            card("e", "Собеседник 1", sim_vector(4, 5, 0.9), false, 0.0, 0.5),
         ];
         let mut utterances = utts_for(&infos, 1);
 
@@ -498,7 +515,14 @@ mod tests {
     fn single_matched_name_absorbs_anonymous_fragments() {
         let mut infos = vec![
             card("a", "A", vec![1.0, 0.0], true, 0.80, 0.6),
-            card("b", "Собеседник 1", vec![0.8, 0.6], false, 0.0, 0.2),
+            card(
+                "b",
+                "Собеседник 1",
+                vec![0.9, (1.0f64 - 0.81).sqrt()],
+                false,
+                0.0,
+                0.2,
+            ),
         ];
         let mut utterances = vec![
             utterance(0.0, 10.0, "A", 1),
@@ -519,9 +543,9 @@ mod tests {
     #[test]
     fn one_confident_name_absorbs_weak_conflicts() {
         let mut infos = vec![
-            card("a", "A", sim_vector(0, 3, 0.8), true, 0.82, 0.5),
-            card("b", "B", sim_vector(1, 3, 0.8), true, 0.51, 0.5),
-            card("c", "C", sim_vector(2, 3, 0.8), true, 0.55, 0.5),
+            card("a", "A", sim_vector(0, 3, 0.9), true, 0.82, 0.5),
+            card("b", "B", sim_vector(1, 3, 0.9), true, 0.51, 0.5),
+            card("c", "C", sim_vector(2, 3, 0.9), true, 0.55, 0.5),
         ];
         let mut utterances = utts_for(&infos, 1);
 
@@ -537,7 +561,7 @@ mod tests {
     fn two_confident_names_block_the_merge() {
         let mut infos = vec![
             card("a", "A", vec![1.0, 0.0], true, 0.82, 0.5),
-            card("b", "B", vec![0.8, 0.6], true, 0.80, 0.5),
+            card("b", "B", vec![0.9, (1.0f64 - 0.81).sqrt()], true, 0.80, 0.5),
         ];
         let mut utterances = utts_for(&infos, 1);
 
@@ -551,6 +575,47 @@ mod tests {
                 utterances[1].speaker.as_str()
             ),
             ("A", "B")
+        );
+    }
+
+    #[test]
+    fn close_distinct_voices_with_weak_names_stay_separate() {
+        let mut infos = vec![
+            card("a", "A", vec![1.0, 0.0], true, 0.63, 0.5),
+            card(
+                "b",
+                "B",
+                vec![0.73, (1.0f64 - 0.73 * 0.73).sqrt()],
+                true,
+                0.55,
+                0.5,
+            ),
+            card(
+                "c",
+                "Собеседник 1",
+                vec![0.95, (1.0f64 - 0.95 * 0.95).sqrt()],
+                false,
+                0.0,
+                0.5,
+            ),
+        ];
+        let mut utterances = vec![
+            utterance(0.0, 100.0, "A", 1),
+            utterance(100.0, 171.0, "B", 1),
+            utterance(171.0, 179.0, "Собеседник 1", 1),
+        ];
+
+        assert!(merge_verified_cards(&mut infos, &mut utterances, false));
+
+        assert_eq!(infos.len(), 2);
+        assert_eq!(infos[0].name, "A");
+        assert_eq!(infos[1].name, "B");
+        assert_eq!(
+            utterances
+                .iter()
+                .map(|u| u.speaker.as_str())
+                .collect::<Vec<_>>(),
+            vec!["A", "B", "A"]
         );
     }
 
@@ -612,12 +677,19 @@ mod tests {
                 card(
                     "b",
                     "Собеседник 2",
-                    vec![0.766, 0.643],
+                    vec![0.9, (1.0f64 - 0.81).sqrt()],
                     b_matched,
                     if b_matched { 0.80 } else { 0.0 },
                     0.5,
                 ),
-                card("c", "Собеседник 3", vec![0.4, 0.9165], false, 0.0, 0.5),
+                card(
+                    "c",
+                    "Собеседник 3",
+                    vec![0.62, (1.0f64 - 0.62 * 0.62).sqrt()],
+                    false,
+                    0.0,
+                    0.5,
+                ),
             ];
             let mut utterances = vec![
                 utterance(spans[0].0, spans[0].1, "Собеседник 1", 1),
@@ -678,6 +750,32 @@ mod tests {
     }
 
     #[test]
+    fn weak_tail_does_not_block_confident_card_from_merging() {
+        let mut infos = vec![
+            card("a", "Собеседник 1", vec![1.0, 0.0], false, 0.0, 0.5),
+            card(
+                "b",
+                "Собеседник 2",
+                vec![0.75, (1.0f64 - 0.75 * 0.75).sqrt()],
+                false,
+                0.0,
+                0.5,
+            ),
+            card("c", "A", vec![1.0, 0.0], true, 0.85, 0.5),
+        ];
+        let mut utterances = vec![
+            utterance(0.0, 100.0, "Собеседник 1", 1),
+            utterance(100.0, 109.0, "Собеседник 2", 1),
+            utterance(109.0, 117.0, "A", 1),
+        ];
+
+        assert!(merge_verified_cards(&mut infos, &mut utterances, false));
+        assert_eq!(infos.len(), 1);
+        assert!(infos[0].matched && infos[0].name == "A");
+        assert!(utterances.iter().all(|u| u.speaker == "A"));
+    }
+
+    #[test]
     fn anonymous_groups_without_matched_profile_are_not_merged() {
         let emb = vec![0.9, (1.0f64 - 0.81).sqrt()];
         let cases: &[&[f64]] = &[
@@ -726,7 +824,7 @@ mod tests {
         let mut first = card("a", "A", vec![1.0, 0.0], true, 0.51, 0.5);
         first.matched_pack_id = Some("pack-a".to_string());
         first.matched_pack_name = Some("Pack A".to_string());
-        let mut second = card("b", "B", vec![0.8, 0.6], true, 0.52, 0.5);
+        let mut second = card("b", "B", vec![0.9, (1.0f64 - 0.81).sqrt()], true, 0.52, 0.5);
         second.matched_pack_id = Some("pack-b".to_string());
         second.matched_pack_name = Some("Pack B".to_string());
         let mut infos = vec![first, second];
@@ -750,7 +848,7 @@ mod tests {
     fn fresh_anonymous_name_in_stereo_mic_uses_uchastnik_prefix() {
         let mut first = card("a", "A", vec![1.0, 0.0], true, 0.51, 0.5);
         first.channel = Some(0);
-        let mut second = card("b", "B", vec![0.8, 0.6], true, 0.52, 0.5);
+        let mut second = card("b", "B", vec![0.9, (1.0f64 - 0.81).sqrt()], true, 0.52, 0.5);
         second.channel = Some(0);
         let mut infos = vec![first, second];
         let mut utterances = utts_for(&infos, 0);
@@ -781,7 +879,7 @@ mod tests {
     fn single_weak_name_keeps_without_substantial_anonymous_and_demotes_with_it() {
         let mut same_matched = vec![
             card("a", "A", vec![1.0, 0.0], true, 0.51, 0.5),
-            card("b", "B", vec![0.8, 0.6], true, 0.51, 0.5),
+            card("b", "B", vec![0.9, (1.0f64 - 0.81).sqrt()], true, 0.51, 0.5),
         ];
         same_matched[0].matched_name = Some("A".to_string());
         same_matched[1].matched_name = Some("A".to_string());
@@ -807,14 +905,14 @@ mod tests {
             (vec![10.0, 10.0], "Собеседник 1"),
         ] {
             let mut infos = vec![
-                card("a", "A", sim_vector(0, 3, 0.8), true, 0.51, 0.5),
-                card("b", "Собеседник 1", sim_vector(1, 3, 0.8), false, 0.0, 0.5),
+                card("a", "A", sim_vector(0, 3, 0.9), true, 0.51, 0.5),
+                card("b", "Собеседник 1", sim_vector(1, 3, 0.9), false, 0.0, 0.5),
             ];
             if durs.len() == 3 {
                 infos.push(card(
                     "c",
                     "Собеседник 2",
-                    sim_vector(2, 3, 0.8),
+                    sim_vector(2, 3, 0.9),
                     false,
                     0.0,
                     0.5,
@@ -842,15 +940,18 @@ mod tests {
     fn fresh_anonymous_name_skips_used_candidate_and_matched_names() {
         let c1 = vec![
             card("a", "Собеседник 1", vec![1.0, 0.0], true, 0.51, 0.5),
-            card("b", "A", vec![0.8, 0.6], true, 0.52, 0.5),
+            card("b", "A", vec![0.9, (1.0f64 - 0.81).sqrt()], true, 0.52, 0.5),
         ];
         let mut c2_first = card("a", "A", vec![1.0, 0.0], true, 0.51, 0.5);
         c2_first.candidates = vec![("Собеседник 1".to_string(), 0.9), ("A".to_string(), 0.51)];
-        let c2 = vec![c2_first, card("b", "B", vec![0.8, 0.6], true, 0.52, 0.5)];
+        let c2 = vec![
+            c2_first,
+            card("b", "B", vec![0.9, (1.0f64 - 0.81).sqrt()], true, 0.52, 0.5),
+        ];
         let mut c3_first = card("a", "B", vec![1.0, 0.0], true, 0.51, 0.5);
         c3_first.matched_name = Some("Собеседник 1".to_string());
         c3_first.candidates.clear();
-        let mut c3_second = card("b", "D", vec![0.8, 0.6], true, 0.51, 0.5);
+        let mut c3_second = card("b", "D", vec![0.9, (1.0f64 - 0.81).sqrt()], true, 0.51, 0.5);
         c3_second.matched_name = Some("Собеседник 2".to_string());
         c3_second.candidates.clear();
         let c3 = vec![c3_first, c3_second];
@@ -935,7 +1036,14 @@ mod tests {
     fn merged_card_channel_uses_dominant_utterance_channel() {
         let mut infos = vec![
             card("a", "A", vec![1.0, 0.0], true, 0.80, 0.5),
-            card("b", "Собеседник 1", vec![0.8, 0.6], false, 0.0, 0.5),
+            card(
+                "b",
+                "Собеседник 1",
+                vec![0.9, (1.0f64 - 0.81).sqrt()],
+                false,
+                0.0,
+                0.5,
+            ),
         ];
         infos[0].channel = Some(0);
         let mut utterances = utts_for(&infos, 1);
@@ -944,7 +1052,14 @@ mod tests {
 
         let mut mono_infos = vec![
             card("a", "A", vec![1.0, 0.0], true, 0.80, 0.5),
-            card("b", "Собеседник 1", vec![0.8, 0.6], false, 0.0, 0.5),
+            card(
+                "b",
+                "Собеседник 1",
+                vec![0.9, (1.0f64 - 0.81).sqrt()],
+                false,
+                0.0,
+                0.5,
+            ),
         ];
         mono_infos.iter_mut().for_each(|i| i.channel = None);
         let mut mono_utts = utts_for(&mono_infos, 0);
@@ -1002,7 +1117,14 @@ mod tests {
     fn merge_then_finalize_and_refresh_has_no_ghost_speaker() {
         let mut infos = vec![
             card("a", "A", vec![1.0, 0.0], true, 0.80, 0.5),
-            card("b", "Собеседник 1", vec![0.8, 0.6], false, 0.0, 0.5),
+            card(
+                "b",
+                "Собеседник 1",
+                vec![0.9, (1.0f64 - 0.81).sqrt()],
+                false,
+                0.0,
+                0.5,
+            ),
         ];
         let mut utterances = vec![
             utterance(0.0, 10.0, "A", 1),
