@@ -108,6 +108,7 @@ export const loadVoiceDetail = async (name: string): Promise<boolean> => {
       pack_id: d.pack_id || '',
       samples_count: d.samples_count,
       prototypes: Array.isArray(d.prototypes) ? d.prototypes : [],
+      consistency: d.consistency,
     }
     return true
   } catch (e) {
