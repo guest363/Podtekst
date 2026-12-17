@@ -11,6 +11,7 @@ mod experiment;
 pub mod memory;
 pub mod report;
 mod speaker_assignment;
+mod turn_refine;
 mod word_dedupe;
 mod word_speakers;
 
