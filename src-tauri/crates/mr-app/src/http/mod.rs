@@ -830,11 +830,28 @@ pub(crate) fn run_http_server(state: Arc<Mutex<RecordingState>>, port: u16) -> b
                     json_response(request, payload, 200);
                 }
                 (tiny_http::Method::Get, "/api/voiceprints") => {
-                    let summary: Vec<serde_json::Value> = load_all_voiceprints().iter().map(|p| json!({
-                    "name": p.get("name"),
-                    "samples_count": p.get("samples_count").and_then(|x| x.as_u64()).unwrap_or(1),
-                    "updated_at": p.get("updated_at"),
-                })).collect();
+                    let summary: Vec<serde_json::Value> = load_all_voiceprints()
+                        .iter()
+                        .map(|p| {
+                            let total_dur: f64 = p
+                                .get("prototypes")
+                                .and_then(|x| x.as_array())
+                                .map(|arr| {
+                                    arr.iter()
+                                        .filter_map(|pr| {
+                                            pr.get("duration_sec").and_then(|d| d.as_f64())
+                                        })
+                                        .sum()
+                                })
+                                .unwrap_or(0.0);
+                            json!({
+                                "name": p.get("name"),
+                                "samples_count": p.get("samples_count").and_then(|x| x.as_u64()).unwrap_or(1),
+                                "total_duration_sec": (total_dur * 10.0).round() / 10.0,
+                                "updated_at": p.get("updated_at"),
+                            })
+                        })
+                        .collect();
                     json_response(request, json!({"ok": true, "voiceprints": summary}), 200);
                 }
                 (tiny_http::Method::Get, "/api/voicepacks") => {

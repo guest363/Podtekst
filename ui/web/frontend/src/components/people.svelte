@@ -1,10 +1,10 @@
 <script lang="ts">
 import { onDestroy } from 'svelte'
-import type { OkResponse, Person } from '../lib/api'
+import type { OkResponse, Person, VoiceDetail } from '../lib/api'
 import { readJsonSafe } from '../lib/api'
 import { errText } from '../lib/guards.ts'
 import {
-  deleteVoice,
+  clearVoiceDetail,
   deleteVoiceSample,
   hasVoiceprint,
   loadPeople,
@@ -12,6 +12,7 @@ import {
   peopleState,
   snippetUrl,
   voiceprintCount,
+  voiceprintDuration,
 } from '../lib/people.svelte.ts'
 import {
   createPack,
@@ -23,9 +24,12 @@ import {
   togglePack,
 } from '../lib/settings.svelte.ts'
 import { toast, toastConfirm } from '../lib/toast.svelte.ts'
+import Notice from './notice.svelte'
 
 let subTab = $state<'list' | 'packs'>('list')
 let packFileInput: HTMLInputElement | null = $state(null)
+
+const personKey = (p: Person): string => `${p.pack_id || 'default'}:${p.name}`
 
 let filtered = $derived(
   peopleState.list.filter((p) => {
@@ -33,6 +37,9 @@ let filtered = $derived(
     const matchQ =
       !q ||
       String(p.name || '')
+        .toLowerCase()
+        .includes(q) ||
+      String(p.role || '')
         .toLowerCase()
         .includes(q)
     const matchPack =
@@ -42,24 +49,112 @@ let filtered = $derived(
   }),
 )
 
-let formOpen = $state(false)
+let addingNew = $state(false)
 let editingPerson = $state<Person | null>(null)
 let name = $state('')
 let role = $state('')
 let targetPackId = $state('default')
 let saving = $state(false)
 let packDropdownOpen = $state(false)
+let packDropdownUp = $state(false)
 let selectedPackName = $derived(
   peopleState.packs.find((p) => p.id === targetPackId)?.name || 'Основной профиль',
 )
+let editingKey = $derived(editingPerson ? personKey(editingPerson) : '')
+let totalVoiceSec = $derived(
+  (peopleState.voiceDetail?.prototypes || []).reduce(
+    (sum, proto) => sum + (typeof proto.duration_sec === 'number' ? proto.duration_sec : 0),
+    0,
+  ),
+)
 
-const togglePackDropdown = (): void => {
-  packDropdownOpen = !packDropdownOpen
+const pluralPeople = (n: number): string => {
+  const mod10 = n % 10
+  const mod100 = n % 100
+  if (mod10 === 1 && mod100 !== 11) return 'участник'
+  if (mod10 >= 2 && mod10 <= 4 && (mod100 < 10 || mod100 >= 20)) return 'участника'
+  return 'участников'
+}
+
+let showPackGroups = $derived(
+  peopleState.selectedPackFilter === 'all' && peopleState.packs.length > 1,
+)
+
+let packGroups = $derived.by(() => {
+  if (!showPackGroups) {
+    return [{ id: peopleState.selectedPackFilter, name: '', people: filtered }]
+  }
+  const byPack = new Map<string, Person[]>()
+  for (const p of filtered) {
+    const pid = p.pack_id || 'default'
+    const list = byPack.get(pid)
+    if (list) list.push(p)
+    else byPack.set(pid, [p])
+  }
+  const groups: { id: string; name: string; people: Person[] }[] = []
+  for (const pk of peopleState.packs) {
+    const list = byPack.get(pk.id)
+    if (list?.length) {
+      groups.push({ id: pk.id, name: pk.name, people: list })
+      byPack.delete(pk.id)
+    }
+  }
+  for (const [id, list] of byPack) {
+    groups.push({ id, name: list[0]?.pack_name || 'Основной профиль', people: list })
+  }
+  return groups
+})
+
+let consistencyMessage = $derived.by(() => {
+  const consistency = peopleState.voiceDetail?.consistency
+  if (consistency?.status !== 'mixed') return ''
+  const protos = peopleState.voiceDetail?.prototypes || []
+  const suspects = protos.map((pr, idx) => (pr.suspect ? idx + 1 : 0)).filter((n) => n > 0)
+  if (suspects.length > 0) {
+    const list = suspects.map((n) => `Голос ${n}`).join(', ')
+    return suspects.length === 1
+      ? `Выбивается ${list}: прослушайте и сравните с остальными.`
+      : `Выбиваются ${list}: прослушайте и сравните с остальными.`
+  }
+  const pair = consistency.worst_pair
+  if (
+    Array.isArray(pair) &&
+    pair.length === 2 &&
+    pair[0] >= 0 &&
+    pair[1] >= 0 &&
+    pair[0] < protos.length &&
+    pair[1] < protos.length
+  ) {
+    const pct =
+      typeof consistency.min_similarity === 'number'
+        ? `, сходство ${Math.max(0, Math.round(consistency.min_similarity * 100))}%`
+        : ''
+    return `Сильнее всего отличаются Голос ${pair[0] + 1} и Голос ${pair[1] + 1}${pct}. Прослушайте их и удалите лишний.`
+  }
+  return 'Образцы заметно отличаются друг от друга. Прослушайте их и удалите лишние.'
+})
+
+const togglePackDropdown = (e: MouseEvent): void => {
+  if (packDropdownOpen) {
+    packDropdownOpen = false
+    return
+  }
+  const rect =
+    e.currentTarget instanceof HTMLElement ? e.currentTarget.getBoundingClientRect() : null
+  packDropdownUp = Boolean(
+    rect && window.innerHeight - rect.bottom < 230 && rect.top > window.innerHeight - rect.bottom,
+  )
+  packDropdownOpen = true
 }
 
 const selectPack = (id: string): void => {
   targetPackId = id
   packDropdownOpen = false
+}
+
+const setSubTab = (tab: 'list' | 'packs'): void => {
+  if (tab === 'packs') stopVoice()
+  subTab = tab
 }
 
 $effect(() => {
@@ -77,6 +172,7 @@ $effect(() => {
 
 const startAdd = (): void => {
   editingPerson = null
+  addingNew = true
   name = ''
   role = ''
   targetPackId =
@@ -84,38 +180,38 @@ const startAdd = (): void => {
       ? peopleState.selectedPackFilter
       : peopleState.packs[0]?.id || 'default'
   packDropdownOpen = false
-  formOpen = true
-  peopleState.voiceDetail = null
-  peopleState.voiceDetailName = ''
+  clearVoiceDetail()
 }
 
 const startEdit = (p: Person): void => {
+  if (editingPerson && personKey(editingPerson) === personKey(p)) {
+    closeForm()
+    return
+  }
+  addingNew = false
   editingPerson = p
   name = p.name || ''
   role = p.role || ''
   targetPackId = p.pack_id || 'default'
   packDropdownOpen = false
-  formOpen = true
-  peopleState.voiceDetail = null
-  peopleState.voiceDetailName = ''
+  clearVoiceDetail()
   if (p.name && hasVoiceprint(p.name)) void loadVoiceDetail(p.name)
 }
 
 const closeForm = (): void => {
-  formOpen = false
+  addingNew = false
   editingPerson = null
   name = ''
   role = ''
   targetPackId = 'default'
   packDropdownOpen = false
   stopVoice()
-  peopleState.voiceDetail = null
-  peopleState.voiceDetailName = ''
+  clearVoiceDetail()
 }
 
 const savePerson = async (): Promise<void> => {
   const cleanName = name.trim()
-  if (!cleanName) return
+  if (saving || !cleanName) return
   const cleanRole = role.trim() || 'Участник'
   saving = true
   try {
@@ -153,17 +249,27 @@ const savePerson = async (): Promise<void> => {
 
 let voiceAudio: HTMLAudioElement | null = $state(null)
 let playingProto = $state('')
+let playingPersonKey = $state('')
+let quickPlayLoadingKey = $state('')
+let playSeq = 0
 
 const stopVoice = (): void => {
-  voiceAudio?.pause()
+  playSeq += 1
+  if (voiceAudio) {
+    voiceAudio.onended = null
+    voiceAudio.onerror = null
+    voiceAudio.pause()
+  }
   voiceAudio = null
   playingProto = ''
+  playingPersonKey = ''
+  quickPlayLoadingKey = ''
 }
 
 onDestroy(stopVoice)
 
-const playVoice = (packId: string, protoId: string): void => {
-  if (playingProto === protoId) {
+const playVoice = (packId: string, protoId: string, ownerKey = ''): void => {
+  if (playingProto === protoId && playingPersonKey === ownerKey) {
     stopVoice()
     return
   }
@@ -171,17 +277,61 @@ const playVoice = (packId: string, protoId: string): void => {
   const audio = new Audio(snippetUrl(packId, protoId))
   voiceAudio = audio
   playingProto = protoId
-  audio.onended = () => {
-    if (playingProto === protoId) stopVoice()
-  }
-  audio.onerror = () => {
-    if (playingProto === protoId) stopVoice()
-    toast('Не удалось воспроизвести образец', 'error')
-  }
-  void audio.play().catch(() => {
+  playingPersonKey = ownerKey
+  let failed = false
+  const fail = (): void => {
+    if (failed || voiceAudio !== audio) return
+    failed = true
     stopVoice()
     toast('Не удалось воспроизвести образец', 'error')
+  }
+  audio.onended = () => {
+    if (voiceAudio === audio) stopVoice()
+  }
+  audio.onerror = fail
+  void audio.play().catch((err: unknown) => {
+    if (err instanceof DOMException && err.name === 'AbortError') return
+    fail()
   })
+}
+
+const quickPlayPerson = async (p: Person): Promise<void> => {
+  const key = personKey(p)
+  if (playingPersonKey === key) {
+    stopVoice()
+    return
+  }
+  stopVoice()
+  const seq = ++playSeq
+  let detail: VoiceDetail | null =
+    peopleState.voiceDetailName === p.name && peopleState.voiceDetail
+      ? peopleState.voiceDetail
+      : null
+  if (!detail) {
+    quickPlayLoadingKey = key
+    try {
+      const r = await fetch(`/api/voiceprints/detail?name=${encodeURIComponent(p.name)}`)
+      const d = await readJsonSafe<VoiceDetail & OkResponse>(r)
+      if (seq !== playSeq) return
+      if (!d.ok) {
+        toast(d.error || 'Не удалось загрузить образцы голоса', 'error')
+        return
+      }
+      detail = d
+    } catch (e) {
+      if (seq !== playSeq) return
+      toast(`Не удалось загрузить образцы голоса: ${errText(e)}`, 'error')
+      return
+    } finally {
+      if (quickPlayLoadingKey === key) quickPlayLoadingKey = ''
+    }
+  }
+  const playable = (detail.prototypes || []).find((pr) => pr.has_snippet && pr.id)
+  if (!playable?.id) {
+    toast('Аудиофрагмент образца недоступен', 'error')
+    return
+  }
+  playVoice(detail.pack_id ?? '', String(playable.id), key)
 }
 
 const fmtVoiceDate = (iso: unknown): string => {
@@ -195,25 +345,130 @@ const fmtVoiceDate = (iso: unknown): string => {
   }
 }
 
-const removePerson = async (name: string, packId: string): Promise<void> => {
+const removePerson = async (personName: string, packId: string): Promise<void> => {
+  const normPack = packId || 'default'
+  const key = `${normPack}:${personName}`
   try {
     const r = await fetch('/api/people/remove', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ name, pack_id: packId || 'default' }),
+      body: JSON.stringify({ name: personName, pack_id: normPack }),
     })
     const d = await readJsonSafe<OkResponse>(r)
     if (!d.ok) {
       toast(d.error || 'Не удалось убрать участника', 'error')
       return
     }
-    toast(`«${name}» убран из участников`)
+    if (playingPersonKey === key) stopVoice()
+    if (editingKey === key) closeForm()
+    toast(`«${personName}» убран из участников`)
     await loadPeople()
   } catch (e) {
     toast(`Не удалось убрать участника: ${errText(e)}`, 'error')
   }
 }
 </script>
+
+{#snippet personFields()}
+  <div class="form-grid">
+    <div class="input-row">
+      <label for="personName">Имя</label>
+      <input
+        id="personName"
+        type="text"
+        class="input-field"
+        placeholder="Например, Алексей Смирнов"
+        autocomplete="off"
+        bind:value={name}
+        onkeydown={(e) => {
+          if (e.key === 'Enter') void savePerson()
+          if (e.key === 'Escape') closeForm()
+        }}
+      />
+    </div>
+    <div class="input-row">
+      <label for="personRole">Организация, роль</label>
+      <input
+        id="personRole"
+        type="text"
+        class="input-field"
+        placeholder="Например, клиент"
+        autocomplete="off"
+        bind:value={role}
+        onkeydown={(e) => {
+          if (e.key === 'Enter') void savePerson()
+          if (e.key === 'Escape') closeForm()
+        }}
+      />
+    </div>
+    {#if peopleState.packs.length > 1}
+      <div class="input-row">
+        <span class="input-label" id="packLabel">Голосовой пакет</span>
+        <div class="custom-select-wrap">
+          <button
+            type="button"
+            class="input-field custom-select-trigger"
+            aria-haspopup="listbox"
+            aria-expanded={packDropdownOpen}
+            aria-labelledby="packLabel"
+            onclick={(e) => togglePackDropdown(e)}
+            onkeydown={(e) => {
+              if (e.key === 'Escape' && packDropdownOpen) {
+                e.stopPropagation()
+                packDropdownOpen = false
+              }
+            }}
+          >
+            <span class="custom-select-val">{selectedPackName}</span>
+            <span class="custom-select-chevron {packDropdownOpen ? 'open' : ''}" aria-hidden="true">
+              <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">
+                <polyline points="6 9 12 15 18 9"></polyline>
+              </svg>
+            </span>
+          </button>
+
+          {#if packDropdownOpen}
+            <button
+              type="button"
+              class="speaker-popover-backdrop"
+              style="z-index: 65;"
+              aria-label="Закрыть список"
+              onclick={() => (packDropdownOpen = false)}
+              onwheel={(e) => e.preventDefault()}
+            ></button>
+            <div
+              class="speaker-select-popover pack-dropdown-popover {packDropdownUp ? 'open-up' : ''}"
+              role="listbox"
+              aria-label="Выбор голосового пакета"
+            >
+              {#each peopleState.packs as pk (pk.id)}
+                <button
+                  type="button"
+                  class="speaker-select-item"
+                  style={targetPackId === pk.id ? 'background: #f1f5f9; font-weight: 600;' : ''}
+                  onclick={() => selectPack(pk.id)}
+                >
+                  <span class="speaker-select-item-left">
+                    <span
+                      class="speaker-select-item-dot"
+                      style={`background: ${targetPackId === pk.id ? 'var(--accent-blue)' : '#94a3b8'}`}
+                    ></span>
+                    <span class="speaker-select-item-name">{pk.name}</span>
+                  </span>
+                  {#if typeof pk.people_count === 'number'}
+                    <span class="speaker-select-item-sub">{pk.people_count} уч.{pk.id === 'default' ? ' · по умолчанию' : ''}</span>
+                  {:else if pk.id === 'default'}
+                    <span class="speaker-select-item-sub">по умолчанию</span>
+                  {/if}
+                </button>
+              {/each}
+            </div>
+          {/if}
+        </div>
+      </div>
+    {/if}
+  </div>
+{/snippet}
 
 <div class="people-pane" aria-label="Участники встречи">
   <div class="people-head">
@@ -231,7 +486,7 @@ const removePerson = async (name: string, packId: string): Promise<void> => {
             class="seg-item {subTab === 'list' ? 'active' : ''}"
             role="tab"
             aria-selected={subTab === 'list'}
-            onclick={() => (subTab = 'list')}
+            onclick={() => setSubTab('list')}
           >
             Участники ({peopleState.list.length})
           </button>
@@ -240,25 +495,35 @@ const removePerson = async (name: string, packId: string): Promise<void> => {
             class="seg-item {subTab === 'packs' ? 'active' : ''}"
             role="tab"
             aria-selected={subTab === 'packs'}
-            onclick={() => (subTab = 'packs')}
+            onclick={() => setSubTab('packs')}
           >
             Голосовые пакеты ({peopleState.packs.length})
           </button>
         </div>
       {/if}
     </div>
-    <div class="row-start">
+    <div class="header-actions">
+      {#if subTab === 'list'}
+        <input
+          type="search"
+          class="input-field people-search"
+          placeholder="Найти участника…"
+          autocomplete="off"
+          aria-label="Найти участника"
+          bind:value={peopleState.query}
+        />
+      {/if}
       {#if peopleState.packs.length <= 1}
         <button
           type="button"
           class="btn-secondary"
-          onclick={() => (subTab = subTab === 'list' ? 'packs' : 'list')}
+          onclick={() => setSubTab(subTab === 'list' ? 'packs' : 'list')}
         >
           {subTab === 'list' ? 'Пакеты' : '← К участникам'}
         </button>
       {/if}
-      {#if subTab === 'list' && !formOpen}
-        <button class="btn-secondary" onclick={startAdd}>
+      {#if subTab === 'list' && !addingNew}
+        <button type="button" class="btn-secondary" onclick={startAdd}>
           + Добавить участника
         </button>
       {/if}
@@ -266,241 +531,53 @@ const removePerson = async (name: string, packId: string): Promise<void> => {
   </div>
 
   {#if subTab === 'list'}
-
-  {#if formOpen}
-    <div class="inline-person-form">
-      <div class="form-top">
-        <span class="form-title">{editingPerson ? 'Изменить участника' : 'Новый участник'}</span>
-        <button class="icon-btn btn-sm" aria-label="Закрыть форму" onclick={closeForm}>✕</button>
+    {#if addingNew}
+      <div class="inline-person-form">
+        <div class="form-top">
+          <span class="form-title">Новый участник</span>
+          <button type="button" class="icon-btn btn-sm" aria-label="Закрыть форму" onclick={closeForm}>✕</button>
+        </div>
+        {@render personFields()}
+        <div class="row-end form-actions">
+          <button type="button" class="btn-secondary btn-sm" onclick={closeForm}>Отмена</button>
+          <button
+            type="button"
+            class="btn-primary btn-sm"
+            disabled={saving || !name.trim()}
+            onclick={() => void savePerson()}
+          >
+            Добавить
+          </button>
+        </div>
       </div>
-      <div class="form-inputs">
-        <div class="input-row">
-          <label for="personName">Имя</label>
-          <input
-            id="personName"
-            type="text"
-            class="input-field"
-            placeholder="Например, Алексей Смирнов"
-            autocomplete="off"
-            bind:value={name}
-            onkeydown={(e) => {
-              if (e.key === 'Enter') void savePerson()
-              if (e.key === 'Escape') closeForm()
-            }}
-          />
-        </div>
-        <div class="input-row">
-          <label for="personRole">Организация, роль</label>
-          <input
-            id="personRole"
-            type="text"
-            class="input-field"
-            placeholder="Например, клиент"
-            autocomplete="off"
-            bind:value={role}
-            onkeydown={(e) => {
-              if (e.key === 'Enter') void savePerson()
-              if (e.key === 'Escape') closeForm()
-            }}
-          />
-        </div>
-        {#if peopleState.packs.length > 1}
-          <div class="input-row">
-            <span class="input-label" id="packLabel">Голосовой пакет</span>
-            <div class="custom-select-wrap">
-              <button
-                type="button"
-                class="input-field custom-select-trigger"
-                aria-haspopup="listbox"
-                aria-expanded={packDropdownOpen}
-                aria-labelledby="packLabel"
-                onclick={togglePackDropdown}
-                onkeydown={(e) => {
-                  if (e.key === 'Escape' && packDropdownOpen) {
-                    e.stopPropagation()
-                    packDropdownOpen = false
-                  }
-                }}
-              >
-                <span class="custom-select-val">{selectedPackName}</span>
-                <span class="custom-select-chevron {packDropdownOpen ? 'open' : ''}" aria-hidden="true">
-                  <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">
-                    <polyline points="6 9 12 15 18 9"></polyline>
-                  </svg>
-                </span>
-              </button>
+    {/if}
 
-              {#if packDropdownOpen}
-                <button
-                  type="button"
-                  class="speaker-popover-backdrop"
-                  style="z-index: 65;"
-                  aria-label="Закрыть список"
-                  onclick={() => (packDropdownOpen = false)}
-                  onwheel={(e) => e.preventDefault()}
-                ></button>
-                <div
-                  class="speaker-select-popover pack-dropdown-popover"
-                  role="listbox"
-                  aria-label="Выбор голосового пакета"
-                >
-                  {#each peopleState.packs as pk (pk.id)}
-                    <button
-                      type="button"
-                      class="speaker-select-item"
-                      style={targetPackId === pk.id ? 'background: #f1f5f9; font-weight: 600;' : ''}
-                      onclick={() => selectPack(pk.id)}
-                    >
-                      <span class="speaker-select-item-left">
-                        <span
-                          class="speaker-select-item-dot"
-                          style={`background: ${targetPackId === pk.id ? 'var(--accent-blue)' : '#94a3b8'}`}
-                        ></span>
-                        <span class="speaker-select-item-name">{pk.name}</span>
-                      </span>
-                      {#if typeof pk.people_count === 'number'}
-                        <span class="speaker-select-item-sub">{pk.people_count} уч.{pk.id === 'default' ? ' · по умолчанию' : ''}</span>
-                      {:else if pk.id === 'default'}
-                        <span class="speaker-select-item-sub">по умолчанию</span>
-                      {/if}
-                    </button>
-                  {/each}
-                </div>
-              {/if}
-            </div>
-          </div>
-        {/if}
-      </div>
-      {#if editingPerson && editingPerson.name && peopleState.voiceDetailName === editingPerson.name}
-        <div class="voice-list">
-          <div class="voice-list-header">
-            <span class="voice-list-title">
-              Голоса в базе: {peopleState.voiceDetail?.prototypes?.length || 0}
-            </span>
-            {#if (peopleState.voiceDetail?.prototypes?.length || 0) > 0}
-              <button
-                type="button"
-                class="link-danger"
-                onclick={() =>
-                  toastConfirm(
-                    `Удалить все образцы голоса у «${editingPerson?.name}»? Участник останется в списке.`,
-                    'Удалить',
-                    () => void deleteVoice(String(editingPerson?.name || '')),
-                  )}
-              >
-                Удалить голос
-              </button>
-            {/if}
-          </div>
-          {#if peopleState.voiceDetail?.consistency?.status === 'mixed'}
-            <div class="voice-consistency" role="status">
-              <span class="voice-consistency-dot" aria-hidden="true"></span>
-              <span>Образцы расходятся — проверьте, что все голоса принадлежат одному человеку.</span>
-            </div>
-          {/if}
-          {#if !peopleState.voiceDetail}
-            <div class="empty-note">Загружаю образцы…</div>
-          {:else if !(peopleState.voiceDetail.prototypes?.length || 0)}
-            <div class="empty-note">Образцов нет - голос запоминается из расшифровки кнопкой «Запомнить».</div>
-          {:else}
-            {#each peopleState.voiceDetail.prototypes || [] as proto, i (proto.id || i)}
-              {@const pid = String(proto.id || '')}
-              <div class="voice-row {proto.suspect ? 'suspect' : ''}">
-                <span class="voice-name">
-                  Голос {i + 1}{fmtVoiceDate(proto.created_at) ? ` · ${fmtVoiceDate(proto.created_at)}` : ''}{typeof proto.duration_sec === 'number' ? ` · ${proto.duration_sec.toFixed(1)} c` : ''}{#if proto.suspect}<span class="voice-flag">непохож</span>{/if}
-                </span>
-                <span class="voice-actions">
-                  {#if proto.has_snippet && pid}
-                    <button
-                      type="button"
-                      class="voice-btn play {playingProto === pid ? 'playing' : ''}"
-                      title={playingProto === pid ? 'Остановить образец' : 'Прослушать образец'}
-                      aria-label={`Прослушать голос ${i + 1}`}
-                      onclick={() => playVoice(String(peopleState.voiceDetail?.pack_id || ''), pid)}
-                    >
-                      {#if playingProto === pid}
-                        <svg width="8" height="8" viewBox="0 0 12 12" aria-hidden="true">
-                          <rect x="2" y="2" width="8" height="8" rx="1" fill="currentColor" />
-                        </svg>
-                      {:else}
-                        <svg width="9" height="9" viewBox="0 0 12 12" aria-hidden="true">
-                          <path d="M3.6 2.1v7.8L10.2 6z" fill="currentColor" />
-                        </svg>
-                      {/if}
-                    </button>
-                  {/if}
-                  <button
-                    type="button"
-                    class="voice-btn del"
-                    title="Удалить этот образец"
-                    aria-label={`Удалить голос ${i + 1}`}
-                    onclick={() =>
-                      toastConfirm(
-                        `Удалить образец «Голос ${i + 1}» у «${editingPerson?.name}»? Остальные голоса сохранятся.`,
-                        'Удалить',
-                        () => void deleteVoiceSample(String(editingPerson?.name || ''), pid, peopleState.voiceDetail?.pack_id),
-                      )}
-                  >
-                    <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                      <line x1="18" y1="6" x2="6" y2="18"></line>
-                      <line x1="6" y1="6" x2="18" y2="18"></line>
-                    </svg>
-                  </button>
-                </span>
-              </div>
-            {/each}
-          {/if}
-        </div>
-      {/if}
-      <div class="row-end form-actions">
-        <button class="btn-secondary btn-sm" onclick={closeForm}>Отмена</button>
+    {#if peopleState.packs.length > 1}
+      <div class="pack-filter-bar" role="tablist" aria-label="Фильтр по голосовым пакетам">
         <button
-          class="btn-primary btn-sm"
-          disabled={saving || !name.trim()}
-          onclick={() => void savePerson()}
+          type="button"
+          class="rec-cal-btn {peopleState.selectedPackFilter === 'all' ? 'active' : ''}"
+          onclick={() => (peopleState.selectedPackFilter = 'all')}
         >
-          {editingPerson ? 'Сохранить' : 'Добавить'}
+          Все ({peopleState.list.length})
         </button>
+        {#each peopleState.packs as pk (pk.id)}
+          {@const count = peopleState.list.filter((p) => (p.pack_id || 'default') === pk.id).length}
+          <button
+            type="button"
+            class="rec-cal-btn {peopleState.selectedPackFilter === pk.id ? 'active' : ''}"
+            onclick={() => (peopleState.selectedPackFilter = pk.id)}
+          >
+            {pk.name} ({count})
+          </button>
+        {/each}
       </div>
+    {/if}
+
+    <div class="help-text">
+      Голос привязывается кнопкой «Запомнить» на странице расшифровки; нажмите на участника, чтобы прослушать или очистить образцы.
     </div>
-  {/if}
 
-  <div class="help-text">
-    Каталог участников: имена, роли и образцы голоса. Голос привязывается кнопкой «Запомнить» на странице расшифровки;
-    нажмите на значок карандаша, чтобы прослушать или удалить образцы.
-  </div>
-
-  {#if peopleState.packs.length > 1}
-    <div class="pack-filter-bar" role="tablist" aria-label="Фильтр по голосовым пакетам">
-      <button
-        class="pack-filter-btn {peopleState.selectedPackFilter === 'all' ? 'active' : ''}"
-        onclick={() => (peopleState.selectedPackFilter = 'all')}
-      >
-        Все ({peopleState.list.length})
-      </button>
-      {#each peopleState.packs as pk (pk.id)}
-        {@const count = peopleState.list.filter((p) => (p.pack_id || 'default') === pk.id).length}
-        <button
-          class="pack-filter-btn {peopleState.selectedPackFilter === pk.id ? 'active' : ''}"
-          onclick={() => (peopleState.selectedPackFilter = pk.id)}
-        >
-          {pk.name} ({count})
-        </button>
-      {/each}
-    </div>
-  {/if}
-
-  <div class="row-start">
-    <input
-      type="search"
-      class="input-field search-field"
-      placeholder="Найти участника…"
-      autocomplete="off"
-      aria-label="Найти участника"
-      bind:value={peopleState.query}
-    />
-  </div>
-  <div class="people-chips">
     {#if peopleState.error}
       <div class="empty-note" role="status">
         Не удалось обновить список участников: {peopleState.error}
@@ -510,54 +587,211 @@ const removePerson = async (name: string, packId: string): Promise<void> => {
         {peopleState.list.length ? 'Ничего не найдено' : 'Участников пока нет. Добавьте первого кнопкой выше.'}
       </div>
     {:else}
-      {#each filtered as p (`${p.pack_id || 'default'}:${p.name}`)}
-        <div
-          class="chip {p.is_external ? 'external' : ''} {hasVoiceprint(p.name) ? 'has-voiceprint' : ''}"
-          title={p.role ? `${p.name} - ${p.role}` : p.name}
-        >
-          {#if hasVoiceprint(p.name)}
-            <span class="voice-dot" title="Голос сохранён в базе"></span>
-          {/if}
-          <div class="chip-main">
-            <div class="chip-title-row">
-              <span class="chip-name">{p.name}</span>
-              {#if voiceprintCount(p.name)}
-                <span class="chip-voice-count">{voiceprintCount(p.name)} гол.</span>
-              {/if}
-            </div>
-            <span class="chip-role">
-              {p.role || (p.is_external ? 'Гость' : 'Участник')}{p.pack_name ? ` · ${p.pack_name}` : ''}
-            </span>
+      <div class="people-list">
+        {#each packGroups as group (group.id)}
+          <div class={showPackGroups ? 'rec-group' : 'people-group-flat'}>
+            {#if showPackGroups}
+              <div class="rec-sticky-header">
+                <div class="rec-sticky-left">
+                  <span class="rec-sticky-title">{group.name}</span>
+                </div>
+                <span class="rec-sticky-count">
+                  {group.people.length} {pluralPeople(group.people.length)}
+                </span>
+              </div>
+            {/if}
+            {#each group.people as p (personKey(p))}
+              {@const key = personKey(p)}
+              {@const isExpanded = editingKey === key}
+              {@const hasVoice = hasVoiceprint(p.name)}
+              {@const count = voiceprintCount(p.name) || 0}
+              {@const detailMatches = isExpanded && peopleState.voiceDetailName === p.name}
+              {@const durSec = detailMatches && totalVoiceSec > 0 ? totalVoiceSec : voiceprintDuration(p.name)}
+              {@const isMixed = detailMatches && peopleState.voiceDetail?.consistency?.status === 'mixed'}
+              {@const isRowPlaying = playingPersonKey === key}
+              {@const isRowLoading = quickPlayLoadingKey === key}
+              <div class="people-entry {isExpanded ? 'expanded' : ''}">
+                <div class="rec-item rec-card people-row {isExpanded ? 'expanded' : ''}">
+                  <button
+                    type="button"
+                    class="rec-row-hit"
+                    aria-expanded={isExpanded}
+                    aria-label={`${isExpanded ? 'Свернуть' : 'Открыть'} участника ${p.name}`}
+                    onclick={() => startEdit(p)}
+                  ></button>
+                  <div class="rec-info">
+                    <span class="rec-name-row">
+                      <span class="rec-name">{p.name}</span>
+                      {#if hasVoice}
+                        <span class="voice-badge {isMixed ? 'warn' : ''}">
+                          {count || 1} обр.{durSec > 0 ? ` · ${durSec.toFixed(1)} с` : ''}
+                        </span>
+                      {/if}
+                    </span>
+                    <span class="rec-meta">
+                      {p.role || (p.is_external ? 'Гость' : 'Участник')}{#if !hasVoice} • Нет голоса{:else if isMixed} • <span class="rec-state-queued">Расхождение</span>{/if}
+                    </span>
+                  </div>
+                  <div class="rec-row-anchor" aria-hidden="true">
+                    {#if isRowPlaying}
+                      <span class="rec-playing-pill">Играет</span>
+                    {/if}
+                    <svg
+                      class="people-chevron {isExpanded ? 'open' : ''}"
+                      width="14"
+                      height="14"
+                      viewBox="0 0 24 24"
+                      fill="none"
+                      stroke="currentColor"
+                      stroke-width="1.8"
+                      stroke-linecap="round"
+                      stroke-linejoin="round"
+                    >
+                      <polyline points="9 18 15 12 9 6" />
+                    </svg>
+                  </div>
+                  <div class="rec-actions rec-actions-overlay">
+                    {#if hasVoice}
+                      <button
+                        type="button"
+                        class="slim-play {isRowPlaying ? 'playing' : ''}"
+                        disabled={isRowLoading}
+                        title={isRowPlaying ? 'Остановить' : 'Слушать голос'}
+                        aria-label={isRowPlaying ? `Остановить голос ${p.name}` : `Слушать голос ${p.name}`}
+                        onclick={() => void quickPlayPerson(p)}
+                      >
+                        {#if isRowPlaying}
+                          <svg width="10" height="10" viewBox="0 0 12 12" aria-hidden="true">
+                            <rect x="2" y="2" width="8" height="8" rx="1" fill="currentColor" />
+                          </svg>
+                        {:else}
+                          <svg class="play-glyph" width="12" height="12" viewBox="0 0 12 12" aria-hidden="true">
+                            <path d="M3.6 2.1v7.8L10.2 6z" fill="currentColor" />
+                          </svg>
+                        {/if}
+                      </button>
+                    {/if}
+                    <button
+                      type="button"
+                      class="rec-delete-icon"
+                      title="Убрать из участников"
+                      aria-label={`Убрать участника ${p.name}`}
+                      onclick={() =>
+                        toastConfirm(
+                          `Убрать «${p.name}» из пакета «${p.pack_name || 'Основной профиль'}»?`,
+                          'Убрать',
+                          () => void removePerson(p.name, p.pack_id || 'default'),
+                        )}
+                    >
+                      <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                        <path d="M4 7h16M9 7V4h6v3M7 7l1 13h8l1-13M10 11v6M14 11v6" />
+                      </svg>
+                    </button>
+                  </div>
+                </div>
+
+                {#if isExpanded}
+                  <div class="row-detail-panel">
+                    {@render personFields()}
+
+                    {#if editingPerson && editingPerson.name && peopleState.voiceDetailName === editingPerson.name}
+                      <div class="voice-list">
+                        <div class="voice-list-header">
+                          <span class="voice-list-title">
+                            Голоса в базе: {peopleState.voiceDetail?.prototypes?.length || 0}{totalVoiceSec > 0 ? ` · ${totalVoiceSec.toFixed(1)} с` : ''}
+                          </span>
+                        </div>
+                        {#if consistencyMessage}
+                          <Notice tone="warn">{consistencyMessage}</Notice>
+                        {/if}
+                        {#if !peopleState.voiceDetail}
+                          <div class="empty-note">Загружаю образцы…</div>
+                        {:else if !(peopleState.voiceDetail.prototypes?.length || 0)}
+                          <div class="empty-note">Образцов нет. Голос запоминается из расшифровки кнопкой «Запомнить».</div>
+                        {:else}
+                          <div class="voice-grid">
+                            {#each peopleState.voiceDetail.prototypes || [] as proto, i (proto.id || i)}
+                              {@const pid = String(proto.id || '')}
+                              {@const isSamplePlaying = playingProto === pid}
+                              {@const targetName = p.name}
+                              {@const targetPack = peopleState.voiceDetail?.pack_id}
+                              {@const showSim = isMixed && typeof proto.similarity === 'number'}
+                              {@const subMeta = [fmtVoiceDate(proto.created_at), !proto.has_snippet ? 'без аудио' : ''].filter(Boolean).join(' · ')}
+                              <div class="voice-card {proto.suspect ? 'suspect' : ''} {isSamplePlaying ? 'playing' : ''}">
+                                <div class="voice-card-left">
+                                  {#if proto.has_snippet && pid}
+                                    <button
+                                      type="button"
+                                      class="voice-btn play {isSamplePlaying ? 'playing' : ''}"
+                                      title={isSamplePlaying ? 'Остановить образец' : 'Прослушать образец'}
+                                      aria-label={`Прослушать голос ${i + 1}`}
+                                      onclick={() => playVoice(peopleState.voiceDetail?.pack_id ?? '', pid, key)}
+                                    >
+                                      {#if isSamplePlaying}
+                                        <svg width="8" height="8" viewBox="0 0 12 12" aria-hidden="true">
+                                          <rect x="2" y="2" width="8" height="8" rx="1" fill="currentColor" />
+                                        </svg>
+                                      {:else}
+                                        <svg width="9" height="9" viewBox="0 0 12 12" aria-hidden="true">
+                                          <path d="M3.6 2.1v7.8L10.2 6z" fill="currentColor" />
+                                        </svg>
+                                      {/if}
+                                    </button>
+                                  {/if}
+                                  <div class="voice-card-meta">
+                                    <span class="voice-name">
+                                      Голос {i + 1}{typeof proto.duration_sec === 'number' ? ` · ${proto.duration_sec.toFixed(1)} с` : ''}{showSim ? ` · ${Math.max(0, Math.round((proto.similarity ?? 0) * 100))}%` : ''}{#if proto.suspect}<span class="voice-flag">непохож</span>{/if}
+                                    </span>
+                                    {#if subMeta}
+                                      <span class="voice-date">{subMeta}</span>
+                                    {/if}
+                                  </div>
+                                </div>
+                                <button
+                                  type="button"
+                                  class="rec-delete-icon"
+                                  title="Удалить этот образец"
+                                  aria-label={`Удалить голос ${i + 1}`}
+                                  onclick={() =>
+                                    toastConfirm(
+                                      `Удалить образец «Голос ${i + 1}» у «${targetName}»? Остальные голоса сохранятся.`,
+                                      'Удалить',
+                                      () => {
+                                        if (playingProto === pid) stopVoice()
+                                        void deleteVoiceSample(targetName, pid, targetPack)
+                                      },
+                                    )}
+                                >
+                                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                                    <path d="M4 7h16M9 7V4h6v3M7 7l1 13h8l1-13M10 11v6M14 11v6" />
+                                  </svg>
+                                </button>
+                              </div>
+                            {/each}
+                          </div>
+                        {/if}
+                      </div>
+                    {/if}
+
+                    <div class="row-end form-actions">
+                      <button type="button" class="btn-secondary btn-sm" onclick={closeForm}>Отмена</button>
+                      <button
+                        type="button"
+                        class="btn-primary btn-sm"
+                        disabled={saving || !name.trim()}
+                        onclick={() => void savePerson()}
+                      >
+                        Сохранить
+                      </button>
+                    </div>
+                  </div>
+                {/if}
+              </div>
+            {/each}
           </div>
-          <div class="chip-actions">
-            <button
-              class="chip-edit"
-              title="Изменить имя и роль"
-              aria-label={`Изменить участника ${p.name}`}
-              onclick={() => startEdit(p)}
-            >
-              <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
-                <path d="M4 20h4L19 9a2.8 2.8 0 0 0-4-4L4 16v4z" />
-              </svg>
-            </button>
-            <button
-              class="chip-del"
-              title="Убрать из участников"
-              aria-label={`Убрать участника ${p.name}`}
-              onclick={() =>
-                toastConfirm(
-                  `Убрать «${p.name}» из пакета «${p.pack_name || 'Основной профиль'}»?`,
-                  'Убрать',
-                  () => void removePerson(p.name, p.pack_id || 'default'),
-                )}
-            >
-              ×
-            </button>
-          </div>
-        </div>
-      {/each}
+        {/each}
+      </div>
     {/if}
-  </div>
   {:else}
     <div class="packs-pane" role="tabpanel" aria-label="Голосовые пакеты">
       <div class="help-text">
@@ -607,7 +841,7 @@ const removePerson = async (name: string, packId: string): Promise<void> => {
                     title="Показать участников этого пакета"
                     onclick={() => {
                       peopleState.selectedPackFilter = p.id
-                      subTab = 'list'
+                      setSubTab('list')
                     }}
                   >
                     Участников: {p.people_count || 0} →
@@ -682,61 +916,10 @@ const removePerson = async (name: string, packId: string): Promise<void> => {
   .link-meta-btn:hover {
     color: #1a4299;
   }
-  :global(.chip) {
-    box-sizing: border-box;
-    max-width: 100%;
-    min-width: 0;
-  }
-  :global(.chip-title-row) {
-    display: flex;
-    align-items: center;
-    gap: 6px;
-    min-width: 0;
-  }
-  :global(.chip-voice-count) {
-    font-size: 10.5px;
-    color: var(--accent-ok);
-    background: var(--accent-ok-bg);
-    padding: 1px 6px;
-    border-radius: var(--radius-pill);
-    font-family: var(--font-mono);
-    flex-shrink: 0;
-    font-weight: 600;
-  }
-  :global(.chip-actions) {
-    display: inline-flex;
-    align-items: center;
-    gap: 4px;
-    flex-shrink: 0;
-    margin-left: auto;
-  }
-  @media (max-width: 640px) {
-    :global(.people-chips) {
-      grid-template-columns: minmax(0, 1fr) !important;
-      gap: 6px;
-      width: 100%;
-      min-width: 0;
-    }
-    :global(.chip) {
-      padding: 8px 10px;
-      min-height: 48px;
-      gap: 8px;
-    }
-    :global(.chip-name) {
-      font-size: 13px;
-      font-weight: 600;
-    }
-    :global(.chip-actions .chip-edit),
-    :global(.chip-actions .chip-del) {
-      opacity: 0.85;
-      width: 28px;
-      height: 28px;
-      border-radius: var(--radius-sm);
-      background: var(--bg-inset);
-    }
-    :global(.chip-actions .chip-del) {
-      font-size: 16px;
-    }
+  .people-search {
+    width: 170px;
+    padding: 6px 10px;
+    font-size: 12px;
   }
   .pack-filter-bar {
     display: flex;
@@ -744,25 +927,93 @@ const removePerson = async (name: string, packId: string): Promise<void> => {
     gap: 6px;
     align-items: center;
   }
-  .pack-filter-btn {
-    border: 1px solid var(--border-card);
-    background: #fff;
-    color: var(--text-muted);
-    padding: 4px 10px;
-    border-radius: var(--radius-pill);
-    font-size: 11.5px;
-    font-weight: 600;
-    cursor: pointer;
-    transition: all 140ms ease;
+  .people-list {
+    display: flex;
+    flex-direction: column;
   }
-  .pack-filter-btn:hover {
-    color: var(--text-primary);
+  .people-group-flat {
+    display: flex;
+    flex-direction: column;
+  }
+  .people-list .rec-sticky-header + .people-entry {
+    border-top: none;
+  }
+  @media (min-width: 641px) {
+    .people-list .rec-sticky-header {
+      top: -18px;
+    }
+  }
+  .voice-badge {
+    background: var(--accent-ok-bg);
+    color: var(--accent-ok);
+    font-size: 11px;
+    font-weight: 600;
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+    padding: 1px 7px;
+    border-radius: var(--radius-pill);
+    flex-shrink: 0;
+  }
+  .voice-badge.warn {
+    background: var(--accent-amber-bg);
+    color: var(--accent-amber);
+  }
+  .people-entry {
+    border-top: 1px solid var(--border-soft);
+  }
+  .people-entry:first-child {
+    border-top: none;
+  }
+  .people-row.rec-card {
+    grid-template-columns: minmax(0, 1fr) auto;
+    border-top: none;
+  }
+  .people-row.expanded {
     background: var(--bg-inset);
   }
-  .pack-filter-btn.active {
-    background: #16233a;
+  .people-row button:focus-visible {
+    outline: 2px solid var(--accent-blue);
+    outline-offset: 2px;
+  }
+  .people-row:not(:hover):has(.rec-row-hit:focus:not(:focus-visible)) .rec-actions-overlay {
+    opacity: 0;
+    pointer-events: none;
+  }
+  .people-row:not(:hover):has(.rec-row-hit:focus:not(:focus-visible)) .rec-row-anchor {
+    opacity: 1;
+  }
+  .people-row .slim-play {
+    border-color: transparent;
+    box-shadow: none;
+  }
+  .people-row .slim-play.playing {
+    background: var(--accent-blue);
     color: #fff;
-    border-color: #16233a;
+  }
+  .people-row .slim-play.playing svg {
+    color: #fff;
+  }
+  .people-row .slim-play:disabled {
+    opacity: 0.55;
+    cursor: wait;
+    transform: none;
+  }
+  .people-chevron {
+    transition: transform 160ms var(--ease-spring);
+  }
+  .people-chevron.open {
+    transform: rotate(90deg);
+  }
+  .row-detail-panel {
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+    padding: 12px 10px 14px;
+  }
+  .form-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+    gap: 10px;
   }
   .custom-select-wrap {
     position: relative;
@@ -804,17 +1055,17 @@ const removePerson = async (name: string, packId: string): Promise<void> => {
     z-index: 70;
     box-sizing: border-box;
   }
-  :global(.app-drawer:has(.pack-dropdown-popover) .app-drawer-body) {
-    overflow-y: hidden;
+  .pack-dropdown-popover.open-up {
+    top: auto;
+    bottom: calc(100% + 4px);
   }
   .inline-person-form {
     display: flex;
     flex-direction: column;
     gap: 10px;
-    padding: 14px;
-    background: var(--bg-inset);
-    border: 1px solid var(--border-card);
-    border-radius: var(--radius-inner);
+    padding: 12px 10px;
+    border-top: 1px solid var(--border-soft);
+    border-bottom: 1px solid var(--border-soft);
     animation: fadeIn 180ms var(--ease-spring);
   }
   .form-top {
@@ -839,23 +1090,16 @@ const removePerson = async (name: string, packId: string): Promise<void> => {
     font-weight: 800;
     color: var(--text-primary);
   }
-  .form-inputs {
-    display: flex;
-    flex-direction: column;
-    gap: 8px;
-  }
   .form-actions {
     gap: 8px;
-    margin-top: 4px;
+    margin-top: 2px;
   }
   .voice-list {
     display: flex;
     flex-direction: column;
-    gap: 6px;
-    padding: 10px 12px;
-    background: var(--bg-inset);
-    border: 1px solid var(--border-card);
-    border-radius: var(--radius-inner);
+    gap: 8px;
+    padding: 10px 0 0;
+    border-top: 1px solid var(--border-soft);
   }
   .voice-list-header {
     display: flex;
@@ -867,55 +1111,66 @@ const removePerson = async (name: string, packId: string): Promise<void> => {
     font-size: 12.5px;
     font-weight: 800;
     color: var(--text-primary);
+    font-variant-numeric: tabular-nums;
   }
-  .voice-consistency {
-    display: flex;
-    align-items: flex-start;
-    gap: 7px;
-    padding: 6px 8px;
-    border-left: 2px solid var(--accent-amber);
-    border-radius: 6px;
-    background: var(--accent-amber-bg);
-    font-size: 12px;
-    line-height: 1.35;
-    color: var(--text-secondary);
+  .voice-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
+    gap: 8px;
   }
-  .voice-consistency-dot {
-    flex: 0 0 auto;
-    width: 6px;
-    height: 6px;
-    margin-top: 4px;
-    border-radius: 50%;
-    background: var(--accent-amber);
-  }
-  .voice-row {
+  .voice-card {
     display: flex;
     align-items: center;
     justify-content: space-between;
     gap: 8px;
-    padding: 2px 0;
+    padding: 6px 8px;
+    border: none;
+    border-radius: var(--radius-inner);
+    background: transparent;
+    transition: background 140ms ease;
   }
-  .voice-row.suspect .voice-name {
+  .voice-card:hover {
+    background: var(--bg-inset);
+  }
+  .voice-card.playing {
+    background: #eff5ff;
+  }
+  .voice-card.suspect {
+    background: var(--accent-amber-bg);
+  }
+  .voice-card-left {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+  }
+  .voice-card-meta {
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+  }
+  .voice-name {
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--text-primary);
+    font-variant-numeric: tabular-nums;
+  }
+  .voice-card.suspect .voice-name {
     color: var(--accent-amber);
+  }
+  .voice-date {
+    font-size: 11px;
+    color: var(--text-faint);
   }
   .voice-flag {
     margin-left: 6px;
-    font-size: 11px;
+    font-size: 10.5px;
+    font-weight: 600;
     color: var(--accent-amber);
   }
-  .voice-name {
-    font-size: 12.5px;
-    color: var(--text-secondary);
-  }
-  .voice-actions {
-    display: flex;
-    gap: 6px;
-    align-items: center;
-    flex-shrink: 0;
-  }
   .voice-btn {
-    width: 22px;
-    height: 22px;
+    width: 24px;
+    height: 24px;
     border-radius: 50%;
     flex-shrink: 0;
     border: none;
@@ -942,15 +1197,27 @@ const removePerson = async (name: string, packId: string): Promise<void> => {
     background: var(--accent-blue);
     color: #fff;
   }
-  .voice-btn.del {
-    color: var(--text-faint);
+  @media (max-width: 640px) {
+    .people-head .header-actions {
+      width: 100%;
+      flex-wrap: wrap;
+    }
+    .people-search {
+      flex: 1 1 140px;
+      width: auto;
+    }
   }
-  .voice-btn.del:hover {
-    background: #fee2e2;
-    color: var(--accent-rec);
-    transform: scale(1.08);
-  }
-  .voice-btn.del:active {
-    transform: scale(0.95);
+  @media (max-width: 640px), (hover: none) {
+    .people-row .rec-row-anchor {
+      display: none;
+    }
+    .people-row .rec-actions.rec-actions-overlay {
+      position: static;
+      opacity: 1;
+      pointer-events: auto;
+      background: none;
+      padding: 0;
+      grid-column: auto;
+    }
   }
 </style>

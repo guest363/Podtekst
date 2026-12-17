@@ -24,16 +24,29 @@ const PROFILE_OUTLIER_SIM: f64 = 0.45;
 /// Ниже этого среднего профиль показывается как «образцы расходятся».
 pub(crate) const PROFILE_MIXED_SIM: f64 = 0.50;
 
-/// Средняя pairwise-согласованность прототипов и индексы явных выбросов.
+pub(crate) struct ConsistencyReport {
+    pub(crate) score: f64,
+    pub(crate) outliers: Vec<usize>,
+    pub(crate) means: Vec<f64>,
+    pub(crate) worst_pair: Option<(usize, usize, f64)>,
+}
+
+/// Средняя pairwise-согласованность прототипов, среднее сходство каждого и худшая пара.
 /// Для двух прототипов выброс не выбирается: UI показывает только предупреждение.
-pub(crate) fn prototype_consistency(embeddings: &[Vec<f64>]) -> (f64, Vec<usize>) {
+pub(crate) fn prototype_consistency(embeddings: &[Vec<f64>]) -> ConsistencyReport {
     let n = embeddings.len();
     if n < 2 {
-        return (1.0, vec![]);
+        return ConsistencyReport {
+            score: 1.0,
+            outliers: vec![],
+            means: vec![],
+            worst_pair: None,
+        };
     }
     let mut sums = vec![0.0f64; n];
     let mut total = 0.0f64;
     let mut pairs = 0usize;
+    let mut worst_pair: Option<(usize, usize, f64)> = None;
     for i in 0..n {
         for j in (i + 1)..n {
             let similarity = cosine_similarity(&embeddings[i], &embeddings[j]);
@@ -41,24 +54,34 @@ pub(crate) fn prototype_consistency(embeddings: &[Vec<f64>]) -> (f64, Vec<usize>
             sums[j] += similarity;
             total += similarity;
             pairs += 1;
+            if worst_pair.is_none_or(|(_, _, min_sim)| similarity < min_sim) {
+                worst_pair = Some((i, j, similarity));
+            }
         }
     }
     let score = if pairs > 0 { total / pairs as f64 } else { 1.0 };
-    if n < 3 {
-        return (score, vec![]);
-    }
     let means: Vec<f64> = sums.iter().map(|sum| sum / (n - 1) as f64).collect();
-    let core = means
-        .iter()
-        .filter(|&&mean| mean >= PROFILE_CORE_SIM)
-        .count();
-    if core < 2 || core == n {
-        return (score, vec![]);
+    let outliers = if n < 3 {
+        vec![]
+    } else {
+        let core = means
+            .iter()
+            .filter(|&&mean| mean >= PROFILE_CORE_SIM)
+            .count();
+        if core < 2 || core == n {
+            vec![]
+        } else {
+            (0..n)
+                .filter(|&index| means[index] < PROFILE_OUTLIER_SIM)
+                .collect()
+        }
+    };
+    ConsistencyReport {
+        score,
+        outliers,
+        means,
+        worst_pair,
     }
-    let outliers = (0..n)
-        .filter(|&index| means[index] < PROFILE_OUTLIER_SIM)
-        .collect();
-    (score, outliers)
 }
 
 #[cfg(test)]
@@ -72,23 +95,22 @@ mod tests {
 
     #[test]
     fn identical_prototypes_are_consistent() {
-        let (score, outliers) = prototype_consistency(&[v(1.0, 0.0), v(1.0, 0.0)]);
-        assert!((score - 1.0).abs() < 1e-9);
-        assert!(outliers.is_empty());
+        let r = prototype_consistency(&[v(1.0, 0.0), v(1.0, 0.0)]);
+        assert!((r.score - 1.0).abs() < 1e-9);
+        assert!(r.outliers.is_empty());
     }
 
     #[test]
     fn two_different_prototypes_are_mixed_without_a_culprit() {
-        let (score, outliers) = prototype_consistency(&[v(1.0, 0.0), v(0.0, 1.0)]);
-        assert!(score < 0.1, "{score}");
-        assert!(outliers.is_empty());
+        let r = prototype_consistency(&[v(1.0, 0.0), v(0.0, 1.0)]);
+        assert!(r.score < 0.1, "{}", r.score);
+        assert!(r.outliers.is_empty());
     }
 
     #[test]
     fn one_prototype_is_flagged_when_a_core_exists() {
-        let (score, outliers) =
-            prototype_consistency(&[v(1.0, 0.0), v(1.0, 0.0), v(1.0, 0.0), v(0.0, 1.0)]);
-        assert!(score < 0.6, "{score}");
-        assert_eq!(outliers, vec![3]);
+        let r = prototype_consistency(&[v(1.0, 0.0), v(1.0, 0.0), v(1.0, 0.0), v(0.0, 1.0)]);
+        assert!(r.score < 0.6, "{}", r.score);
+        assert_eq!(r.outliers, vec![3]);
     }
 }

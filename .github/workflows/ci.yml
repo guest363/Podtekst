@@ -15,6 +15,10 @@ concurrency:
 jobs:
   hygiene:
     runs-on: ubuntu-24.04
+    outputs:
+      frontend: ${{ steps.changes.outputs.frontend }}
+      rust: ${{ steps.changes.outputs.rust }}
+      macos: ${{ steps.changes.outputs.macos }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -39,6 +43,38 @@ jobs:
           base="${PR_BASE:-$PUSH_BEFORE}"
           if [ -z "$base" ] || [[ "$base" =~ ^0+$ ]]; then base="HEAD~1"; fi
           MR_P11_REF="$base...HEAD" ./scripts/verify.sh --fast
+      - name: Detect changed scopes
+        id: changes
+        env:
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PUSH_BEFORE: ${{ github.event.before }}
+        run: |
+          base="${PR_BASE:-$PUSH_BEFORE}"
+          if [ -z "$base" ] || [[ "$base" =~ ^0+$ ]] || ! git cat-file -e "${base}^{commit}" 2>/dev/null; then
+            printf 'frontend=true\nrust=true\nmacos=true\n' >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          files="$(git diff --name-only "$base...HEAD")"
+          frontend=false
+          rust=false
+          macos=false
+          if printf '%s\n' "$files" | grep -qE '^(ui/web/|CHANGELOG\.md$|scripts/(check-frontend|frontend-stamp|verify)\.sh$|\.github/workflows/ci\.yml$)'; then
+            frontend=true
+          fi
+          if printf '%s\n' "$files" | grep -qE '^(src-tauri/|\.cargo/|rust-toolchain\.toml$|ui/web/static/|scripts/(verify|check-no-dev-logs)\.sh$|\.github/(workflows/ci\.yml|scripts/smoke_http\.py)$)'; then
+            rust=true
+          fi
+          if printf '%s\n' "$files" | grep -qE '^(src-tauri/|\.cargo/|rust-toolchain\.toml$|\.github/workflows/ci\.yml$)'; then
+            macos=true
+          fi
+          # Релизный бамп версий сразу запускает release.yml на macos-26: второй раннер бьёт по очереди.
+          if [ "$macos" = "true" ] && [ "${GITHUB_EVENT_NAME:-}" = "push" ] && [ "${GITHUB_REF:-}" = "refs/heads/main" ]; then
+            subj="$(git log -1 --pretty=%s HEAD)"
+            if [[ "$subj" == "chore(release):"* ]] && ! printf '%s\n' "$files" | grep -qE '\.rs$'; then
+              macos=false
+            fi
+          fi
+          printf 'frontend=%s\nrust=%s\nmacos=%s\n' "$frontend" "$rust" "$macos" >> "$GITHUB_OUTPUT"
 
   components-lint:
     runs-on: ubuntu-24.04
@@ -79,7 +115,8 @@ jobs:
         working-directory: tools/diar_eval
 
   rust:
-    needs: frontend
+    needs: [hygiene, frontend]
+    if: ${{ !cancelled() && needs.hygiene.result == 'success' && (needs.frontend.result == 'success' || needs.frontend.result == 'skipped') && needs.hygiene.outputs.rust == 'true' }}
     runs-on: ubuntu-24.04
     defaults:
       run:
@@ -93,17 +130,20 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: src-tauri
+          shared-key: podtekst
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       # Команды не дублируются: CI и pre-push берут их из verify.sh.
       - name: Gates (fmt, clippy, tests)
         working-directory: ${{ github.workspace }}
         run: ./scripts/verify.sh --rust
       - name: Release build (default features, no system deps)
-        run: cargo build --release -p mr-app --bin podtekst --locked
+        run: cargo build --profile release-fast -p mr-app --bin podtekst --locked
       - name: Headless --web smoke (no runtime -> 503, startup OK)
         run: |
+          ../scripts/check-no-dev-logs.sh target/release-fast/podtekst
           version="$(sed -n 's/^version = "\(.*\)"/\1/p' crates/mr-app/Cargo.toml | head -n1)"
           python3 ../.github/scripts/smoke_http.py \
-            --exe target/release/podtekst \
+            --exe target/release-fast/podtekst \
             --expected-version "$version" \
             --expected-os linux \
             --expected-arch x86_64 \
@@ -116,7 +156,8 @@ jobs:
           ../scripts/verify.sh --tauri
 
   macos:
-    needs: frontend
+    needs: [hygiene, frontend]
+    if: ${{ !cancelled() && needs.hygiene.result == 'success' && (needs.frontend.result == 'success' || needs.frontend.result == 'skipped') && needs.hygiene.outputs.macos == 'true' }}
     runs-on: macos-26
     defaults:
       run:
@@ -130,12 +171,16 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: src-tauri
+          shared-key: podtekst
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Tests
         run: cargo test --workspace --locked
       - name: Clippy (zero warnings)
         run: cargo clippy -p mr-audio -p mr-app --all-targets --locked -- -D warnings
 
   frontend:
+    needs: hygiene
+    if: needs.hygiene.outputs.frontend == 'true'
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7

@@ -50,11 +50,27 @@ pub(crate) fn serve_voiceprint_detail(request: tiny_http::Request, query: &str) 
                     embedding_index.push(index);
                 }
             }
-            let (consistency, outliers) = crate::voiceprints::prototype_consistency(&embeddings);
-            let suspects: Vec<usize> = outliers
+            let report = crate::voiceprints::prototype_consistency(&embeddings);
+            let consistency = report.score;
+            let suspects: Vec<usize> = report
+                .outliers
                 .iter()
                 .filter_map(|&index| embedding_index.get(index).copied())
                 .collect();
+            let mut mean_by_proto: Vec<Option<f64>> = vec![None; raw_protos.len()];
+            for (emb_idx, &proto_idx) in embedding_index.iter().enumerate() {
+                if let (Some(slot), Some(&mean)) =
+                    (mean_by_proto.get_mut(proto_idx), report.means.get(emb_idx))
+                {
+                    *slot = Some((mean * 1000.0).round() / 1000.0);
+                }
+            }
+            let worst_protos = report
+                .worst_pair
+                .and_then(|(a, b, _)| Some([*embedding_index.get(a)?, *embedding_index.get(b)?]));
+            let min_similarity = report
+                .worst_pair
+                .map(|(_, _, sim)| (sim * 1000.0).round() / 1000.0);
             let outlier_ids: Vec<serde_json::Value> = suspects
                 .iter()
                 .filter_map(|&index| raw_protos.get(index).and_then(|x| x.get("id")).cloned())
@@ -85,6 +101,7 @@ pub(crate) fn serve_voiceprint_detail(request: tiny_http::Request, query: &str) 
                         "quality": x.get("quality"),
                         "has_snippet": playable,
                         "suspect": suspects.contains(&index),
+                        "similarity": mean_by_proto.get(index).copied().flatten(),
                     })
                 })
                 .collect();
@@ -100,6 +117,8 @@ pub(crate) fn serve_voiceprint_detail(request: tiny_http::Request, query: &str) 
                         "score": (consistency * 1000.0).round() / 1000.0,
                         "status": status,
                         "outliers": outlier_ids,
+                        "worst_pair": worst_protos,
+                        "min_similarity": min_similarity,
                     },
                 }),
                 200,

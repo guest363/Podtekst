@@ -15,6 +15,7 @@ type PeopleState = {
   list: Person[]
   voiceprints: string[]
   voiceprintCounts: Record<string, number>
+  voiceprintDurations: Record<string, number>
   packs: Voicepack[]
   selectedPackFilter: string
   query: string
@@ -27,6 +28,7 @@ export const peopleState: PeopleState = $state({
   list: [],
   voiceprints: [],
   voiceprintCounts: {},
+  voiceprintDurations: {},
   packs: [],
   selectedPackFilter: 'all',
   query: '',
@@ -53,13 +55,18 @@ export const loadPeople = async (): Promise<void> => {
     const r = await fetch('/api/voiceprints')
     const d = await readJsonSafe<VoiceprintsResponse>(r)
     const counts: Record<string, number> = {}
+    const durations: Record<string, number> = {}
     for (const v of d.voiceprints || []) {
       const key = String(v.name || '')
         .toLowerCase()
         .trim()
-      if (key) counts[key] = Number(v.samples_count || 1)
+      if (key) {
+        counts[key] = Number(v.samples_count || 1)
+        durations[key] = Number(v.total_duration_sec || 0)
+      }
     }
     peopleState.voiceprintCounts = counts
+    peopleState.voiceprintDurations = durations
   } catch {}
 }
 
@@ -82,12 +89,32 @@ export const voiceprintCount = (name: string): number | undefined => {
   return typeof n === 'number' ? n : undefined
 }
 
+export const voiceprintDuration = (name: string): number => {
+  return (
+    peopleState.voiceprintDurations[
+      String(name || '')
+        .toLowerCase()
+        .trim()
+    ] || 0
+  )
+}
+
+let voiceDetailSeq = 0
+
+export const clearVoiceDetail = (): void => {
+  voiceDetailSeq += 1
+  peopleState.voiceDetail = null
+  peopleState.voiceDetailName = ''
+}
+
 export const loadVoiceDetail = async (name: string): Promise<boolean> => {
+  const seq = ++voiceDetailSeq
   peopleState.voiceDetail = null
   peopleState.voiceDetailName = name
   try {
     const r = await fetch(`/api/voiceprints/detail?name=${encodeURIComponent(name)}`)
     const d = await readJsonSafe<VoiceDetailResponse>(r)
+    if (seq !== voiceDetailSeq) return false
     if (!d.ok) {
       // 404 — штатное состояние «голосов больше нет» после удаления образцов.
       if (r.status === 404) {
@@ -108,9 +135,11 @@ export const loadVoiceDetail = async (name: string): Promise<boolean> => {
       pack_id: d.pack_id || '',
       samples_count: d.samples_count,
       prototypes: Array.isArray(d.prototypes) ? d.prototypes : [],
+      consistency: d.consistency,
     }
     return true
   } catch (e) {
+    if (seq !== voiceDetailSeq) return false
     peopleState.voiceDetailName = ''
     toast(`Не удалось загрузить голоса: ${errText(e)}`, 'error')
     return false
@@ -119,32 +148,6 @@ export const loadVoiceDetail = async (name: string): Promise<boolean> => {
 
 export const snippetUrl = (packId: string, protoId: string): string => {
   return `/api/voicepacks/snippet?pack_id=${encodeURIComponent(packId || '')}&file=${encodeURIComponent(protoId)}.wav`
-}
-
-export const deleteVoice = async (name: string): Promise<boolean> => {
-  const clean = name.trim()
-  if (!clean) return false
-  try {
-    const r = await fetch('/api/voiceprints/delete', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ name: clean }),
-    })
-    const d = await readJsonSafe<OkResponse>(r)
-    if (!d.ok) {
-      toast(d.error || 'Не удалось удалить голос', 'error')
-      return false
-    }
-    toast(`Голос «${clean}» удалён из базы`)
-    await loadPeople()
-    // Перезапрашивать детали незачем: голосов у имени больше нет.
-    peopleState.voiceDetail = null
-    peopleState.voiceDetailName = ''
-    return true
-  } catch (e) {
-    toast(`Не удалось удалить голос: ${errText(e)}`, 'error')
-    return false
-  }
 }
 
 export const deleteVoiceSample = async (
@@ -170,30 +173,6 @@ export const deleteVoiceSample = async (
     return true
   } catch (e) {
     toast(`Не удалось удалить образец: ${errText(e)}`, 'error')
-    return false
-  }
-}
-
-export const addPerson = async (name: string, role: string, packId?: string): Promise<boolean> => {
-  const cleanName = name.trim()
-  if (!cleanName) return false
-  const cleanRole = role.trim() || 'Участник'
-  try {
-    const r = await fetch('/api/people/add', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ name: cleanName, role: cleanRole, pack_id: packId || 'default' }),
-    })
-    const d = await readJsonSafe<OkResponse>(r)
-    if (!d.ok) {
-      toast(d.error || 'Не удалось добавить участника', 'error')
-      return false
-    }
-    toast(`Участник «${cleanName}» добавлен`)
-    await loadPeople()
-    return true
-  } catch (e) {
-    toast(`Не удалось добавить участника: ${errText(e)}`, 'error')
     return false
   }
 }

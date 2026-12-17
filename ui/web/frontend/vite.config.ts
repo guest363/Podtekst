@@ -1,6 +1,23 @@
 import { readFileSync } from 'node:fs'
 import { svelte } from '@sveltejs/vite-plugin-svelte'
+import type { ProxyOptions } from 'vite'
 import { defineConfig } from 'vite'
+
+const backendTarget = 'http://127.0.0.1:8765'
+
+const devProxy: ProxyOptions = {
+  target: backendTarget,
+  changeOrigin: true,
+  configure: (proxy) => {
+    proxy.on('proxyReq', (proxyReq, req) => {
+      const origin = req.headers.origin?.toLowerCase()
+      const host = req.headers.host?.toLowerCase()
+      if (origin && host && origin === `http://${host}`) {
+        proxyReq.setHeader('origin', backendTarget)
+      }
+    })
+  },
+}
 
 const readRecentChangelog = (limit = 7): string => {
   try {
@@ -43,8 +60,8 @@ export default defineConfig({
   server: {
     port: 5173,
     proxy: {
-      '/api': 'http://127.0.0.1:8765',
-      '/audio': 'http://127.0.0.1:8765',
+      '/api': devProxy,
+      '/audio': devProxy,
     },
   },
 })

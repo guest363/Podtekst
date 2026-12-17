@@ -56,24 +56,15 @@ jobs:
             extra+=(--allow-legacy-notes)
           fi
           python3 .github/scripts/updater_manifest.py --root . --tag "$TAG" --check-only "${extra[@]}"
-
-  # Release-гейт dev-логов: стандартная release-сборка не должна содержать
-  # маркер PODTEKST_DEV_LOGS_V1 (debug_assertions=false, dev-модуль не компилируется).
-  no-dev-logs:
-    needs: meta
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
-        with:
-          toolchain: "1.99"
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-        with:
-          workspaces: src-tauri
-      - name: Build release headless
-        run: cargo build --release -p mr-app --locked --manifest-path src-tauri/Cargo.toml
-      - name: Ensure no dev-log marker
-        run: ./scripts/check-no-dev-logs.sh src-tauri/target/release/podtekst
+      - name: Check committed frontend static
+        shell: bash
+        run: |
+          expected="$(./scripts/frontend-stamp.sh)"
+          actual="$(tr -d '\r\n' < ui/web/static/.mr-stamp)"
+          if [ "$expected" != "$actual" ]; then
+            echo "::error::ui/web/static/.mr-stamp не совпадает с исходниками фронта: пересоберите и закоммитьте статику"
+            exit 1
+          fi
 
   # --- Tauri v2 bundles (окно + трей; нужен системный WebView) ---
   build-tauri:
@@ -109,18 +100,21 @@ jobs:
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           toolchain: "1.99" # закреплён rust-toolchain.toml; MSRV по lock-файлу — 1.92 (ort)
+      # Теги читают кэш main; сохранение только на main не забивает лимит 10 GiB.
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: src-tauri
+          shared-key: podtekst
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: 22
-      - name: Build frontend (Svelte)
-        shell: bash
-        run: |
-          corepack enable
-          cd "$GITHUB_WORKSPACE/ui/web/frontend" && yarn install --immutable && yarn build
       - name: Fetch and prune llama.cpp runtime
         shell: bash
         run: ../.github/scripts/fetch_summary_runtime.sh --target ${{ matrix.target_key }}
+      # Linux и macOS прогоняют workspace-тесты в ci.yml; Windows-джобы там нет.
       - name: Rust unit tests (host)
+        if: matrix.target_key == 'windows-x86_64'
         run: cargo test --workspace --locked
       - name: Check Cargo.lock is up to date
         shell: bash
@@ -137,6 +131,17 @@ jobs:
         with:
           projectPath: src-tauri/crates/mr-app
           args: ${{ matrix.args }}
+      - name: Ensure no dev-log marker
+        shell: bash
+        run: |
+          if [ "${{ matrix.target_key }}" = "macos-arm64" ]; then
+            bin="target/aarch64-apple-darwin/release/podtekst"
+          elif [ "${{ matrix.target_key }}" = "windows-x86_64" ]; then
+            bin="target/release/podtekst.exe"
+          else
+            bin="target/release/podtekst"
+          fi
+          ../scripts/check-no-dev-logs.sh "$bin"
       - name: Collect bundles
         shell: bash
         run: |
@@ -210,31 +215,12 @@ jobs:
             --expected-arch arm64 \
             --static-dir ui/web/static \
             --expect-summary-runtime bundled
-      - name: Upload bundles as workflow artifact
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        with:
-          name: tauri-bundles-${{ matrix.os }}
-          if-no-files-found: error
-          # upload-artifact не наследует defaults.run.working-directory.
-          path: src-tauri/bundle-pkg/*
-
-  smoke-linux:
-    needs: [meta, build-tauri]
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - name: Install Linux runtime deps
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev gstreamer1.0-tools gstreamer1.0-libav
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
-        with:
-          name: tauri-bundles-ubuntu-24.04
-          path: pkg
       - name: Check bundled runtime in AppImage
+        if: matrix.target_key == 'linux-x86_64'
         shell: bash
         run: |
-          appimage="$(find pkg -name 'Podtekst*.AppImage' -print -quit)"
+          cd "$GITHUB_WORKSPACE"
+          appimage="$(find src-tauri/bundle-pkg -name 'Podtekst*.AppImage' -print -quit)"
           if [ -z "$appimage" ]; then
             echo "::error::AppImage не найден"
             exit 1
@@ -298,17 +284,20 @@ jobs:
           }, ensure_ascii=False))
           PY
       - name: Upload Linux bundle size
+        if: matrix.target_key == 'linux-x86_64'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: bundle-size-linux
           if-no-files-found: error
           path: bundle-size.json
       - name: Smoke AppImage over HTTP
+        if: matrix.target_key == 'linux-x86_64'
         shell: bash
         env:
           VERSION: ${{ needs.meta.outputs.version }}
         run: |
-          appimage="$(find pkg -name 'Podtekst*.AppImage' -print -quit)"
+          cd "$GITHUB_WORKSPACE"
+          appimage="$(find src-tauri/bundle-pkg -name 'Podtekst*.AppImage' -print -quit)"
           if [ -z "$appimage" ]; then
             echo "::error::AppImage не найден"
             exit 1
@@ -321,24 +310,16 @@ jobs:
             --expected-arch x86_64 \
             --static-dir ui/web/static \
             --expect-summary-runtime bundled
-
-  smoke-windows:
-    needs: [meta, build-tauri]
-    runs-on: windows-latest
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
-        with:
-          name: tauri-bundles-windows-latest
-          path: pkg
       - name: Install and smoke NSIS
+        if: matrix.target_key == 'windows-x86_64'
         shell: pwsh
+        working-directory: ${{ github.workspace }}
         env:
           VERSION: ${{ needs.meta.outputs.version }}
           PYTHONUTF8: "1"
           PYTHONIOENCODING: "utf-8"
         run: |
-          $installer = Get-ChildItem pkg -Filter '*-setup.exe' | Select-Object -First 1
+          $installer = Get-ChildItem 'src-tauri/bundle-pkg' -Filter '*-setup.exe' | Select-Object -First 1
           if (-not $installer) {
             Write-Error "NSIS installer не найден"
             exit 1
@@ -401,6 +382,13 @@ jobs:
             --static-dir ui/web/static `
             --expect-summary-runtime bundled
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Upload bundles as workflow artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: tauri-bundles-${{ matrix.os }}
+          if-no-files-found: error
+          # upload-artifact не наследует defaults.run.working-directory.
+          path: src-tauri/bundle-pkg/*
 
   # Сначала latest.json: иначе SHA256SUMS не покроет манифест.
   manifest:
@@ -443,7 +431,7 @@ jobs:
           path: dist/*
 
   publish:
-    needs: [meta, manifest, no-dev-logs, build-tauri, smoke-linux, smoke-windows]
+    needs: [meta, manifest, build-tauri]
     if: github.event_name == 'push'
     runs-on: ubuntu-24.04
     permissions:
