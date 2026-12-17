@@ -5,7 +5,7 @@ use serde_json::json;
 
 use super::store::{parse_profiles, voiceprint_usable};
 use crate::config::app_data_dir;
-use crate::http::media::{build_wav_snippet, inside_save_dir};
+use crate::http::media::{build_wav_snippet, inside_save_dir, resolve_media_path};
 use crate::voiceprints::EMBEDDING_SPACE;
 
 /// Сниппет нового прототипа: образец нужен, чтобы голос можно было узнать на слух.
@@ -18,14 +18,14 @@ pub(super) fn snippet_for_new_prototype(
     pack_dir: Option<&Path>,
 ) -> Option<String> {
     let (s, e) = match (start, end) {
-        (Some(s), Some(e)) if s >= 0.0 && e - s > 0.0 && e - s <= 30.0 => (s, e),
+        (Some(s), Some(e)) if s >= 0.0 && e > s => (s, e.min(s + 30.0)),
         _ => return None,
     };
-    let audio = Path::new(audio_file);
-    if !inside_save_dir(audio) || !audio.is_file() {
+    let audio = resolve_media_path(audio_file);
+    if !inside_save_dir(&audio) || !audio.is_file() {
         return None;
     }
-    let bytes = build_wav_snippet(audio, s, e, channel)?;
+    let bytes = build_wav_snippet(&audio, s, e, channel)?;
     let dir = pack_dir?;
     std::fs::create_dir_all(dir.join("snippets")).ok()?;
     std::fs::write(dir.join("snippets").join(format!("{proto_id}.wav")), bytes).ok()?;

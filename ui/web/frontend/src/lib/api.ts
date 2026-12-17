@@ -432,6 +432,7 @@ export type SpeakerCandidate = {
 export type VoiceprintSummary = {
   name: string
   samples_count: number
+  total_duration_sec?: number
   updated_at?: string
 }
 
@@ -442,6 +443,7 @@ export type VoicePrototype = {
   quality?: number | null
   has_snippet?: boolean
   suspect?: boolean
+  similarity?: number | null
 }
 
 export type VoiceDetail = {
@@ -453,6 +455,8 @@ export type VoiceDetail = {
     score: number
     status: 'ok' | 'mixed'
     outliers?: string[]
+    worst_pair?: [number, number] | null
+    min_similarity?: number | null
   }
 }
 

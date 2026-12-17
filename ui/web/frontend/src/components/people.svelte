@@ -5,7 +5,6 @@ import { readJsonSafe } from '../lib/api'
 import { errText } from '../lib/guards.ts'
 import {
   clearVoiceDetail,
-  deleteVoice,
   deleteVoiceSample,
   hasVoiceprint,
   loadPeople,
@@ -13,6 +12,7 @@ import {
   peopleState,
   snippetUrl,
   voiceprintCount,
+  voiceprintDuration,
 } from '../lib/people.svelte.ts'
 import {
   createPack,
@@ -67,6 +67,72 @@ let totalVoiceSec = $derived(
     0,
   ),
 )
+
+const pluralPeople = (n: number): string => {
+  const mod10 = n % 10
+  const mod100 = n % 100
+  if (mod10 === 1 && mod100 !== 11) return 'участник'
+  if (mod10 >= 2 && mod10 <= 4 && (mod100 < 10 || mod100 >= 20)) return 'участника'
+  return 'участников'
+}
+
+let showPackGroups = $derived(
+  peopleState.selectedPackFilter === 'all' && peopleState.packs.length > 1,
+)
+
+let packGroups = $derived.by(() => {
+  if (!showPackGroups) {
+    return [{ id: peopleState.selectedPackFilter, name: '', people: filtered }]
+  }
+  const byPack = new Map<string, Person[]>()
+  for (const p of filtered) {
+    const pid = p.pack_id || 'default'
+    const list = byPack.get(pid)
+    if (list) list.push(p)
+    else byPack.set(pid, [p])
+  }
+  const groups: { id: string; name: string; people: Person[] }[] = []
+  for (const pk of peopleState.packs) {
+    const list = byPack.get(pk.id)
+    if (list?.length) {
+      groups.push({ id: pk.id, name: pk.name, people: list })
+      byPack.delete(pk.id)
+    }
+  }
+  for (const [id, list] of byPack) {
+    groups.push({ id, name: list[0]?.pack_name || 'Основной профиль', people: list })
+  }
+  return groups
+})
+
+let consistencyMessage = $derived.by(() => {
+  const consistency = peopleState.voiceDetail?.consistency
+  if (consistency?.status !== 'mixed') return ''
+  const protos = peopleState.voiceDetail?.prototypes || []
+  const suspects = protos.map((pr, idx) => (pr.suspect ? idx + 1 : 0)).filter((n) => n > 0)
+  if (suspects.length > 0) {
+    const list = suspects.map((n) => `Голос ${n}`).join(', ')
+    return suspects.length === 1
+      ? `Выбивается ${list}: прослушайте и сравните с остальными.`
+      : `Выбиваются ${list}: прослушайте и сравните с остальными.`
+  }
+  const pair = consistency.worst_pair
+  if (
+    Array.isArray(pair) &&
+    pair.length === 2 &&
+    pair[0] >= 0 &&
+    pair[1] >= 0 &&
+    pair[0] < protos.length &&
+    pair[1] < protos.length
+  ) {
+    const pct =
+      typeof consistency.min_similarity === 'number'
+        ? `, сходство ${Math.max(0, Math.round(consistency.min_similarity * 100))}%`
+        : ''
+    return `Сильнее всего отличаются Голос ${pair[0] + 1} и Голос ${pair[1] + 1}${pct}. Прослушайте их и удалите лишний.`
+  }
+  return 'Образцы заметно отличаются друг от друга. Прослушайте их и удалите лишние.'
+})
 
 const togglePackDropdown = (e: MouseEvent): void => {
   if (packDropdownOpen) {
@@ -522,216 +588,206 @@ const removePerson = async (personName: string, packId: string): Promise<void> =
       </div>
     {:else}
       <div class="people-list">
-        {#each filtered as p (personKey(p))}
-          {@const key = personKey(p)}
-          {@const isExpanded = editingKey === key}
-          {@const hasVoice = hasVoiceprint(p.name)}
-          {@const count = voiceprintCount(p.name) || 0}
-          {@const detailMatches = isExpanded && peopleState.voiceDetailName === p.name}
-          {@const isMixed = detailMatches && peopleState.voiceDetail?.consistency?.status === 'mixed'}
-          {@const isRowPlaying = playingPersonKey === key}
-          {@const isRowLoading = quickPlayLoadingKey === key}
-          <div class="people-entry {isExpanded ? 'expanded' : ''}">
-            <div class="rec-item rec-card people-row {isExpanded ? 'expanded' : ''}">
-              <button
-                type="button"
-                class="rec-row-hit"
-                aria-expanded={isExpanded}
-                aria-label={`${isExpanded ? 'Свернуть' : 'Открыть'} участника ${p.name}`}
-                onclick={() => startEdit(p)}
-              ></button>
-              <div class="rec-info">
-                <span class="rec-name-row">
-                  <span class="rec-name">{p.name}</span>
-                </span>
-                <span class="rec-meta">
-                  {p.role || (p.is_external ? 'Гость' : 'Участник')}{#if peopleState.packs.length > 1} • {p.pack_name || 'Основной профиль'}{/if} •
-                  {#if !hasVoice}
-                    Нет голоса
-                  {:else if isMixed}
-                    <span class="rec-state-queued">
-                      Расхождение · {count || 1} обр.{detailMatches && totalVoiceSec > 0 ? ` · ${totalVoiceSec.toFixed(1)} с` : ''}
-                    </span>
-                  {:else}
-                    <span class="rec-state-ok">
-                      В базе · {count || 1} обр.{detailMatches && totalVoiceSec > 0 ? ` · ${totalVoiceSec.toFixed(1)} с` : ''}
-                    </span>
-                  {/if}
-                </span>
-              </div>
-              <div class="rec-row-anchor" aria-hidden="true">
-                {#if isRowPlaying}
-                  <span class="rec-playing-pill">Играет</span>
-                {/if}
-                <svg
-                  class="people-chevron {isExpanded ? 'open' : ''}"
-                  width="14"
-                  height="14"
-                  viewBox="0 0 24 24"
-                  fill="none"
-                  stroke="currentColor"
-                  stroke-width="1.8"
-                  stroke-linecap="round"
-                  stroke-linejoin="round"
-                >
-                  <polyline points="9 18 15 12 9 6" />
-                </svg>
-              </div>
-              <div class="rec-actions rec-actions-overlay">
-                {#if hasVoice}
-                  <button
-                    type="button"
-                    class="slim-play {isRowPlaying ? 'playing' : ''}"
-                    disabled={isRowLoading}
-                    title={isRowPlaying ? 'Остановить' : 'Слушать голос'}
-                    aria-label={isRowPlaying ? `Остановить голос ${p.name}` : `Слушать голос ${p.name}`}
-                    onclick={() => void quickPlayPerson(p)}
-                  >
-                    {#if isRowPlaying}
-                      <svg width="10" height="10" viewBox="0 0 12 12" aria-hidden="true">
-                        <rect x="2" y="2" width="8" height="8" rx="1" fill="currentColor" />
-                      </svg>
-                    {:else}
-                      <svg class="play-glyph" width="12" height="12" viewBox="0 0 12 12" aria-hidden="true">
-                        <path d="M3.6 2.1v7.8L10.2 6z" fill="currentColor" />
-                      </svg>
-                    {/if}
-                  </button>
-                {/if}
-                <button
-                  type="button"
-                  class="rec-delete-icon"
-                  title="Убрать из участников"
-                  aria-label={`Убрать участника ${p.name}`}
-                  onclick={() =>
-                    toastConfirm(
-                      `Убрать «${p.name}» из пакета «${p.pack_name || 'Основной профиль'}»?`,
-                      'Убрать',
-                      () => void removePerson(p.name, p.pack_id || 'default'),
-                    )}
-                >
-                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                    <path d="M4 7h16M9 7V4h6v3M7 7l1 13h8l1-13M10 11v6M14 11v6" />
-                  </svg>
-                </button>
-              </div>
-            </div>
-
-            {#if isExpanded}
-              <div class="row-detail-panel">
-                {@render personFields()}
-
-                {#if editingPerson && editingPerson.name && peopleState.voiceDetailName === editingPerson.name}
-                  <div class="voice-list">
-                    <div class="voice-list-header">
-                      <span class="voice-list-title">
-                        Голоса в базе: {peopleState.voiceDetail?.prototypes?.length || 0}{totalVoiceSec > 0 ? ` · ${totalVoiceSec.toFixed(1)} с` : ''}
-                      </span>
-                      {#if (peopleState.voiceDetail?.prototypes?.length || 0) > 0}
-                        {@const targetName = p.name}
-                        {@const targetKey = key}
-                        <button
-                          type="button"
-                          class="link-danger"
-                          onclick={() =>
-                            toastConfirm(
-                              `Удалить все образцы голоса у «${targetName}»? Участник останется в списке.`,
-                              'Удалить',
-                              () => {
-                                if (playingPersonKey === targetKey) stopVoice()
-                                void deleteVoice(targetName)
-                              },
-                            )}
-                        >
-                          Удалить голос
-                        </button>
-                      {/if}
-                    </div>
-                    {#if peopleState.voiceDetail?.consistency?.status === 'mixed'}
-                      <Notice tone="warn">
-                        Образцы расходятся — проверьте, что все голоса принадлежат одному человеку.
-                      </Notice>
-                    {/if}
-                    {#if !peopleState.voiceDetail}
-                      <div class="empty-note">Загружаю образцы…</div>
-                    {:else if !(peopleState.voiceDetail.prototypes?.length || 0)}
-                      <div class="empty-note">Образцов нет — голос запоминается из расшифровки кнопкой «Запомнить».</div>
-                    {:else}
-                      <div class="voice-grid">
-                        {#each peopleState.voiceDetail.prototypes || [] as proto, i (proto.id || i)}
-                          {@const pid = String(proto.id || '')}
-                          {@const isSamplePlaying = playingProto === pid}
-                          {@const targetName = p.name}
-                          {@const targetPack = peopleState.voiceDetail?.pack_id}
-                          <div class="voice-card {proto.suspect ? 'suspect' : ''} {isSamplePlaying ? 'playing' : ''}">
-                            <div class="voice-card-left">
-                              {#if proto.has_snippet && pid}
-                                <button
-                                  type="button"
-                                  class="voice-btn play {isSamplePlaying ? 'playing' : ''}"
-                                  title={isSamplePlaying ? 'Остановить образец' : 'Прослушать образец'}
-                                  aria-label={`Прослушать голос ${i + 1}`}
-                                  onclick={() => playVoice(peopleState.voiceDetail?.pack_id ?? '', pid, key)}
-                                >
-                                  {#if isSamplePlaying}
-                                    <svg width="8" height="8" viewBox="0 0 12 12" aria-hidden="true">
-                                      <rect x="2" y="2" width="8" height="8" rx="1" fill="currentColor" />
-                                    </svg>
-                                  {:else}
-                                    <svg width="9" height="9" viewBox="0 0 12 12" aria-hidden="true">
-                                      <path d="M3.6 2.1v7.8L10.2 6z" fill="currentColor" />
-                                    </svg>
-                                  {/if}
-                                </button>
-                              {/if}
-                              <div class="voice-card-meta">
-                                <span class="voice-name">
-                                  Голос {i + 1}{typeof proto.duration_sec === 'number' ? ` · ${proto.duration_sec.toFixed(1)} с` : ''}{#if proto.suspect}<span class="voice-flag">непохож</span>{/if}
-                                </span>
-                                {#if fmtVoiceDate(proto.created_at)}
-                                  <span class="voice-date">{fmtVoiceDate(proto.created_at)}</span>
-                                {/if}
-                              </div>
-                            </div>
-                            <button
-                              type="button"
-                              class="rec-delete-icon"
-                              title="Удалить этот образец"
-                              aria-label={`Удалить голос ${i + 1}`}
-                              onclick={() =>
-                                toastConfirm(
-                                  `Удалить образец «Голос ${i + 1}» у «${targetName}»? Остальные голоса сохранятся.`,
-                                  'Удалить',
-                                  () => {
-                                    if (playingProto === pid) stopVoice()
-                                    void deleteVoiceSample(targetName, pid, targetPack)
-                                  },
-                                )}
-                            >
-                              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                                <path d="M4 7h16M9 7V4h6v3M7 7l1 13h8l1-13M10 11v6M14 11v6" />
-                              </svg>
-                            </button>
-                          </div>
-                        {/each}
-                      </div>
-                    {/if}
-                  </div>
-                {/if}
-
-                <div class="row-end form-actions">
-                  <button type="button" class="btn-secondary btn-sm" onclick={closeForm}>Отмена</button>
-                  <button
-                    type="button"
-                    class="btn-primary btn-sm"
-                    disabled={saving || !name.trim()}
-                    onclick={() => void savePerson()}
-                  >
-                    Сохранить
-                  </button>
+        {#each packGroups as group (group.id)}
+          <div class={showPackGroups ? 'rec-group' : 'people-group-flat'}>
+            {#if showPackGroups}
+              <div class="rec-sticky-header">
+                <div class="rec-sticky-left">
+                  <span class="rec-sticky-title">{group.name}</span>
                 </div>
+                <span class="rec-sticky-count">
+                  {group.people.length} {pluralPeople(group.people.length)}
+                </span>
               </div>
             {/if}
+            {#each group.people as p (personKey(p))}
+              {@const key = personKey(p)}
+              {@const isExpanded = editingKey === key}
+              {@const hasVoice = hasVoiceprint(p.name)}
+              {@const count = voiceprintCount(p.name) || 0}
+              {@const detailMatches = isExpanded && peopleState.voiceDetailName === p.name}
+              {@const durSec = detailMatches && totalVoiceSec > 0 ? totalVoiceSec : voiceprintDuration(p.name)}
+              {@const isMixed = detailMatches && peopleState.voiceDetail?.consistency?.status === 'mixed'}
+              {@const isRowPlaying = playingPersonKey === key}
+              {@const isRowLoading = quickPlayLoadingKey === key}
+              <div class="people-entry {isExpanded ? 'expanded' : ''}">
+                <div class="rec-item rec-card people-row {isExpanded ? 'expanded' : ''}">
+                  <button
+                    type="button"
+                    class="rec-row-hit"
+                    aria-expanded={isExpanded}
+                    aria-label={`${isExpanded ? 'Свернуть' : 'Открыть'} участника ${p.name}`}
+                    onclick={() => startEdit(p)}
+                  ></button>
+                  <div class="rec-info">
+                    <span class="rec-name-row">
+                      <span class="rec-name">{p.name}</span>
+                      {#if hasVoice}
+                        <span class="voice-badge {isMixed ? 'warn' : ''}">
+                          {count || 1} обр.{durSec > 0 ? ` · ${durSec.toFixed(1)} с` : ''}
+                        </span>
+                      {/if}
+                    </span>
+                    <span class="rec-meta">
+                      {p.role || (p.is_external ? 'Гость' : 'Участник')}{#if !hasVoice} • Нет голоса{:else if isMixed} • <span class="rec-state-queued">Расхождение</span>{/if}
+                    </span>
+                  </div>
+                  <div class="rec-row-anchor" aria-hidden="true">
+                    {#if isRowPlaying}
+                      <span class="rec-playing-pill">Играет</span>
+                    {/if}
+                    <svg
+                      class="people-chevron {isExpanded ? 'open' : ''}"
+                      width="14"
+                      height="14"
+                      viewBox="0 0 24 24"
+                      fill="none"
+                      stroke="currentColor"
+                      stroke-width="1.8"
+                      stroke-linecap="round"
+                      stroke-linejoin="round"
+                    >
+                      <polyline points="9 18 15 12 9 6" />
+                    </svg>
+                  </div>
+                  <div class="rec-actions rec-actions-overlay">
+                    {#if hasVoice}
+                      <button
+                        type="button"
+                        class="slim-play {isRowPlaying ? 'playing' : ''}"
+                        disabled={isRowLoading}
+                        title={isRowPlaying ? 'Остановить' : 'Слушать голос'}
+                        aria-label={isRowPlaying ? `Остановить голос ${p.name}` : `Слушать голос ${p.name}`}
+                        onclick={() => void quickPlayPerson(p)}
+                      >
+                        {#if isRowPlaying}
+                          <svg width="10" height="10" viewBox="0 0 12 12" aria-hidden="true">
+                            <rect x="2" y="2" width="8" height="8" rx="1" fill="currentColor" />
+                          </svg>
+                        {:else}
+                          <svg class="play-glyph" width="12" height="12" viewBox="0 0 12 12" aria-hidden="true">
+                            <path d="M3.6 2.1v7.8L10.2 6z" fill="currentColor" />
+                          </svg>
+                        {/if}
+                      </button>
+                    {/if}
+                    <button
+                      type="button"
+                      class="rec-delete-icon"
+                      title="Убрать из участников"
+                      aria-label={`Убрать участника ${p.name}`}
+                      onclick={() =>
+                        toastConfirm(
+                          `Убрать «${p.name}» из пакета «${p.pack_name || 'Основной профиль'}»?`,
+                          'Убрать',
+                          () => void removePerson(p.name, p.pack_id || 'default'),
+                        )}
+                    >
+                      <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                        <path d="M4 7h16M9 7V4h6v3M7 7l1 13h8l1-13M10 11v6M14 11v6" />
+                      </svg>
+                    </button>
+                  </div>
+                </div>
+
+                {#if isExpanded}
+                  <div class="row-detail-panel">
+                    {@render personFields()}
+
+                    {#if editingPerson && editingPerson.name && peopleState.voiceDetailName === editingPerson.name}
+                      <div class="voice-list">
+                        <div class="voice-list-header">
+                          <span class="voice-list-title">
+                            Голоса в базе: {peopleState.voiceDetail?.prototypes?.length || 0}{totalVoiceSec > 0 ? ` · ${totalVoiceSec.toFixed(1)} с` : ''}
+                          </span>
+                        </div>
+                        {#if consistencyMessage}
+                          <Notice tone="warn">{consistencyMessage}</Notice>
+                        {/if}
+                        {#if !peopleState.voiceDetail}
+                          <div class="empty-note">Загружаю образцы…</div>
+                        {:else if !(peopleState.voiceDetail.prototypes?.length || 0)}
+                          <div class="empty-note">Образцов нет. Голос запоминается из расшифровки кнопкой «Запомнить».</div>
+                        {:else}
+                          <div class="voice-grid">
+                            {#each peopleState.voiceDetail.prototypes || [] as proto, i (proto.id || i)}
+                              {@const pid = String(proto.id || '')}
+                              {@const isSamplePlaying = playingProto === pid}
+                              {@const targetName = p.name}
+                              {@const targetPack = peopleState.voiceDetail?.pack_id}
+                              {@const showSim = isMixed && typeof proto.similarity === 'number'}
+                              {@const subMeta = [fmtVoiceDate(proto.created_at), !proto.has_snippet ? 'без аудио' : ''].filter(Boolean).join(' · ')}
+                              <div class="voice-card {proto.suspect ? 'suspect' : ''} {isSamplePlaying ? 'playing' : ''}">
+                                <div class="voice-card-left">
+                                  {#if proto.has_snippet && pid}
+                                    <button
+                                      type="button"
+                                      class="voice-btn play {isSamplePlaying ? 'playing' : ''}"
+                                      title={isSamplePlaying ? 'Остановить образец' : 'Прослушать образец'}
+                                      aria-label={`Прослушать голос ${i + 1}`}
+                                      onclick={() => playVoice(peopleState.voiceDetail?.pack_id ?? '', pid, key)}
+                                    >
+                                      {#if isSamplePlaying}
+                                        <svg width="8" height="8" viewBox="0 0 12 12" aria-hidden="true">
+                                          <rect x="2" y="2" width="8" height="8" rx="1" fill="currentColor" />
+                                        </svg>
+                                      {:else}
+                                        <svg width="9" height="9" viewBox="0 0 12 12" aria-hidden="true">
+                                          <path d="M3.6 2.1v7.8L10.2 6z" fill="currentColor" />
+                                        </svg>
+                                      {/if}
+                                    </button>
+                                  {/if}
+                                  <div class="voice-card-meta">
+                                    <span class="voice-name">
+                                      Голос {i + 1}{typeof proto.duration_sec === 'number' ? ` · ${proto.duration_sec.toFixed(1)} с` : ''}{showSim ? ` · ${Math.max(0, Math.round((proto.similarity ?? 0) * 100))}%` : ''}{#if proto.suspect}<span class="voice-flag">непохож</span>{/if}
+                                    </span>
+                                    {#if subMeta}
+                                      <span class="voice-date">{subMeta}</span>
+                                    {/if}
+                                  </div>
+                                </div>
+                                <button
+                                  type="button"
+                                  class="rec-delete-icon"
+                                  title="Удалить этот образец"
+                                  aria-label={`Удалить голос ${i + 1}`}
+                                  onclick={() =>
+                                    toastConfirm(
+                                      `Удалить образец «Голос ${i + 1}» у «${targetName}»? Остальные голоса сохранятся.`,
+                                      'Удалить',
+                                      () => {
+                                        if (playingProto === pid) stopVoice()
+                                        void deleteVoiceSample(targetName, pid, targetPack)
+                                      },
+                                    )}
+                                >
+                                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                                    <path d="M4 7h16M9 7V4h6v3M7 7l1 13h8l1-13M10 11v6M14 11v6" />
+                                  </svg>
+                                </button>
+                              </div>
+                            {/each}
+                          </div>
+                        {/if}
+                      </div>
+                    {/if}
+
+                    <div class="row-end form-actions">
+                      <button type="button" class="btn-secondary btn-sm" onclick={closeForm}>Отмена</button>
+                      <button
+                        type="button"
+                        class="btn-primary btn-sm"
+                        disabled={saving || !name.trim()}
+                        onclick={() => void savePerson()}
+                      >
+                        Сохранить
+                      </button>
+                    </div>
+                  </div>
+                {/if}
+              </div>
+            {/each}
           </div>
         {/each}
       </div>
@@ -874,6 +930,33 @@ const removePerson = async (personName: string, packId: string): Promise<void> =
   .people-list {
     display: flex;
     flex-direction: column;
+  }
+  .people-group-flat {
+    display: flex;
+    flex-direction: column;
+  }
+  .people-list .rec-sticky-header + .people-entry {
+    border-top: none;
+  }
+  @media (min-width: 641px) {
+    .people-list .rec-sticky-header {
+      top: -18px;
+    }
+  }
+  .voice-badge {
+    background: var(--accent-ok-bg);
+    color: var(--accent-ok);
+    font-size: 11px;
+    font-weight: 600;
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+    padding: 1px 7px;
+    border-radius: var(--radius-pill);
+    flex-shrink: 0;
+  }
+  .voice-badge.warn {
+    background: var(--accent-amber-bg);
+    color: var(--accent-amber);
   }
   .people-entry {
     border-top: 1px solid var(--border-soft);
