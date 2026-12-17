@@ -1,7 +1,7 @@
 //! Бонус hotwords: внутрипоисковый префиксный trie на шагах бима и финальный рескоринг
 //! целых слов с проверкой границ токенов (`" "` в GigaAM-v4, `▁` в GigaAM-v3).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use super::accel::{ExecutionProviderKind, SessionProfile};
@@ -877,15 +877,17 @@ pub fn align_to_reference_timed(
     threshold: f64,
 ) -> Vec<AlignedWord> {
     let entries = parse_hotwords(hotwords);
+    // Ключи короче 2 символов (предлоги «к», «о», «c») вызывали бы ложные замены коротких слов.
     let mut full: HashMap<String, &str> = entries
         .iter()
         .map(|e| (normalize_word(&e.boost), e.to_display.as_str()))
+        .filter(|(key, _)| key.chars().count() >= 2)
         .collect();
     for entry in &entries {
         if entry.to_display.contains(' ') {
             for word in entry.to_display.split_whitespace() {
                 let key = normalize_word(word);
-                if !key.is_empty() {
+                if key.chars().count() >= 2 {
                     full.entry(key).or_insert(word);
                 }
             }
@@ -960,7 +962,7 @@ pub fn align_to_reference_timed(
     if pairs.is_empty() {
         return out;
     }
-    let mut protected = vec![false; out.len()];
+    let mut protected: Vec<(usize, usize)> = Vec::new();
     for entry in &entries {
         let term: Vec<String> = entry
             .to_display
@@ -977,7 +979,7 @@ pub fn align_to_reference_timed(
                 .zip(&term)
                 .all(|(word, expected)| normalize_word(&word.text) == *expected)
             {
-                protected[start..start + term.len()].fill(true);
+                protected.push((start, start + term.len()));
             }
         }
     }
@@ -987,7 +989,7 @@ pub fn align_to_reference_timed(
         let mut hit: Option<(&Vec<String>, usize)> = None;
         for (from, to) in &pairs {
             if out.len() - i >= from.len()
-                && !protected[i..i + from.len()].iter().any(|flag| *flag)
+                && !crate::dictionary::has_protected_conflict(&protected, i, i + from.len())
                 && !has_inner_punct(&out[i..i + from.len()])
                 && out[i..i + from.len()]
                     .iter()
@@ -1045,6 +1047,32 @@ pub fn align_to_reference_timed(
         }
     }
     res
+}
+
+/// Уникальные последовательности токенов словаря: дубли алиасов иначе суммируют бонус в beam search.
+fn build_hotword_ids(hotwords: &[String], vocab: &[String]) -> (Vec<Vec<i64>>, usize) {
+    let mut hw_ids = Vec::new();
+    let mut seen = HashSet::new();
+    let mut skipped = 0usize;
+    let char_mode = is_char_vocab(vocab);
+    for e in parse_hotwords(hotwords) {
+        let term = if char_mode {
+            e.to_display.as_str()
+        } else {
+            e.boost.as_str()
+        };
+        let variants = tokenize_term(term, vocab);
+        if variants.is_empty() {
+            skipped += 1;
+            continue;
+        }
+        for v in variants {
+            if seen.insert(v.clone()) {
+                hw_ids.push(v);
+            }
+        }
+    }
+    (hw_ids, skipped)
 }
 
 pub struct GigaCTC {
@@ -1287,27 +1315,12 @@ impl GigaCTC {
             ));
         }
         if hotwords != self.hw_cache_key.as_slice() {
-            let mut hw_ids = Vec::new();
-            let mut hw_skipped = Vec::new();
-            let char_mode = is_char_vocab(&self.vocab);
-            for e in parse_hotwords(hotwords) {
-                let term = if char_mode {
-                    e.to_display.as_str()
-                } else {
-                    e.boost.as_str()
-                };
-                let mut variants = tokenize_term(term, &self.vocab);
-                if variants.is_empty() {
-                    hw_skipped.push(e.boost.clone());
-                } else {
-                    hw_ids.append(&mut variants);
-                }
-            }
-            if !hw_skipped.is_empty() {
+            let (hw_ids, skipped) = build_hotword_ids(hotwords, &self.vocab);
+            if skipped > 0 {
                 // Сами термины — пользовательские данные: логируем только счётчик.
                 log::warn!(
                     target: "asr",
-                    skipped = hw_skipped.len(),
+                    skipped,
                     applied = hw_ids.len();
                     "ev=asr.ctc.hotwords_skipped"
                 );
@@ -1582,6 +1595,14 @@ mod tests {
             ),
             vec!["я", "merge,", "юзер,", "флоу", "и", "User", "Flow!"]
         );
+        assert_eq!(
+            aligned_texts(
+                "мерж и мердж реквест",
+                &empty,
+                &["мерж => мердж", "мердж реквест => Merge Request"],
+            ),
+            vec!["мердж", "и", "Merge", "Request"]
+        );
     }
 
     #[test]
@@ -1601,6 +1622,22 @@ mod tests {
         let ctc = ctc_hyp(&[("ск", 0.9), ("рф", 0.9)]);
         assert_eq!(aligned_texts("ук рф", &ctc, &["СК РФ"]), vec!["СК", "рф"]);
         assert_eq!(aligned_texts("на рф", &ctc, &["СК РФ"]), vec!["на", "рф"]);
+        assert_eq!(
+            aligned_texts(
+                "он дома",
+                &ctc_hyp(&[("о", 0.9), ("дома", 0.9)]),
+                &["подписка о невыезде"],
+            ),
+            vec!["он", "дома"]
+        );
+        assert_eq!(
+            aligned_texts(
+                "CI тест",
+                &ctc_hyp(&[("c", 0.9), ("тест", 0.9)]),
+                &["си шарп => C#"],
+            ),
+            vec!["CI", "тест"]
+        );
     }
 
     #[test]
@@ -1739,5 +1776,20 @@ mod tests {
         assert_eq!(rescued.words.len(), 2);
         assert!(rescued.words[0].confidence < 0.25, "{:?}", rescued.words[0]);
         assert!(rescued.words[1].confidence < 0.25, "{:?}", rescued.words[1]);
+    }
+
+    #[test]
+    fn build_hotword_ids_dedupes_aliases_for_same_target() {
+        let v: Vec<String> = [" ", "К", "А", "П", "к", "о", "а", "п", "<blk>"]
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+        let (single, _) = build_hotword_ids(&["КоАП".to_string()], &v);
+        let (aliased, skipped) = build_hotword_ids(
+            &["ко ап => КоАП".to_string(), "каап => КоАП".to_string()],
+            &v,
+        );
+        assert_eq!(skipped, 0);
+        assert_eq!(aliased, single);
     }
 }

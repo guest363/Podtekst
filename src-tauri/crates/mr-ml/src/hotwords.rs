@@ -2,7 +2,7 @@ use std::collections::HashSet;
 
 /// Без зависимости от ONNX: конфиг и HTTP собираются и без моделей.
 pub const MAX_HOTWORDS: usize = 500;
-pub const MAX_EFFECTIVE_HOTWORDS: usize = 700;
+pub const MAX_EFFECTIVE_HOTWORDS: usize = 800;
 pub const MAX_HOTWORD_CHARS: usize = 64;
 pub const DEFAULT_CONFIDENCE_THRESHOLD: f64 = 0.55;
 

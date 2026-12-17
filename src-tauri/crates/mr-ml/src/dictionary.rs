@@ -1,5 +1,14 @@
 use crate::hotwords::{normalize_word, parse_hotwords};
 
+/// Короткий защищённый термин строго внутри длинной замены (например, «мердж»
+/// внутри «мердж реквест => Merge Request») её не блокирует; частичное или
+/// равнодлинное перекрытие по-прежнему запрещает замену.
+pub(crate) fn has_protected_conflict(spans: &[(usize, usize)], start: usize, end: usize) -> bool {
+    spans.iter().any(|&(ps, pe)| {
+        ps < end && start < pe && (ps < start || pe > end || (ps == start && pe == end))
+    })
+}
+
 /// Пост-обработка готового текста: пара «услышано => термин» должна работать
 /// и без CTC, и на Whisper, где акустического словаря нет. Замены идут только
 /// по явно заданным парам и не задевают сами термины.
@@ -65,20 +74,16 @@ impl Dictionary {
         if tokens.is_empty() {
             return 0;
         }
-        let protected = self.protected_mask(&tokens);
+        let protected = self.protected_spans(&tokens);
         let mut out = String::with_capacity(text.len());
         let mut copied = 0;
         let mut replaced = 0;
         let mut index = 0;
         while index < tokens.len() {
-            if protected[index] {
-                index += 1;
-                continue;
-            }
             let Some(alias) = self.aliases.iter().find(|alias| {
                 let end = index + alias.words.len();
                 end <= tokens.len()
-                    && !protected[index..end].iter().any(|flag| *flag)
+                    && !has_protected_conflict(&protected, index, end)
                     && tokens[index..end]
                         .iter()
                         .zip(&alias.words)
@@ -106,8 +111,8 @@ impl Dictionary {
         replaced
     }
 
-    fn protected_mask(&self, tokens: &[Token]) -> Vec<bool> {
-        let mut mask = vec![false; tokens.len()];
+    fn protected_spans(&self, tokens: &[Token]) -> Vec<(usize, usize)> {
+        let mut spans = Vec::new();
         for term in &self.protected {
             if term.is_empty() || term.len() > tokens.len() {
                 continue;
@@ -118,11 +123,11 @@ impl Dictionary {
                     .zip(term)
                     .all(|(token, word)| token.word == *word)
                 {
-                    mask[start..start + term.len()].fill(true);
+                    spans.push((start, start + term.len()));
                 }
             }
         }
-        mask
+        spans
     }
 }
 
@@ -235,6 +240,16 @@ mod tests {
                 &["альфа => бета", "альфарий => гамма"],
                 "альфарий альфа",
                 "гамма бета",
+            ),
+            (
+                &["мерж => мердж", "мердж реквест => Merge Request"],
+                "мерж и мердж реквест",
+                "мердж и Merge Request",
+            ),
+            (
+                &["Сбер Банк", "банк реквест => Bank Request"],
+                "Сбер Банк реквест",
+                "Сбер Банк реквест",
             ),
         ];
         for (rules, input, expected) in cases {

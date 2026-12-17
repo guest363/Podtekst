@@ -12,7 +12,7 @@ pub(crate) struct HotwordPreset {
     pub terms: &'static [&'static str],
 }
 
-const PRESETS: [HotwordPreset; 3] = [
+const PRESETS: [HotwordPreset; 4] = [
     HotwordPreset {
         id: "it",
         name: "IT и разработка",
@@ -58,6 +58,60 @@ const PRESETS: [HotwordPreset; 3] = [
             "пайплайн",
             "хотфикс",
             "оркестратор",
+            "постгресс => PostgreSQL",
+            "постгрис => PostgreSQL",
+            "а п и => API",
+            "эс кью эль => SQL",
+            "си кью эль => SQL",
+            "графкьюэль => GraphQL",
+            "пулреквест => Pull Request",
+            "пэ эр => PR",
+            "гит => Git",
+            "джи эс => JS",
+            "пэ эйч пи => PHP",
+            "си шарп => C#",
+            "ю эр эл => URL",
+            "дэ эн эс => DNS",
+            "эс эс эйч => SSH",
+            "ямл => YAML",
+            "зум => Zoom",
+            "слак => Slack",
+            "клод => Claude",
+            "антигравити => Antigravity",
+            "самари => саммари",
+            "джанго => Django",
+            "монга => MongoDB",
+            "асап => ASAP",
+            "инциндент => инцидент",
+            "диф => дифф",
+            "кеш => кэш",
+            "эндпойнт => эндпоинт",
+            "беклог => бэклог",
+            "мерж => мердж",
+            "стендап",
+            "ретро",
+            "бэклог",
+            "локалка",
+            "джун",
+            "сеньор",
+            "тимлид",
+            "фулстак",
+            "тестировщик",
+            "автотесты",
+            "юнит тесты => юнит-тесты",
+            "роллбек",
+            "стейджинг",
+            "легаси",
+            "монолит",
+            "графана => Grafana",
+            "дашборд",
+            "деплой",
+            "билд",
+            "ретрай",
+            "алерт",
+            "инстанс",
+            "воркер",
+            "конфиг",
         ],
     },
     HotwordPreset {
@@ -135,9 +189,6 @@ const PRESETS: [HotwordPreset; 3] = [
             "эскроу счет => эскроу-счёт",
             "эн дэ эс => НДС",
             "эн дэ фэ эл => НДФЛ",
-            "гэ пэ ка => ГПК",
-            "ко ап => КоАП",
-            "каап => КоАП",
             "игрюл => ЕГРЮЛ",
             "игрип => ЕГРИП",
             "укеп => УКЭП",
@@ -152,6 +203,34 @@ const PRESETS: [HotwordPreset; 3] = [
             "правообладатель",
             "соисполнитель",
             "грузополучатель",
+        ],
+    },
+    HotwordPreset {
+        id: "court",
+        name: "Суды и процессы",
+        description: "Заседания, иски, кодексы, банкротство",
+        terms: &[
+            "гэ пэ ка => ГПК",
+            "а пэ ка => АПК",
+            "у пэ ка => УПК",
+            "ка а эс => КАС",
+            "ко ап => КоАП",
+            "каап => КоАП",
+            "эр эф => РФ",
+            "вэ эс эр эф => ВС РФ",
+            "эс ка => СК",
+            "ф эс эс пэ => ФССП",
+            "о о о => ООО",
+            "инн => ИНН",
+            "снилс => СНИЛС",
+            "е гэ эр эн => ЕГРН",
+            "мрот => МРОТ",
+            "у дэ о => УДО",
+            "дэ эн ка => ДНК",
+            "сизо => СИЗО",
+            "эф зэ => ФЗ",
+            "гэ ка => ГК",
+            "у ка => УК",
         ],
     },
 ];
@@ -203,13 +282,26 @@ mod tests {
     fn merge_keeps_presets_beyond_500_and_prefers_personal() {
         let mut personal: Vec<String> = (0..499).map(|i| format!("личный{i}")).collect();
         personal.push("докер => docker".to_string());
-        let active = vec!["law".to_string(), "it".to_string(), "marketing".to_string()];
+        let active = vec![
+            "law".to_string(),
+            "it".to_string(),
+            "marketing".to_string(),
+            "court".to_string(),
+        ];
         let sanitized_ids = sanitize_preset_ids(&active);
-        assert_eq!(sanitized_ids, vec!["it", "marketing", "law"]);
+        assert_eq!(sanitized_ids, vec!["it", "marketing", "law", "court"]);
 
-        let preset_terms: usize = presets().iter().map(|p| p.terms.len()).sum();
+        let mut expected_unique: HashSet<String> = personal
+            .iter()
+            .map(|t| mr_ml::hotwords::normalize_term(t))
+            .collect();
+        for preset in presets() {
+            for term in preset.terms {
+                expected_unique.insert(mr_ml::hotwords::normalize_term(term));
+            }
+        }
         let merged = merge_with_presets(&personal, &sanitized_ids);
-        assert_eq!(merged.len(), 499 + preset_terms);
+        assert_eq!(merged.len(), expected_unique.len());
         assert!(merged.iter().any(|t| t == "докер => docker"));
         assert!(!merged.iter().any(|t| t == "докер => Docker"));
         assert!(merged.iter().any(|t| t == "грузополучатель"));
