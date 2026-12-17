@@ -15,6 +15,7 @@ use crate::{l2_normalize, EMBEDDING_DIM};
 
 const LEGACY_EMBEDDING_DIM: usize = 256;
 const MIN_SAMPLES: usize = 6_400;
+const MIN_SHORT_SAMPLES: usize = 3_200;
 /// Батч только для окон одинаковой длины: ERes2NetV2 чувствителен к нулевому
 /// паддингу, поэтому разнородные окна считаются по одному.
 pub const EMBED_BATCH: usize = 8;
@@ -175,7 +176,12 @@ impl EmbeddingExtractor {
     /// Батчевый инференс: окна квантуются вниз до 100 мс и идут одним
     /// тензором [N, T, 80], паддинга нет. Невалидные окна остаются `None`.
     pub fn embed_batch(&mut self, chunks: &[&[f32]]) -> Result<Vec<Option<Vec<f64>>>, String> {
-        self.embed_batch_inner(chunks, chunks.len() > 1)
+        let mode = if chunks.len() > 1 {
+            BatchMode::Quantized
+        } else {
+            BatchMode::Exact
+        };
+        self.embed_batch_inner(chunks, mode)
     }
 
     /// Параллельный инференс без квантования длины до 100 мс — для верификации голосовых профилей.
@@ -183,18 +189,29 @@ impl EmbeddingExtractor {
         &mut self,
         chunks: &[&[f32]],
     ) -> Result<Vec<Option<Vec<f64>>>, String> {
-        self.embed_batch_inner(chunks, false)
+        self.embed_batch_inner(chunks, BatchMode::Exact)
+    }
+
+    /// Точечный инференс коротких реплик от 200 мс без квантования длины — для проверки
+    /// уже готовыми центроидами спикеров без загрязнения AHC-кластеризации.
+    pub fn embed_batch_short(
+        &mut self,
+        chunks: &[&[f32]],
+    ) -> Result<Vec<Option<Vec<f64>>>, String> {
+        self.embed_batch_inner(chunks, BatchMode::Short)
     }
 
     fn embed_batch_inner(
         &mut self,
         chunks: &[&[f32]],
-        quantize: bool,
+        mode: BatchMode,
     ) -> Result<Vec<Option<Vec<f64>>>, String> {
         let mut results = vec![None; chunks.len()];
         let mut groups: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+        let min_samples = mode.min_samples();
+        let quantize = mode.quantize();
         for (index, chunk) in chunks.iter().enumerate() {
-            if chunk.len() >= MIN_SAMPLES {
+            if chunk.len() >= min_samples {
                 let length = if quantize {
                     (chunk.len() / LENGTH_BUCKET) * LENGTH_BUCKET
                 } else {
@@ -386,4 +403,38 @@ fn run_group(
         }
     }
     Ok((batch, vectors))
+}
+
+#[derive(Clone, Copy)]
+enum BatchMode {
+    Quantized,
+    Exact,
+    Short,
+}
+
+impl BatchMode {
+    fn min_samples(self) -> usize {
+        match self {
+            Self::Quantized | Self::Exact => MIN_SAMPLES,
+            Self::Short => MIN_SHORT_SAMPLES,
+        }
+    }
+
+    fn quantize(self) -> bool {
+        matches!(self, Self::Quantized)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn short_mode_accepts_200ms_without_quantizing_and_builds_fbank() {
+        assert_eq!(BatchMode::Exact.min_samples(), 6_400);
+        assert_eq!(BatchMode::Short.min_samples(), 3_200);
+        assert!(BatchMode::Quantized.quantize());
+        assert!(!BatchMode::Short.quantize());
+        assert_eq!(eres2netv2_fbank(&vec![0.0; MIN_SHORT_SAMPLES]).len(), 18);
+    }
 }

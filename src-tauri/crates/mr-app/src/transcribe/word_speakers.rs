@@ -552,6 +552,7 @@ fn detaching_speaker<'a>(
     other
         .into_iter()
         .max_by(|a, b| a.1.total_cmp(&b.1))
+        .filter(|&(_, other_cover)| other_cover > own_cover)
         .map(|(name, _)| name)
 }
 
@@ -813,6 +814,12 @@ mod tests {
                 vec![voice_run(0.0, 2.0, "A"), voice_run(2.0, 4.0, "B")],
                 2.4,
                 words(&[("раз", 0.2, 0.7), ("хвост", 1.6, 2.4)]),
+            ),
+            (
+                "own_cover_beats_other_cover_below_half",
+                vec![voice_run(0.0, 1.27, "A"), voice_run(1.34, 2.4, "B")],
+                2.0,
+                words(&[("раз", 0.2, 0.7), ("хвост", 1.0, 1.6)]),
             ),
             (
                 "no_nearby_other_voice",

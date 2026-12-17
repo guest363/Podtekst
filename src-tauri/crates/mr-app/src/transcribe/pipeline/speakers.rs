@@ -205,11 +205,22 @@ pub(super) fn run(input: Input<'_>) -> (Vec<SpeakerInfo>, Vec<Utterance>, Vec<St
             &|pct, msg| on_event(pct, msg),
         );
         super::geometry::write("acoustic", *ch, &diar_utts);
-        speakers_info.extend(infos);
         let tree = word_speakers::DiarIntervalTree::new(&diar_utts);
         let document = document_utterances(&source_utts, &tree);
         let mut document = word_speakers::detach_overlap_words(document, &voice_runs);
         extend_last_to_source_end(&mut document, &source_utts);
+        if !is_stereo || *ch != 0 {
+            super::super::turn_refine::refine_channel_turns(
+                &mut document,
+                samples,
+                &infos,
+                &voice_runs,
+                segmentation.as_ref(),
+                channel_vad.get(ch).map(Vec::as_slice),
+                models.embed.as_mut(),
+            );
+        }
+        speakers_info.extend(infos);
         if cfg!(debug_assertions) {
             let runs_dump: Vec<serde_json::Value> = voice_runs
                 .iter()
