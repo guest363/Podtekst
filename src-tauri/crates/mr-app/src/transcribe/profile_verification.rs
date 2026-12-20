@@ -665,6 +665,10 @@ pub(super) fn run(
             precomputed.insert(idx, emb.map(|v| (v, dur, f0)));
         }
     }
+    drop(queued_chunks);
+    drop(queued_f0);
+    drop(queued_idx);
+    drop(queued_durs);
     run_with_precomputed(
         utterances,
         infos,

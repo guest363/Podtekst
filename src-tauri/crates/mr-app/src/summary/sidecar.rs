@@ -381,7 +381,7 @@ impl SidecarBackend {
                 },
             ),
             EngineKind::RustingStrata => {
-                build_strata_args(&req.model_path, port, &token, n_ctx, self.gpu_layers > 0)
+                build_strata_args(&req.model_path, port, n_ctx, self.gpu_layers > 0)
             }
         };
         let mut cmd = Command::new(&self.runtime.exe);
@@ -396,7 +396,10 @@ impl SidecarBackend {
                 cmd.env("GGML_BACKEND_PATH", backend);
             }
         } else {
-            cmd.env("STRATA_NO_UPDATE_CHECK", "1").env("NO_COLOR", "1");
+            // Ключ через окружение: не попадает в argv и /proc/<pid>/cmdline.
+            cmd.env("STRATA_API_KEY", &token)
+                .env("STRATA_NO_UPDATE_CHECK", "1")
+                .env("NO_COLOR", "1");
         }
         hide_window(&mut cmd);
         let load_started = Instant::now();
@@ -404,6 +407,11 @@ impl SidecarBackend {
         let mut child = cmd.spawn().map_err(|e| BackendError::Load(e.to_string()))?;
         let pid = child.id();
         let start = super::process::start_time(pid).unwrap_or_default();
+        let record = super::process::PidRecord {
+            pid,
+            start_time: start,
+        };
+        let _ = super::process::write_record(&record);
         let health_wait = match self.engine {
             EngineKind::LlamaCpp => HEALTH_WAIT,
             EngineKind::RustingStrata => STRATA_HEALTH_WAIT,
@@ -411,11 +419,13 @@ impl SidecarBackend {
         if let Err(e) = wait_health(&mut child, port, &token, health_wait, cancel) {
             let _ = child.kill();
             let _ = child.wait();
+            super::process::remove_record();
             return Err(e);
         }
         if self.engine == EngineKind::LlamaCpp && !props_ok(port, &token, &req.model_path, n_ctx) {
             let _ = child.kill();
             let _ = child.wait();
+            super::process::remove_record();
             return Err(BackendError::Load("props mismatch".to_string()));
         }
         self.load_ms += load_started.elapsed().as_millis() as u64;
@@ -423,17 +433,13 @@ impl SidecarBackend {
             if let Err(error) = super::memory::check_peak(pid, n_ctx) {
                 let _ = child.kill();
                 let _ = child.wait();
+                super::process::remove_record();
                 crate::note!("summary: post-load peak {} MiB", error_peak(&error));
                 return Err(BackendError::Oom);
             }
         } else if let Some(peak) = crate::sysmem::peak_mb(pid) {
             crate::note!("summary: post-load peak {:.0} MiB", peak);
         }
-        let record = super::process::PidRecord {
-            pid,
-            start_time: start,
-        };
-        let _ = super::process::write_record(&record);
         let mut cell = sidecar_cell().lock().unwrap_or_else(|e| e.into_inner());
         kill_state(cell.take());
         *cell = Some(SidecarState {
@@ -488,6 +494,30 @@ impl SidecarBackend {
     }
 
     pub(super) fn generate_streaming(
+        &mut self,
+        req: &GenerateRequest,
+        cancel: &CancelToken,
+        on_prefill: &mut dyn FnMut(u64, u64),
+        on_delta: &mut dyn FnMut(&str),
+    ) -> Result<String, BackendError> {
+        match self.run_generate_streaming(req, cancel, on_prefill, on_delta) {
+            Ok(text) => Ok(text),
+            Err(BackendError::Crashed) if self.gpu_layers > 0 && self.fallback.is_some() => {
+                crate::note!("summary: GPU streaming crashed, CPU retry");
+                kill_current();
+                self.switch_to_cpu(req.n_ctx);
+                let n_ctx = self.effective_n_ctx(req.n_ctx);
+                let input_tokens = self.count_input_tokens(req, cancel)?;
+                if u64::from(input_tokens) + u64::from(req.max_tokens) > u64::from(n_ctx) {
+                    return Err(BackendError::Oom);
+                }
+                self.run_generate_streaming(req, cancel, on_prefill, on_delta)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    fn run_generate_streaming(
         &mut self,
         req: &GenerateRequest,
         cancel: &CancelToken,
@@ -554,7 +584,13 @@ fn send_completion_with_delta(
         .set("Content-Type", "application/json")
         .set("Authorization", &auth(token))
         .send_string(&completion_body(req, true, engine).to_string())
-        .map_err(map_ureq)?;
+        .map_err(|error| {
+            if cancel.is_cancelled() {
+                BackendError::Cancelled
+            } else {
+                map_ureq(error)
+            }
+        })?;
     on_event(BackendEvent {
         phase: Phase::Generate,
         tokens_done: 0,
@@ -651,7 +687,13 @@ fn read_stream_inner<R: BufRead>(
     let mut finished = false;
     for line in reader.lines() {
         cancel.check()?;
-        let line = line.map_err(|_| BackendError::Crashed)?;
+        let line = line.map_err(|_| {
+            if cancel.is_cancelled() {
+                BackendError::Cancelled
+            } else {
+                BackendError::Crashed
+            }
+        })?;
         bytes += line.len() + 1;
         if bytes > cap {
             return Err(BackendError::Crashed);
@@ -893,9 +935,21 @@ impl SummaryBackend for SidecarBackend {
             }
             if gpu_crashed {
                 self.probed = None;
-                // После падения GPU переключаемся на CPU и доигрываем волну последовательно.
-                for req in wave {
-                    results.push(self.generate(req, cancel, on_event));
+                // После падения GPU переключаемся на CPU, сохраняем успешные
+                // ответы волны и повторяем только упавшие запросы.
+                kill_current();
+                self.switch_to_cpu(wave[0].n_ctx);
+                for (req, res) in wave.iter().zip(wave_res) {
+                    match res {
+                        Ok((text, truncated)) => {
+                            self.record_truncation(truncated);
+                            results.push(Ok(text));
+                        }
+                        Err(BackendError::Crashed) => {
+                            results.push(self.generate(req, cancel, on_event));
+                        }
+                        Err(err) => results.push(Err(err)),
+                    }
                 }
                 continue;
             }
@@ -957,6 +1011,22 @@ pub fn kill_current() {
     super::process::remove_record();
 }
 
+fn kill_if_idle() -> bool {
+    let mut cell = sidecar_cell().lock().unwrap_or_else(|e| e.into_inner());
+    if super::is_active() || super::qa::is_active() || cell.is_none() {
+        return false;
+    }
+    let last_used = last_used().lock().unwrap_or_else(|e| e.into_inner());
+    if last_used.elapsed() < IDLE_KILL {
+        return false;
+    }
+    drop(last_used);
+    let dead = cell.take();
+    kill_state(dead);
+    super::process::remove_record();
+    true
+}
+
 pub fn loaded_model_sha() -> Option<String> {
     let dead = {
         let mut cell = sidecar_cell().lock().unwrap_or_else(|e| e.into_inner());
@@ -987,8 +1057,7 @@ pub fn arm_idle_monitor() {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .elapsed();
-        if elapsed >= IDLE_KILL && loaded_model_sha().is_some() {
-            kill_current();
+        if elapsed >= IDLE_KILL && kill_if_idle() {
             super::pipeline::clear_reranker_cache();
             touch();
         }

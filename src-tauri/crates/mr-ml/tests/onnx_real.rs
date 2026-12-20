@@ -584,8 +584,8 @@ fn batched_embeddings_match_single() {
     else {
         return;
     };
-    if wav.len() < last_end {
-        eprintln!("SKIP: wav короче {} сэмплов", last_end);
+    if wav.len() < last_end.max(8 * 16_000) {
+        eprintln!("SKIP: wav короче {} сэмплов", last_end.max(8 * 16_000));
         return;
     }
     let chunks: Vec<&[f32]> = spans

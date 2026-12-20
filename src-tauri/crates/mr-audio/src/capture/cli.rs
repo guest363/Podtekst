@@ -12,13 +12,18 @@ use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::Ordering;
 
-use super::stream::{s16le_to_f32, LevelMeter, RawWriter};
+use super::stream::{s16le_to_f32_into, LevelMeter, RawWriter};
 use super::{AudioError, CaptureStream, Result};
 
 pub fn recorder_binary() -> Option<&'static str> {
-    ["pw-record", "parec"]
-        .into_iter()
-        .find(|bin| Command::new(bin).arg("--version").output().is_ok())
+    let paths = std::env::var_os("PATH")?;
+    let dirs: Vec<std::path::PathBuf> = std::env::split_paths(&paths).collect();
+    ["pw-record", "parec"].into_iter().find(|bin| {
+        dirs.iter().any(|dir| {
+            let path = dir.join(bin);
+            path.is_file()
+        })
+    })
 }
 
 fn spawn_recorder(device: &str, raw: &Path, rate: u32, log: &Path) -> Result<Child> {
@@ -124,22 +129,23 @@ pub fn start(device: &str, path: &Path, rate: u32) -> Result<CaptureStream> {
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
 
+    let writer = match RawWriter::create(path) {
+        Ok(w) => w,
+        Err(e) => {
+            drop(recorder);
+            let _ = std::fs::remove_file(&raw);
+            let _ = std::fs::remove_file(&log);
+            return Err(AudioError::Record(format!("не создан файл записи: {e}")));
+        }
+    };
     let raw_for_thread = raw.clone();
     let log_for_thread = log.clone();
     let path = path.to_path_buf();
-    let stream = CaptureStream::spawn(path, move |path, level, stop| {
-        let mut writer = match RawWriter::create(path) {
-            Ok(w) => w,
-            Err(e) => {
-                eprintln!("Не удалось создать файл записи: {e}");
-                recorder.kill_and_wait();
-                let _ = std::fs::remove_file(&raw_for_thread);
-                let _ = std::fs::remove_file(&log_for_thread);
-                return;
-            }
-        };
+    let stream = CaptureStream::spawn(path, move |_path, level, stop| {
+        let mut writer = writer;
         // Дескриптор держим открытым: переоткрытие — это 10 системных вызовов в секунду.
         let mut tail: Option<(std::fs::File, u64)> = None;
+        let mut samples = Vec::new();
         while !stop.load(Ordering::Relaxed) {
             if let Some(status) = died_early(&mut recorder) {
                 let reason = recorder_tail(&log_for_thread);
@@ -152,11 +158,11 @@ pub fn start(device: &str, path: &Path, rate: u32) -> Result<CaptureStream> {
                 eprintln!("Захват звука прекратился ({status}): {reason}");
                 break;
             }
-            read_new(&raw_for_thread, &mut tail, &mut writer, level);
+            read_new(&raw_for_thread, &mut tail, &mut writer, level, &mut samples);
             std::thread::sleep(std::time::Duration::from_millis(100));
         }
         recorder.kill_and_wait();
-        read_new(&raw_for_thread, &mut tail, &mut writer, level);
+        read_new(&raw_for_thread, &mut tail, &mut writer, level, &mut samples);
         let _ = writer.flush();
         let _ = std::fs::remove_file(&raw_for_thread);
         let _ = std::fs::remove_file(&log_for_thread);
@@ -192,6 +198,7 @@ fn read_new(
     tail: &mut Option<(std::fs::File, u64)>,
     writer: &mut RawWriter,
     level: &std::sync::Arc<LevelMeter>,
+    samples: &mut Vec<f32>,
 ) {
     use std::io::{Read, Seek, SeekFrom};
     if tail.is_none() {
@@ -217,12 +224,12 @@ fn read_new(
     // на чётную границу весь остаток дорожки читается мусором.
     let usable = buf.len() - buf.len() % 2;
     *offset += usable as u64;
-    let samples = s16le_to_f32(&buf[..usable]);
+    s16le_to_f32_into(&buf[..usable], samples);
     if samples.is_empty() {
         return;
     }
-    level.update(&samples);
-    if let Err(e) = writer.write_samples(&samples) {
+    level.update(samples);
+    if let Err(e) = writer.write_samples(samples) {
         eprintln!("Ошибка диска при записи звука: {e}");
     }
 }
@@ -246,6 +253,11 @@ pub fn pactl_sources() -> Vec<String> {
 }
 
 pub fn pactl_default_monitor() -> Option<String> {
+    let sources = pactl_sources();
+    pactl_default_monitor_from(&sources)
+}
+
+pub fn pactl_default_monitor_from(sources: &[String]) -> Option<String> {
     let out = Command::new("pactl")
         .env("LC_ALL", "C")
         .arg("get-default-sink")
@@ -259,7 +271,7 @@ pub fn pactl_default_monitor() -> Option<String> {
         return None;
     }
     let mon = format!("{sink}.monitor");
-    pactl_sources().into_iter().find(|s| s == &mon)
+    sources.iter().find(|s| *s == &mon).cloned()
 }
 
 #[cfg(test)]
@@ -290,7 +302,8 @@ mod tests {
         let mut writer = RawWriter::create(&out).unwrap();
         let level = LevelMeter::new();
         let mut tail = None;
-        read_new(&raw, &mut tail, &mut writer, &level);
+        let mut samples = Vec::new();
+        read_new(&raw, &mut tail, &mut writer, &level, &mut samples);
         writer.flush().unwrap();
 
         // Дописываем вторую половину: сэмпл должен собраться как 0x3020.
@@ -298,7 +311,7 @@ mod tests {
         let mut file = std::fs::OpenOptions::new().append(true).open(&raw).unwrap();
         file.write_all(&[0x30]).unwrap();
         drop(file);
-        read_new(&raw, &mut tail, &mut writer, &level);
+        read_new(&raw, &mut tail, &mut writer, &level, &mut samples);
         writer.flush().unwrap();
 
         let samples = crate::capture::read_raw_f32(&out).unwrap();

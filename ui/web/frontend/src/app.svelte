@@ -178,20 +178,22 @@ const dismissIntroBanner = (): void => {
 }
 
 onMount(() => {
-  initRouting()
-  on('recordings-changed', () => void loadRecordings())
-  on('support-changed', () => void loadSupportInfo())
-  on('models-changed', () => {
-    void loadModels()
-    void loadSystem()
-    if (system.summary) void runChecks(false)
-  })
-  // Привязка/удаление голоса меняет содержимое пакетов — счётчики в «Голосах»
-  // должны перечитаться, а не ждать следующего запуска приложения.
-  on('voiceprints-changed', () => void loadVoicePacks())
-  on('transcript-reload', () => {
-    if (ui.currentTranscriptPath) void openTranscriptFile(ui.currentTranscriptPath)
-  })
+  const stopRouting = initRouting()
+  const offs = [
+    on('recordings-changed', () => void loadRecordings()),
+    on('support-changed', () => void loadSupportInfo()),
+    on('models-changed', () => {
+      void loadModels()
+      void loadSystem()
+      if (system.summary) void runChecks(false)
+    }),
+    // Привязка/удаление голоса меняет содержимое пакетов — счётчики в «Голосах»
+    // должны перечитаться, а не ждать следующего запуска приложения.
+    on('voiceprints-changed', () => void loadVoicePacks()),
+    on('transcript-reload', () => {
+      if (ui.currentTranscriptPath) void openTranscriptFile(ui.currentTranscriptPath)
+    }),
+  ]
   void Promise.allSettled([
     loadPeople(),
     loadHotwords(),
@@ -223,6 +225,8 @@ onMount(() => {
   const systemTimer = setInterval(refreshSystem, 5 * 60 * 1000)
   const updateTimer = setInterval(() => void checkUpdate(), 60 * 60 * 1000)
   return () => {
+    stopRouting()
+    for (const off of offs) off()
     window.removeEventListener('focus', refreshSystem)
     document.removeEventListener('visibilitychange', refreshSystem)
     clearInterval(systemTimer)

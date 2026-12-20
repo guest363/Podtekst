@@ -515,7 +515,9 @@ fn append_preset_guidance(
             " Отделяй вопросы интервьюера от содержательных ответов."
         }),
         ProtocolMode::Strict => {
-            if en {
+            if !crate::preset::has_legal_dispute_sections(preset) {
+                // Неюридические Strict-пресеты не получают судебную лексику.
+            } else if en {
                 let role_source = if single_pass {
                     "the transcript"
                 } else {

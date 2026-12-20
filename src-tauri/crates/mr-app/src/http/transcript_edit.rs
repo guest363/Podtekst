@@ -291,6 +291,9 @@ fn apply_edit(data: &mut Value, body: &Value) -> Result<(), String> {
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
         for info in speakers_info.iter_mut() {
+            if !info.is_object() {
+                continue;
+            }
             let hit = info["name"].as_str() == Some(old)
                 || info["matched_name"].as_str() == Some(old)
                 || info["name"].as_str() == Some(new_speaker);
@@ -313,11 +316,12 @@ fn apply_edit(data: &mut Value, body: &Value) -> Result<(), String> {
         // Карточка могла быть записана под прежним анонимным именем, но уже
         // опознана по профилю: сверяем и `matched_name`, иначе плодим дубль.
         let known = speakers_info.iter().position(|info| {
-            ["name", "matched_name"].iter().any(|key| {
-                info[*key]
-                    .as_str()
-                    .is_some_and(|name| same_name(name, new_name))
-            })
+            info.is_object()
+                && ["name", "matched_name"].iter().any(|key| {
+                    info[*key]
+                        .as_str()
+                        .is_some_and(|name| same_name(name, new_name))
+                })
         });
         if let Some(position) = known {
             if speakers_info[position]["name"].as_str() != Some(new_name) {

@@ -439,6 +439,13 @@ pub fn install() -> Result<(), ApiError> {
             "Идёт сборка итогов. Дождитесь окончания или остановите её.",
         ));
     }
+    if super::qa::is_active() {
+        return Err(ApiError::new(
+            409,
+            "busy_qa",
+            "Формируется ответ на вопрос. Дождитесь окончания.",
+        ));
+    }
     if !supported() {
         return Err(ApiError::new(
             501,
@@ -579,6 +586,13 @@ pub fn remove() -> Result<Value, ApiError> {
             "Идёт сборка итогов. Дождитесь окончания или остановите её.",
         ));
     }
+    if super::qa::is_active() {
+        return Err(ApiError::new(
+            409,
+            "busy_qa",
+            "Формируется ответ на вопрос. Дождитесь окончания.",
+        ));
+    }
     {
         let guard = INSTALL.lock().unwrap_or_else(|e| e.into_inner());
         if guard.as_ref().is_some_and(|s| s.installing) {
@@ -682,7 +696,7 @@ fn install_worker(pack: &Pack, cancel: &AtomicBool) -> Result<(), InstallError> 
         return Err(InstallError::Cancelled);
     }
     stage(82, "Проверяю SHA-256…");
-    if super::is_active() {
+    if super::is_active() || super::qa::is_active() {
         return Err(InstallError::Busy);
     }
     // Windows не даст заменить загруженную DLL: гасим sidecar до распаковки.
@@ -727,6 +741,12 @@ fn install_worker(pack: &Pack, cancel: &AtomicBool) -> Result<(), InstallError> 
     set_last_integrated(integrated);
     stage(97, "Устанавливаю…");
     let final_library = dir.join(&pack.library);
+    if final_library.exists() {
+        std::fs::remove_file(&final_library).map_err(|e| {
+            cleanup_staging();
+            InstallError::Io(e.to_string())
+        })?;
+    }
     std::fs::rename(&staged, &final_library).map_err(|e| {
         cleanup_staging();
         InstallError::Io(e.to_string())

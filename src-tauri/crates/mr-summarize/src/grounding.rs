@@ -17,7 +17,7 @@ pub(crate) use rules::find_date_time_turn;
 pub(crate) use rules::numbers_supported_with_speakers;
 pub(crate) use rules::numeric_tokens;
 pub(crate) use rules::status_quo_revert;
-use rules::{explicit_decision, hard_facts_supported, hard_facts_supported_with_speakers};
+use rules::{explicit_decision, hard_facts_supported_with_speakers};
 pub use verify::{
     parse_verdicts_json, ClaimVerifier, NoVerifier, VerifyCandidate, VerifyKind, VerifyVerdict,
 };
@@ -99,13 +99,7 @@ pub fn ground_with_verifier(
     let mut sections: Vec<Vec<Scored>> = parsed.sections.iter().map(|_| Vec::new()).collect();
     let known = crate::extract::speaker_names(&transcript.utterances);
 
-    let support = transcript
-        .utterances
-        .iter()
-        .map(|u| format!("{} {}", u.speaker, u.text))
-        .collect::<Vec<_>>()
-        .join(" ");
-    let normalized_support = text::normalize(&support);
+    let mut support_cache: Option<(String, String)> = None;
     let stems: Vec<HashSet<String>> = transcript
         .utterances
         .iter()
@@ -222,11 +216,28 @@ pub fn ground_with_verifier(
                     }
                     let window = dialogue_window(eval, item, &transcript.utterances);
                     let facts_ok = if window.is_empty() {
-                        hard_facts_supported(
+                        let speakers: Vec<&str> = transcript
+                            .utterances
+                            .iter()
+                            .map(|u| u.speaker.as_str())
+                            .collect();
+                        let (support, normalized_support) =
+                            support_cache.get_or_insert_with(|| {
+                                let raw = transcript
+                                    .utterances
+                                    .iter()
+                                    .map(|u| u.text.as_str())
+                                    .collect::<Vec<_>>()
+                                    .join(" ");
+                                let normalized = text::normalize(&raw);
+                                (raw, normalized)
+                            });
+                        hard_facts_supported_with_speakers(
                             &checked_item.text,
                             &known,
-                            &support,
-                            &normalized_support,
+                            support,
+                            normalized_support,
+                            &speakers,
                         )
                     } else {
                         // Локальное окно исключает ложные совпадения имён и чисел из других частей длинной встречи.

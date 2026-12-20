@@ -26,7 +26,7 @@ fn parse_config() -> Result<Option<serde_json::Value>, ()> {
     let text = match std::fs::read_to_string(config_path()) {
         Ok(text) => text,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(_) => return Ok(None),
+        Err(_) => return Err(()),
     };
     match serde_json::from_str::<serde_json::Value>(&text) {
         Ok(value) if value.is_object() => Ok(Some(value)),

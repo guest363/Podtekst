@@ -56,42 +56,103 @@ pub fn alias_map(vocabulary: &[String]) -> BTreeMap<String, String> {
     aliases
 }
 
-fn phrases(terms: &[String]) -> Vec<Vec<String>> {
-    let mut phrases: Vec<Vec<String>> = terms
-        .iter()
-        .map(|term| term.split_whitespace().map(str::to_string).collect())
-        .filter(|phrase: &Vec<String>| !phrase.is_empty())
-        .collect();
-    phrases.sort_by(|left, right| {
+fn phrase_tokens(term: &str) -> Vec<String> {
+    term.split_whitespace().map(str::to_string).collect()
+}
+
+fn sort_counted(mut counted: Vec<(Vec<String>, String)>) -> Vec<(Vec<String>, String)> {
+    counted.retain(|(phrase, _)| !phrase.is_empty());
+    counted.sort_by(|(left, left_key), (right, right_key)| {
         right
             .len()
             .cmp(&left.len())
-            .then(right.join(" ").cmp(&left.join(" ")))
+            .then_with(|| right.join(" ").cmp(&left.join(" ")))
+            .then_with(|| left_key.cmp(right_key))
     });
-    phrases.dedup();
-    phrases
+    let mut seen = std::collections::HashSet::new();
+    counted.retain(|(phrase, _)| seen.insert(phrase.clone()));
+    counted
 }
 
-fn matches(tokens: &[String], terms: &[Vec<String>]) -> Vec<(usize, usize, Vec<String>)> {
-    let ordered = phrases(
-        &terms
+#[derive(Clone, Debug, Default)]
+pub struct Vocabulary {
+    canonical: Vec<String>,
+    phrases: Vec<Vec<String>>,
+    counted: Vec<(Vec<String>, String)>,
+}
+
+impl Vocabulary {
+    pub fn new(vocabulary: &[String]) -> Self {
+        let canonical = canonical_terms(vocabulary);
+        let aliases = alias_map(vocabulary);
+        let counted = sort_counted(
+            canonical
+                .iter()
+                .map(|term| (phrase_tokens(term), term.clone()))
+                .chain(
+                    aliases
+                        .iter()
+                        .map(|(alias, term)| (phrase_tokens(alias), term.clone())),
+                )
+                .collect(),
+        );
+        let phrases = counted
             .iter()
-            .map(|phrase| phrase.join(" "))
-            .collect::<Vec<_>>(),
-    );
+            .map(|(phrase, _)| phrase.clone())
+            .collect::<Vec<_>>();
+        Self {
+            canonical,
+            phrases,
+            counted,
+        }
+    }
+
+    pub fn canonical(&self) -> &[String] {
+        &self.canonical
+    }
+
+    pub fn contains_canonical(&self, term: &str) -> bool {
+        self.canonical.iter().any(|item| item == term)
+    }
+
+    pub fn count_terms(&self, tokens: &[String]) -> BTreeMap<String, usize> {
+        let mut counts: BTreeMap<String, usize> = self
+            .canonical
+            .iter()
+            .map(|term| (term.clone(), 0))
+            .collect();
+        for (_, _, key) in matches_with_keys(tokens, &self.counted) {
+            *counts.entry(key).or_default() += 1;
+        }
+        counts
+    }
+
+    fn replace_phrases(&self, tokens: &[String], replacement: &str) -> Vec<String> {
+        replace_with(tokens, &self.phrases, replacement)
+    }
+
+    fn strip_phrases(&self, tokens: &[String]) -> Vec<String> {
+        strip_with(tokens, &self.phrases)
+    }
+}
+
+fn matches_with_keys(
+    tokens: &[String],
+    phrases: &[(Vec<String>, String)],
+) -> Vec<(usize, usize, String)> {
     let mut result = Vec::new();
     let mut index = 0;
     while index < tokens.len() {
         let mut hit = None;
-        for phrase in &ordered {
+        for (phrase, key) in phrases {
             let end = index + phrase.len();
             if end <= tokens.len() && tokens[index..end] == phrase[..] {
-                hit = Some((index, end, phrase.clone()));
+                hit = Some((index, end, key.clone()));
                 break;
             }
         }
-        if let Some((start, end, phrase)) = hit {
-            result.push((start, end, phrase));
+        if let Some((start, end, key)) = hit {
+            result.push((start, end, key));
             index = end;
         } else {
             index += 1;
@@ -100,22 +161,51 @@ fn matches(tokens: &[String], terms: &[Vec<String>]) -> Vec<(usize, usize, Vec<S
     result
 }
 
+fn find_spans(tokens: &[String], phrases: &[Vec<String>]) -> Vec<(usize, usize)> {
+    let mut result = Vec::new();
+    let mut index = 0;
+    while index < tokens.len() {
+        let mut hit = None;
+        for phrase in phrases {
+            let end = index + phrase.len();
+            if end <= tokens.len() && tokens[index..end] == phrase[..] {
+                hit = Some(end);
+                break;
+            }
+        }
+        if let Some(end) = hit {
+            result.push((index, end));
+            index = end;
+        } else {
+            index += 1;
+        }
+    }
+    result
+}
+
+#[cfg(test)]
 pub fn count_terms(tokens: &[String], terms: &[String]) -> BTreeMap<String, usize> {
+    let counted = sort_counted(
+        terms
+            .iter()
+            .map(|term| (phrase_tokens(term), term.clone()))
+            .collect(),
+    );
     let mut counts: BTreeMap<String, usize> = terms.iter().map(|term| (term.clone(), 0)).collect();
-    for (_, _, phrase) in matches(tokens, &phrases(terms)) {
-        *counts.entry(phrase.join(" ")).or_default() += 1;
+    for (_, _, key) in matches_with_keys(tokens, &counted) {
+        *counts.entry(key).or_default() += 1;
     }
     counts
 }
 
-fn replace_phrases(tokens: &[String], terms: &[String], replacement: &str) -> Vec<String> {
-    let found = matches(tokens, &phrases(terms));
+fn replace_with(tokens: &[String], phrases: &[Vec<String>], replacement: &str) -> Vec<String> {
+    let found = find_spans(tokens, phrases);
     if found.is_empty() {
         return tokens.to_vec();
     }
     let mut result = Vec::new();
     let mut copied = 0;
-    for (start, end, _) in found {
+    for (start, end) in found {
         result.extend(tokens[copied..start].iter().cloned());
         result.push(replacement.to_string());
         copied = end;
@@ -124,19 +214,30 @@ fn replace_phrases(tokens: &[String], terms: &[String], replacement: &str) -> Ve
     result
 }
 
-fn strip_phrases(tokens: &[String], terms: &[String]) -> Vec<String> {
-    let found = matches(tokens, &phrases(terms));
+fn strip_with(tokens: &[String], phrases: &[Vec<String>]) -> Vec<String> {
+    let found = find_spans(tokens, phrases);
     if found.is_empty() {
         return tokens.to_vec();
     }
     let mut result = Vec::new();
     let mut copied = 0;
-    for (start, end, _) in found {
+    for (start, end) in found {
         result.extend(tokens[copied..start].iter().cloned());
         copied = end;
     }
     result.extend(tokens[copied..].iter().cloned());
     result
+}
+
+pub fn normalize_engine(raw: &str) -> String {
+    let lower = raw.trim().to_ascii_lowercase();
+    if lower.contains("whisper") {
+        "whisper".to_string()
+    } else if lower.contains("gigaam") {
+        "gigaam".to_string()
+    } else {
+        lower
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq)]
@@ -225,9 +326,16 @@ fn rate(numerator: usize, denominator: usize) -> Option<f64> {
     (denominator > 0).then(|| numerator as f64 / denominator as f64)
 }
 
+#[cfg(test)]
 pub fn clip_metrics(result: &ClipResult, vocabulary: &[String]) -> Result<ClipMetrics, String> {
-    let canonical = canonical_terms(vocabulary);
-    let aliases = alias_map(vocabulary);
+    let vocab = Vocabulary::new(vocabulary);
+    clip_metrics_with_vocab(result, &vocab)
+}
+
+pub fn clip_metrics_with_vocab(
+    result: &ClipResult,
+    vocab: &Vocabulary,
+) -> Result<ClipMetrics, String> {
     let reference = tokens(&result.reference);
     let hypothesis = tokens(&result.hypothesis);
     let mut expected: BTreeMap<String, usize> = BTreeMap::new();
@@ -236,7 +344,7 @@ pub fn clip_metrics(result: &ClipResult, vocabulary: &[String]) -> Result<ClipMe
         if key.is_empty() {
             return Err(format!("{}: empty expected term", result.file_id));
         }
-        if !canonical.contains(&key) {
+        if !vocab.contains_canonical(&key) {
             return Err(format!(
                 "{}: expected term absent from vocabulary",
                 result.file_id
@@ -244,7 +352,7 @@ pub fn clip_metrics(result: &ClipResult, vocabulary: &[String]) -> Result<ClipMe
         }
         *expected.entry(key).or_default() += 1;
     }
-    let observed = count_terms(&hypothesis, &canonical);
+    let observed = vocab.count_terms(&hypothesis);
     let terms: Vec<String> = expected
         .keys()
         .chain(observed.keys())
@@ -285,14 +393,13 @@ pub fn clip_metrics(result: &ClipResult, vocabulary: &[String]) -> Result<ClipMe
     let expected_total: usize = expected.values().sum();
     let observed_total: usize = observed.values().sum();
     let raw = wer(&reference, &hypothesis);
-    let term_phrases: Vec<String> = canonical.iter().chain(aliases.keys()).cloned().collect();
     let termnorm = wer(
-        &replace_phrases(&reference, &term_phrases, TERM_TOKEN),
-        &replace_phrases(&hypothesis, &term_phrases, TERM_TOKEN),
+        &vocab.replace_phrases(&reference, TERM_TOKEN),
+        &vocab.replace_phrases(&hypothesis, TERM_TOKEN),
     );
     let outside = wer(
-        &strip_phrases(&reference, &term_phrases),
-        &strip_phrases(&hypothesis, &term_phrases),
+        &vocab.strip_phrases(&reference),
+        &vocab.strip_phrases(&hypothesis),
     );
     Ok(ClipMetrics {
         variant: result.variant.clone(),
@@ -486,6 +593,30 @@ mod tests {
         .unwrap();
         assert_eq!(metrics.term_tp, 1);
         assert_eq!(metrics.wer_termnorm, Some(0.0));
+    }
+
+    #[test]
+    fn counts_aliases_under_canonical_term() {
+        let vocabulary = vec!["юзер флоу => User Flow".to_string()];
+        let vocab = Vocabulary::new(&vocabulary);
+        let counts = vocab.count_terms(&tokens("юзер флоу готов"));
+        assert_eq!(counts.get("user flow"), Some(&1));
+        let metrics = clip_metrics(
+            &result("term", "юзер флоу готов", "юзер флоу готов", &["User Flow"]),
+            &vocabulary,
+        )
+        .unwrap();
+        assert_eq!(
+            (metrics.term_tp, metrics.term_fn, metrics.false_insertions),
+            (1, 0, 0)
+        );
+    }
+
+    #[test]
+    fn normalizes_engine_names() {
+        assert_eq!(normalize_engine("GigaAM-v4 (русский язык)"), "gigaam");
+        assert_eq!(normalize_engine("Whisper large-v3-turbo"), "whisper");
+        assert_eq!(normalize_engine("AUTO"), "auto");
     }
 
     #[test]

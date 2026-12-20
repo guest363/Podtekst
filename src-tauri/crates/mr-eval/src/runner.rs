@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use serde_json::{json, Value};
 
 use crate::manifest::{Manifest, Record};
-use crate::metrics::ClipResult;
+use crate::metrics::{normalize_engine, ClipResult};
 
 pub struct Variant {
     pub name: String,
@@ -97,6 +97,7 @@ impl ConfigGuard {
         }
         config["hotwords"] = json!(hotwords);
         config["ctc_enabled"] = json!(ctc_enabled);
+        config["hotword_presets"] = json!([]);
         write_atomic(
             &path,
             serde_json::to_vec_pretty(&config)
@@ -168,23 +169,19 @@ pub fn run(options: RunOptions<'_>) -> Result<(), String> {
         .parent()
         .unwrap_or_else(|| Path::new("."));
     manifest.validate(base)?;
-    let engine = if options.engine.is_empty() {
-        if manifest.engine.is_empty() {
-            "auto"
-        } else {
-            manifest.engine.as_str()
-        }
-    } else {
+    let engine = if !options.engine.is_empty() {
         options.engine
-    };
-    let language = if options.language.is_empty() {
-        if manifest.language.is_empty() {
-            "auto"
-        } else {
-            manifest.language.as_str()
-        }
+    } else if manifest.engine.is_empty() {
+        "gigaam"
     } else {
+        manifest.engine.as_str()
+    };
+    let language = if !options.language.is_empty() {
         options.language
+    } else if manifest.language.is_empty() {
+        "ru"
+    } else {
+        manifest.language.as_str()
     };
     println!(
         "manifest: {} ({} records, {} terms)",
@@ -215,7 +212,7 @@ pub fn run(options: RunOptions<'_>) -> Result<(), String> {
         let bytes = serde_json::to_vec_pretty(&results).map_err(|error| error.to_string())?;
         std::fs::write(variant_dir.join("raw.json"), bytes).map_err(|error| error.to_string())?;
     }
-    crate::report::score(options.out, &manifest, None)
+    crate::report::score_selected(options.out, &manifest, None, options.variants)
 }
 
 fn run_record(record: &Record, options: &RecordOptions<'_>) -> ClipResult {
@@ -228,11 +225,11 @@ fn run_record(record: &Record, options: &RecordOptions<'_>) -> ClipResult {
         } else {
             record.language.clone()
         },
-        engine: if record.engine.is_empty() {
-            options.engine.to_string()
+        engine: normalize_engine(if record.engine.is_empty() {
+            options.engine
         } else {
-            record.engine.clone()
-        },
+            &record.engine
+        }),
         duration: record.duration,
         reference: String::new(),
         hypothesis: String::new(),
@@ -261,9 +258,9 @@ fn run_record(record: &Record, options: &RecordOptions<'_>) -> ClipResult {
         result.error = format!("{}: {error}", source.display());
         return result;
     }
-    let stem = audio.with_extension("");
+    let sidecar = |suffix: &str| audio_dir.join(format!("{}.{suffix}", record.id));
     for suffix in ["transcript.json", "md", "txt", "perf.json"] {
-        let _ = std::fs::remove_file(stem.with_extension(suffix));
+        let _ = std::fs::remove_file(sidecar(suffix));
     }
     result.reference = match record.reference_text(options.base) {
         Ok(reference) => reference,
@@ -297,6 +294,14 @@ fn run_record(record: &Record, options: &RecordOptions<'_>) -> ClipResult {
         }
     };
     let started = Instant::now();
+    // stderr читаем параллельно: иначе переполненный pipe блокирует дочерний процесс.
+    let stderr_reader = child.stderr.take().map(|mut pipe| {
+        std::thread::spawn(move || {
+            let mut buffer = String::new();
+            let _ = pipe.read_to_string(&mut buffer);
+            buffer
+        })
+    });
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break Some(status),
@@ -308,15 +313,16 @@ fn run_record(record: &Record, options: &RecordOptions<'_>) -> ClipResult {
             }
             Ok(None) => std::thread::sleep(Duration::from_millis(100)),
             Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
                 result.error = error.to_string();
                 break None;
             }
         }
     };
-    let mut stderr = String::new();
-    if let Some(mut pipe) = child.stderr.take() {
-        let _ = pipe.read_to_string(&mut stderr);
-    }
+    let stderr = stderr_reader
+        .and_then(|handle| handle.join().ok())
+        .unwrap_or_default();
     let Some(status) = status else {
         return result;
     };
@@ -329,7 +335,7 @@ fn run_record(record: &Record, options: &RecordOptions<'_>) -> ClipResult {
             .to_string();
         return result;
     }
-    let transcript = stem.with_extension("transcript.json");
+    let transcript = sidecar("transcript.json");
     let document: Value = match std::fs::read(&transcript)
         .map_err(|error| format!("{}: {error}", transcript.display()))
         .and_then(|bytes| serde_json::from_slice(&bytes).map_err(|error| error.to_string()))
@@ -341,6 +347,12 @@ fn run_record(record: &Record, options: &RecordOptions<'_>) -> ClipResult {
         }
     };
     result.exit_code = 0;
+    if let Some(actual) = document["meta"]["engine"].as_str() {
+        let normalized = normalize_engine(actual);
+        if !normalized.is_empty() && normalized != "auto" {
+            result.engine = normalized;
+        }
+    }
     result.ctc_used = Some(document["meta"]["confidence"].is_object());
     result.hotwords_applied = document["meta"]["hotwords_applied"]
         .as_array()
@@ -412,12 +424,17 @@ mod tests {
         let directory = temp_dir("config");
         std::fs::create_dir_all(&directory).unwrap();
         let path = directory.join("config.json");
-        std::fs::write(&path, b"{\"record_mode\":\"split\"}").unwrap();
+        std::fs::write(
+            &path,
+            b"{\"record_mode\":\"split\",\"hotword_presets\":[\"preset\"]}",
+        )
+        .unwrap();
         {
             let _guard = ConfigGuard::apply(&directory, &["альфа".to_string()], true).unwrap();
             let config: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
             assert_eq!(config["record_mode"], "split");
             assert_eq!(config["ctc_enabled"], true);
+            assert_eq!(config["hotword_presets"], json!([]));
         }
         let restored: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
         assert_eq!(restored["record_mode"], "split");

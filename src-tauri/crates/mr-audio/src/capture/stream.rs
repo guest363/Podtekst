@@ -92,10 +92,16 @@ impl RawWriter {
 }
 
 pub fn read_raw_f32(path: &Path) -> std::io::Result<Vec<f32>> {
-    let mut bytes = Vec::new();
-    File::open(path)?.read_to_end(&mut bytes)?;
-    let (chunks, _) = bytes.as_chunks::<4>();
-    Ok(chunks.iter().map(|c| f32::from_le_bytes(*c)).collect())
+    let mut file = File::open(path)?;
+    let frames = (file.metadata()?.len() / 4) as usize;
+    let mut out = Vec::with_capacity(frames);
+    let mut buf = [0u8; 64 * 1024];
+    while out.len() < frames {
+        let want = ((frames - out.len()) * 4).min(buf.len());
+        file.read_exact(&mut buf[..want])?;
+        f32le_to_samples(&buf[..want], &mut out);
+    }
+    Ok(out)
 }
 
 // ScreenCaptureKit отдаёт f32 LE; неполный хвост отбрасываем, чтобы не читать мусор.
@@ -104,12 +110,21 @@ pub fn f32le_to_samples(bytes: &[u8], out: &mut Vec<f32>) {
     out.extend(chunks.iter().map(|c| f32::from_le_bytes(*c)));
 }
 
-pub fn s16le_to_f32(bytes: &[u8]) -> Vec<f32> {
+pub fn s16le_to_f32_into(bytes: &[u8], out: &mut Vec<f32>) {
+    out.clear();
     let (chunks, _) = bytes.as_chunks::<2>();
-    chunks
-        .iter()
-        .map(|c| i16::from_le_bytes(*c) as f32 / 32768.0)
-        .collect()
+    out.extend(
+        chunks
+            .iter()
+            .map(|c| i16::from_le_bytes(*c) as f32 / 32768.0),
+    );
+}
+
+#[cfg(test)]
+pub fn s16le_to_f32(bytes: &[u8]) -> Vec<f32> {
+    let mut out = Vec::new();
+    s16le_to_f32_into(bytes, &mut out);
+    out
 }
 
 const SINC_HALF_LOBES: usize = 4;
@@ -195,38 +210,86 @@ impl StreamingResampler {
     }
 
     pub fn push(&mut self, input: &[f32]) -> Vec<f32> {
+        let mut out = Vec::new();
+        self.push_into(input, &mut out);
+        out
+    }
+
+    pub fn push_into(&mut self, input: &[f32], out: &mut Vec<f32>) {
+        out.clear();
         self.pending.extend_from_slice(input);
-        let mut out = Vec::with_capacity((self.pending.len() as f64 / self.step) as usize + 2);
-        while self.pos + self.step <= self.pending.len() as f64 {
-            let start = self.pos.floor() as usize;
-            let end = ((self.pos + self.step).ceil() as usize).min(self.pending.len());
-            if end <= start {
-                break;
-            }
-            if self.step > 1.5 {
-                let sum: f32 = self.pending[start..end].iter().sum();
-                out.push(sum / (end - start) as f32);
-            } else {
-                // Одного сэмпла мало для линейной интерполяции: хвост ждёт
-                // следующего блока, иначе индекс pending[1] паникует.
-                if self.pending.len() < 2 {
+        if self.step > 1.5 {
+            while self.pos + self.step <= self.pending.len() as f64 {
+                let start = self.pos.floor() as usize;
+                let end = ((self.pos + self.step).ceil() as usize).min(self.pending.len());
+                if end <= start {
                     break;
                 }
-                let i = start.min(self.pending.len() - 2);
-                // Шаг меньше сэмпла выводит окно за последнюю пару: frac > 1 —
-                // это экстраполяция, её прижимаем к правому сэмплу.
-                let frac = (self.pos - i as f64).clamp(0.0, 1.0) as f32;
-                out.push(self.pending[i] * (1.0 - frac) + self.pending[i + 1] * frac);
+                let sum: f32 = self.pending[start..end].iter().sum();
+                out.push(sum / (end - start) as f32);
+                self.pos += self.step;
             }
-            self.pos += self.step;
+        } else {
+            loop {
+                let start = self.pos.floor() as usize;
+                if start >= self.pending.len() {
+                    break;
+                }
+                let frac = self.pos - start as f64;
+                if frac == 0.0 {
+                    out.push(self.pending[start]);
+                    self.pos += self.step;
+                } else if start + 1 < self.pending.len() {
+                    // Линейная интерполяция ждёт следующий сэмпл из нового блока.
+                    let f = frac.clamp(0.0, 1.0) as f32;
+                    let a = self.pending[start];
+                    let b = self.pending[start + 1];
+                    out.push(a * (1.0 - f) + b * f);
+                    self.pos += self.step;
+                } else {
+                    break;
+                }
+            }
         }
         // Оставляем дробный хвост и один сэмпл контекста для следующего блока.
-        let consumed = self.pos.floor() as usize;
+        let consumed = (self.pos.floor() as usize).min(self.pending.len());
         if consumed > 0 {
             self.pending.drain(..consumed);
             self.pos -= consumed as f64;
         }
+    }
+
+    /// Остаток потока при остановке: без него последний сэмпл апсемплинга теряется.
+    pub fn flush(&mut self) -> Vec<f32> {
+        let mut out = Vec::new();
+        self.flush_into(&mut out);
         out
+    }
+
+    pub fn flush_into(&mut self, out: &mut Vec<f32>) {
+        out.clear();
+        if self.step < 1.0 && !self.pending.is_empty() {
+            loop {
+                let start = self.pos.floor() as usize;
+                if start >= self.pending.len() {
+                    break;
+                }
+                let frac = (self.pos - start as f64).clamp(0.0, 1.0) as f32;
+                if frac == 0.0 {
+                    out.push(self.pending[start]);
+                } else {
+                    let a = self.pending[start];
+                    let b = self.pending.get(start + 1).copied().unwrap_or(a);
+                    out.push(a * (1.0 - frac) + b * frac);
+                }
+                self.pos += self.step;
+                if self.pos >= self.pending.len() as f64 {
+                    break;
+                }
+            }
+        }
+        self.pending.clear();
+        self.pos = 0.0;
     }
 }
 
@@ -344,10 +407,27 @@ mod tests {
         for i in 0..100 {
             out.extend(resampler.push(&[i as f32 / 100.0]));
         }
+        out.extend(resampler.flush());
         // Одиночный сэмпл не паникует и не теряется: 100 входов дают ~200 выходов.
         assert_eq!(out.len(), 200);
         // Экстраполяция (frac > 1) вывела бы значение за диапазон входов.
         assert!(out.iter().all(|&x| (0.0..=0.99 + 1e-6).contains(&x)));
+    }
+
+    #[test]
+    fn streaming_resampler_matches_resample_at_block_boundaries() {
+        let ramp = [0.0f32, 1.0, 2.0, 3.0];
+        let expected = resample_to(&ramp, 8_000, 16_000);
+        let mut resampler = StreamingResampler::new(8_000, 16_000).expect("8k→16k");
+        let mut all = Vec::new();
+        let mut chunk = Vec::new();
+        resampler.push_into(&ramp[..2], &mut chunk);
+        all.extend_from_slice(&chunk);
+        resampler.push_into(&ramp[2..], &mut chunk);
+        all.extend_from_slice(&chunk);
+        resampler.flush_into(&mut chunk);
+        all.extend_from_slice(&chunk);
+        assert_eq!(all, expected);
     }
 
     #[test]

@@ -279,9 +279,16 @@ const pollProgress = async (): Promise<void> => {
     } else if (!p.running) {
       // Приложение перезапускается: сервер перестанет отвечать, опрос больше не нужен.
       stopProgress()
+      update.applying = false
     }
-  } catch {
+  } catch (e) {
     stopProgress()
+    if (update.applying) {
+      update.applying = false
+      update.error = 'Не удалось получить статус обновления'
+      update.errorCode = 'progress_lost'
+      update.hint = errText(e)
+    }
   }
 }
 

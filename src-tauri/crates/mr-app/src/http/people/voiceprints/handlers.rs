@@ -52,6 +52,14 @@ pub(crate) fn handle_voiceprint_save(request: tiny_http::Request, body: serde_js
     let mut extracted_f0: Option<f64> = None;
     #[cfg(feature = "onnx")]
     if emb.is_empty() && !audio_file.is_empty() {
+        if crate::transcribe::is_transcribe_running() {
+            json_response(
+                request,
+                json!({"ok": false, "error": "Дождитесь окончания расшифровки"}),
+                409,
+            );
+            return;
+        }
         if let (Some(start), Some(end)) = (sample_start, sample_end) {
             let audio_p = Path::new(&audio_file);
             let full_p = if audio_p.is_absolute() {

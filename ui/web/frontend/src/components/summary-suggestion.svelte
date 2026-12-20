@@ -1,5 +1,6 @@
 <script lang="ts">
 import type { SummaryClassification, SummaryDetail } from '../lib/api'
+import { errText } from '../lib/guards.ts'
 import {
   downloadSummaryModel,
   pickPreset,
@@ -13,6 +14,7 @@ import {
   summaryRecommendation,
   summarySignals,
 } from '../lib/summary-ui.ts'
+import { toast } from '../lib/toast.svelte.ts'
 import { transcript } from '../lib/transcript.svelte.ts'
 import Notice from './notice.svelte'
 
@@ -31,6 +33,8 @@ const setDetail = async (next: SummaryDetail): Promise<void> => {
   savingDetail = true
   try {
     await saveSummarySettings({ detail: next })
+  } catch (e) {
+    toast(errText(e), 'error')
   } finally {
     savingDetail = false
   }

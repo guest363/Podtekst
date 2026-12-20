@@ -219,7 +219,7 @@ fn transcribe_file_inner(
         let channel_grouped_ref = &channel_grouped;
         let diarization_ref = &diarization_samples;
         let channel_vad_ref = &channel_vad;
-        let (asr_res, precomputed) = std::thread::scope(|scope| {
+        let (asr_res, precomputed) = std::thread::scope(|scope| -> Result<_, String> {
             let seg_handle = scope.spawn(move || {
                 let _perf_guard = perf::enter(perf_ctx);
                 if !*diar_loaded {
@@ -267,9 +267,11 @@ fn transcribe_file_inner(
                 },
                 on_event,
             );
-            let precomputed = seg_handle.join().unwrap_or_default();
-            (asr_res, precomputed)
-        });
+            let precomputed = seg_handle
+                .join()
+                .map_err(|_| "Предрасчёт диаризации: поток упал".to_string())?;
+            Ok((asr_res, precomputed))
+        })?;
         (asr_res?, Some(precomputed))
     } else {
         let set = &mut *models;

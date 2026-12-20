@@ -1,4 +1,5 @@
 import type { SummaryItem, Utterance } from './api'
+import { claimAudio, releaseAudio } from './audio-bus.ts'
 
 export type SelectedEvidence = {
   key: string
@@ -121,12 +122,14 @@ export const createSnippetQueue = (opts: {
     if (audio) return audio
     audio = new Audio()
     audio.preload = 'auto'
+    claimAudio(audio)
     return audio
   }
 
   const stop = (): void => {
     playToken += 1
     if (audio) {
+      releaseAudio(audio)
       audio.onended = null
       audio.onerror = null
       audio.pause()
@@ -166,6 +169,7 @@ export const createSnippetQueue = (opts: {
         playNext(token)
       }
       player.src = url
+      claimAudio(player)
       opts.onChange({ playingKey: activeKey, activeTurn: turnIdx })
       void player.play().catch(() => {
         if (token !== playToken) return

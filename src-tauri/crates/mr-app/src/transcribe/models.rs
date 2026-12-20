@@ -98,18 +98,25 @@ pub(super) fn is_cached(asr: Option<AsrEngine>, ctc_enabled: bool) -> bool {
         .is_some_and(|(_, cached)| cached.covers(plan))
 }
 
-fn take_cached_models(plan: LoadPlan) -> Result<(ModelSet, u64), String> {
+fn take_cached_models(plan: LoadPlan) -> Result<(ModelSet, u64, LoadPlan), String> {
     let cache = MODELS_CACHE.get_or_init(|| Mutex::new(None));
     let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
     let reusable = guard
         .as_ref()
         .is_some_and(|(_, cached)| cached.covers(plan));
-    if !reusable {
+    let actual_plan = if reusable {
+        guard
+            .as_ref()
+            .map(|(_, cached)| *cached)
+            .expect("reusable cache exists")
+    } else {
         *guard = Some((ModelSet::load(plan)?, plan));
-    }
+        plan
+    };
     Ok((
         guard.take().expect("только что положили").0,
         MODELS_GEN.load(Ordering::SeqCst),
+        actual_plan,
     ))
 }
 
@@ -132,11 +139,11 @@ pub(super) struct ModelsGuard {
 impl ModelsGuard {
     pub(super) fn take(asr: Option<AsrEngine>, ctc_enabled: bool) -> Result<Self, String> {
         let plan = LoadPlan::new(asr, ctc_enabled);
-        let (models, gen) = take_cached_models(plan)?;
+        let (models, gen, actual_plan) = take_cached_models(plan)?;
         Ok(Self {
             models: Some(models),
             gen,
-            plan,
+            plan: actual_plan,
         })
     }
 }
@@ -164,9 +171,10 @@ impl Drop for ModelsGuard {
 }
 
 pub fn invalidate_models_cache() {
-    MODELS_GEN.fetch_add(1, Ordering::SeqCst);
     let cache = MODELS_CACHE.get_or_init(|| Mutex::new(None));
-    *cache.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+    MODELS_GEN.fetch_add(1, Ordering::SeqCst);
+    *guard = None;
 }
 
 fn source_channel(channel: Option<i32>, channels: usize) -> Result<usize, String> {

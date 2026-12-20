@@ -63,8 +63,15 @@ pub fn run(
     let preset = &preset_owned;
     let rev = source.rev.clone();
     let hotwords = crate::config::effective_hotwords();
-    let transcript =
-        mr_summarize::text::respell_transcript_with_hotwords(raw_transcript, &hotwords);
+    let transcript_owned = if hotwords.is_empty() {
+        std::borrow::Cow::Borrowed(raw_transcript)
+    } else {
+        std::borrow::Cow::Owned(mr_summarize::text::respell_transcript_with_hotwords(
+            raw_transcript,
+            &hotwords,
+        ))
+    };
+    let transcript = transcript_owned.as_ref();
     let respelled_rev = if hotwords.is_empty() {
         rev.clone()
     } else {
@@ -122,7 +129,7 @@ pub fn run(
             retry: &mut retry,
             language,
         };
-        budget::plan(backend, preset, &transcript, chars, &ctx)?
+        budget::plan(backend, preset, transcript, chars, &ctx)?
     };
     // Повторный probe подхватывает урезанный контекст после аварийного отката с GPU на CPU.
     info = backend.probe().map_err(map_backend)?;
@@ -148,7 +155,7 @@ pub fn run(
                 prompt,
                 preset,
                 output_language,
-                &transcript,
+                transcript,
                 &mut ctx,
             )?;
             (generated.parsed, Some(generated.prompt))
@@ -173,7 +180,7 @@ pub fn run(
             let parsed = structured_map::run_structured_map(
                 backend,
                 preset,
-                &transcript,
+                transcript,
                 plan,
                 output_language,
                 &mut ctx,
@@ -209,7 +216,7 @@ pub fn run(
         };
         mr_summarize::grounding::ground_with_verifier(
             &parsed,
-            &transcript,
+            transcript,
             preset,
             spec.detail,
             output_language,
@@ -241,7 +248,7 @@ pub fn run(
         .sections
         .iter()
         .any(|section| section.role == decision_role)
-        && mr_summarize::grounding::has_decision_cue(&transcript);
+        && mr_summarize::grounding::has_decision_cue(transcript);
     let decisions_empty = |grounded: &mr_summarize::grounding::GroundedSummary| {
         !grounded
             .sections
@@ -303,7 +310,7 @@ pub fn run(
                             };
                             mr_summarize::grounding::ground_with_verifier(
                                 &parsed2,
-                                &transcript,
+                                transcript,
                                 preset,
                                 spec.detail,
                                 output_language,
@@ -380,8 +387,10 @@ pub fn run(
             runtime: final_info.runtime.clone(),
             runtime_commit: if final_info.runtime == "fake" {
                 "fake".to_string()
-            } else {
+            } else if final_info.commit.is_empty() {
                 RUNTIME_COMMIT.to_string()
+            } else {
+                final_info.commit.clone()
             },
             backend: "sidecar".to_string(),
             model_id: config::model_id().to_string(),

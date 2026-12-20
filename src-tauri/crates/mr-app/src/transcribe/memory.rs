@@ -19,7 +19,7 @@ pub(crate) fn peak_bytes(duration_sec: f64, channels: usize) -> u64 {
     let decoded = channels.clamp(1, mr_audio::decode::MAX_CHANNELS) as f64;
     let copies = decoded + decoded.min(2.0);
     let samples = duration_sec.max(0.0) * 16_000.0 * 4.0 * copies;
-    BASE_BYTES + samples as u64
+    BASE_BYTES.saturating_add(samples as u64)
 }
 
 pub(crate) fn fits(need: u64, available: u64) -> bool {

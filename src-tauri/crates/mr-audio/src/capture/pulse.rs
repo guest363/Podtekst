@@ -384,6 +384,7 @@ struct ContextState {
     default_source: Option<String>,
     default_sink: Option<String>,
     server_done: bool,
+    failed: bool,
 }
 
 fn all_done(state: &ContextState) -> bool {
@@ -489,21 +490,33 @@ unsafe extern "C" fn on_state(_ctx: *mut c_void, userdata: *mut c_void) {
     let st = unsafe { (lib.context_get_state)(state.ctx) };
     if st == PA_CONTEXT_READY && !state.requested {
         state.requested = true;
+        let mut null_op = false;
         unsafe {
             let op = (lib.context_get_source_info_list)(state.ctx, Some(on_source), userdata);
-            if !op.is_null() {
+            if op.is_null() {
+                null_op = true;
+            } else {
                 (lib.operation_unref)(op);
             }
             let op = (lib.context_get_sink_info_list)(state.ctx, Some(on_sink), userdata);
-            if !op.is_null() {
+            if op.is_null() {
+                null_op = true;
+            } else {
                 (lib.operation_unref)(op);
             }
             let op = (lib.context_get_server_info)(state.ctx, Some(on_server_info), userdata);
-            if !op.is_null() {
+            if op.is_null() {
+                null_op = true;
+            } else {
                 (lib.operation_unref)(op);
             }
         }
+        if null_op {
+            state.failed = true;
+            unsafe { (lib.mainloop_quit)(state.mainloop, 1) };
+        }
     } else if st == PA_CONTEXT_FAILED || st == PA_CONTEXT_TERMINATED {
+        state.failed = true;
         unsafe { (lib.mainloop_quit)(state.mainloop, 1) };
     }
 }
@@ -546,6 +559,7 @@ impl PulseLib {
                 default_source: None,
                 default_sink: None,
                 server_done: false,
+                failed: false,
             };
             (self.context_set_state_callback)(
                 ctx,
@@ -570,17 +584,23 @@ impl PulseLib {
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(4);
             loop {
                 let iter = (self.mainloop_iterate)(mainloop, 0, std::ptr::null_mut());
-                if iter < 0 {
-                    break; // pa_mainloop_quit или ошибка цикла
+                if iter < 0 || state.failed || all_done(&state) {
+                    break; // pa_mainloop_quit, ошибка цикла или все ответы получены
                 }
                 if std::time::Instant::now() >= deadline {
                     break;
                 }
                 std::thread::sleep(std::time::Duration::from_millis(10));
             }
+            let complete = state.requested && !state.failed && all_done(&state);
             (self.context_disconnect)(ctx);
             (self.context_unref)(ctx);
             (self.mainloop_free)(mainloop);
+            if !complete {
+                return Err(PulseError(
+                    "не удалось получить список устройств PulseAudio".to_string(),
+                ));
+            }
             Ok(PulseDevices {
                 sources: state.collect.sources,
                 sinks: state.collect.sinks,

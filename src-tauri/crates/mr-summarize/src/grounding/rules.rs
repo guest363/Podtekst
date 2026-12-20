@@ -9,6 +9,7 @@ use std::collections::{BTreeSet, HashSet};
 /// Факт из соседней реплики — не выдумка: сводка законно склеивает контекст.
 /// `support` уже нормализован вызывающим: нормализация всего транскрипта на
 /// каждый пункт была квадратичной по размеру встречи.
+#[cfg(test)]
 pub(super) fn hard_facts_supported(
     item: &str,
     known: &[String],
@@ -617,6 +618,13 @@ pub(crate) fn numbers_supported_with_speakers(item: &str, source: &str, speakers
     for m in re.find_iter(&clean_source) {
         let tok = m.as_str().trim().replace(',', ".");
         insert_range_parts(&tok, &mut numbers);
+        if tok.contains('.') {
+            for part in tok.split('.') {
+                if !part.is_empty() {
+                    numbers.insert(part.to_owned());
+                }
+            }
+        }
         numbers.insert(tok);
     }
     for cap in re_scaled.captures_iter(&clean_source) {

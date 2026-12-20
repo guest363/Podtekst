@@ -292,9 +292,20 @@ pub fn weighted_centroid(vecs: &[Vec<f64>], weights: &[f64]) -> Vec<f64> {
     l2_normalize(&mean)
 }
 
-pub fn score_speaker_similarity(query: &[f64], profile: &SpeakerProfile) -> f64 {
-    let q = l2_normalize(query);
-    if q.is_empty() {
+fn cosine_with_normalized_query(q: &[f64], p: &[f64]) -> f64 {
+    if q.is_empty() || p.is_empty() || q.len() != p.len() {
+        return 0.0;
+    }
+    let dot: f64 = q.iter().zip(p.iter()).map(|(x, y)| x * y).sum();
+    let np = p.iter().map(|x| x * x).sum::<f64>().sqrt();
+    if !dot.is_finite() || !np.is_finite() || np < 1e-12 {
+        return 0.0;
+    }
+    (dot / np).clamp(-1.0, 1.0)
+}
+
+fn score_speaker_similarity_normalized(q: &[f64], profile: &SpeakerProfile) -> f64 {
+    if q.iter().all(|x| *x == 0.0) {
         return 0.0;
     }
     let mut sims: Vec<(f64, f64)> = profile
@@ -303,11 +314,11 @@ pub fn score_speaker_similarity(query: &[f64], profile: &SpeakerProfile) -> f64 
         .filter(|p| p.embedding.len() == q.len())
         .map(|p| {
             let quality = (p.duration_sec.min(6.0) * p.quality).max(0.1);
-            (cosine_similarity(&q, &p.embedding), quality)
+            (cosine_with_normalized_query(q, &p.embedding), quality)
         })
         .collect();
     let c_sim = if profile.embedding.len() == q.len() {
-        cosine_similarity(&q, &profile.embedding)
+        cosine_with_normalized_query(q, &profile.embedding)
     } else {
         -1.0
     };
@@ -338,14 +349,27 @@ pub fn score_speaker_similarity(query: &[f64], profile: &SpeakerProfile) -> f64 
     base
 }
 
+pub fn score_speaker_similarity(query: &[f64], profile: &SpeakerProfile) -> f64 {
+    let q = l2_normalize(query);
+    if q.is_empty() {
+        return 0.0;
+    }
+    score_speaker_similarity_normalized(&q, profile)
+}
+
 pub fn best_profile_match<'a>(
     embedding: &[f64],
     profiles: &'a [SpeakerProfile],
 ) -> Option<(&'a SpeakerProfile, f64, f64)> {
+    let q = l2_normalize(embedding);
     let (mut best, mut second) = (f64::NEG_INFINITY, f64::NEG_INFINITY);
     let mut best_profile: Option<&'a SpeakerProfile> = None;
     for profile in profiles {
-        let score = score_speaker_similarity(embedding, profile);
+        let score = if q.is_empty() {
+            0.0
+        } else {
+            score_speaker_similarity_normalized(&q, profile)
+        };
         if score > best {
             second = best;
             best = score;
@@ -565,9 +589,16 @@ pub fn match_voiceprints_matrix_with_f0(
     let sim: Vec<Vec<f64>> = cluster_embeddings
         .iter()
         .map(|c| {
+            let q = l2_normalize(c);
             profiles
                 .iter()
-                .map(|p| score_speaker_similarity(c, p))
+                .map(|p| {
+                    if q.is_empty() {
+                        0.0
+                    } else {
+                        score_speaker_similarity_normalized(&q, p)
+                    }
+                })
                 .collect()
         })
         .collect();

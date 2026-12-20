@@ -2,6 +2,7 @@
 import { onDestroy } from 'svelte'
 import type { OkResponse, Person, VoiceDetail } from '../lib/api'
 import { readJsonSafe } from '../lib/api'
+import { claimAudio, releaseAudio } from '../lib/audio-bus.ts'
 import { errText } from '../lib/guards.ts'
 import {
   clearVoiceDetail,
@@ -256,6 +257,7 @@ let playSeq = 0
 const stopVoice = (): void => {
   playSeq += 1
   if (voiceAudio) {
+    releaseAudio(voiceAudio)
     voiceAudio.onended = null
     voiceAudio.onerror = null
     voiceAudio.pause()
@@ -275,6 +277,7 @@ const playVoice = (packId: string, protoId: string, ownerKey = ''): void => {
   }
   stopVoice()
   const audio = new Audio(snippetUrl(packId, protoId))
+  claimAudio(audio)
   voiceAudio = audio
   playingProto = protoId
   playingPersonKey = ownerKey

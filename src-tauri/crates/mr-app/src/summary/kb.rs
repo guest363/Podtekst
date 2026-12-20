@@ -256,7 +256,7 @@ fn file_stamp(path: &Path) -> (i64, i64) {
         .modified()
         .ok()
         .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-        .map(|d| d.as_secs() as i64)
+        .map(|d| d.as_nanos().min(i64::MAX as u128) as i64)
         .unwrap_or(0);
     (mtime, meta.len() as i64)
 }
@@ -347,10 +347,10 @@ fn walk_transcripts(
             .modified()
             .ok()
             .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-            .map(|d| d.as_secs() as i64)
+            .map(|d| d.as_nanos().min(i64::MAX as u128) as i64)
             .unwrap_or(0);
         let size_bytes = meta.len() as i64;
-        let date = chrono::DateTime::from_timestamp(mtime_sec, 0)
+        let date = chrono::DateTime::from_timestamp(mtime_sec / 1_000_000_000, 0)
             .map(|dt| {
                 chrono::DateTime::<chrono::Local>::from(dt)
                     .format("%Y-%m-%d %H:%M")
@@ -962,8 +962,19 @@ fn backfill_embeddings(conn: &mut Connection) -> Result<(), ApiError> {
         let Some(active_dim) = probe.first().map(Vec::len).filter(|&d| d > 0) else {
             return Ok(());
         };
-        write_embedder_meta(conn, &fp, active_dim)?;
-        pending_chunks_for_dim(conn, Some(active_dim))?
+        if cached_fp.as_deref() != Some(fp.as_str()) {
+            // Смена модели эмбеддера: старые векторы той же размерности
+            // нельзя смешивать с новыми — пересчитываем все фрагменты.
+            conn.execute("UPDATE chunks SET embedding = NULL", [])
+                .map_err(|_| {
+                    ApiError::new(500, "kb_db_error", "Ошибка сброса векторов индекса.")
+                })?;
+            write_embedder_meta(conn, &fp, active_dim)?;
+            pending_chunks_for_dim(conn, None)?
+        } else {
+            write_embedder_meta(conn, &fp, active_dim)?;
+            pending_chunks_for_dim(conn, Some(active_dim))?
+        }
     };
 
     if !pending.is_empty() {
@@ -1269,7 +1280,7 @@ fn query_bm25(
                     .0
                     .speakers
                     .iter()
-                    .any(|s| s.to_lowercase().contains(spk))
+                    .any(|s| s.trim().to_lowercase() == spk)
                 {
                     continue;
                 }
@@ -1352,7 +1363,7 @@ fn query_vector(
     let mut out = Vec::new();
     for (mut item, blob) in iter.flatten() {
         if let Some(spk) = speaker_filter {
-            if !item.speakers.iter().any(|s| s.to_lowercase().contains(spk)) {
+            if !item.speakers.iter().any(|s| s.trim().to_lowercase() == spk) {
                 continue;
             }
         }
@@ -1376,6 +1387,38 @@ fn query_vector(
 }
 
 pub fn search(input: &KbSearchInput) -> Result<KbSearchResponse, ApiError> {
+    if input.query.trim().is_empty() {
+        let conn = open_db().ok();
+        let total_chunks: i64 = conn
+            .as_ref()
+            .and_then(|c| {
+                c.query_row("SELECT COUNT(*) FROM chunks", [], |r| r.get(0))
+                    .ok()
+            })
+            .unwrap_or(0);
+        let vectors_count: i64 = conn
+            .as_ref()
+            .and_then(|c| {
+                c.query_row(
+                    "SELECT COUNT(*) FROM chunks WHERE embedding IS NOT NULL",
+                    [],
+                    |r| r.get(0),
+                )
+                .ok()
+            })
+            .unwrap_or(0);
+        let vectors_ready = vectors_count > 0 && KbEmbedder::is_available();
+        let strategy_used = match input.strategy.as_str() {
+            "vector" | "hybrid" if vectors_ready => input.strategy.as_str(),
+            _ => "bm25",
+        };
+        return Ok(KbSearchResponse {
+            strategy_used: strategy_used.to_string(),
+            vectors_ready,
+            total_chunks: total_chunks.max(0) as usize,
+            results: Vec::new(),
+        });
+    }
     let (_, total_chunks) = sync_index(false)?;
     let conn = open_db()?;
     let vectors_count: i64 = conn
@@ -1393,15 +1436,6 @@ pub fn search(input: &KbSearchInput) -> Result<KbSearchResponse, ApiError> {
         _ => "bm25",
     }
     .to_string();
-
-    if input.query.trim().is_empty() {
-        return Ok(KbSearchResponse {
-            strategy_used,
-            vectors_ready,
-            total_chunks,
-            results: Vec::new(),
-        });
-    }
 
     let speaker_filter = input
         .speaker
@@ -1546,7 +1580,7 @@ fn refine_matched_turns(results: &mut [KbSearchResult], query: &str, speaker_fil
             if u.text.trim().is_empty() {
                 continue;
             }
-            let spk_match = speaker_filter.is_some_and(|f| u.speaker.to_lowercase().contains(f));
+            let spk_match = speaker_filter.is_some_and(|f| u.speaker.trim().to_lowercase() == f);
             let lower = u.text.to_lowercase();
             let stem_hits = if query_stems.is_empty() {
                 0

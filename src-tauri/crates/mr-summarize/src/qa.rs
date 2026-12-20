@@ -96,31 +96,36 @@ pub fn build_qa_plan(
         .filter(|u| !u.text.trim().is_empty())
         .count();
 
-    let full_body = format_transcript_turns(
-        transcript.utterances.iter().enumerate(),
-        total_non_empty,
-        "",
-        false,
-    );
-
-    let (mode, data_body, turns_considered) = if full_body.chars().count() <= max_chars {
-        (QaContextMode::Full, full_body, total_non_empty)
+    let full_body = if needs_retrieval(transcript, max_chars) {
+        None
     } else {
-        let selected = retrieve_turns(transcript, question, history, scorer);
-        let turns_considered = selected.len();
-        let mut body = format_transcript_turns(
-            selected
-                .iter()
-                .map(|&idx| (idx, &transcript.utterances[idx])),
-            turns_considered,
+        Some(format_transcript_turns(
+            transcript.utterances.iter().enumerate(),
+            total_non_empty,
             "",
             false,
-        );
-        if body.chars().count() > max_chars {
-            body = body.chars().take(max_chars).collect();
-        }
-        (QaContextMode::Retrieved, body, turns_considered)
+        ))
     };
+
+    let (mode, data_body, turns_considered) =
+        if let Some(full_body) = full_body.filter(|body| body.chars().count() <= max_chars) {
+            (QaContextMode::Full, full_body, total_non_empty)
+        } else {
+            let selected = retrieve_turns(transcript, question, history, scorer);
+            let turns_considered = selected.len();
+            let mut body = format_transcript_turns(
+                selected
+                    .iter()
+                    .map(|&idx| (idx, &transcript.utterances[idx])),
+                turns_considered,
+                "",
+                false,
+            );
+            if body.chars().count() > max_chars {
+                body = body.chars().take(max_chars).collect();
+            }
+            (QaContextMode::Retrieved, body, turns_considered)
+        };
 
     let system = build_system_prompt(language);
     // Стабильный префикс (участники + блок расшифровки) идёт первым,
@@ -332,25 +337,46 @@ pub fn extract_citations(answer: &str, total_turns: usize) -> Vec<usize> {
             if let Some(rel_end) = bytes[i + 1..].iter().position(|&b| b == close) {
                 let inner = &answer[i + 1..i + 1 + rel_end];
                 if is_citation_group(inner) {
-                    let ib = inner.as_bytes();
-                    let mut j = 0usize;
-                    while j < ib.len() {
-                        if ib[j] == b'#' {
-                            let start = j + 1;
-                            let mut end = start;
-                            while end < ib.len() && ib[end].is_ascii_digit() {
-                                end += 1;
-                            }
-                            if end > start {
-                                if let Ok(idx) = inner[start..end].parse::<usize>() {
-                                    if idx < total_turns && seen.insert(idx) {
-                                        out.push(idx);
+                    for part in inner.split([',', ';']) {
+                        let part = part.trim().trim_end_matches('.');
+                        if part.is_empty() {
+                            continue;
+                        }
+                        let range_sep = if part.contains("..") {
+                            Some("..")
+                        } else if part.contains('–') {
+                            Some("–")
+                        } else if part.contains('—') {
+                            Some("—")
+                        } else if part.contains('-') {
+                            Some("-")
+                        } else {
+                            None
+                        };
+                        if let Some(sep) = range_sep {
+                            if let Some((left, right)) = part.split_once(sep) {
+                                if let (Ok(start), Ok(end)) = (
+                                    left.trim().trim_start_matches('#').parse::<usize>(),
+                                    right.trim().trim_start_matches('#').parse::<usize>(),
+                                ) {
+                                    if start <= end {
+                                        let last = end.min(total_turns.saturating_sub(1));
+                                        if last >= start {
+                                            for idx in start..=last {
+                                                if seen.insert(idx) {
+                                                    out.push(idx);
+                                                }
+                                            }
+                                        }
                                     }
+                                    continue;
                                 }
                             }
-                            j = end;
-                        } else {
-                            j += 1;
+                        }
+                        if let Ok(idx) = part.trim_start_matches('#').parse::<usize>() {
+                            if idx < total_turns && seen.insert(idx) {
+                                out.push(idx);
+                            }
                         }
                     }
                     i += rel_end + 2;
@@ -543,12 +569,21 @@ pub fn build_kb_qa_prompt(question: &str, chunks: &[KbChunkRef]) -> (String, Str
 
     let mut data_body = String::new();
     for chunk in chunks {
-        let speakers = chunk.speakers.join(", ");
+        let compact =
+            |value: &str| sanitize_data(&value.split_whitespace().collect::<Vec<_>>().join(" "));
+        let speakers = chunk
+            .speakers
+            .iter()
+            .map(|speaker| compact(speaker))
+            .collect::<Vec<_>>()
+            .join(", ");
         let clean_title = sanitize_data(&chunk.title);
         let clean_text = sanitize_data(&chunk.text);
+        let clean_date = compact(&chunk.date);
+        let clean_time = compact(&chunk.time_label);
         data_body.push_str(&format!(
             "[#{} | {} | {} {} | {}]\n{}\n\n",
-            chunk.ref_id, clean_title, chunk.date, chunk.time_label, speakers, clean_text
+            chunk.ref_id, clean_title, clean_date, clean_time, speakers, clean_text
         ));
     }
 

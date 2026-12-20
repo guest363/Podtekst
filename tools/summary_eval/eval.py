@@ -540,26 +540,30 @@ def run_group(cases: list[dict], args, matrix, run: Path, numbers: range) -> lis
         env["MR_SUMMARY_RERANKER_DIR"] = str(args.reranker.resolve())
 
     servers = []
-    for number in numbers:
-        home = run / f"pass-{number}"
-        data, recordings = home / "data", home / "data" / "recordings"
-        recordings.mkdir(parents=True, exist_ok=True)
-        (data / "config.json").write_text(
-            json.dumps({"save_dir": str(recordings), "auto_transcribe": False}), encoding="utf-8"
-        )
-        for case in cases:
-            transcript = json.dumps(to_transcript(case), ensure_ascii=False)
-            (recordings / f"{case['id']}.transcript.json").write_text(transcript, encoding="utf-8")
-            (recordings / f"{case['id']}.md").write_text("# synthetic\n", encoding="utf-8")
-        env["MEETING_RECORDER_DATA_DIR"] = str(data)
-        base = f"http://127.0.0.1:{matrix.free_port()}"
-        log = (home / "server.log").open("wb")
-        command = [str(args.exe.resolve()), "--web", "--no-browser", "--port", base.rsplit(":", 1)[1]]
-        proc = subprocess.Popen(command, cwd=home, env=env, stdout=log, stderr=subprocess.STDOUT)
-        servers.append((base, recordings, proc, home, log))
-
-    passes = [{} for _ in servers]
+    passes = []
     try:
+        for number in numbers:
+            home = run / f"pass-{number}"
+            data, recordings = home / "data", home / "data" / "recordings"
+            recordings.mkdir(parents=True, exist_ok=True)
+            (data / "config.json").write_text(
+                json.dumps({"save_dir": str(recordings), "auto_transcribe": False}), encoding="utf-8"
+            )
+            for case in cases:
+                transcript = json.dumps(to_transcript(case), ensure_ascii=False)
+                (recordings / f"{case['id']}.transcript.json").write_text(transcript, encoding="utf-8")
+                (recordings / f"{case['id']}.md").write_text("# synthetic\n", encoding="utf-8")
+            env["MEETING_RECORDER_DATA_DIR"] = str(data)
+            base = f"http://127.0.0.1:{matrix.free_port()}"
+            log = (home / "server.log").open("wb")
+            command = [str(args.exe.resolve()), "--web", "--no-browser", "--port", base.rsplit(":", 1)[1]]
+            try:
+                proc = subprocess.Popen(command, cwd=home, env=env, stdout=log, stderr=subprocess.STDOUT)
+            except Exception:
+                log.close()
+                raise
+            servers.append((base, recordings, proc, home, log))
+        passes = [{} for _ in servers]
         for base, _, proc, home, _ in servers:
             status = matrix.wait_ready(proc, base, args.startup_timeout, home / "server.log")
             if status.get("summary_runtime") != "sidecar":
@@ -574,9 +578,18 @@ def run_group(cases: list[dict], args, matrix, run: Path, numbers: range) -> lis
                 artifact = json.loads(path.read_text(encoding="utf-8"))
                 passes[index][case["id"]] = assess(case, artifact, wall)
     finally:
+        active_error = sys.exc_info()[0] is not None
+        cleanup_error = None
         for _, _, proc, _, log in servers:
-            matrix.stop(proc)
-            log.close()
+            try:
+                matrix.stop(proc)
+            except BaseException as exc:
+                if cleanup_error is None:
+                    cleanup_error = exc
+            finally:
+                log.close()
+        if cleanup_error is not None and not active_error:
+            raise cleanup_error
     return passes
 
 
@@ -676,18 +689,21 @@ def main() -> int:
     if args.passes < 1 or args.parallel < 0 or args.parallel > args.passes:
         parser.error("--passes должен быть >= 1, а --parallel - от 0 до --passes")
 
-    for name, path, check in (
-        ("exe", args.exe, Path.is_file),
-        ("runtime", args.runtime, Path.is_dir),
-        ("model", args.model, Path.is_file),
-        ("reranker", args.reranker, Path.is_dir),
-        ("прогон", args.score, Path.is_dir),
-    ):
-        optional = name in ("reranker", "прогон") or args.score
-        if path is None and not optional:
-            parser.error(f"нужен --{name} (или --score)")
-        if path is not None and not all(check(item) for item in (path if isinstance(path, list) else [path])):
-            parser.error(f"нет {name}: {path}")
+    if args.score:
+        for path in args.score:
+            if not path.is_dir():
+                parser.error(f"нет прогон: {path}")
+    else:
+        for name, path, check, optional in (
+            ("exe", args.exe, Path.is_file, False),
+            ("runtime", args.runtime, Path.is_dir, False),
+            ("model", args.model, Path.is_file, False),
+            ("reranker", args.reranker, Path.is_dir, True),
+        ):
+            if path is None and not optional:
+                parser.error(f"нужен --{name} (или --score)")
+            if path is not None and not check(path):
+                parser.error(f"нет {name}: {path}")
     matrix = None if args.score else matrix_module()
     only = {name.strip() for name in args.only.split(",") if name.strip()}
     corpus_dir = args.corpus_dir.resolve()

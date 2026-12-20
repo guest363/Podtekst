@@ -3,13 +3,14 @@ use std::path::Path;
 
 use mr_audio::decode::decode_wav_range_16k;
 
-use super::{median, percentile, Turn};
+use super::{db_of, median_sorted, percentile_sorted, vowels, Turn};
 
 const RATE: f32 = 8_000.0;
 const FRAME: usize = 256;
 const HOP: usize = 128;
 const F0_MIN: f32 = 60.0;
 const F0_MAX: f32 = 500.0;
+const MAX_TAU: usize = 135;
 const MIN_VOICED_SEC: f64 = 1.5;
 const MIN_TURN_SEC: f64 = 0.3;
 const MAX_TURN_SEC: f64 = 300.0;
@@ -24,6 +25,7 @@ pub struct SpeakerProsody {
     pub energy_iqr_db: Option<f64>,
     pub voiced_sec: f64,
     pub pause_share: Option<f64>,
+    pub vowels: f64,
 }
 
 #[derive(Default)]
@@ -33,6 +35,7 @@ struct Acc {
     voiced_sec: f64,
     pause_sec: f64,
     total_sec: f64,
+    vowels: f64,
 }
 
 pub fn analyze(
@@ -41,17 +44,28 @@ pub fn analyze(
     channels: usize,
 ) -> mr_audio::Result<HashMap<String, SpeakerProsody>> {
     let mut acc: HashMap<&str, Acc> = HashMap::new();
+    let mut eligible = 0usize;
+    let mut decoded = 0usize;
     for turn in turns {
         let duration = turn.end - turn.start;
         if duration < MIN_TURN_SEC {
             continue;
         }
+        eligible += 1;
         let end = (turn.start + duration.min(MAX_TURN_SEC)).min(turn.end);
         let channel = turn.channel.unwrap_or(0).min(channels.saturating_sub(1));
         let Ok(samples) = decode_wav_range_16k(path, turn.start, end, Some(channel)) else {
             continue;
         };
-        analyze_turn(&samples, acc.entry(turn.speaker.as_str()).or_default());
+        decoded += 1;
+        let entry = acc.entry(turn.speaker.as_str()).or_default();
+        entry.vowels += vowels(&turn.text) as f64 * ((end - turn.start) / duration).clamp(0.0, 1.0);
+        analyze_turn(&samples, entry);
+    }
+    if eligible > 0 && decoded == 0 {
+        return Err(mr_audio::AudioError::Other(
+            "не удалось декодировать речь для просодии".to_string(),
+        ));
     }
 
     let mut out = HashMap::new();
@@ -59,36 +73,43 @@ pub fn analyze(
         if acc.voiced_sec < MIN_VOICED_SEC {
             continue;
         }
-        let semitones: Vec<f64> = acc
-            .f0_hz
-            .iter()
-            .map(|hz| 12.0 * (*hz as f64 / 27.5).log2())
-            .collect();
-        let f0_median_hz = median(&acc.f0_hz.iter().map(|v| *v as f64).collect::<Vec<_>>());
-        let f0_iqr_st = match (percentile(&semitones, 0.25), percentile(&semitones, 0.75)) {
+        let mut f0_hz: Vec<f64> = acc.f0_hz.iter().map(|v| *v as f64).collect();
+        f0_hz.sort_by(f64::total_cmp);
+        let semitones: Vec<f64> = f0_hz.iter().map(|hz| 12.0 * (*hz / 27.5).log2()).collect();
+        let f0_median_hz = median_sorted(&f0_hz);
+        let f0_iqr_st = match (
+            percentile_sorted(&semitones, 0.25),
+            percentile_sorted(&semitones, 0.75),
+        ) {
             (Some(low), Some(high)) => Some(high - low),
             _ => None,
         };
-        let f0_range_st = match (percentile(&semitones, 0.05), percentile(&semitones, 0.95)) {
+        let f0_range_st = match (
+            percentile_sorted(&semitones, 0.05),
+            percentile_sorted(&semitones, 0.95),
+        ) {
             (Some(low), Some(high)) => Some(high - low),
             _ => None,
         };
+        let mut energy = acc.energy_db;
+        energy.sort_by(f64::total_cmp);
         out.insert(
             speaker.to_string(),
             SpeakerProsody {
                 f0_median_hz,
                 f0_iqr_st,
                 f0_range_st,
-                energy_dbfs: median(&acc.energy_db),
+                energy_dbfs: median_sorted(&energy),
                 energy_iqr_db: match (
-                    percentile(&acc.energy_db, 0.25),
-                    percentile(&acc.energy_db, 0.75),
+                    percentile_sorted(&energy, 0.25),
+                    percentile_sorted(&energy, 0.75),
                 ) {
                     (Some(low), Some(high)) => Some(high - low),
                     _ => None,
                 },
                 voiced_sec: acc.voiced_sec,
                 pause_share: (acc.total_sec > 0.0).then(|| acc.pause_sec / acc.total_sec),
+                vowels: acc.vowels,
             },
         );
     }
@@ -110,7 +131,8 @@ fn analyze_turn(samples: &[f32], acc: &mut Acc) {
         db.push(db_of(&decimated[offset..offset + FRAME]));
         offset += HOP;
     }
-    let Some(noise) = percentile(&db, 0.1) else {
+    db.sort_by(f64::total_cmp);
+    let Some(noise) = percentile_sorted(&db, 0.1) else {
         return;
     };
     let threshold = (noise + 10.0).clamp(-55.0, -30.0);
@@ -138,55 +160,58 @@ fn analyze_turn(samples: &[f32], acc: &mut Acc) {
     }
 }
 
-fn db_of(samples: &[f32]) -> f64 {
-    let mean = samples.iter().map(|x| x * x).sum::<f32>() / samples.len().max(1) as f32;
-    20.0 * (mean.sqrt().max(1e-9)).log10() as f64
-}
-
 fn yin(frame: &[f32]) -> Option<(f32, f32)> {
     let tau_min = (RATE / F0_MAX).floor() as usize;
     let tau_max = (RATE / F0_MIN).ceil() as usize;
-    if frame.len() <= tau_max + 1 {
+    if tau_max > MAX_TAU || frame.len() <= tau_max + 1 {
         return None;
     }
     let window = frame.len() - tau_max;
-    let mut difference = vec![0.0_f32; tau_max + 1];
+    let mut normalized = [1.0_f32; MAX_TAU + 1];
+    let mut running = 0.0;
     for tau in 1..=tau_max {
         let mut sum = 0.0;
         for index in 0..window {
             let delta = frame[index] - frame[index + tau];
             sum += delta * delta;
         }
-        difference[tau] = sum;
-    }
-    let mut normalized = vec![1.0_f32; tau_max + 1];
-    let mut running = 0.0;
-    for tau in 1..=tau_max {
-        running += difference[tau];
+        running += sum;
         if running > 1e-12 {
-            normalized[tau] = difference[tau] * tau as f32 / running;
+            normalized[tau] = sum * tau as f32 / running;
         }
     }
     let best = (tau_min..tau_max)
         .find(|tau| normalized[*tau] < 0.1 && normalized[*tau] <= normalized[tau + 1])
         .or_else(|| (tau_min..=tau_max).min_by(|a, b| normalized[*a].total_cmp(&normalized[*b])))?;
-    Some((
-        RATE / refined_tau(&normalized, best),
-        1.0 - normalized[best],
-    ))
+    let tau = refined_tau(&normalized[..=tau_max], best).clamp(tau_min as f32, tau_max as f32);
+    let hz = RATE / tau;
+    if !hz.is_finite() || hz <= 0.0 {
+        return None;
+    }
+    Some((hz, 1.0 - normalized[best]))
 }
 
 /// Минимум CMNDF между отсчётами: без параболы F0 квантуется шагом сетки (5 Гц на 200 Гц).
+/// Интерполируем только настоящий локальный минимум и ограничиваем сдвиг полушагом.
 fn refined_tau(normalized: &[f32], tau: usize) -> f32 {
     if tau == 0 || tau + 1 >= normalized.len() {
         return tau as f32;
     }
     let (low, mid, high) = (normalized[tau - 1], normalized[tau], normalized[tau + 1]);
-    let curvature = low - 2.0 * mid + high;
-    if curvature.abs() < 1e-12 {
+    if mid > low || mid > high {
         return tau as f32;
     }
-    tau as f32 + 0.5 * (low - high) / curvature
+    let curvature = low - 2.0 * mid + high;
+    if curvature <= 1e-12 {
+        return tau as f32;
+    }
+    let delta = ((low - high) / (2.0 * curvature)).clamp(-0.5, 0.5);
+    let refined = tau as f32 + delta;
+    if refined.is_finite() && refined > 0.0 {
+        refined
+    } else {
+        tau as f32
+    }
 }
 
 /// Медиана частоты основного тона (F0, Гц) по фрагменту 16 кГц.
@@ -198,7 +223,7 @@ pub fn estimate_f0_median_hz(samples_16k: &[f32]) -> Option<f64> {
         return None;
     }
     let vals: Vec<f64> = acc.f0_hz.iter().copied().map(f64::from).collect();
-    median(&vals)
+    super::median(&vals)
 }
 
 #[cfg(test)]
@@ -217,6 +242,17 @@ mod tests {
         let (hz, clarity) = yin(&samples[..FRAME]).expect("pitch");
         assert!((hz - 220.0).abs() < 1.0, "hz={hz}");
         assert!(clarity > 0.8, "clarity={clarity}");
+    }
+
+    #[test]
+    fn yin_clamps_to_f0_range_and_ignores_non_minimum() {
+        let samples = tone(520.0, RATE, 0.1);
+        let (hz, _) = yin(&samples[..FRAME]).expect("pitch");
+        assert!((F0_MIN..=F0_MAX).contains(&hz), "hz={hz}");
+        let normalized = [0.4_f32, 0.4, 0.2, 0.3];
+        assert_eq!(refined_tau(&normalized, 1), 1.0);
+        let tau_max = (RATE / F0_MIN).ceil() as usize;
+        assert!(tau_max <= MAX_TAU);
     }
 
     #[test]

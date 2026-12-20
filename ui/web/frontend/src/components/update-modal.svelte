@@ -74,7 +74,7 @@ $effect(() => {
 })
 
 $effect(() => {
-  if (typeof window === 'undefined') return
+  if (typeof window === 'undefined' || !import.meta.env.DEV) return
   const params = new URLSearchParams(window.location.search)
   if (params.has('update') || window.location.hash === '#update') {
     update.modalOpen = true
@@ -103,7 +103,7 @@ const cleanedNotes = $derived.by(() => {
   const raw = activeRelease?.body || update.notes || ''
   if (!raw) return ''
   return raw
-    .replace(/##?\s*Как обновиться[\s\S]*?(?=##|Z)/gi, '')
+    .replace(/(?:^|\n)##?\s*Как обновиться[\s\S]*?(?=\n##\s|$)/gi, '')
     .replace(/Инструкция по установке без подписи ОС:.*$/gim, '')
     .replace(/Полный список изменений:.*$/gim, '')
     .trim()

@@ -4,20 +4,23 @@ use std::path::{Path, PathBuf};
 use serde_json::{json, Value};
 
 use super::{
-    packs_root_dir, safe_snippet_rel, validate_pack_id, voiceprints_v3, write_json_atomic,
-    PacksError, Result,
+    packs_root_dir, safe_snippet_rel, validate_pack_id, voiceprint_parts, voiceprints_v3,
+    write_json_atomic, PacksError, Result,
 };
 
 fn same_name(a: &str, b: &str) -> bool {
     a.trim().to_lowercase() == b.trim().to_lowercase()
 }
 
-pub fn add_person_to_pack(app_data: &Path, pack_id: &str, mut person: Value) -> Result<()> {
-    let pack_id = validate_pack_id(pack_id)?;
-    let dir = packs_root_dir(app_data).join(pack_id);
-    if !dir.is_dir() {
-        return Err(PacksError::NotFound(pack_id.to_string()));
+fn read_people_file(file: &Path) -> Result<Vec<Value>> {
+    match fs::read_to_string(file) {
+        Ok(text) => Ok(serde_json::from_str(&text)?),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(vec![]),
+        Err(error) => Err(error.into()),
     }
+}
+
+fn upsert_person(list: &mut Vec<Value>, mut person: Value) -> Result<()> {
     let name = person
         .get("name")
         .and_then(|x| x.as_str())
@@ -26,14 +29,8 @@ pub fn add_person_to_pack(app_data: &Path, pack_id: &str, mut person: Value) -> 
     if name.is_empty() {
         return Err(PacksError::Other("Укажите имя участника".to_string()));
     }
-    let file = dir.join("people.json");
-    let mut list: Vec<Value> = match fs::read_to_string(&file) {
-        Ok(text) => serde_json::from_str(&text)?,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => vec![],
-        Err(error) => return Err(error.into()),
-    };
     let mut found = false;
-    for p in &mut list {
+    for p in list.iter_mut() {
         if same_name(p.get("name").and_then(|x| x.as_str()).unwrap_or(""), name) {
             if let Some(role) = person.get("role") {
                 p["role"] = role.clone();
@@ -48,6 +45,18 @@ pub fn add_person_to_pack(app_data: &Path, pack_id: &str, mut person: Value) -> 
         }
         list.push(person);
     }
+    Ok(())
+}
+
+pub fn add_person_to_pack(app_data: &Path, pack_id: &str, person: Value) -> Result<()> {
+    let pack_id = validate_pack_id(pack_id)?;
+    let dir = packs_root_dir(app_data).join(pack_id);
+    if !dir.is_dir() {
+        return Err(PacksError::NotFound(pack_id.to_string()));
+    }
+    let file = dir.join("people.json");
+    let mut list = read_people_file(&file)?;
+    upsert_person(&mut list, person)?;
     write_json_atomic(&file, &list)
 }
 
@@ -58,12 +67,7 @@ pub fn remove_person_from_pack(app_data: &Path, pack_id: &str, name: &str) -> Re
         return Ok(false);
     }
     let file = dir.join("people.json");
-    let Ok(text) = fs::read_to_string(&file) else {
-        return Ok(false);
-    };
-    let Ok(list) = serde_json::from_str::<Vec<Value>>(&text) else {
-        return Ok(false);
-    };
+    let list = read_people_file(&file)?;
     let before = list.len();
     let kept: Vec<Value> = list
         .into_iter()
@@ -86,20 +90,15 @@ struct PackProfile {
     profile: Value,
 }
 
-fn take_profile(dir: &Path, name: &str) -> Option<PackProfile> {
+fn take_profile(dir: &Path, name: &str) -> Result<Option<PackProfile>> {
     let file = dir.join("voiceprints.json");
-    let text = fs::read_to_string(&file).ok()?;
-    let value: Value = serde_json::from_str(&text).ok()?;
-    let space = value
-        .get("embedding_space")
-        .and_then(|s| s.as_str())
-        .unwrap_or_default()
-        .to_string();
-    let profiles = value
-        .get("profiles")
-        .and_then(|x| x.as_array())
-        .cloned()
-        .unwrap_or_default();
+    let text = match fs::read_to_string(&file) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    let value: Value = serde_json::from_str(&text)?;
+    let (profiles, space) = voiceprint_parts(&value)?;
     let mut profile = None;
     let kept = profiles
         .into_iter()
@@ -114,12 +113,15 @@ fn take_profile(dir: &Path, name: &str) -> Option<PackProfile> {
             }
         })
         .collect();
-    Some(PackProfile {
+    let Some(profile) = profile else {
+        return Ok(None);
+    };
+    Ok(Some(PackProfile {
         file,
         kept,
         space,
-        profile: profile?,
-    })
+        profile,
+    }))
 }
 
 pub fn move_person_pack(
@@ -143,11 +145,7 @@ pub fn move_person_pack(
     }
 
     let from_people_file = from_dir.join("people.json");
-    let from_people: Vec<Value> = match fs::read_to_string(&from_people_file) {
-        Ok(text) => serde_json::from_str(&text)?,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => vec![],
-        Err(error) => return Err(error.into()),
-    };
+    let from_people = read_people_file(&from_people_file)?;
     let mut moved_person = None;
     let kept_people: Vec<Value> = from_people
         .into_iter()
@@ -161,10 +159,53 @@ pub fn move_person_pack(
         })
         .collect();
 
-    let mut source = take_profile(&from_dir, name);
+    let mut source = take_profile(&from_dir, name)?;
     if source.is_none() && from_id != "default" {
-        source = take_profile(&packs_root_dir(app_data).join("default"), name);
+        source = take_profile(&packs_root_dir(app_data).join("default"), name)?;
     }
+
+    // Цель валидируем до любых изменений: иначе ошибка на voiceprints оставит
+    // в пакете-цели нового человека и скопированные сниппеты.
+    let to_people_file = to_dir.join("people.json");
+    let mut to_people = read_people_file(&to_people_file)?;
+    let person_val = moved_person.unwrap_or_else(|| json!({"name": name, "role": "Участник"}));
+    upsert_person(&mut to_people, person_val)?;
+    let target_vp = match &source {
+        Some(source) => {
+            let to_vp_file = to_dir.join("voiceprints.json");
+            let mut to_profiles = vec![];
+            // Пространство — только из файлов: неизвестное остаётся пустым (поле
+            // не пишется), иначе миграция сочтёт пакет чужим и сотрёт отпечатки.
+            let mut to_space = String::new();
+            match fs::read_to_string(&to_vp_file) {
+                Ok(text) => {
+                    let v: Value = serde_json::from_str(&text)?;
+                    let (profiles, space) = voiceprint_parts(&v)?;
+                    to_profiles = profiles;
+                    to_space = space;
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
+            }
+            if !to_space.is_empty() && !source.space.is_empty() && to_space != source.space {
+                return Err(PacksError::Io(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!(
+                        "несовместимые пространства отпечатков: {} vs {}",
+                        source.space, to_space
+                    ),
+                )));
+            }
+            if to_space.is_empty() {
+                to_space = source.space.clone();
+            }
+            to_profiles
+                .retain(|p| !same_name(p.get("name").and_then(|x| x.as_str()).unwrap_or(""), name));
+            to_profiles.push(source.profile.clone());
+            Some((to_vp_file, voiceprints_v3(to_profiles, &to_space)))
+        }
+        None => None,
+    };
 
     // Сниппеты копируем, а не переносим: до успешной записи цели источник обязан
     // оставаться целым. Оригиналы уберём последним шагом.
@@ -199,44 +240,9 @@ pub fn move_person_pack(
         }
     }
 
-    let person_val = moved_person.unwrap_or_else(|| json!({"name": name, "role": "Участник"}));
-    add_person_to_pack(app_data, to_id, person_val)?;
-
-    if let Some(source) = &source {
-        let to_vp_file = to_dir.join("voiceprints.json");
-        let mut to_profiles = vec![];
-        // Пространство — только из файлов: неизвестное остаётся пустым (поле
-        // не пишется), иначе миграция сочтёт пакет чужим и сотрёт отпечатки.
-        let mut to_space = String::new();
-        match fs::read_to_string(&to_vp_file) {
-            Ok(text) => {
-                let v: Value = serde_json::from_str(&text)?;
-                if let Some(s) = v.get("embedding_space").and_then(|x| x.as_str()) {
-                    to_space = s.to_string();
-                }
-                if let Some(arr) = v.get("profiles").and_then(|x| x.as_array()) {
-                    to_profiles = arr.clone();
-                }
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error.into()),
-        }
-        if !to_space.is_empty() && !source.space.is_empty() && to_space != source.space {
-            return Err(PacksError::Io(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                format!(
-                    "несовместимые пространства отпечатков: {} vs {}",
-                    source.space, to_space
-                ),
-            )));
-        }
-        if to_space.is_empty() {
-            to_space = source.space.clone();
-        }
-        to_profiles
-            .retain(|p| !same_name(p.get("name").and_then(|x| x.as_str()).unwrap_or(""), name));
-        to_profiles.push(source.profile.clone());
-        write_json_atomic(&to_vp_file, &voiceprints_v3(to_profiles, &to_space))?;
+    write_json_atomic(&to_people_file, &to_people)?;
+    if let Some((to_vp_file, value)) = target_vp {
+        write_json_atomic(&to_vp_file, &value)?;
     }
 
     // Только теперь убираем из источника: сбой выше оставит дубликат, а не потерю.
@@ -276,7 +282,9 @@ mod tests {
                 "name": "Инженер 2",
                 "prototypes": [
                     {"id": "p1", "embedding": [], "snippet_relpath": absolute.to_string_lossy()},
-                    {"id": "p2", "embedding": [], "snippet_relpath": "../relative.txt"}
+                    {"id": "p2", "embedding": [], "snippet_relpath": "../relative.txt"},
+                    {"id": "p3", "embedding": [], "snippet_relpath": "manifest.json"},
+                    {"id": "p4", "embedding": [], "snippet_relpath": "voiceprints.json"}
                 ]
             })],
             "test-space-192d",
@@ -291,6 +299,12 @@ mod tests {
 
         assert!(absolute.exists());
         assert!(relative.exists());
+        let source_manifest = app.join("packs").join(&p1.id).join("manifest.json");
+        assert!(
+            serde_json::from_str::<Value>(&fs::read_to_string(&source_manifest).unwrap()).is_ok()
+        );
+        let source_vp = app.join("packs").join(&p1.id).join("voiceprints.json");
+        assert!(serde_json::from_str::<Value>(&fs::read_to_string(&source_vp).unwrap()).is_ok());
     }
 
     #[test]
@@ -337,6 +351,13 @@ mod tests {
                 .unwrap()
                 .contains("Инженер 3"),
             "сбой на цели не должен вырезать человека из источника"
+        );
+        let target_people = app.join("packs").join(&p2.id).join("people.json");
+        assert!(
+            !fs::read_to_string(&target_people)
+                .unwrap()
+                .contains("Инженер 3"),
+            "сбой валидации не должен добавлять человека в цель"
         );
     }
 

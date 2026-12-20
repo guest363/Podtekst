@@ -65,8 +65,8 @@ export const closeTranscript = (): void => {
   }
 }
 
-export const initRouting = (): void => {
-  if (typeof window === 'undefined') return
+export const initRouting = (): (() => void) => {
+  if (typeof window === 'undefined') return () => {}
 
   const syncFromHash = () => {
     const hash = window.location.hash
@@ -108,6 +108,10 @@ export const initRouting = (): void => {
   window.addEventListener('hashchange', syncFromHash)
   window.addEventListener('popstate', syncFromHash)
   syncFromHash()
+  return () => {
+    window.removeEventListener('hashchange', syncFromHash)
+    window.removeEventListener('popstate', syncFromHash)
+  }
 }
 
 type Handler = (data?: unknown) => void

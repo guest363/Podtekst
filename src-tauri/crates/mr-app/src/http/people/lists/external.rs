@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use mr_packs as packs;
 use serde_json::json;
 
-use super::super::transcript_names::rename_voiceprint_names;
+use super::super::transcript_names::rename_voiceprint_names_scoped;
 use super::super::{lock_people, lock_voiceprints};
 use super::packs::{people_json_files, resolve_target_pack};
 use crate::config::app_data_dir;
@@ -101,11 +101,31 @@ pub(crate) fn update_people(
     from_pack_id: Option<&str>,
 ) -> bool {
     let _people = lock_people();
+    let clean_target = target_pack_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let clean_from = from_pack_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let scoped_ids: Option<Vec<String>> = match (&clean_target, &clean_from) {
+        (Some(target_id), from) => {
+            let from_pack = from
+                .clone()
+                .unwrap_or_else(|| resolve_target_pack(old, None));
+            let mut ids = vec![from_pack, target_id.clone()];
+            ids.sort();
+            ids.dedup();
+            Some(ids)
+        }
+        (None, Some(from_pack)) => Some(vec![from_pack.clone()]),
+        (None, None) => None,
+    };
     let mut moved = false;
-    if let Some(target_id) = target_pack_id.filter(|s| !s.trim().is_empty()) {
-        let from_pack = from_pack_id
-            .filter(|s| !s.trim().is_empty())
-            .map(|s| s.to_string())
+    if let Some(target_id) = clean_target.as_deref() {
+        let from_pack = clean_from
+            .clone()
             .unwrap_or_else(|| resolve_target_pack(old, None));
         if from_pack != target_id {
             let move_res = {
@@ -114,18 +134,14 @@ pub(crate) fn update_people(
             };
             if let Err(e) = move_res {
                 crate::note!(
-                    "[warn] move_person_pack {old} from {from_pack} to {target_id}: {e:?}"
+                    "[warn] move_person_pack {} from {} to {}: {}",
+                    crate::logging::speaker_token(old),
+                    from_pack,
+                    target_id,
+                    e
                 );
                 // Ошибка переноса прерывает операцию: иначе очистка дублей ниже удалит контакт везде.
                 return false;
-            }
-            // Гарантируем отсутствие дублей в остальных пакетах
-            if let Ok(all_packs) = packs::list_packs(&app_data_dir()) {
-                for p_info in all_packs {
-                    if p_info.id != target_id {
-                        let _ = packs::remove_person_from_pack(&app_data_dir(), &p_info.id, old);
-                    }
-                }
             }
             let mut ext = load_external_people();
             let before = ext.len();
@@ -136,8 +152,22 @@ pub(crate) fn update_people(
             moved = true;
         }
     }
+    let files: Vec<std::path::PathBuf> = match &scoped_ids {
+        Some(ids) => {
+            let root = packs::packs_root_dir(&app_data_dir());
+            let mut files: Vec<_> = ids
+                .iter()
+                .map(|id| root.join(id).join("people.json"))
+                .filter(|path| path.is_file())
+                .collect();
+            files.sort();
+            files.dedup();
+            files
+        }
+        None => people_json_files(),
+    };
     let mut found = moved;
-    for file in people_json_files() {
+    for file in files {
         let Some(mut list) = read_people_list(&file) else {
             continue;
         };
@@ -179,7 +209,7 @@ pub(crate) fn update_people(
         save_external_people(&ext);
     }
     if found && !same_name(old, new_name) {
-        rename_voiceprint_names(old, new_name);
+        rename_voiceprint_names_scoped(old, new_name, scoped_ids.as_deref());
     }
     found
 }

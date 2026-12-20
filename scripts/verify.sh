@@ -60,25 +60,27 @@ fi
 
 # Во время правок P11 должен видеть рабочее дерево, в pre-push — диапазон пуша:
 # иначе пустой diff скрывает отправляемое, а upstream — локальные правки.
-p11_ref() {
+p11_refs() {
   if [ -n "${MR_P11_REF:-}" ]; then
-    printf '%s' "$MR_P11_REF"
+    printf '%s\n' "$MR_P11_REF"
     return 0
+  fi
+  local found=0
+  if upstream="$(git rev-parse --abbrev-ref --symbolic-full-name '@{u}' 2>/dev/null)"; then
+    printf '%s\n' "$upstream...HEAD"
+    found=1
+  elif git rev-parse --verify --quiet origin/main >/dev/null; then
+    printf '%s\n' 'origin/main...HEAD'
+    found=1
   fi
   if [ -n "$(git status --porcelain)" ]; then
-    printf 'HEAD'
-    return 0
+    printf '%s\n' 'HEAD'
+    found=1
   fi
-  if upstream="$(git rev-parse --abbrev-ref --symbolic-full-name '@{u}' 2>/dev/null)"; then
-    printf '%s...HEAD' "$upstream"
-    return 0
+  if [ "$found" -eq 0 ]; then
+    printf 'P11: нет upstream и origin/main — видны только незакоммиченные правки.\n' >&2
+    printf '%s\n' 'HEAD'
   fi
-  if git rev-parse --verify --quiet origin/main >/dev/null; then
-    printf 'origin/main...HEAD'
-    return 0
-  fi
-  printf 'P11: нет upstream и origin/main — видны только незакоммиченные правки.\n' >&2
-  printf 'HEAD'
 }
 
 run() {
@@ -93,7 +95,13 @@ for step in "${steps[@]}"; do
     test) run cargo test --workspace --locked --manifest-path src-tauri/Cargo.toml ;;
     tauri) run cargo clippy -p mr-app --features tauri-ui --all-targets --locked --manifest-path src-tauri/Cargo.toml -- -D warnings ;;
     ui) run bash scripts/check-frontend.sh ;;
-    p11) run scripts/p11-diff.sh --check "$(p11_ref)" ;;
+    p11)
+      status=0
+      while IFS= read -r ref; do
+        run scripts/p11-diff.sh --check "$ref" || status=1
+      done < <(p11_refs)
+      [ "$status" -eq 0 ] || exit "$status"
+      ;;
     docs) run scripts/ai-docs-check.sh ;;
   esac
 done

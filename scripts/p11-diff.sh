@@ -117,7 +117,8 @@ esac
 
 changed="$(git diff --unified=0 "$ref" -- . ':!ui/web/static' ':!scripts/p11-diff.sh' ':!*.md' || exit 2)"
 # Срезаем URL до поиска `//`/`#`, чтобы строка с адресом и комментарием не ускользала.
-tracked_comments="$(printf '%s\n' "$changed" | grep "^+" | grep -v "^+++" \
+tracked_comments="$(printf '%s\n' "$changed" | grep "^+" \
+  | grep -vE '^\+\+\+ (([ab]/)|/dev/null)' \
   | grep -vE "$exclude_re" | sed -E "s|$url_re||g" | grep -E "$comment_re" || true)"
 
 # Новые (untracked) файлы в diff не попадают: ровно их агент и создаёт.

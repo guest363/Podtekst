@@ -78,12 +78,28 @@ pub fn start_stream(
     };
     // P12: путь записи — пользовательские данные, в stderr его не печатаем.
     eprintln!("[WASAPI] {kind_name}: устройство выбрано");
-    CaptureStream::spawn(path.to_path_buf(), move |path, level, stop| {
+    let (start_tx, start_rx) = std::sync::mpsc::sync_channel::<Result<()>>(1);
+    let stream = CaptureStream::spawn(path.to_path_buf(), move |path, level, stop| {
         let path = path.to_path_buf();
-        if let Err(e) = run_capture(kind, &endpoint_id, &path, level, stop, rate) {
-            eprintln!("[WASAPI] захват прерван: {e}");
+        if let Err(e) = run_capture(kind, &endpoint_id, &path, level, stop, rate, &start_tx) {
+            let message = e.to_string();
+            let _ = start_tx.try_send(Err(AudioError::Record(message.clone())));
+            eprintln!("[WASAPI] захват прерван: {message}");
         }
-    })
+    })?;
+    match start_rx.recv_timeout(Duration::from_secs(5)) {
+        Ok(Ok(())) => Ok(stream),
+        Ok(Err(e)) => {
+            drop(stream);
+            Err(e)
+        }
+        Err(_) => {
+            drop(stream);
+            Err(AudioError::Record(
+                "WASAPI не подтвердил запуск записи за 5 секунд".to_string(),
+            ))
+        }
+    }
 }
 
 fn resolve_endpoint_id(kind: StreamKind, device: Option<&str>) -> Result<String> {
@@ -136,9 +152,10 @@ fn run_capture(
     level: &Arc<LevelMeter>,
     stop: &AtomicBool,
     out_rate: u32,
+    start_tx: &std::sync::mpsc::SyncSender<Result<()>>,
 ) -> Result<()> {
     let com_owned = com_init();
-    let res = capture_loop(kind, endpoint_id, path, level, stop, out_rate);
+    let res = capture_loop(kind, endpoint_id, path, level, stop, out_rate, start_tx);
     if com_owned {
         unsafe { CoUninitialize() };
     }
@@ -152,6 +169,7 @@ fn capture_loop(
     level: &Arc<LevelMeter>,
     stop: &AtomicBool,
     out_rate: u32,
+    start_tx: &std::sync::mpsc::SyncSender<Result<()>>,
 ) -> Result<()> {
     unsafe {
         let en: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
@@ -199,6 +217,11 @@ fn capture_loop(
         let mut written: u64 = 0;
         let started = Instant::now();
         let mut io_error: Option<std::io::Error> = None;
+        let _ = start_tx.try_send(Ok(()));
+        let mut interleaved = Vec::new();
+        let mut mono = Vec::new();
+        let mut resampled = Vec::new();
+        let silence = vec![0.0f32; out_rate.max(1) as usize];
 
         while !stop.load(Ordering::Relaxed) && io_error.is_none() {
             // Все пакеты, накопившиеся за последние 10 мс.
@@ -219,16 +242,26 @@ fn capture_loop(
                     break;
                 }
                 let silent = flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32 != 0;
-                let interleaved = read_frames(data, frames, channels, sample_format, silent);
+                read_frames(
+                    data,
+                    frames,
+                    channels,
+                    sample_format,
+                    silent,
+                    &mut interleaved,
+                );
                 let _ = capture.ReleaseBuffer(frames);
-                let mono = downmix(&interleaved, channels);
-                let out = match resampler.as_mut() {
-                    Some(r) => r.push(&mono),
-                    None => mono,
+                downmix(&interleaved, channels, &mut mono);
+                let out: &[f32] = match resampler.as_mut() {
+                    Some(r) => {
+                        r.push_into(&mono, &mut resampled);
+                        &resampled
+                    }
+                    None => &mono,
                 };
                 if !out.is_empty() {
-                    level.update(&out);
-                    if let Err(e) = writer.write_samples(&out) {
+                    level.update(out);
+                    if let Err(e) = writer.write_samples(out) {
                         io_error = Some(e);
                         break;
                     }
@@ -240,10 +273,10 @@ fn capture_loop(
                 let expected = (started.elapsed().as_secs_f64() * f64::from(out_rate)) as u64;
                 let deficit = expected.saturating_sub(written);
                 if deficit > u64::from(out_rate) / 20 {
-                    let n = deficit.min(u64::from(out_rate)) as usize;
-                    let silence = vec![0.0f32; n];
-                    level.update(&silence);
-                    if let Err(e) = writer.write_samples(&silence) {
+                    let n = (deficit.min(u64::from(out_rate)) as usize).min(silence.len());
+                    let silence = &silence[..n];
+                    level.update(silence);
+                    if let Err(e) = writer.write_samples(silence) {
                         io_error = Some(e);
                     } else {
                         written += n as u64;
@@ -253,6 +286,15 @@ fn capture_loop(
             std::thread::sleep(Duration::from_millis(10));
         }
 
+        if let Some(r) = resampler.as_mut() {
+            r.flush_into(&mut resampled);
+            if !resampled.is_empty() {
+                level.update(&resampled);
+                if let Err(e) = writer.write_samples(&resampled) {
+                    io_error.get_or_insert(e);
+                }
+            }
+        }
         let _ = client.Stop();
         let _ = writer.flush();
         if let Some(e) = io_error {
@@ -270,29 +312,40 @@ unsafe fn read_frames(
     channels: u16,
     format: SampleFormat,
     silent: bool,
-) -> Vec<f32> {
+    out: &mut Vec<f32>,
+) {
     let n = frames as usize * channels as usize;
+    out.clear();
     if silent || data.is_null() {
-        return vec![0.0; n];
+        out.resize(n, 0.0);
+        return;
     }
     match format {
-        SampleFormat::F32 => std::slice::from_raw_parts(data as *const f32, n).to_vec(),
-        SampleFormat::I16 => std::slice::from_raw_parts(data as *const i16, n)
-            .iter()
-            .map(|&x| f32::from(x) / 32768.0)
-            .collect(),
+        SampleFormat::F32 => {
+            out.extend_from_slice(std::slice::from_raw_parts(data as *const f32, n));
+        }
+        SampleFormat::I16 => {
+            out.extend(
+                std::slice::from_raw_parts(data as *const i16, n)
+                    .iter()
+                    .map(|&x| f32::from(x) / 32768.0),
+            );
+        }
     }
 }
 
-fn downmix(interleaved: &[f32], channels: u16) -> Vec<f32> {
+fn downmix(interleaved: &[f32], channels: u16, out: &mut Vec<f32>) {
     let ch = channels.max(1) as usize;
+    out.clear();
     if ch == 1 {
-        return interleaved.to_vec();
+        out.extend_from_slice(interleaved);
+        return;
     }
-    interleaved
-        .chunks(ch)
-        .map(|frame| frame.iter().sum::<f32>() / ch as f32)
-        .collect()
+    out.extend(
+        interleaved
+            .chunks(ch)
+            .map(|frame| frame.iter().sum::<f32>() / ch as f32),
+    );
 }
 
 unsafe fn parse_format(pwfx: *mut WAVEFORMATEX) -> (u32, u16, Option<SampleFormat>) {

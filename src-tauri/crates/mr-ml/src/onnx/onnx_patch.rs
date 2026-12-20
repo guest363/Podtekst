@@ -189,7 +189,7 @@ fn count_graph_refs<'a>(fields: &[Field<'a>], refs: &mut HashMap<&'a str, usize>
                     *refs.entry(str_field(&nf)?).or_default() += 1;
                 } else if nf.num == 5 && nf.wire_type == 2 {
                     for af in parse_fields(nf.payload)? {
-                        if (af.num == 6 || af.num == 8) && af.wire_type == 2 {
+                        if (af.num == 6 || af.num == 11) && af.wire_type == 2 {
                             count_graph_refs(&parse_fields(af.payload)?, refs)?;
                         }
                     }

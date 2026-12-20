@@ -3,7 +3,10 @@ use std::fmt::Write as _;
 use std::path::Path;
 
 use crate::manifest::Manifest;
-use crate::metrics::{clip_metrics, summarize, words_of, ClipMetrics, ClipResult, Summary};
+use crate::metrics::{
+    clip_metrics_with_vocab, normalize_engine, summarize, words_of, ClipMetrics, ClipResult,
+    Summary, Vocabulary,
+};
 
 fn vocabulary_key(items: &[String]) -> BTreeSet<String> {
     items
@@ -189,14 +192,47 @@ fn render_report(summary: &[Summary], failures: usize, records: usize) -> String
 }
 
 pub fn score(run: &Path, manifest: &Manifest, report: Option<&Path>) -> Result<(), String> {
+    score_inner(run, manifest, report, None)
+}
+
+pub fn score_selected(
+    run: &Path,
+    manifest: &Manifest,
+    report: Option<&Path>,
+    variants: &[String],
+) -> Result<(), String> {
+    score_inner(run, manifest, report, Some(variants))
+}
+
+fn score_inner(
+    run: &Path,
+    manifest: &Manifest,
+    report: Option<&Path>,
+    only_variants: Option<&[String]>,
+) -> Result<(), String> {
+    let vocabulary = Vocabulary::new(&manifest.vocabulary);
+    let expected_key = vocabulary_key(&manifest.vocabulary);
     let mut metrics = Vec::new();
     let mut failures = Vec::new();
     let mut records = 0usize;
-    for entry in std::fs::read_dir(run).map_err(|error| format!("{}: {error}", run.display()))? {
-        let entry = entry.map_err(|error| error.to_string())?;
+    let mut entries: Vec<_> = std::fs::read_dir(run)
+        .map_err(|error| format!("{}: {error}", run.display()))?
+        .map(|entry| entry.map_err(|error| error.to_string()))
+        .collect::<Result<Vec<_>, _>>()?;
+    entries.sort_by_key(|entry| entry.file_name());
+    for entry in entries {
         let variant_dir = entry.path();
         if !variant_dir.is_dir() {
             continue;
+        }
+        if let Some(only) = only_variants {
+            let name = entry.file_name();
+            if !only
+                .iter()
+                .any(|variant| variant.as_str() == name.to_string_lossy())
+            {
+                continue;
+            }
         }
         let raw_path = variant_dir.join("raw.json");
         if !raw_path.is_file() {
@@ -208,6 +244,8 @@ pub fn score(run: &Path, manifest: &Manifest, report: Option<&Path>) -> Result<(
             .map_err(|error| format!("{}: {error}", raw_path.display()))?;
         records += results.len();
         for result in results {
+            let mut result = result;
+            result.engine = normalize_engine(&result.engine);
             if result.exit_code != 0 || !result.error.is_empty() {
                 failures.push(result);
                 continue;
@@ -229,16 +267,22 @@ pub fn score(run: &Path, manifest: &Manifest, report: Option<&Path>) -> Result<(
                     continue;
                 }
             }
-            if result.variant != "off"
-                && vocabulary_key(&result.hotwords_applied) != vocabulary_key(&manifest.vocabulary)
-            {
+            if result.variant == "off" {
+                if !vocabulary_key(&result.hotwords_applied).is_empty() {
+                    failures.push(ClipResult {
+                        error: "off variant applied hotwords".to_string(),
+                        ..result
+                    });
+                    continue;
+                }
+            } else if vocabulary_key(&result.hotwords_applied) != expected_key {
                 failures.push(ClipResult {
                     error: "hotwords_applied mismatch".to_string(),
                     ..result
                 });
                 continue;
             }
-            match clip_metrics(&result, &manifest.vocabulary) {
+            match clip_metrics_with_vocab(&result, &vocabulary) {
                 Ok(row) => metrics.push(row),
                 Err(error) => failures.push(ClipResult { error, ..result }),
             }

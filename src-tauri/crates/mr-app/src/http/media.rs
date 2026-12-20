@@ -890,6 +890,9 @@ fn wav_byte_snippet(path: &Path, start: f64, end: f64, channel: Option<usize>) -
     let got = file.read(&mut head).unwrap_or(0);
     head.truncate(got);
     let info = parse_wav_header(&head)?;
+    if info.audio_format != 1 {
+        return None;
+    }
     let channel = channel.filter(|ch| *ch < info.channels as usize);
     if info.rate > MAX_SNIPPET_RATE || info.channels > MAX_SNIPPET_CHANNELS {
         return None;
@@ -951,7 +954,7 @@ pub(super) fn build_wav_snippet(
             let got = f.read(&mut head).unwrap_or(0);
             head.truncate(got);
             if let Some(info) = parse_wav_header(&head) {
-                if matches!(info.audio_format, 1 | 3) {
+                if info.audio_format == 1 {
                     return None;
                 }
             }

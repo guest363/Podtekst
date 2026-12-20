@@ -54,7 +54,7 @@ pub(super) fn refine_channel_turns(
             vad_probs,
             segmentation,
         };
-        refine_short_sentences(utterances, samples, &centroids, sup, ext);
+        refine_short_sentences(utterances, samples, &centroids, sup, ext, voice_runs);
     }
     align_switch_boundaries(utterances, voice_runs);
 }
@@ -358,6 +358,7 @@ fn refine_short_sentences(
     centroids: &HashMap<&str, &[f64]>,
     sup: SpeechSupport<'_>,
     extractor: &mut EmbeddingExtractor,
+    voice_runs: &[Utterance],
 ) {
     let mut utt_spans = Vec::with_capacity(utterances.len());
     let mut cands = Vec::new();
@@ -373,6 +374,12 @@ fn refine_short_sentences(
                 VadMode::Strict
             };
             for (i, sp) in spans.iter().enumerate() {
+                let near_other_voice = voice_runs.iter().any(|run| {
+                    run.speaker != u.speaker && run.end > sp.1 .0 && run.start < sp.1 .1
+                });
+                if !near_other_voice {
+                    continue;
+                }
                 let win = span_window(&spans, i, u.start, u.end);
                 if let Some(audio) = extract_short_clean_audio(samples, sp.1, win, sup, vad_mode) {
                     cands.push((u_idx, i, sp.1, sp.2, audio));
@@ -422,7 +429,14 @@ fn refine_short_sentences(
         if spans.iter().all(|s| s.3.is_none()) {
             out.push(u);
         } else if spans.len() == 1 {
-            u.speaker = spans.pop().and_then(|s| s.3).unwrap_or(u.speaker);
+            let new_speaker = spans
+                .pop()
+                .and_then(|s| s.3)
+                .unwrap_or_else(|| u.speaker.clone());
+            if new_speaker != u.speaker {
+                u.speaker = new_speaker;
+                u.silhouette = 0.0;
+            }
             out.push(u);
         } else {
             let mut i = 0;
@@ -441,6 +455,9 @@ fn refine_short_sentences(
                     words,
                     ..u.clone()
                 };
+                if seg.speaker != u.speaker {
+                    seg.silhouette = 0.0;
+                }
                 if i > 0 || seg.speaker != u.speaker {
                     seg.start = lo;
                 }

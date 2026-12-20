@@ -61,7 +61,7 @@ fn bounded_block_list(item_rule: &str, min_items: usize, max_items: usize) -> St
 
 fn push_common_json_primitives(out: &mut String) {
     out.push_str("opt-str ::= \"null\" | string\n");
-    out.push_str("int-list ::= \"[\" int (\",\" sp int)? (\",\" sp int)? \"]\"\n");
+    out.push_str("int-list ::= \"[\" (int (\",\" sp int)? (\",\" sp int)?)? \"]\"\n");
     out.push_str("nl ::= \"\\n\"?\n");
     out.push_str("sp ::= \" \"?\n");
     push_json_string_and_int(out);
@@ -326,7 +326,7 @@ fn build_synthesis_grammar(
         ));
     }
     if !single_pass {
-        let refs_list = bounded_list_with("event-ref", 1, 3, "\",\" sp", "");
+        let refs_list = bounded_list_with("event-ref", 0, 3, "\",\" sp", "");
         out.push_str(&format!("ref-list ::= {refs_list}\n"));
         out.push_str("event-ref ::= \"\\\"E\" [0-9] [0-9] \"\\\"\"\n");
     }

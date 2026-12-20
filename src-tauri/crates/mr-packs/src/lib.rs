@@ -31,7 +31,9 @@ pub type Result<T> = std::result::Result<T, PacksError>;
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct PackManifest {
+    #[serde(default)]
     pub id: String,
+    #[serde(default)]
     pub name: String,
     #[serde(default = "default_version")]
     pub version: u32,
@@ -173,15 +175,20 @@ pub(crate) fn validate_pack_id(pack_id: &str) -> Result<&str> {
 }
 
 /// Путь сниппета из `voiceprints.json` (в том числе импортированного пакета):
-/// только относительный путь из обычных компонентов.
+/// только `snippets/<name>.wav`, иначе профиль мог бы сослаться на служебные файлы пакета.
 pub(crate) fn safe_snippet_rel(rel: &str) -> Option<&Path> {
     let path = Path::new(rel);
-    if rel.is_empty()
-        || path.is_absolute()
-        || path
-            .components()
-            .any(|c| !matches!(c, Component::Normal(_)))
-    {
+    let mut parts = path.components();
+    let Some(Component::Normal(dir)) = parts.next() else {
+        return None;
+    };
+    if dir != "snippets" {
+        return None;
+    }
+    if !matches!(parts.next(), Some(Component::Normal(_))) || parts.next().is_some() {
+        return None;
+    }
+    if path.extension() != Some(std::ffi::OsStr::new("wav")) {
         return None;
     }
     Some(path)
@@ -224,6 +231,36 @@ pub(crate) fn write_json_atomic<T: serde::Serialize>(path: &Path, value: &T) -> 
         return Err(err);
     }
     Ok(())
+}
+
+/// Разбор `voiceprints.json` (v3-объект или legacy-массив профилей) в профили и пространство.
+pub(crate) fn voiceprint_parts(vp: &serde_json::Value) -> Result<(Vec<serde_json::Value>, String)> {
+    match vp {
+        serde_json::Value::Array(items) => {
+            let profiles = items.iter().filter(|x| x.is_object()).cloned().collect();
+            Ok((profiles, String::new()))
+        }
+        serde_json::Value::Object(_) => {
+            let space = vp
+                .get("embedding_space")
+                .and_then(|s| s.as_str())
+                .unwrap_or_default()
+                .to_string();
+            let profiles = match vp.get("profiles") {
+                None | Some(serde_json::Value::Null) => Vec::new(),
+                Some(serde_json::Value::Array(items)) => {
+                    items.iter().filter(|x| x.is_object()).cloned().collect()
+                }
+                Some(_) => {
+                    return Err(PacksError::Other(
+                        "voiceprints.json: profiles должен быть массивом".to_string(),
+                    ))
+                }
+            };
+            Ok((profiles, space))
+        }
+        _ => Err(PacksError::Other("voiceprints.json повреждён".to_string())),
+    }
 }
 
 /// Отпечатки сразу в каноническом формате v3. Пространство пишем только когда
@@ -297,6 +334,22 @@ mod tests {
             .filter_map(|e| e.ok())
             .any(|e| e.file_name().to_string_lossy().ends_with(".tmp"));
         assert!(!has_tmp, "после записи не должно оставаться .tmp");
+    }
+
+    #[test]
+    fn snippet_rel_only_allows_snippets_wav() {
+        assert!(safe_snippet_rel("snippets/a.wav").is_some());
+        for bad in [
+            "manifest.json",
+            "people.json",
+            "voiceprints.json",
+            "snippets/../a.wav",
+            "snippets/a.txt",
+            "other/a.wav",
+            "snippets/sub/a.wav",
+        ] {
+            assert!(safe_snippet_rel(bad).is_none(), "{bad}");
+        }
     }
 
     #[test]

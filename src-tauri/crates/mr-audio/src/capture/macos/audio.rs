@@ -239,31 +239,28 @@ impl CoreAudioCapture {
         })
     }
 
-    fn run(&mut self, path: &Path, level: &LevelMeter, stop: &AtomicBool) {
-        let mut writer = match RawWriter::create(path) {
-            Ok(w) => w,
-            Err(e) => {
-                eprintln!("Не удалось создать файл записи: {e}");
-                return;
-            }
-        };
+    fn run(&mut self, mut writer: RawWriter, level: &LevelMeter, stop: &AtomicBool) {
         let mut resampler = StreamingResampler::new(self.source_rate, self.target_rate);
         let mut io_error: Option<std::io::Error> = None;
+        let mut resampled = Vec::new();
         while !stop.load(Ordering::Relaxed) {
             match self.rx.recv_timeout(Duration::from_millis(100)) {
                 Ok(samples) => {
                     if samples.is_empty() {
                         continue;
                     }
-                    let samples = match resampler.as_mut() {
-                        Some(r) => r.push(&samples),
-                        None => samples,
+                    let out: &[f32] = match resampler.as_mut() {
+                        Some(r) => {
+                            r.push_into(&samples, &mut resampled);
+                            &resampled
+                        }
+                        None => &samples,
                     };
-                    if samples.is_empty() {
+                    if out.is_empty() {
                         continue;
                     }
-                    level.update(&samples);
-                    if let Err(e) = writer.write_samples(&samples) {
+                    level.update(out);
+                    if let Err(e) = writer.write_samples(out) {
                         io_error.get_or_insert(e);
                         break;
                     }
@@ -283,18 +280,33 @@ impl CoreAudioCapture {
                 let _ = AudioComponentInstanceDispose(unit);
             }
         }
-        while let Ok(samples) = self.rx.try_recv() {
-            if !samples.is_empty() {
-                let samples = match resampler.as_mut() {
-                    Some(r) => r.push(&samples),
-                    None => samples,
-                };
-                if !samples.is_empty() {
-                    level.update(&samples);
-                    let _ = writer.write_samples(&samples);
+        let mut drain = |samples: &[f32]| {
+            if samples.is_empty() {
+                return;
+            }
+            let out: &[f32] = match resampler.as_mut() {
+                Some(r) => {
+                    r.push_into(samples, &mut resampled);
+                    &resampled
                 }
+                None => samples,
+            };
+            if !out.is_empty() {
+                level.update(out);
+                let _ = writer.write_samples(out);
+            }
+        };
+        while let Ok(samples) = self.rx.try_recv() {
+            drain(&samples);
+        }
+        if let Some(r) = resampler.as_mut() {
+            r.flush_into(&mut resampled);
+            if !resampled.is_empty() {
+                level.update(&resampled);
+                let _ = writer.write_samples(&resampled);
             }
         }
+        drop(drain);
         let _ = writer.flush();
         if let Some(e) = io_error {
             eprintln!("Ошибка диска при записи звука: {e}");
@@ -319,10 +331,15 @@ pub fn start_stream(
         CaptureStream::spawn(
             path.clone(),
             move |path, level, stop| match CoreAudioCapture::open(device, rate) {
-                Ok(mut capture) => {
-                    let _ = start_tx.try_send(Ok(()));
-                    capture.run(path, level, stop);
-                }
+                Ok(mut capture) => match RawWriter::create(path) {
+                    Ok(writer) => {
+                        let _ = start_tx.try_send(Ok(()));
+                        capture.run(writer, level, stop);
+                    }
+                    Err(e) => {
+                        let _ = start_tx.try_send(Err(format!("не создан файл записи: {e}")));
+                    }
+                },
                 Err(e) => {
                     let _ = start_tx.try_send(Err(e));
                 }

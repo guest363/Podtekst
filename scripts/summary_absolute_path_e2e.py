@@ -187,6 +187,7 @@ def prepare_data(base: Path, fake: bool) -> tuple[Path, Path | None]:
 def running_app(binary: Path, data: Path, enabled: bool, fake: bool, model: Path | None):
     port = free_port()
     env = os.environ.copy()
+    env.pop("PODTEKST_DATA_DIR", None)
     env["MEETING_RECORDER_DATA_DIR"] = str(data)
     env["PODTEKST_SUMMARY_ENABLED"] = "1" if enabled else "0"
     if fake:

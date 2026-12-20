@@ -1,7 +1,8 @@
 use std::collections::{BTreeMap, HashMap};
 
 use super::{
-    median, percentile, vowels, Monologue, Navigation, Span, SpeakerMetrics, Totals, Turn,
+    median, merge_spans, percentile, vowels, Monologue, Navigation, Span, SpeakerMetrics, Totals,
+    Turn,
 };
 
 const MONOLOGUE_GAP_SEC: f64 = 1.5;
@@ -39,7 +40,8 @@ pub fn compute(turns: &[Turn], duration_sec: f64, names: &HashMap<String, String
     let mut sorted: Vec<&Turn> = turns.iter().filter(|t| t.end > t.start).collect();
     sorted.sort_by(|a, b| a.start.total_cmp(&b.start));
 
-    let merged = merge_intervals(&sorted);
+    let speech_spans: Vec<(f64, f64)> = sorted.iter().map(|turn| (turn.start, turn.end)).collect();
+    let merged = merge_spans(speech_spans);
     let speech_sec: f64 = merged.iter().map(|(a, b)| b - a).sum();
     let duration_sec = sorted
         .iter()
@@ -125,10 +127,9 @@ pub fn compute(turns: &[Turn], duration_sec: f64, names: &HashMap<String, String
             .iter()
             .rev()
             .take(SCAN_BACK)
-            .find(|candidate| {
-                candidate.speaker != current.speaker && candidate.end <= current.start
-            });
-        let Some(previous) = previous else {
+            .filter(|candidate| candidate.end <= current.start)
+            .max_by(|a, b| a.end.total_cmp(&b.end));
+        let Some(previous) = previous.filter(|p| p.speaker != current.speaker) else {
             continue;
         };
         let gap = current.start - previous.end;
@@ -329,21 +330,22 @@ fn overlap_stats(turns: &[&Turn]) -> (f64, HashMap<String, f64>) {
 
 fn count_fillers(text: &str) -> usize {
     const FILLERS: [&str; 4] = ["э", "ээ", "мм", "ну"];
-    let tokens: Vec<String> = text
-        .to_lowercase()
+    let lowered = text.to_lowercase();
+    let mut count = 0;
+    let mut previous = "";
+    for token in lowered
         .split(|c: char| !c.is_alphanumeric())
         .filter(|token| !token.is_empty())
-        .map(str::to_string)
-        .collect();
-    let single = tokens
-        .iter()
-        .filter(|token| FILLERS.contains(&token.as_str()))
-        .count();
-    let phrases = tokens
-        .windows(2)
-        .filter(|pair| pair == &["как", "бы"])
-        .count();
-    single + phrases
+    {
+        if FILLERS.contains(&token) {
+            count += 1;
+        }
+        if previous == "как" && token == "бы" {
+            count += 1;
+        }
+        previous = token;
+    }
+    count
 }
 
 fn union_len(mut spans: Vec<(f64, f64)>) -> f64 {
@@ -364,17 +366,6 @@ fn union_len(mut spans: Vec<(f64, f64)>) -> f64 {
         total += right - left;
     }
     total
-}
-
-fn merge_intervals(turns: &[&Turn]) -> Vec<(f64, f64)> {
-    let mut out: Vec<(f64, f64)> = Vec::new();
-    for turn in turns {
-        match out.last_mut() {
-            Some(last) if turn.start <= last.1 => last.1 = last.1.max(turn.end),
-            _ => out.push((turn.start, turn.end)),
-        }
-    }
-    out
 }
 
 #[cfg(test)]
@@ -425,6 +416,33 @@ mod tests {
         assert!((pause.end - 9.0).abs() < 1e-9);
         assert_eq!(result.totals.dead_air_n, 1);
         assert!((result.totals.dead_air_max_sec.unwrap() - 6.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn latency_uses_latest_ended_turn_before_current() {
+        let turns = [
+            turn(0.0, 1.0, "A"),
+            turn(1.2, 2.0, "B"),
+            turn(2.1, 3.0, "A"),
+            turn(3.1, 4.0, "A"),
+        ];
+        let result = compute(&turns, 4.0, &HashMap::new());
+        let a = result.speakers.iter().find(|s| s.id == "A").unwrap();
+        assert_eq!(a.response_latency_n, 1);
+        assert!((a.response_latency_ms_median.unwrap() - 100.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn latency_skips_long_turn_that_ended_last() {
+        let turns = [
+            turn(0.0, 10.0, "A"),
+            turn(1.0, 2.0, "B"),
+            turn(11.0, 12.0, "C"),
+        ];
+        let result = compute(&turns, 12.0, &HashMap::new());
+        let c = result.speakers.iter().find(|s| s.id == "C").unwrap();
+        assert_eq!(c.response_latency_n, 1);
+        assert!((c.response_latency_ms_median.unwrap() - 1000.0).abs() < 1e-6);
     }
 
     #[test]

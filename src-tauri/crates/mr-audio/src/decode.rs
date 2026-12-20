@@ -38,9 +38,7 @@ fn push_interleaved_frames(
     *rem_pre_skip -= skip;
     for frame in samples.chunks(stride).take(frames).skip(skip) {
         for (c, ch) in chans.iter_mut().enumerate() {
-            ch.push(sanitize_sample(
-                frame.get(c % stride).copied().unwrap_or(0.0),
-            ));
+            ch.push(sanitize_sample(frame.get(c).copied().unwrap_or(0.0)));
         }
     }
 }
@@ -88,13 +86,17 @@ fn decode_symphonia_channels(
         .ok_or_else(|| {
             AudioError::Other("в файле неизвестная частота дискретизации".to_string())
         })?;
-    let n_ch = codec_params
-        .channels
-        .map(|c| c.count())
-        .unwrap_or(2)
-        .clamp(1, MAX_CHANNELS);
+    let is_opus = codec_params.codec == CODEC_TYPE_OPUS;
+    let header_channels = codec_params.channels.map(|c| c.count());
+    if header_channels.is_some_and(|c| c == 0 || c > MAX_CHANNELS) {
+        return Err(AudioError::Other(format!(
+            "неподдерживаемое число каналов: {}",
+            header_channels.unwrap_or_default()
+        )));
+    }
+    let n_ch = header_channels.unwrap_or(if is_opus { 2 } else { 1 });
     // OGG/Opus: symphonia отдаёт пакеты, но своего декодера Opus в 0.5 нет.
-    let mut opus = if codec_params.codec == CODEC_TYPE_OPUS {
+    let mut opus = if is_opus {
         Some(
             OpusDecoder::new(src_rate, n_ch)
                 .map_err(|e| AudioError::Other(format!("opus: {e}")))?,
@@ -172,6 +174,7 @@ fn decode_symphonia_channels(
             .try_reserve(hint)
             .map_err(|e| AudioError::Other(format!("нет памяти под аудио: {e}")))?;
     }
+    let mut channels_fixed = is_opus;
     // Буферы вне цикла: аллокация на каждый пакет — это тысячи malloc на файл.
     let mut opus_pcm = vec![0.0f32; 0usize];
     let mut pcm_buf: Option<symphonia::core::audio::SampleBuffer<f32>> = None;
@@ -231,7 +234,7 @@ fn decode_symphonia_channels(
                     decode_errors += 1;
                     // Сохраняем временную шкалу: пропуск пакета без тишины сдвигает
                     // все последующие таймкоды влево относительно оригинала в плеере.
-                    if window_start_out_sec.is_some() && packet.dur() > 0 {
+                    if channels_fixed && window_start_out_sec.is_some() && packet.dur() > 0 {
                         let pad_sec = ts_to_sec(time_base, 0, packet.dur());
                         let pad_frames = (pad_sec * src_rate as f64).round() as usize;
                         if pad_frames > 0 && pad_frames <= src_rate as usize * 2 {
@@ -244,15 +247,39 @@ fn decode_symphonia_channels(
                 }
             };
             let spec = *decoded.spec();
-            let need = decoded
-                .capacity()
-                .max(decoded.frames() * spec.channels.count());
-            if pcm_buf.as_ref().is_none_or(|b| b.capacity() < need) {
-                pcm_buf = Some(symphonia::core::audio::SampleBuffer::new(need as u64, spec));
-            }
-            let buf = pcm_buf.as_mut().expect("bufer только что создан");
-            buf.copy_interleaved_ref(decoded);
             let got = spec.channels.count().max(1);
+            if got > MAX_CHANNELS {
+                return Err(AudioError::Other(format!(
+                    "неподдерживаемое число каналов: {got}"
+                )));
+            }
+            if !channels_fixed {
+                if got != chans.len() {
+                    chans = (0..got).map(|_| Vec::new()).collect();
+                    for channel in &mut chans {
+                        channel
+                            .try_reserve(hint)
+                            .map_err(|e| AudioError::Other(format!("нет памяти под аудио: {e}")))?;
+                    }
+                }
+                channels_fixed = true;
+            }
+            if got != chans.len() {
+                return Err(AudioError::Other(format!(
+                    "число каналов изменилось при декодировании: {} -> {got}",
+                    chans.len()
+                )));
+            }
+            let frames_cap = decoded.frames().max(decoded.capacity());
+            let need = frames_cap * spec.channels.count();
+            if pcm_buf.as_ref().is_none_or(|b| b.capacity() < need) {
+                pcm_buf = Some(symphonia::core::audio::SampleBuffer::new(
+                    frames_cap as u64,
+                    spec,
+                ));
+            }
+            let buf = pcm_buf.as_mut().expect("буфер только что создан");
+            buf.copy_interleaved_ref(decoded);
             // AAC/MP3 отдают priming-сэмплы в начале: без их отсечения VAD
             // слышит речь на 20+ мс позже и теряет тихие короткие слова.
             let frames = buf.samples().len() / got;

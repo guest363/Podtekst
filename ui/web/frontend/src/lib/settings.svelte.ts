@@ -1,4 +1,4 @@
-import type { ModelInfo, SummarySettingsResponse, Voicepack } from './api'
+import type { ModelInfo, Voicepack } from './api'
 import { readJsonSafe } from './api'
 import { errText, isRecord } from './guards.ts'
 import { loadPeople, peopleState } from './people.svelte.ts'
@@ -18,11 +18,6 @@ type StatusResponse = {
   system_audio_permission?: boolean
   ffmpeg?: Record<string, unknown>
   auto_detect?: unknown
-}
-
-type SummaryFeatureProbe = Partial<SummarySettingsResponse> & {
-  ok?: boolean
-  code?: string
 }
 
 type TranscribeAutoResponse = { enabled?: boolean }
@@ -201,21 +196,16 @@ export const loadSummaryFeature = async (): Promise<void> => {
     /* статус недоступен — проверим сам маршрут итогов */
   }
   try {
-    const d = await readJsonSafe<SummaryFeatureProbe>(await fetch('/api/summary/settings'))
-    if (d?.ok === false) {
-      settings.summaryFeature = d.code !== 'summary_disabled'
-      return
+    const { loadSummarySettings } = await import('./summary-load.ts')
+    await loadSummarySettings()
+    settings.summaryFeature = summaryState.capabilities?.summary_supported !== false
+  } catch (e) {
+    if (isRecord(e) && e.code === 'summary_disabled') {
+      settings.summaryFeature = false
+    } else {
+      // Старый/недоступный бэкенд: не прячем итоги из-за сбоя проверки.
+      settings.summaryFeature = true
     }
-    if (d?.settings) summaryState.settings = d.settings
-    if (Array.isArray(d?.presets)) summaryState.presets = d.presets
-    if (d?.model !== undefined) summaryState.model = d.model
-    if (d?.reranker !== undefined) summaryState.reranker = d.reranker ?? null
-    if (d?.capabilities) summaryState.capabilities = d.capabilities
-    if (d?.gpu) summaryState.gpu = d.gpu
-    settings.summaryFeature = d?.capabilities?.summary_supported !== false
-  } catch {
-    // Старый/недоступный бэкенд: не прячем итоги из-за сбоя проверки.
-    settings.summaryFeature = true
   }
 }
 
@@ -248,6 +238,7 @@ export const setAutoTranscribe = async (enabled: boolean): Promise<void> => {
 }
 
 export const loadRecordMode = async (): Promise<void> => {
+  let statusLoaded = false
   try {
     const st = await readJsonSafe<StatusResponse>(await fetch('/api/status'))
     if (typeof st.platform === 'string') settings.platform = st.platform
@@ -255,6 +246,7 @@ export const loadRecordMode = async (): Promise<void> => {
     if (typeof st.system_audio_permission === 'boolean') {
       settings.systemAudioPermission = st.system_audio_permission
     }
+    statusLoaded = true
   } catch {
     /* платформа неизвестна — покажем режим как есть */
   }
@@ -270,7 +262,7 @@ export const loadRecordMode = async (): Promise<void> => {
     }
   } catch {}
   // Без второго канала split недоступен: бэкенд пишет моно.
-  if (!settings.systemAudio) settings.recordMode = 'mix'
+  if (statusLoaded && !settings.systemAudio) settings.recordMode = 'mix'
 }
 
 export const hasSystemAudio = (): boolean => {
@@ -303,7 +295,8 @@ export const setRecordMode = async (mode: 'split' | 'mix'): Promise<boolean> => 
 
 export const statusBadge = (kind: string, text: string): string => {
   const esc = text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
-  return `<span class="status-badge ${kind}">${esc}</span>`
+  const cls = kind.replace(/[^a-z-]/g, '')
+  return `<span class="status-badge ${cls}">${esc}</span>`
 }
 
 type FfmpegState = {

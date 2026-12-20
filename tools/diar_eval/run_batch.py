@@ -527,7 +527,9 @@ def _run_record(
         extra_env["MR_PERF"] = "1"
     # Личные профили и хотворды делают метрики невоспроизводимыми.
     if data_dir := getattr(options, "data_dir", None):
-        extra_env["MEETING_RECORDER_DATA_DIR"] = str(data_dir.resolve())
+        resolved = str(data_dir.resolve())
+        extra_env["MEETING_RECORDER_DATA_DIR"] = resolved
+        extra_env["PODTEKST_DATA_DIR"] = resolved
     extra_env = extra_env or None
     try:
         run = _run_process(command, options.timeout, time_bin, extra_env)
@@ -635,17 +637,23 @@ def _run_record(
             hyp_rttm = out / "rttm" / f"{safe}.rttm"
             write_rttm(hyp_rttm, conversion.lines)
             if by_uri:
-                der = compute_der(
-                    ref_rttm,
-                    hyp_rttm,
-                    collar=options.collar,
-                    skip_overlap=options.skip_overlap,
-                )
-                row["DER"] = der["der"]
-                row["der_ref_sec"] = der["ref_sec"]
-                row["der_miss_sec"] = der["miss_sec"]
-                row["der_false_alarm_sec"] = der["false_alarm_sec"]
-                row["der_confusion_sec"] = der["confusion_sec"]
+                try:
+                    der = compute_der(
+                        ref_rttm,
+                        hyp_rttm,
+                        collar=options.collar,
+                        skip_overlap=options.skip_overlap,
+                    )
+                except RuntimeError as exc:
+                    if "pyannote" not in str(exc):
+                        raise
+                    print(f"предупреждение: DER пропущен: {exc}", file=sys.stderr)
+                else:
+                    row["DER"] = der["der"]
+                    row["der_ref_sec"] = der["ref_sec"]
+                    row["der_miss_sec"] = der["miss_sec"]
+                    row["der_false_alarm_sec"] = der["false_alarm_sec"]
+                    row["der_confusion_sec"] = der["confusion_sec"]
             if row["speakers_ref"] is None and by_uri:
                 counts = [len(speakers) for speakers in by_uri.values()]
                 row["speakers_ref"] = max(counts) if counts else None
@@ -999,7 +1007,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--app", type=Path, help="release-бинарник podtekst")
     parser.add_argument("--engine", choices=["auto", "gigaam", "whisper"])
     parser.add_argument("--language")
-    parser.add_argument("--ctc", choices=["auto", "off"], help="CTC-уточнение GigaAM")
+    parser.add_argument("--ctc", choices=["auto", "off", "on"], help="CTC-уточнение GigaAM")
     parser.add_argument("--limit", type=int)
     parser.add_argument("--timeout", type=float, default=3600.0)
     parser.add_argument("--collar", type=float, default=0.0)

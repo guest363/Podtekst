@@ -96,10 +96,11 @@ const fitIntoView = (
 }
 let menuSpeaker = $derived(speakerMenu ? utterances[speakerMenu.index]?.speaker || 'Спикер' : '')
 let pendingEdit = $state(-1)
+let activeTime = $derived(Math.round(currentTime * 4) / 4)
 let activeIndex = $derived.by(() => {
-  // Плеер отдаёт время до 60 раз в секунду: без квантования пересчёт
-  // активной реплики идёт на каждом кадре даже без смены реплики.
-  const t = Math.round(currentTime * 4) / 4
+  // Плеер отдаёт время до 60 раз в секунду: квантование вынесено в derived,
+  // чтобы пересчёт активной реплики не шёл на каждом кадре.
+  const t = activeTime
   if (t <= 0 || !utterances.length) return -1
   // При перекрытиях каналов один момент покрывают две реплики: берём начавшуюся
   // позже, иначе подсветка прыгает на предыдущую.

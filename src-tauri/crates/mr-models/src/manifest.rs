@@ -188,10 +188,11 @@ pub(crate) fn check_id(id: &str) -> std::result::Result<(), String> {
     Ok(())
 }
 
-fn check_filename(model_id: &str, filename: &str) -> std::result::Result<(), String> {
+pub(crate) fn check_filename(model_id: &str, filename: &str) -> std::result::Result<(), String> {
     let path = std::path::Path::new(filename);
     let bad = filename.is_empty()
         || path.is_absolute()
+        || filename.contains('/')
         || filename.contains('\\')
         || filename.contains(':')
         || path
@@ -307,7 +308,7 @@ mod tests {
     #[test]
     fn validator_rejects_invalid_entries() {
         type Mutator = fn(&mut Vec<ModelEntry>);
-        let cases: [(&str, Mutator); 8] = [
+        let cases: [(&str, Mutator); 9] = [
             ("дубль файла", |ms| {
                 let dup = ms[0].files[0].clone();
                 ms[0].files.push(dup);
@@ -324,6 +325,9 @@ mod tests {
             }),
             ("абсолютный путь", |ms| {
                 ms[0].files[0].filename = "/etc/w.onnx".to_string()
+            }),
+            ("вложенный путь", |ms| {
+                ms[0].files[0].filename = "sub/w.onnx".to_string()
             }),
             ("order > 0", |ms| ms[0].order = 0),
             ("не прибит к ревизии", |ms| {
