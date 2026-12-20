@@ -13,7 +13,7 @@
 
 - `src/lib.rs` - фасад крейта, сплиттер каналов, потоковый ресемплер и расчёт уровней громкости (RMS).
 - `src/decode.rs` - нативное декодирование через Symphonia и проверка метаданных медиа.
-- `src/dsp.rs` - AGC/RMS-план для диаризации (high-pass 80 Гц, `TARGET_RMS`/`MAX_GAIN`, мостик через короткие паузы до 5 окон) и коррекция дальней речи `far_field_clarity_16k` (применяется точечно при спасении сегментов в `mr-app`).
+- `src/dsp.rs` - AGC/RMS-план для диаризации (high-pass 80 Гц, `TARGET_RMS`/`MAX_GAIN`, порог активных окон 2.5× шумового пола) и коррекция дальней речи `far_field_clarity_16k` (применяется точечно при спасении сегментов в `mr-app`).
 - `src/capture/mod.rs` - абстракция аудиоустройств и единый интерфейс захвата.
 - `src/capture/detect.rs` - кроссплатформенная детекция активных клиентов микрофона (WASAPI, libpulse, CoreAudio).
 - `src/capture/linux.rs` и `src/capture/pulse.rs` - захват звука в Linux через PipeWire и PulseAudio с динамической загрузкой `libpulse.so.0`.

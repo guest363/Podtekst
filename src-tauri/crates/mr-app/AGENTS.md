@@ -47,6 +47,8 @@ cargo test -p mr-app --test summary_api_contract --locked
 MR_SUMMARY_RUNTIME=<dir> MR_SUMMARY_MODEL=<file>.gguf \
   MR_TEST_TRANSCRIPT=<file>.transcript.json SUMMARY_REQUIRE_REAL=1 \
   cargo test -p mr-app --test summary_real --locked -- --nocapture
+# GPU-пакет подхватывается из каталога данных приложения или MR_SUMMARY_GPU_DIR;
+# SUMMARY_REAL_TIMEOUT=<сек> (по умолчанию 900).
 # Живой корпус с эталонами: качество итогов на встрече целиком (tools/summary_eval/README.md)
 python3 tools/summary_eval/eval.py --runtime <dir> --model <file>.gguf --reranker <dir>
 ```

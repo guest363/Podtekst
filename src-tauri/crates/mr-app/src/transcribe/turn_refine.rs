@@ -54,7 +54,7 @@ pub(super) fn refine_channel_turns(
             vad_probs,
             segmentation,
         };
-        refine_short_sentences(utterances, samples, &centroids, sup, ext, voice_runs);
+        refine_short_sentences(utterances, samples, &centroids, sup, ext);
     }
     align_switch_boundaries(utterances, voice_runs);
 }
@@ -358,7 +358,6 @@ fn refine_short_sentences(
     centroids: &HashMap<&str, &[f64]>,
     sup: SpeechSupport<'_>,
     extractor: &mut EmbeddingExtractor,
-    voice_runs: &[Utterance],
 ) {
     let mut utt_spans = Vec::with_capacity(utterances.len());
     let mut cands = Vec::new();
@@ -374,12 +373,6 @@ fn refine_short_sentences(
                 VadMode::Strict
             };
             for (i, sp) in spans.iter().enumerate() {
-                let near_other_voice = voice_runs.iter().any(|run| {
-                    run.speaker != u.speaker && run.end > sp.1 .0 && run.start < sp.1 .1
-                });
-                if !near_other_voice {
-                    continue;
-                }
                 let win = span_window(&spans, i, u.start, u.end);
                 if let Some(audio) = extract_short_clean_audio(samples, sp.1, win, sup, vad_mode) {
                     cands.push((u_idx, i, sp.1, sp.2, audio));

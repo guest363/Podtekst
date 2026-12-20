@@ -527,6 +527,42 @@ def auto_parallel(passes: int) -> int:
     return 1 if gib is None else max(1, min(passes, int(gib // 9)))
 
 
+def installed_gpu_dir() -> Path | None:
+    """Установленный GPU-пакет из пользовательского каталога данных.
+
+    Нужен изолированным прогонам (`MEETING_RECORDER_DATA_DIR` во временном каталоге),
+    иначе sidecar молча уходит на CPU. Явный `MR_SUMMARY_GPU_DIR` не переопределяем.
+    """
+    if os.environ.get("MR_SUMMARY_GPU_DIR"):
+        return None
+    candidates = []
+    for key in ("PODTEKST_DATA_DIR", "MEETING_RECORDER_DATA_DIR"):
+        value = os.environ.get(key)
+        if value:
+            candidates.append(Path(value))
+    if os.name == "nt":
+        if appdata := os.environ.get("APPDATA"):
+            candidates.append(Path(appdata) / "Podtekst")
+    elif sys.platform == "darwin":
+        if home := os.environ.get("HOME"):
+            candidates.append(Path(home) / "Library" / "Application Support" / "Podtekst")
+    else:
+        if xdg := os.environ.get("XDG_DATA_HOME"):
+            base = Path(xdg)
+        elif home := os.environ.get("HOME"):
+            base = Path(home) / ".local" / "share"
+        else:
+            base = None
+        if base is not None:
+            candidates.append(base / "podtekst")
+    for data in candidates:
+        for state in sorted((data / "runtime" / "gpu").glob("*/state.json")):
+            pack = state.parent
+            if any((pack / name).is_file() for name in ("libggml-vulkan.so", "ggml-vulkan.dll")):
+                return pack
+    return None
+
+
 def run_group(cases: list[dict], args, matrix, run: Path, numbers: range) -> list[dict[str, dict]]:
     env = os.environ.copy()
     for key in ("PODTEKST_DATA_DIR", "MR_SUMMARY_FAKE_BACKEND"):
@@ -538,6 +574,8 @@ def run_group(cases: list[dict], args, matrix, run: Path, numbers: range) -> lis
     )
     if args.reranker:
         env["MR_SUMMARY_RERANKER_DIR"] = str(args.reranker.resolve())
+    if gpu_dir := installed_gpu_dir():
+        env["MR_SUMMARY_GPU_DIR"] = str(gpu_dir)
 
     servers = []
     passes = []

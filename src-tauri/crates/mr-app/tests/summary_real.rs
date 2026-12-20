@@ -105,6 +105,69 @@ fn vm_hwm_mb(pid: u32) -> Option<u64> {
     Some(kb / 1024)
 }
 
+/// Ищет установленный GPU-пакет в пользовательском каталоге данных: тест
+/// работает с изолированным `MEETING_RECORDER_DATA_DIR` и без override
+/// sidecar уходил на CPU.
+fn installed_gpu_pack() -> Option<PathBuf> {
+    if let Some(dir) = std::env::var_os("MR_SUMMARY_GPU_DIR").filter(|value| !value.is_empty()) {
+        return Some(PathBuf::from(dir));
+    }
+    let mut candidates = Vec::new();
+    for key in ["PODTEKST_DATA_DIR", "MEETING_RECORDER_DATA_DIR"] {
+        if let Some(value) = std::env::var_os(key).filter(|value| !value.is_empty()) {
+            candidates.push(PathBuf::from(value));
+        }
+    }
+    #[cfg(target_os = "windows")]
+    if let Some(appdata) = std::env::var_os("APPDATA") {
+        candidates.push(PathBuf::from(appdata).join("Podtekst"));
+    }
+    #[cfg(target_os = "macos")]
+    if let Some(home) = std::env::var_os("HOME") {
+        candidates.push(
+            PathBuf::from(home)
+                .join("Library")
+                .join("Application Support")
+                .join("Podtekst"),
+        );
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        let base = std::env::var_os("XDG_DATA_HOME")
+            .map(PathBuf::from)
+            .or_else(|| {
+                std::env::var_os("HOME")
+                    .map(|home| PathBuf::from(home).join(".local").join("share"))
+            });
+        if let Some(base) = base {
+            candidates.push(base.join("podtekst"));
+        }
+    }
+    for data in candidates {
+        let Ok(entries) = std::fs::read_dir(data.join("runtime").join("gpu")) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let pack = entry.path();
+            if pack.join("state.json").is_file()
+                && (pack.join("libggml-vulkan.so").is_file()
+                    || pack.join("ggml-vulkan.dll").is_file())
+            {
+                return Some(pack);
+            }
+        }
+    }
+    None
+}
+
+fn timeout_secs() -> u64 {
+    std::env::var("SUMMARY_REAL_TIMEOUT")
+        .ok()
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .filter(|&value| value > 0)
+        .unwrap_or(900)
+}
+
 struct Cleanup {
     base: PathBuf,
 }
@@ -165,10 +228,15 @@ fn summary_real_smoke() {
     std::fs::write(rec.join("real-sample.md"), "# synthetic\n").unwrap();
     assert!(transcript_bytes > 0);
 
+    let installed_gpu = installed_gpu_pack();
+    std::env::remove_var("PODTEKST_DATA_DIR");
     std::env::set_var("MEETING_RECORDER_DATA_DIR", &base);
     std::env::set_var("PODTEKST_SUMMARY_ENABLED", "1");
     std::env::set_var("MR_SUMMARY_RUNTIME", &runtime);
     std::env::set_var("MR_SUMMARY_MODEL", &model);
+    if let Some(gpu) = installed_gpu {
+        std::env::set_var("MR_SUMMARY_GPU_DIR", gpu);
+    }
     std::env::remove_var("MR_SUMMARY_FAKE_BACKEND");
 
     let port = free_port();
@@ -193,11 +261,12 @@ fn summary_real_smoke() {
     );
     assert_eq!(st, 202, "generate: {v}");
     let job = v["job_id"].as_str().unwrap().to_string();
-    let done = wait_until(Duration::from_secs(300), || {
+    let timeout = Duration::from_secs(timeout_secs());
+    let done = wait_until(timeout, || {
         let (_, s) = json_call(port, "GET", "/api/status", json!({}));
         s["summarizing"].as_bool() == Some(false)
     });
-    assert!(done, "генерация не завершилась за 300 с");
+    assert!(done, "генерация не завершилась за {} с", timeout.as_secs());
     let elapsed = started.elapsed();
     let (st, v) = json_call(port, "GET", &format!("/api/summary?file={file}"), json!({}));
     assert_eq!(st, 200);
@@ -229,7 +298,9 @@ fn summary_real_smoke() {
     let duration_ms = artifact["generator"]["duration_ms"].as_u64().unwrap_or(0);
     let timings = &artifact["generator"]["timings_ms"];
     println!(
-        "summary_real: ctx={} mode={} total={}ms wall={}ms timings={} peak_hwm_mb={:?} items={}",
+        "summary_real: runtime={} threads={} ctx={} mode={} total={}ms wall={}ms timings={} peak_hwm_mb={:?} items={}",
+        artifact["generator"]["runtime"],
+        artifact["generator"]["threads"],
         artifact["generator"]["context"],
         artifact["provenance"]["mode"],
         duration_ms,

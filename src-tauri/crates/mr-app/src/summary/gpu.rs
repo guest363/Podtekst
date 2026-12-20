@@ -57,6 +57,11 @@ fn bundled() -> bool {
 }
 
 fn pack_dir() -> PathBuf {
+    // Явный путь к установленному пакету (state.json + библиотека backend):
+    // нужен тестам и стенду, которые работают с изолированным каталогом данных.
+    if let Some(dir) = std::env::var_os("MR_SUMMARY_GPU_DIR").filter(|value| !value.is_empty()) {
+        return PathBuf::from(dir);
+    }
     crate::config::app_data_dir()
         .join("runtime")
         .join("gpu")

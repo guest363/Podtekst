@@ -93,8 +93,6 @@ pub struct AgcStats {
 
 const WINDOW: usize = 1600;
 const BLOCK_FRAMES: usize = 200;
-const BRIDGE_MAX_GAP: usize = 5;
-const ACTIVE_FLOOR_MULT: f32 = 1.8;
 const SPEECH_GATE_MULT: f32 = 2.5;
 pub const TARGET_RMS: f32 = 0.1;
 pub const MAX_GAIN: f32 = 100.0;
@@ -113,22 +111,6 @@ pub struct AgcPlan {
     active: Vec<bool>,
 }
 
-fn bridge_internal_gaps(active: &mut [bool], max_gap: usize) {
-    let mut last_on: Option<usize> = None;
-    for idx in 0..active.len() {
-        if !active[idx] {
-            continue;
-        }
-        if let Some(prev) = last_on {
-            let gap = idx - prev - 1;
-            if (1..=max_gap).contains(&gap) {
-                active[prev + 1..idx].fill(true);
-            }
-        }
-        last_on = Some(idx);
-    }
-}
-
 fn agc_plan(levels: &[f32]) -> AgcPlan {
     let mut sorted = levels.to_vec();
     sorted.sort_unstable_by(f32::total_cmp);
@@ -137,11 +119,10 @@ fn agc_plan(levels: &[f32]) -> AgcPlan {
     if levels.len() <= BLOCK_FRAMES {
         let gate = noise_floor * SPEECH_GATE_MULT;
         let desired = (TARGET_RMS / speech_rms.max(f32::EPSILON)).clamp(1.0, MAX_GAIN);
-        let mut active: Vec<bool> = levels
+        let active: Vec<bool> = levels
             .iter()
             .map(|&rms| rms > gate && rms > f32::EPSILON)
             .collect();
-        bridge_internal_gaps(&mut active, BRIDGE_MAX_GAP);
         return AgcPlan {
             noise_floor,
             speech_rms,
@@ -192,12 +173,10 @@ fn agc_plan(levels: &[f32]) -> AgcPlan {
             bp10
         };
         let bgate = bnoise * SPEECH_GATE_MULT;
+        for i in s..e {
+            active[i] = levels[i] > bgate && levels[i] > f32::EPSILON;
+        }
         if bp90 > bgate && bp90 > f32::EPSILON {
-            // Защита от пампинга Silero VAD: внутри речевого блока мягче порог и мост через короткие паузы.
-            let active_gate = bnoise * ACTIVE_FLOOR_MULT;
-            for i in s..e {
-                active[i] = levels[i] > active_gate && levels[i] > f32::EPSILON;
-            }
             let bdesired = if (bp90 - speech_rms).abs() <= speech_rms * 0.20 {
                 global_desired
             } else {
@@ -206,7 +185,6 @@ fn agc_plan(levels: &[f32]) -> AgcPlan {
             anchors.push(((s + e) as f32 * 0.5, bdesired));
         }
     }
-    bridge_internal_gaps(&mut active, BRIDGE_MAX_GAP);
 
     let desired = if anchors.is_empty() {
         vec![1.0; levels.len()]
@@ -459,15 +437,18 @@ mod tests {
     }
 
     #[test]
-    fn agc_bridges_brief_internal_dip_without_amplifying_outer_pauses() {
+    fn agc_does_not_bridge_brief_internal_dip_or_amplify_outer_pauses() {
         let mut levels = vec![0.001f32; 250];
         levels[30..70].fill(0.02);
         levels[70..74].fill(0.0012);
         levels[74..120].fill(0.02);
         let plan = agc_plan(&levels);
-        assert!(plan.active[70..74].iter().all(|&v| v));
+        assert!(plan.active[70..74].iter().all(|&v| !v));
         assert!(plan.active[..30].iter().all(|&v| !v));
         assert!(plan.active[120..].iter().all(|&v| !v));
+        assert!(plan.active[30..70].iter().all(|&v| v));
+        assert!(plan.active[74..120].iter().all(|&v| v));
+        assert!((window_gain(&plan, 10, 50, 100) - 1.0).abs() < 1e-6);
     }
 
     #[test]
