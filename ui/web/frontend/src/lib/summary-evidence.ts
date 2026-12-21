@@ -122,7 +122,6 @@ export const createSnippetQueue = (opts: {
     if (audio) return audio
     audio = new Audio()
     audio.preload = 'auto'
-    claimAudio(audio)
     return audio
   }
 
@@ -169,7 +168,7 @@ export const createSnippetQueue = (opts: {
         playNext(token)
       }
       player.src = url
-      claimAudio(player)
+      claimAudio(player, stop)
       opts.onChange({ playingKey: activeKey, activeTurn: turnIdx })
       void player.play().catch(() => {
         if (token !== playToken) return

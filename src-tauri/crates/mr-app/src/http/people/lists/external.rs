@@ -109,6 +109,15 @@ pub(crate) fn update_people(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string);
+    if clean_target
+        .as_deref()
+        .is_some_and(|id| packs::validate_pack_id(id).is_err())
+        || clean_from
+            .as_deref()
+            .is_some_and(|id| packs::validate_pack_id(id).is_err())
+    {
+        return false;
+    }
     let scoped_ids: Option<Vec<String>> = match (&clean_target, &clean_from) {
         (Some(target_id), from) => {
             let from_pack = from

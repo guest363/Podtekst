@@ -174,7 +174,7 @@ fn decode_symphonia_channels(
             .try_reserve(hint)
             .map_err(|e| AudioError::Other(format!("нет памяти под аудио: {e}")))?;
     }
-    let mut channels_fixed = is_opus;
+    let mut channels_fixed = is_opus || header_channels.is_some();
     // Буферы вне цикла: аллокация на каждый пакет — это тысячи malloc на файл.
     let mut opus_pcm = vec![0.0f32; 0usize];
     let mut pcm_buf: Option<symphonia::core::audio::SampleBuffer<f32>> = None;

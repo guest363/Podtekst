@@ -372,7 +372,7 @@ fn centroid_for_label(
                 dim = Some(vector.len());
                 acc = vec![0.0; vector.len()];
             }
-            Some(expected) if vector.len() != expected || vector.iter().any(|x| !x.is_finite()) => {
+            Some(expected) if vector.len() != expected => {
                 continue;
             }
             _ => {}

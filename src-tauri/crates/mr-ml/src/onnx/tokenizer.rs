@@ -10,6 +10,8 @@ use super::unigram::{encode_text_ids, model_kind, UnigramTokenizer};
 #[derive(Deserialize)]
 struct TokenizerHeader {
     model: ModelHeader,
+    #[serde(default)]
+    post_processor: Option<serde::de::IgnoredAny>,
 }
 
 #[derive(Deserialize)]
@@ -18,10 +20,11 @@ struct ModelHeader {
     unk_token: Option<String>,
 }
 
-fn model_unk_token(raw: &str) -> Option<String> {
+fn parse_header(raw: &str) -> (Option<String>, bool) {
     serde_json::from_str::<TokenizerHeader>(raw)
         .ok()
-        .and_then(|header| header.model.unk_token)
+        .map(|header| (header.model.unk_token, header.post_processor.is_some()))
+        .unwrap_or((None, false))
 }
 
 /// Единый токенизатор по HuggingFace `tokenizer.json` с автодетектом `Unigram` / `BPE`.
@@ -38,14 +41,16 @@ impl TextTokenizer {
     }
 
     pub fn from_json_str(raw: &str) -> Result<Self, String> {
-        let model_unk = model_unk_token(raw);
         let tokenizer = tokenizers::from_str(raw)
             .map_err(|err| format!("Ошибка загрузки tokenizer.json: {err}"))?;
         match model_kind(tokenizer.get_model()) {
             "Unigram" => UnigramTokenizer::from_tokenizer(tokenizer).map(Self::Unigram),
-            "BPE" => BpeTokenizer::from_tokenizer(tokenizer, model_unk.as_deref())
-                .map(Box::new)
-                .map(Self::Bpe),
+            "BPE" => {
+                let (model_unk, has_post_processor) = parse_header(raw);
+                BpeTokenizer::from_tokenizer(tokenizer, model_unk.as_deref(), has_post_processor)
+                    .map(Box::new)
+                    .map(Self::Bpe)
+            }
             other => Err(format!("Неподдерживаемый тип токенизатора: {other}")),
         }
     }
@@ -96,15 +101,16 @@ pub struct BpeTokenizer {
 
 impl BpeTokenizer {
     pub fn from_json_str(raw: &str) -> Result<Self, String> {
-        let model_unk = model_unk_token(raw);
+        let (model_unk, has_post_processor) = parse_header(raw);
         let tokenizer = tokenizers::from_str(raw)
             .map_err(|err| format!("Ошибка загрузки tokenizer.json: {err}"))?;
-        Self::from_tokenizer(tokenizer, model_unk.as_deref())
+        Self::from_tokenizer(tokenizer, model_unk.as_deref(), has_post_processor)
     }
 
     pub(crate) fn from_tokenizer(
         tokenizer: Tokenizer,
         model_unk_token: Option<&str>,
+        has_post_processor: bool,
     ) -> Result<Self, String> {
         if !matches!(tokenizer.get_model(), Model::BPE(_)) {
             return Err(format!(
@@ -125,7 +131,7 @@ impl BpeTokenizer {
             .suffix
             .last()
             .map(|(token, _)| i64::from(token.id()));
-        if bos_id.is_none() && eos_id.is_none() {
+        if !has_post_processor && bos_id.is_none() && eos_id.is_none() {
             bos_id = token_id(&tokenizer, "<s>")
                 .or_else(|| token_id(&tokenizer, "[CLS]"))
                 .or_else(|| token_id(&tokenizer, "<bos>"));
@@ -148,12 +154,14 @@ impl BpeTokenizer {
             .max()
             .unwrap_or(0)
             .max(tokenizer.get_vocab_size(false));
-        let special_ids: HashSet<i64> = tokenizer
+        let mut special_ids: HashSet<i64> = tokenizer
             .get_added_vocabulary()
             .get_added_tokens_decoder()
             .filter(|(_, token)| token.special)
             .map(|(id, _)| i64::from(id))
             .collect();
+        special_ids.extend([bos_id, eos_id].into_iter().flatten());
+        special_ids.extend([pad_id, unk_id]);
 
         Ok(Self {
             tokenizer,

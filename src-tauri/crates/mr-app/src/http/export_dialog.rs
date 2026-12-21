@@ -46,11 +46,13 @@ fn dialog_backend_available() -> bool {
     if tool_in_path("zenity", std::env::var("PATH").ok().as_deref()) {
         return true;
     }
+    use std::os::unix::fs::FileTypeExt;
     let session_bus = std::env::var("DBUS_SESSION_BUS_ADDRESS")
         .is_ok_and(|address| !address.is_empty())
-        || std::env::var("XDG_RUNTIME_DIR")
-            .ok()
-            .is_some_and(|dir| Path::new(&dir).join("bus").is_file());
+        || std::env::var("XDG_RUNTIME_DIR").ok().is_some_and(|dir| {
+            std::fs::metadata(Path::new(&dir).join("bus"))
+                .is_ok_and(|meta| meta.file_type().is_socket())
+        });
     let data_dirs = std::env::var("XDG_DATA_DIRS")
         .unwrap_or_else(|_| "/usr/local/share:/usr/share".to_string());
     session_bus && portal_service_in_data_dirs(&data_dirs)

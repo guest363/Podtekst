@@ -89,6 +89,7 @@ const toggleSample = (key: string, start: number, end: number, channel?: number 
   audio.preload = 'auto'
   playingKey = key
   const done = (): void => {
+    releaseAudio(audio)
     if (sampleAudio === audio) playingKey = ''
   }
   audio.onended = done

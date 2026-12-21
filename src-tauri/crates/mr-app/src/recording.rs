@@ -407,11 +407,13 @@ fn publish_lifecycle_state(st: &RecordingState) {
     }
 }
 
-fn publish_lifecycle_path(path: &Path) {
+fn publish_lifecycle_path(path: &Path, started: u64, mode: &str) {
     if LIFECYCLE_IN_FLIGHT.load(Ordering::SeqCst) {
         if let Ok(mut snapshot) = LIFECYCLE_SNAPSHOT.lock() {
             if let Some(current) = snapshot.as_mut() {
                 current.is_recording = true;
+                current.start_time = started;
+                current.mode = mode.to_string();
                 current.current_file = Some(path.to_string_lossy().to_string());
             }
         }
@@ -613,7 +615,7 @@ pub(crate) fn start_recording_inner(
         .map(|s| s.to_string_lossy().to_string())
         .unwrap_or(fname);
     crate::media_registry::mark_owned(&out);
-    publish_lifecycle_path(&out);
+    publish_lifecycle_path(&out, started, mode);
     // Тесты и машины без аудио: явный фейк вместо молчаливой тишины.
     if std::env::var("MR_FAKE_CAPTURE").is_ok() {
         let _ = mr_audio::write_stereo_wav(&out, &vec![0.0; 16000], &vec![0.0; 16000], 16000);
@@ -670,6 +672,7 @@ pub(crate) fn start_recording_inner(
     let sys_error = session.system_error.clone();
     // Если системный канал не открылся, честно пишем моно, а не стерео с нулями.
     let actual_mode = if has_sys { mode } else { "mix" };
+    let _ = std::fs::write(dir.join(format!(".{stem}.mode")), actual_mode);
     let checkpoint = match WavCheckpoint::start(
         &out,
         request.mic_path.clone(),
@@ -734,7 +737,6 @@ pub(crate) fn start_recording_inner(
         sys_label.as_deref(),
         screen_started,
     );
-    let _ = std::fs::write(dir.join(format!(".{stem}.mode")), actual_mode);
     publish_lifecycle_state(st);
     json!({"ok": true, "file": out.to_string_lossy(), "filename": fname,
         "mic": mic_label, "mic_muted": muted,

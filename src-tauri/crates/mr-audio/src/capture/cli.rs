@@ -16,12 +16,14 @@ use super::stream::{s16le_to_f32_into, LevelMeter, RawWriter};
 use super::{AudioError, CaptureStream, Result};
 
 pub fn recorder_binary() -> Option<&'static str> {
+    use std::os::unix::fs::PermissionsExt;
     let paths = std::env::var_os("PATH")?;
     let dirs: Vec<std::path::PathBuf> = std::env::split_paths(&paths).collect();
     ["pw-record", "parec"].into_iter().find(|bin| {
         dirs.iter().any(|dir| {
-            let path = dir.join(bin);
-            path.is_file()
+            dir.join(bin)
+                .metadata()
+                .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
         })
     })
 }

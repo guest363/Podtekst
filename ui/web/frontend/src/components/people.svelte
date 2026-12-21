@@ -277,7 +277,9 @@ const playVoice = (packId: string, protoId: string, ownerKey = ''): void => {
   }
   stopVoice()
   const audio = new Audio(snippetUrl(packId, protoId))
-  claimAudio(audio)
+  claimAudio(audio, () => {
+    if (voiceAudio === audio) stopVoice()
+  })
   voiceAudio = audio
   playingProto = protoId
   playingPersonKey = ownerKey

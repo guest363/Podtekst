@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 
 use rubato::audioadapter_buffers::direct::InterleavedSlice;
-use rubato::{Async, Fft, FixedAsync, FixedSync, Indexing, Resampler, SincInterpolationParameters};
+use rubato::{Async, Fft, FixedAsync, FixedSync, Resampler, SincInterpolationParameters};
 
 #[derive(Debug, Default)]
 pub struct LevelMeter {
@@ -193,12 +193,10 @@ pub fn resample_to(samples: &[f32], from: u32, to: u32) -> Vec<f32> {
     data[start..end].to_vec()
 }
 
-#[allow(clippy::too_many_arguments)]
 fn process_chunk(
     inner: &mut Async<f32>,
     scratch: &mut [f32],
     input: &[f32],
-    partial: Option<usize>,
     trim: &mut usize,
     out: &mut Vec<f32>,
     limit: Option<usize>,
@@ -214,9 +212,7 @@ fn process_chunk(
     else {
         return 0;
     };
-    let indexing = partial.map(|n| Indexing::new().partial_len(n));
-    let Ok((_, output_size)) =
-        inner.process_into_buffer(&adapter_in, &mut adapter_out, indexing.as_ref())
+    let Ok((_, output_size)) = inner.process_into_buffer(&adapter_in, &mut adapter_out, None)
     else {
         return 0;
     };
@@ -261,7 +257,12 @@ impl StreamingResampler {
         }
         let params = SincInterpolationParameters::default();
         let period_in = (from / gcd_u32(from, to)) as usize;
-        let prime_in = period_in * params.sinc_len.div_ceil(period_in);
+        // Ограничиваем прогрев для взаимно простых частот (иначе 16001->16000 греет целую секунду).
+        let prime_in = if period_in > 2048 {
+            params.sinc_len
+        } else {
+            period_in * params.sinc_len.div_ceil(period_in)
+        };
         let prime_out = (prime_in as u128 * to as u128 / from as u128) as usize;
         let inner = Async::<f32>::new_sinc(
             to as f64 / from as f64,
@@ -326,7 +327,6 @@ impl StreamingResampler {
                     &mut self.inner,
                     &mut self.scratch,
                     &self.pending,
-                    None,
                     &mut self.trim,
                     out,
                     None,
@@ -346,7 +346,6 @@ impl StreamingResampler {
                     &mut self.inner,
                     &mut self.scratch,
                     chunk,
-                    None,
                     &mut self.trim,
                     out,
                     None,
@@ -400,7 +399,6 @@ impl StreamingResampler {
                     &mut self.inner,
                     &mut self.scratch,
                     &self.pending,
-                    None,
                     &mut self.trim,
                     out,
                     Some(remaining),

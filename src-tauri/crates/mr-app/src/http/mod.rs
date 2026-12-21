@@ -1057,6 +1057,17 @@ pub(crate) fn run_http_server(state: Arc<Mutex<RecordingState>>, port: u16) -> b
                             json!({"ok": false, "error": "Укажите имя участника"}),
                             400,
                         );
+                    } else if [pack_id.as_deref(), from_pack_id.as_deref()]
+                        .into_iter()
+                        .flatten()
+                        .filter(|id| !id.is_empty())
+                        .any(|id| mr_packs::validate_pack_id(id).is_err())
+                    {
+                        json_response(
+                            request,
+                            json!({"ok": false, "error": "Недопустимый идентификатор пакета"}),
+                            400,
+                        );
                     } else {
                         let ok = update_people(
                             &old,

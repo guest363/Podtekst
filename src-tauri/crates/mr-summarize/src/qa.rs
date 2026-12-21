@@ -338,13 +338,11 @@ pub fn extract_citations(answer: &str, total_turns: usize) -> Vec<usize> {
                 let inner = &answer[i + 1..i + 1 + rel_end];
                 if is_citation_group(inner) {
                     for part in inner.split([',', ';']) {
-                        let part = part.trim().trim_end_matches('.');
+                        let part = part.trim();
                         if part.is_empty() {
                             continue;
                         }
-                        let range_sep = if part.contains("..") {
-                            Some("..")
-                        } else if part.contains('–') {
+                        let range_sep = if part.contains('–') {
                             Some("–")
                         } else if part.contains('—') {
                             Some("—")

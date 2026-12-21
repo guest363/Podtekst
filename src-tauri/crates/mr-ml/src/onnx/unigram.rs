@@ -57,8 +57,14 @@ impl UnigramTokenizer {
             .collect();
         special_ids.extend([bos_id, pad_id, eos_id, unk_id]);
 
+        let vocab_size = tokenizer
+            .get_vocab(true)
+            .map(|(_, id)| id as usize + 1)
+            .max()
+            .unwrap_or(0)
+            .max(tokenizer.get_vocab_size(false));
         Ok(Self {
-            vocab_size: tokenizer.get_vocab_size(false),
+            vocab_size,
             tokenizer,
             bos_id,
             pad_id,

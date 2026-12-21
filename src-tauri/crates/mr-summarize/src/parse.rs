@@ -647,18 +647,43 @@ fn extract_citations(raw: &str) -> (String, Vec<usize>) {
     (collapsed.trim().to_owned(), evidence)
 }
 
+fn is_task_field_label(label: &str) -> bool {
+    matches!(
+        label.trim().to_lowercase().as_str(),
+        "срок" | "deadline" | "due" | "кто" | "ответственный" | "who" | "assignee" | "owner"
+    )
+}
+
 fn apply_task_field(item: &mut ParsedItem, label: &str, value: &str) {
     if item.task.is_none() {
         return;
     }
     if value.contains(';') {
-        let labelled: Vec<(&str, &str)> = value
+        let parts: Vec<&str> = value
             .split(';')
             .map(str::trim)
             .filter(|part| !part.is_empty())
-            .filter_map(|part| part.split_once(':'))
             .collect();
-        if labelled.len() > 1 {
+        let labelled: Vec<(&str, &str)> = parts
+            .iter()
+            .filter_map(|part| part.split_once(':'))
+            .filter(|(next_label, _)| is_task_field_label(next_label))
+            .collect();
+        if !labelled.is_empty() && labelled.len() == parts.len() && labelled.len() > 1 {
+            for (next_label, next_value) in labelled {
+                apply_task_field(item, next_label.trim(), next_value.trim());
+            }
+            return;
+        }
+        if !labelled.is_empty() && parts.len() > 1 {
+            if let Some(first) = parts.first() {
+                if first
+                    .split_once(':')
+                    .is_none_or(|(k, _)| !is_task_field_label(k))
+                {
+                    apply_task_field(item, label, first);
+                }
+            }
             for (next_label, next_value) in labelled {
                 apply_task_field(item, next_label.trim(), next_value.trim());
             }

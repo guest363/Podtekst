@@ -53,7 +53,7 @@ fn gcc_phat_curve(mic: &[f32], reference: &[f32]) -> Option<Vec<f32>> {
             let dm = d_spec[k].norm_sqr();
             let cross = d_spec[k] * x_spec[k].conj();
             let m = cross.norm();
-            if m < gate {
+            if m <= gate || m == 0.0 {
                 continue;
             }
             frame_bins += 1;

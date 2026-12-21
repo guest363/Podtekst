@@ -31,6 +31,9 @@ pub(super) fn rename_voiceprint_names_scoped(
                 files.push(app_data_dir().join("voiceprints.json"));
             }
             for id in ids {
+                if packs::validate_pack_id(id).is_err() {
+                    continue;
+                }
                 files.push(
                     packs::packs_root_dir(&app_data_dir())
                         .join(id)

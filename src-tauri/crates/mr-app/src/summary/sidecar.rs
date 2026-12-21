@@ -500,9 +500,16 @@ impl SidecarBackend {
         on_prefill: &mut dyn FnMut(u64, u64),
         on_delta: &mut dyn FnMut(&str),
     ) -> Result<String, BackendError> {
-        match self.run_generate_streaming(req, cancel, on_prefill, on_delta) {
+        let mut emitted = false;
+        let mut tracked = |chunk: &str| {
+            emitted = true;
+            on_delta(chunk);
+        };
+        match self.run_generate_streaming(req, cancel, on_prefill, &mut tracked) {
             Ok(text) => Ok(text),
-            Err(BackendError::Crashed) if self.gpu_layers > 0 && self.fallback.is_some() => {
+            Err(BackendError::Crashed)
+                if !emitted && self.gpu_layers > 0 && self.fallback.is_some() =>
+            {
                 crate::note!("summary: GPU streaming crashed, CPU retry");
                 kill_current();
                 self.switch_to_cpu(req.n_ctx);
@@ -511,7 +518,7 @@ impl SidecarBackend {
                 if u64::from(input_tokens) + u64::from(req.max_tokens) > u64::from(n_ctx) {
                     return Err(BackendError::Oom);
                 }
-                self.run_generate_streaming(req, cancel, on_prefill, on_delta)
+                self.run_generate_streaming(req, cancel, on_prefill, &mut tracked)
             }
             Err(error) => Err(error),
         }

@@ -996,6 +996,7 @@ pub fn align_to_reference_timed(
             let conf = out[i..i + n].iter().map(|w| w.confidence).sum::<f64>() / n as f64;
             let start_sec = out[i..i + n]
                 .iter()
+                .filter(|w| w.end_sec > 0.0)
                 .map(|w| w.start_sec)
                 .fold(f64::INFINITY, f64::min);
             let end_sec = out[i..i + n]

@@ -112,10 +112,10 @@ fn agc_plan(levels: &[f32]) -> AgcPlan {
             bp10
         };
         let bgate = bnoise * SPEECH_GATE_MULT;
-        for i in s..e {
-            active[i] = levels[i] > bgate && levels[i] > f32::EPSILON;
-        }
         if bp90 > bgate && bp90 > f32::EPSILON {
+            for i in s..e {
+                active[i] = levels[i] > bgate && levels[i] > f32::EPSILON;
+            }
             let bdesired = if (bp90 - speech_rms).abs() <= speech_rms * 0.20 {
                 global_desired
             } else {

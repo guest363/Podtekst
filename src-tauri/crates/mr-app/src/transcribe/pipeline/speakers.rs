@@ -205,15 +205,20 @@ pub(super) fn run(input: Input<'_>) -> (Vec<SpeakerInfo>, Vec<Utterance>, Vec<St
             &|pct, msg| on_event(pct, msg),
         );
         if is_stereo && both_active && opts.max_speakers == 1 && *ch == 1 {
-            if let Some(primary) = speakers_info.first().map(|info| info.name.clone()) {
+            if let Some(primary) = speakers_info.first().cloned() {
                 for utterance in &mut diar_utts {
-                    utterance.speaker = primary.clone();
+                    utterance.speaker = primary.name.clone();
                 }
                 for info in &mut infos {
-                    info.name = primary.clone();
+                    info.name = primary.name.clone();
+                    info.matched = primary.matched;
+                    info.matched_name = primary.matched_name.clone();
+                    info.matched_pack_id = primary.matched_pack_id.clone();
+                    info.matched_pack_name = primary.matched_pack_name.clone();
+                    info.candidates = primary.candidates.clone();
                 }
                 for run in &mut voice_runs {
-                    run.speaker = primary.clone();
+                    run.speaker = primary.name.clone();
                 }
             }
         }

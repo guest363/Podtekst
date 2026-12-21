@@ -284,10 +284,9 @@ const pollProgress = async (): Promise<void> => {
   } catch (e) {
     stopProgress()
     if (update.applying) {
+      // Во время применения обновления сервер перезапускается и обрыв связи ожидаем.
       update.applying = false
-      update.error = 'Не удалось получить статус обновления'
-      update.errorCode = 'progress_lost'
-      update.hint = errText(e)
+      toast(`Связь с сервером прервана во время перезапуска (${errText(e)})`, 'info')
     }
   }
 }
