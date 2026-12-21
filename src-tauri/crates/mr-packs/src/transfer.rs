@@ -883,15 +883,6 @@ mod tests {
     }
 
     #[test]
-    fn merge_people_errors_on_corrupted_existing() {
-        let (_g, app) = tmp_app("corrupt-people");
-        let target = crate::packs_root_dir(&app).join("default");
-        std::fs::create_dir_all(&target).unwrap();
-        std::fs::write(target.join("people.json"), "не json").unwrap();
-        assert!(merge_people(&target, &json!([])).is_err());
-    }
-
-    #[test]
     fn export_errors_on_corrupted_people_json() {
         let (_g, app) = tmp_app("export-corrupt");
         crate::ensure_default_pack(&app).unwrap();

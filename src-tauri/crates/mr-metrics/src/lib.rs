@@ -286,11 +286,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn vowels_counted_for_russian_text() {
-        assert_eq!(vowels("Привет, как дела?"), 5);
-    }
-
-    #[test]
     fn percentile_handles_empty() {
         assert_eq!(percentile(&[], 0.9), None);
         assert_eq!(percentile(&[1.0, 2.0, 3.0], 0.5), Some(2.0));

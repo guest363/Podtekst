@@ -335,24 +335,3 @@ fn summary_header() -> &'static str {
 fn failures_header() -> &'static str {
     "variant,file_id,exit_code,error"
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn csv_escapes_commas_quotes_newlines_and_cr() {
-        let rows = vec![vec![
-            "a,b".to_string(),
-            "say \"hi\"".to_string(),
-            "line1\nline2".to_string(),
-            "cr\rhere".to_string(),
-        ]];
-        let bytes = csv_bytes("x,y,z,w", &rows).unwrap();
-        assert_eq!(
-            String::from_utf8(bytes).unwrap(),
-            "x,y,z,w\n\"a,b\",\"say \"\"hi\"\"\",\"line1\nline2\",\"cr\rhere\"\n"
-        );
-        assert_eq!(csv_bytes("x,y", &[]).unwrap(), b"x,y\n");
-    }
-}

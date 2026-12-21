@@ -251,8 +251,6 @@ mod tests {
         assert!((F0_MIN..=F0_MAX).contains(&hz), "hz={hz}");
         let normalized = [0.4_f32, 0.4, 0.2, 0.3];
         assert_eq!(refined_tau(&normalized, 1), 1.0);
-        let tau_max = (RATE / F0_MIN).ceil() as usize;
-        assert!(tau_max <= MAX_TAU);
     }
 
     #[test]

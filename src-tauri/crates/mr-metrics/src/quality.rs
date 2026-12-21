@@ -306,7 +306,7 @@ mod tests {
     fn band_edge_of_tone_is_low() {
         let mut spectrum = vec![0.0; FFT_SIZE / 2 + 1];
         spectrum[10] = 100.0;
-        assert!(band_edge(&spectrum) < 1_000.0);
+        assert!((300.0..=325.0).contains(&band_edge(&spectrum)));
     }
 
     #[test]

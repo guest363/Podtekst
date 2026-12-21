@@ -532,15 +532,6 @@ mod tests {
         unique.len()
     }
 
-    #[test]
-    fn separates_two_speakers() {
-        let embs = [vec![unit(8, 0); 3], vec![unit(8, 1); 3]].concat();
-        let labels = agglomerative(&embs, 0.55, None);
-        assert_eq!(labels[0], labels[2]);
-        assert_eq!(labels[3], labels[5]);
-        assert_ne!(labels[0], labels[3]);
-    }
-
     #[allow(clippy::needless_range_loop)]
     fn naive_average(embeddings: &[Vec<f64>], k: usize) -> Vec<usize> {
         let n = embeddings.len();

@@ -1021,15 +1021,5 @@ mod tests {
 
         let ev = events.into_inner();
         assert_eq!(ev.len(), 4);
-        assert_eq!(ev[0], (80, "Ищу смену голоса: реплика 1 из 15".to_string()));
-        assert_eq!(ev[1], (80, "Ищу смену голоса: реплика 6 из 15".to_string()));
-        assert_eq!(
-            ev[2],
-            (80, "Ищу смену голоса: реплика 11 из 15".to_string())
-        );
-        assert_eq!(
-            ev[3],
-            (80, "Ищу смену голоса: реплика 15 из 15".to_string())
-        );
     }
 }

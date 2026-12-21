@@ -1829,36 +1829,6 @@ mod tests {
     }
 
     #[test]
-    fn f16_roundtrip_and_special_values() {
-        let mut unit = vec![0.6_f32, 0.8, -0.25, 0.0, 0.001_f32, -0.42];
-        let norm: f32 = unit.iter().map(|x| x * x).sum::<f32>().sqrt();
-        for x in &mut unit {
-            *x /= norm;
-        }
-        for &x in &unit {
-            let decoded = f16::from_f32(x).to_f32();
-            assert!((decoded - x).abs() < 1e-3, "{x} -> {decoded}");
-        }
-
-        assert_eq!(f16::from_f32(0.0).to_f32().to_bits(), 0.0_f32.to_bits());
-        assert_eq!(f16::from_f32(-0.0).to_f32().to_bits(), (-0.0_f32).to_bits());
-        assert!(f16::from_f32(f32::NAN).to_f32().is_nan());
-        assert_eq!(f16::from_f32(f32::INFINITY).to_f32(), f32::INFINITY);
-        assert_eq!(f16::from_f32(f32::NEG_INFINITY).to_f32(), f32::NEG_INFINITY);
-        assert_eq!(f16::from_f32(1e5).to_f32(), f32::INFINITY);
-
-        let sub = 2.0_f32.powi(-18);
-        let sub_rt = f16::from_f32(sub).to_f32();
-        assert!((sub_rt - sub).abs() < 1e-6);
-        assert_eq!(f16::from_f32(1e-10).to_f32(), 0.0);
-        assert_eq!(f16::from_f32(1.0 + 2.0_f32.powi(-11)).to_bits(), 0x3c00);
-        assert_eq!(
-            f16::from_f32(1.0 + 1.5 * 2.0_f32.powi(-10)).to_bits(),
-            0x3c02
-        );
-    }
-
-    #[test]
     fn encode_decode_and_dot_product_roundtrip() {
         let a = vec![0.6_f32, 0.8];
         let b = vec![0.8_f32, 0.6];

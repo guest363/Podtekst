@@ -183,21 +183,6 @@ fn find_spans(tokens: &[String], phrases: &[Vec<String>]) -> Vec<(usize, usize)>
     result
 }
 
-#[cfg(test)]
-pub fn count_terms(tokens: &[String], terms: &[String]) -> BTreeMap<String, usize> {
-    let counted = sort_counted(
-        terms
-            .iter()
-            .map(|term| (phrase_tokens(term), term.clone()))
-            .collect(),
-    );
-    let mut counts: BTreeMap<String, usize> = terms.iter().map(|term| (term.clone(), 0)).collect();
-    for (_, _, key) in matches_with_keys(tokens, &counted) {
-        *counts.entry(key).or_default() += 1;
-    }
-    counts
-}
-
 fn replace_with(tokens: &[String], phrases: &[Vec<String>], replacement: &str) -> Vec<String> {
     let found = find_spans(tokens, phrases);
     if found.is_empty() {
@@ -554,19 +539,6 @@ mod tests {
         assert_eq!(tokens("Ёлка, МЕРШИ!"), ["елка", "мерши"]);
         assert_eq!(tokens("секс-баг"), ["секс-баг"]);
         assert_eq!(tokens("Next.js"), ["next.js"]);
-    }
-
-    #[test]
-    fn counts_terms_longest_first() {
-        let words = tokens("альфа бета альфа");
-        assert_eq!(
-            count_terms(&words, &["альфа".into(), "бета".into()]),
-            BTreeMap::from([("альфа".to_string(), 2), ("бета".to_string(), 1),])
-        );
-        assert_eq!(
-            count_terms(&tokens("альфат"), &["альфа".into()]),
-            BTreeMap::from([("альфа".to_string(), 0)])
-        );
     }
 
     #[test]

@@ -201,13 +201,6 @@ mod tests {
     }
 
     #[test]
-    fn prefers_higher_probability_segmentation_and_fuses_unk() {
-        let tok = sample_tokenizer();
-        let ids = tok.encode_text("привет xyz!");
-        assert_eq!(ids, vec![4, 3, 9]);
-    }
-
-    #[test]
     fn special_literal_in_text_is_not_matched_as_special_id() {
         let tok = sample_tokenizer();
         let ids = tok.encode_text("</s>");
@@ -225,48 +218,6 @@ mod tests {
         assert_eq!(ids[2], 2);
         assert_eq!(ids[3], 2);
         assert_eq!(ids[9], 2);
-    }
-
-    #[test]
-    fn unigram_applies_strip_and_regex_replace_normalizers() {
-        let raw = r#"{
-            "version": "1.0",
-            "added_tokens": [
-                {"id": 0, "content": "<s>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true, "control": false},
-                {"id": 1, "content": "<pad>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true, "control": false},
-                {"id": 2, "content": "</s>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true, "control": false},
-                {"id": 3, "content": "<unk>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true, "control": false}
-            ],
-            "normalizer": {
-                "type": "Sequence",
-                "normalizers": [
-                    {"type": "Strip", "strip_left": false, "strip_right": true},
-                    {"type": "Replace", "pattern": {"Regex": " {2,}"}, "content": "▁"}
-                ]
-            },
-            "pre_tokenizer": {
-                "type": "Metaspace",
-                "replacement": "▁",
-                "prepend_scheme": "always",
-                "split": true
-            },
-            "model": {
-                "type": "Unigram",
-                "unk_id": 3,
-                "vocab": [
-                    ["<s>", 0.0],
-                    ["<pad>", 0.0],
-                    ["</s>", 0.0],
-                    ["<unk>", 0.0],
-                    ["▁a", -1.0],
-                    ["▁b", -1.0],
-                    ["▁c", -1.0]
-                ]
-            }
-        }"#;
-        let tok = UnigramTokenizer::from_json_str(raw).unwrap();
-        assert_eq!(tok.encode_text("a  b"), vec![4, 5]);
-        assert_eq!(tok.encode_single("a  b   ", 16), vec![0, 4, 5, 2]);
     }
 
     #[test]

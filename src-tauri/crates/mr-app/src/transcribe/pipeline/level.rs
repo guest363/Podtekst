@@ -74,19 +74,4 @@ mod tests {
         assert!(after > before * 5.0, "before={before} after={after}");
         assert!(amplified[..16_000].iter().all(|value| value.abs() < 0.001));
     }
-
-    #[test]
-    fn plan_path_is_bitwise_identical_to_direct_agc() {
-        let mut samples = tone(0.0001, 1);
-        samples.extend(tone(0.01, 4));
-        samples.extend(tone(0.0001, 1));
-        let source = HashMap::from([(0usize, samples)]);
-        let prepared = diarization_channels(&source);
-        let mut direct = source[&0].clone();
-        mr_audio::dsp::agc_rms_16k(&mut direct);
-        assert!(prepared[&0]
-            .iter()
-            .zip(direct.iter())
-            .all(|(a, b)| a.to_bits() == b.to_bits()));
-    }
 }

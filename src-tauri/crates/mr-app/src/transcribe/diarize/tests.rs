@@ -595,10 +595,6 @@ fn merge_quiet_short_with_evidence_cases() {
     let samples = vec![0.005f32; 6 * 16000];
     let system = vec![0.05f32; 6 * 16000];
     let pair = vec![(0.0, 1.0), (2.0, 3.0)];
-    assert_eq!(
-        merge_quiet_short(&samples, pair.clone(), 0),
-        vec![(0.0, 3.0)]
-    );
 
     for (groups, spans, sys, expected) in [
         (

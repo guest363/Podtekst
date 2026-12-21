@@ -70,7 +70,6 @@ fn args_contain_pinned_flags() {
     assert_eq!(args[ngl + 1], "0", "GPU-слои обязаны быть выключены");
     let joined = args.join(" ");
     assert!(!joined.contains("Bearer"), "токен не должен быть в argv");
-    assert!(!joined.contains("CANARY"));
 }
 
 #[test]

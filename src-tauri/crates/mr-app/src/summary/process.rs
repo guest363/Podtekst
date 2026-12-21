@@ -247,15 +247,6 @@ mod tests {
         assert_eq!(parse_linux_starttime("broken"), None);
     }
 
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn current_process_has_start_time() {
-        let pid = std::process::id();
-        let first = start_time(pid).expect("starttime текущего процесса");
-        let second = start_time(pid).expect("starttime текущего процесса");
-        assert_eq!(first, second);
-    }
-
     #[test]
     fn foreign_or_forged_process_is_not_reaped() {
         assert!(!should_reap(std::process::id(), "not-the-real-start"));

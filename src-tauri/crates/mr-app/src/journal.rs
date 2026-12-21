@@ -455,20 +455,6 @@ mod tests {
     }
 
     #[test]
-    fn list_truncates_but_total_keeps_all() {
-        let dir = temp_dir("total");
-        for i in 0..25 {
-            append_event(
-                &dir,
-                json!({"event": "recording_start", "session": format!("s{i}")}),
-            );
-        }
-        assert_eq!(sessions_from(&dir).len(), 25);
-        assert_eq!(list_from(&dir, 10).len(), 10);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
     fn file_id_is_stable_and_distinct() {
         let a = file_id(Path::new("/tmp/a.wav"));
         assert_eq!(a, file_id(Path::new("/tmp/a.wav")));

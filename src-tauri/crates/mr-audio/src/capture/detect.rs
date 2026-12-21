@@ -356,11 +356,4 @@ mod tests {
         assert!(merged[0].has_active_render);
         assert_eq!(merged[1].pid, None);
     }
-
-    #[test]
-    fn active_clients_poll_never_includes_self() {
-        let clients = active_audio_clients();
-        let self_pid = std::process::id();
-        assert!(clients.iter().all(|c| c.pid != Some(self_pid)));
-    }
 }

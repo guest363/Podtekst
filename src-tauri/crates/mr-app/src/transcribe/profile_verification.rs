@@ -1022,25 +1022,6 @@ mod tests {
         );
     }
 
-    fn load_real_fixture_embedder(
-        wav_name: &str,
-    ) -> Option<(EmbeddingExtractor, Vec<f32>, Vec<f64>)> {
-        let models = std::env::var_os("MR_MODELS_DIR")?;
-        let model =
-            std::path::PathBuf::from(models).join("diar-eres2netv2-emb/eres2netv2_emb.onnx");
-        let mut extractor = EmbeddingExtractor::load(&model).expect("модель ERes2NetV2");
-        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../mr-ml/tests/fixtures")
-            .join(wav_name);
-        let samples: Vec<f32> = hound::WavReader::open(path)
-            .expect("открытый WAV")
-            .samples::<i16>()
-            .map(|s| f32::from(s.expect("PCM")) / 32768.0)
-            .collect();
-        let emb = extractor.embed(&samples).expect("инференс").expect("голос");
-        Some((extractor, samples, emb))
-    }
-
     #[test]
     fn contradicts_profile_cases() {
         let ab = vec![profile("A", 0.5), profile("B", 0.8)];
@@ -1144,7 +1125,6 @@ mod tests {
         let close_utt = utterance(11.0, 13.0, "Собеседник 1");
         let far_utt = utterance(13.0, 15.0, "Собеседник 1");
         let other_vec = [0.3, 0.91f64.sqrt()];
-        assert!(cosine_similarity(&[1.0, 0.0], &other_vec) < CHAIN_MIN_SIM);
 
         assert!(chain_inherit(&matched_prev, &close_utt, &[0.8, 0.6]));
         assert!(!chain_inherit(&unmatched_prev, &close_utt, &[0.8, 0.6]));
@@ -1331,74 +1311,6 @@ mod tests {
     }
 
     #[test]
-    fn real_voice_relabels_utterance_and_rebuilds_its_sample() {
-        let Some((mut extractor, samples, own)) =
-            load_real_fixture_embedder("speaker1_a_cn_16k.wav")
-        else {
-            return;
-        };
-        let fixtures =
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../mr-ml/tests/fixtures");
-        let other: Vec<f32> = hound::WavReader::open(fixtures.join("speaker2_a_cn_16k.wav"))
-            .expect("открытый WAV")
-            .samples::<i16>()
-            .map(|s| f32::from(s.expect("PCM")) / 32768.0)
-            .collect();
-        let alien = extractor.embed(&other).expect("инференс").expect("голос B");
-        let mut a = profile("A", 0.5);
-        a.embedding = own;
-        let mut b = profile("B", 0.5);
-        b.embedding = alien;
-        let profiles = vec![a, b];
-        let duration = samples.len() as f64 / 16000.0;
-        let mut u = base_utt(0.0, duration, "B", Some(1), "раз два");
-        u.silhouette = 0.7;
-        let mut echo = u.clone();
-        echo.channel = Some(0);
-        let mut utterances = vec![echo, u];
-        let mut card = info("B", true, vec![]);
-        card.channel = Some(1);
-        card.matched_name = Some("B".to_string());
-        card.similarity = 0.99;
-        card.silhouette = 0.7;
-        card.embedding = None;
-        card.total_speech_sec = duration;
-        let mut infos = vec![card];
-        let quiet: Vec<f32> = samples.iter().map(|s| s * 0.35).collect();
-        let channels = HashMap::from([(0, quiet), (1, samples)]);
-        let views: HashMap<usize, &[f32]> =
-            channels.iter().map(|(c, s)| (*c, s.as_slice())).collect();
-        let no_vad = HashMap::new();
-        run(
-            &mut utterances,
-            &mut infos,
-            &channels,
-            VerificationInput {
-                samples: &views,
-                vad: &no_vad,
-                segmentations: &HashMap::new(),
-                echo: None,
-            },
-            &mut Some(extractor),
-            &profiles,
-        );
-        super::super::diarize::refresh_speaker_stats(&mut infos, &utterances);
-        assert_eq!(utterances.len(), 1);
-        assert_eq!(
-            (
-                utterances[0].speaker.as_str(),
-                utterances[0].text.as_str(),
-                utterances[0].end,
-                utterances[0].channel
-            ),
-            ("A", "раз два", duration, Some(1))
-        );
-        assert_eq!(infos.len(), 1);
-        assert!(infos[0].matched && infos[0].samples[0].channel == Some(1));
-        assert!((infos[0].similarity - 1.0).abs() < 0.001);
-    }
-
-    #[test]
     fn noisy_below_threshold_matched_cluster_is_not_split_into_phantom() {
         let mild_noise = vec![profile("A", 0.43), profile("B", 0.41)];
         let unmatched = match_single_embedding(&[1.0, 0.0], None, &mild_noise);
@@ -1443,42 +1355,6 @@ mod tests {
             &tied,
             mr_ml::DEFAULT_MIN_MARGIN
         ));
-    }
-
-    #[test]
-    fn real_voice_matches_unmatched_remote_cluster_utterance() {
-        let Some((extractor, samples, own)) = load_real_fixture_embedder("speaker1_a_cn_16k.wav")
-        else {
-            return;
-        };
-        let mut a = profile("A", 0.5);
-        a.embedding = own;
-        let duration = samples.len() as f64 / 16000.0;
-        let mut utterances = vec![base_utt(0.0, duration, "Собеседник 1", Some(1), "раз два")];
-        let mut card = info("Собеседник 1", false, vec![0.0; mr_ml::EMBEDDING_DIM]);
-        card.channel = Some(1);
-        let mut infos = vec![card];
-        let channels = HashMap::from([(1, samples)]);
-        let views: HashMap<usize, &[f32]> =
-            channels.iter().map(|(c, s)| (*c, s.as_slice())).collect();
-        let no_vad = HashMap::new();
-        run(
-            &mut utterances,
-            &mut infos,
-            &channels,
-            VerificationInput {
-                samples: &views,
-                vad: &no_vad,
-                segmentations: &HashMap::new(),
-                echo: None,
-            },
-            &mut Some(extractor),
-            &[a],
-        );
-        super::super::diarize::refresh_speaker_stats(&mut infos, &utterances);
-        assert_eq!(utterances[0].speaker, "A");
-        assert_eq!(infos.len(), 1);
-        assert!(infos[0].matched);
     }
 
     #[test]

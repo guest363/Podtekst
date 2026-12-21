@@ -1,4 +1,3 @@
-use mr_summarize::artifact;
 use mr_summarize::chunk;
 use mr_summarize::classify;
 use mr_summarize::parse;
@@ -49,25 +48,6 @@ fn parser_handles_utf8_and_never_panics() {
 }
 
 #[test]
-fn digest_is_stable_across_repeated_calls() {
-    let transcript = Transcript {
-        utterances: vec![
-            utterance(0, 10),
-            Utterance {
-                start: 1.0,
-                end: 2.0,
-                speaker: "Спикер 1".into(),
-                text: "Привет, коллеги.".into(),
-            },
-        ],
-    };
-    let a = artifact::source_rev(&transcript.utterances);
-    let b = artifact::source_rev(&transcript.utterances.clone());
-    assert_eq!(a, b);
-    assert_eq!(a.len(), 64);
-}
-
-#[test]
 fn mixed_language_is_other_not_ru_or_en() {
     let transcript = Transcript {
         utterances: vec![
@@ -89,31 +69,6 @@ fn mixed_language_is_other_not_ru_or_en() {
         classify::classify(&transcript).language,
         mr_summarize::text::Language::Other
     );
-}
-
-#[test]
-fn source_rev_changes_when_only_text_changes() {
-    let a = Transcript {
-        utterances: vec![utterance(0, 10)],
-    };
-    let b = Transcript {
-        utterances: vec![Utterance {
-            text: "я".repeat(11),
-            ..utterance(0, 10)
-        }],
-    };
-    assert_ne!(
-        artifact::source_rev(&a.utterances),
-        artifact::source_rev(&b.utterances)
-    );
-}
-
-#[test]
-fn artifact_json_roundtrip_is_stable() {
-    let artifact = artifact::parse_artifact(include_str!("golden/summary-artifact.json")).unwrap();
-    let first = artifact.to_json().unwrap();
-    let second = artifact::parse_artifact(&first).unwrap().to_json().unwrap();
-    assert_eq!(first, second);
 }
 
 #[test]

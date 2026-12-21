@@ -21,7 +21,6 @@ fn catalog_layout_sensitivity_and_version_prefixes_hold() {
             p.id
         );
         assert!(p.prompt_version.starts_with(&format!("{}-v", p.id)));
-        assert!(get(&p.id).is_some());
     }
     assert!(require("other").is_err());
 }

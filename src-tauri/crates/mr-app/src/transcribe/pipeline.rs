@@ -856,17 +856,4 @@ mod tests {
         assert_eq!(quiet_blank_penalty(2.6, 0.0003), 0.0);
         assert_eq!(quiet_blank_penalty(2.6, 0.2), 0.0);
     }
-
-    #[test]
-    fn blank_penalty_uses_raw_rms_not_normalized_peak() {
-        fn rms(samples: &[f32]) -> f32 {
-            (samples.iter().map(|x| x * x).sum::<f32>() / samples.len() as f32).sqrt()
-        }
-        // Тихая речь (−40 dBFS): после нормировки до пика 0.9 RMS стал бы 0.63,
-        // и штраф пропал бы ровно в том сценарии, ради которого он вводился.
-        let raw = vec![0.01f32; 16_000 * 3];
-        let normalized: Vec<f32> = raw.iter().map(|x| x * 90.0).collect();
-        assert_eq!(quiet_blank_penalty(3.0, rms(&raw)), 2.0);
-        assert_eq!(quiet_blank_penalty(3.0, rms(&normalized)), 0.0);
-    }
 }

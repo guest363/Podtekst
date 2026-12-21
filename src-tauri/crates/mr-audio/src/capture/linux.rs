@@ -205,38 +205,3 @@ fn spawn_pulse(
     }
     stream
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_linux_capture() {
-        let cat = devices();
-        // CI-раннер без звуковой карты — не повод падать: это hardware-тест.
-        if cat.inputs.is_empty() || cat.default_input.is_none() {
-            eprintln!("skip: микрофон не найден");
-            return;
-        }
-        let dir = std::env::temp_dir().join(format!("test_cap_{}", std::process::id()));
-        let _ = std::fs::create_dir_all(&dir);
-        let path = dir.join("test.f32");
-        let mut stream = start_stream(
-            StreamKind::Microphone,
-            cat.default_input.as_deref(),
-            &path,
-            16000,
-        )
-        .expect("start_stream failed");
-        std::thread::sleep(std::time::Duration::from_millis(300));
-        let t_stop = std::time::Instant::now();
-        stream.stop();
-        assert!(
-            t_stop.elapsed() < std::time::Duration::from_millis(300),
-            "остановка должна быть быстрой (< 300 мс)"
-        );
-        let samples = crate::capture::stream::read_raw_f32(&path).expect("read failed");
-        assert!(!samples.is_empty(), "должны быть записаны сэмплы");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-}

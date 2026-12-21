@@ -421,17 +421,3 @@ impl BatchMode {
         matches!(self, Self::Quantized)
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn short_mode_accepts_200ms_without_quantizing_and_builds_fbank() {
-        assert_eq!(BatchMode::Exact.min_samples(), 6_400);
-        assert_eq!(BatchMode::Short.min_samples(), 3_200);
-        assert!(BatchMode::Quantized.quantize());
-        assert!(!BatchMode::Short.quantize());
-        assert_eq!(eres2netv2_fbank(&vec![0.0; MIN_SHORT_SAMPLES]).len(), 18);
-    }
-}

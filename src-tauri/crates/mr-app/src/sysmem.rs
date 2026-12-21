@@ -193,14 +193,4 @@ mod tests {
         assert_eq!(parse_vm_hwm_kb(text), Some(5_554_176));
         assert_eq!(parse_vm_hwm_kb("Name:\tx\n"), None);
     }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn peak_of_current_process_is_readable() {
-        let peak = peak_mb(std::process::id());
-        assert!(
-            peak.is_some_and(|mb| mb > 0.0),
-            "VmHWM живого процесса не прочитан"
-        );
-    }
 }

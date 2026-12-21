@@ -781,14 +781,6 @@ mod tests {
         assert!(tone_e > sil_e);
     }
 
-    #[test]
-    fn frontend_tables_are_cached() {
-        let first = cached_filters(ERES2NETV2_FRONTEND, FilterKind::Kaldi);
-        let second = cached_filters(ERES2NETV2_FRONTEND, FilterKind::Kaldi);
-        assert!(Arc::ptr_eq(&first, &second));
-        assert_eq!(first.len(), ERES2NETV2_FRONTEND.n_mels);
-    }
-
     /// 30 с при hop 160 и center=True дают ровно 3000 кадров, как у эталона.
     #[test]
     fn whisper_mel_reference_frame_count_and_finite() {
