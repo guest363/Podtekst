@@ -213,11 +213,17 @@ fn capture_loop(
                 return Err(AudioError::Other(format!("не создан файл записи: {e}")));
             }
         };
+        if start_tx.try_send(Ok(())).is_err() {
+            // Родитель уже ушёл по таймауту: файл записи с не начатым захватом не нужен.
+            drop(writer);
+            let _ = client.Stop();
+            let _ = std::fs::remove_file(path);
+            return Ok(());
+        }
         let mut resampler = StreamingResampler::new(dev_rate, out_rate);
         let mut written: u64 = 0;
         let started = Instant::now();
         let mut io_error: Option<std::io::Error> = None;
-        let _ = start_tx.try_send(Ok(()));
         let mut interleaved = Vec::new();
         let mut mono = Vec::new();
         let mut resampled = Vec::new();

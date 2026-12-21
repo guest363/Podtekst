@@ -363,10 +363,11 @@ pub fn extract_citations(answer: &str, total_turns: usize) -> Vec<usize> {
                                     (parse_idx(left), parse_idx(right))
                                 {
                                     add_range(start, end);
-                                } else if let Some(idx) =
-                                    parse_idx(left).or_else(|| parse_idx(right))
-                                {
-                                    add_range(idx, idx);
+                                } else {
+                                    // `#3-#5-#7`: диапазон не разбирается, берём каждый индекс.
+                                    part.split(['–', '—', '-'])
+                                        .filter_map(parse_idx)
+                                        .for_each(|idx| add_range(idx, idx));
                                 }
                             }
                             continue;
@@ -657,6 +658,10 @@ mod tests {
                 60
             ),
             vec![30, 2, 4]
+        );
+        assert_eq!(
+            extract_citations("Тройной [#3-#5-#7] и обычный [#2–#4].", 60),
+            vec![3, 5, 7, 2, 4]
         );
 
         let fallback = build_qa_plan(&long, "несуществующееслово", &[], 800, &mut reranker);

@@ -13,7 +13,7 @@ LOG="${XDG_STATE_HOME:-$HOME/.local/state}/podtekst/run.log"
 IS_CLI=0
 for arg in "$@"; do
     case "$arg" in
-        --transcribe|--web|--browser|--help|-h|--version|-V|--diagnostics)
+        --transcribe|--transcribe=*|--engine=*|--web|--browser|--help|-h|--version|-V|--diagnostics)
             IS_CLI=1
             ;;
     esac

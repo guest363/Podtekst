@@ -62,6 +62,10 @@ fn phrase_tokens(term: &str) -> Vec<String> {
 
 fn sort_counted(mut counted: Vec<(Vec<String>, String)>) -> Vec<(Vec<String>, String)> {
     counted.retain(|(phrase, _)| !phrase.is_empty());
+    // Канонические термы идут перед псевдонимами: при совпадении фразы остаётся
+    // канонический ключ, поэтому дубли убираем до сортировки.
+    let mut seen = std::collections::HashSet::new();
+    counted.retain(|(phrase, _)| seen.insert(phrase.clone()));
     counted.sort_by(|(left, left_key), (right, right_key)| {
         right
             .len()
@@ -69,8 +73,6 @@ fn sort_counted(mut counted: Vec<(Vec<String>, String)>) -> Vec<(Vec<String>, St
             .then_with(|| right.join(" ").cmp(&left.join(" ")))
             .then_with(|| left_key.cmp(right_key))
     });
-    let mut seen = std::collections::HashSet::new();
-    counted.retain(|(phrase, _)| seen.insert(phrase.clone()));
     counted
 }
 
@@ -582,6 +584,14 @@ mod tests {
             (metrics.term_tp, metrics.term_fn, metrics.false_insertions),
             (1, 0, 0)
         );
+    }
+
+    #[test]
+    fn alias_phrase_equal_to_canonical_term_keeps_canonical_key() {
+        let vocabulary = vec!["альфа".to_string(), "альфа => User Flow".to_string()];
+        let counts = Vocabulary::new(&vocabulary).count_terms(&tokens("альфа"));
+        assert_eq!(counts.get("альфа"), Some(&1));
+        assert_eq!(counts.values().sum::<usize>(), 1);
     }
 
     #[test]

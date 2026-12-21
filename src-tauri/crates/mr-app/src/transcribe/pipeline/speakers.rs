@@ -204,6 +204,7 @@ pub(super) fn run(input: Input<'_>) -> (Vec<SpeakerInfo>, Vec<Utterance>, Vec<St
             ch_max_speakers,
             &|pct, msg| on_event(pct, msg),
         );
+        let mut merged_into_primary = false;
         if is_stereo && both_active && opts.max_speakers == 1 && *ch == 1 {
             if let Some(primary) = speakers_info.first().cloned() {
                 for utterance in &mut diar_utts {
@@ -220,6 +221,7 @@ pub(super) fn run(input: Input<'_>) -> (Vec<SpeakerInfo>, Vec<Utterance>, Vec<St
                 for run in &mut voice_runs {
                     run.speaker = primary.name.clone();
                 }
+                merged_into_primary = true;
             }
         }
         super::geometry::write("acoustic", *ch, &diar_utts);
@@ -238,7 +240,11 @@ pub(super) fn run(input: Input<'_>) -> (Vec<SpeakerInfo>, Vec<Utterance>, Vec<St
                 models.embed.as_mut(),
             );
         }
-        speakers_info.extend(infos);
+        // После слияния в первичного спикера карточка ch1 лишь дублировала бы его имя:
+        // общая статистика и так считается по имени реплики.
+        if !merged_into_primary {
+            speakers_info.extend(infos);
+        }
         if cfg!(debug_assertions) {
             let runs_dump: Vec<serde_json::Value> = voice_runs
                 .iter()

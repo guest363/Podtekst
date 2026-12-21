@@ -533,13 +533,15 @@ fn rename_voiceprint_preserves_foreign_space_and_skips_collision() {
     )
     .unwrap();
 
-    assert!(!super::transcript_names::rename_voiceprint_names(
+    assert!(!super::transcript_names::rename_voiceprint_names_scoped(
         "Спикер 1",
-        "Занято"
+        "Занято",
+        None
     ));
-    assert!(super::transcript_names::rename_voiceprint_names(
+    assert!(super::transcript_names::rename_voiceprint_names_scoped(
         "Спикер 1",
-        "Спикер 2"
+        "Спикер 2",
+        None
     ));
     let saved: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(&vp_path).unwrap()).unwrap();

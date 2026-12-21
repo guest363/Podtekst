@@ -201,6 +201,8 @@ const startStatusPoll = (): void => {
 
 export const stopStatusPoll = (): void => {
   statusWatch += 1
+  // Идущий запрос после смены watch сам флаг не сбросит.
+  kbState.statusLoading = false
   clearStatusPoll()
 }
 

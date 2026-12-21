@@ -293,14 +293,18 @@ impl CoreAudioCapture {
             };
             if !out.is_empty() {
                 level.update(out);
-                let _ = writer.write_samples(out);
+                if let Err(e) = writer.write_samples(out) {
+                    io_error.get_or_insert(e);
+                }
             }
         }
         if let Some(r) = resampler.as_mut() {
             r.flush_into(&mut resampled);
             if !resampled.is_empty() {
                 level.update(&resampled);
-                let _ = writer.write_samples(&resampled);
+                if let Err(e) = writer.write_samples(&resampled) {
+                    io_error.get_or_insert(e);
+                }
             }
         }
         let _ = writer.flush();

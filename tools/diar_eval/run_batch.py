@@ -583,13 +583,15 @@ def _run_record(
         run = _run_process(command, options.timeout, time_bin, extra_env)
     except OSError as exc:
         errors.append(f"не удалось запустить приложение: {exc}")
-        row["error"] = _error_text(errors)
         print(f"[{index}/{total}] {file_id}: ошибка (запуск)", file=sys.stderr, flush=True)
         return row
     finally:
+        # Ошибку собираем после восстановления эталонов: иначе сбой запуска
+        # в строке CSV скрывает «эталон не восстановлен».
         for path, saved in protected:
             if not _restore_file(path, saved):
                 errors.append(f"эталон не восстановлен: {path}")
+        row["error"] = _error_text(errors)
     row["wall_sec"] = run["wall_sec"]
     row["peak_rss_kb"] = run["peak_rss_kb"]
     row["exit_code"] = run["exit_code"]

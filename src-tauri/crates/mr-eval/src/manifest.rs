@@ -64,19 +64,23 @@ impl Manifest {
             if record.id.trim().is_empty() {
                 return Err("manifest: empty record id".to_string());
             }
-            let path = Path::new(&record.id);
-            let mut components = path.components();
-            let safe_id = matches!(components.next(), Some(std::path::Component::Normal(_)))
-                && components.next().is_none()
-                && !record.id.contains('/')
-                && !record.id.contains('\\')
-                && !record.id.contains(':')
-                && !record.id.chars().any(char::is_control);
-            if !safe_id {
-                return Err(format!(
-                    "manifest: record id {} must be a safe file name",
-                    record.id
-                ));
+            // Идентификатор становится именем файла сайдкара только в `run`;
+            // для `score` это метка, и старые манифесты должны читаться [P9].
+            if base.is_some() {
+                let path = Path::new(&record.id);
+                let mut components = path.components();
+                let safe_id = matches!(components.next(), Some(std::path::Component::Normal(_)))
+                    && components.next().is_none()
+                    && !record.id.contains('/')
+                    && !record.id.contains('\\')
+                    && !record.id.contains(':')
+                    && !record.id.chars().any(char::is_control);
+                if !safe_id {
+                    return Err(format!(
+                        "manifest: record id {} must be a safe file name",
+                        record.id
+                    ));
+                }
             }
             if !ids.insert(record.id.as_str()) {
                 return Err(format!("manifest: duplicate record id {}", record.id));
@@ -209,6 +213,7 @@ mod tests {
 
         let unsafe_id = manifest(vec![record("../escape", "ordinary", "план", &[])]);
         assert!(unsafe_id.validate(Path::new(".")).is_err());
+        assert!(unsafe_id.validate_for_score().is_ok());
         let dot_id = manifest(vec![record("clip.v1", "ordinary", "план", &[])]);
         assert!(dot_id.validate(Path::new(".")).is_ok());
     }

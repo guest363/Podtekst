@@ -108,7 +108,8 @@ pub fn export_pack(
     }
     let is_json = out_path.extension().is_some_and(|e| e == "json");
     if is_json {
-        let manifest = super::manifest::read_manifest(&dir)?;
+        // Манифест — как есть: неизвестные поля переживают экспорт/импорт, как в zip.
+        let manifest: Value = serde_json::from_slice(&fs::read(dir.join("manifest.json"))?)?;
         let people = read_json_or_empty(&dir.join("people.json"), json!([]))?;
         let voiceprints = read_json_or_empty(
             &dir.join("voiceprints.json"),
@@ -380,7 +381,6 @@ fn import_zip(
             created_at: now_epoch_secs(),
         });
     m.id = pid.clone();
-    m.enabled = true;
     if m.name.trim().is_empty() {
         m.name = pid.clone();
     }
@@ -557,13 +557,6 @@ fn prepare_people(target_dir: &Path, new_people: &Value) -> Result<Vec<Value>> {
     Ok(merged)
 }
 
-#[cfg(test)]
-fn merge_people(target_dir: &Path, new_people: &Value) -> Result<()> {
-    let merged = prepare_people(target_dir, new_people)?;
-    write_json_atomic(&target_dir.join("people.json"), &merged)?;
-    Ok(())
-}
-
 /// Чужое пространство сохраняем: иначе импорт теряет привязку векторов.
 fn normalize_voiceprints(vp: Value, embedding_space: &str) -> Result<Value> {
     let (profiles, space) = super::voiceprint_parts(&vp)?;
@@ -616,13 +609,6 @@ fn prepare_voiceprints(target_dir: &Path, new_vp: &Value, embedding_space: &str)
         }
     }
     Ok(super::voiceprints_v3(profiles, &space))
-}
-
-#[cfg(test)]
-fn merge_voiceprints(target_dir: &Path, new_vp: &Value, embedding_space: &str) -> Result<()> {
-    let merged = prepare_voiceprints(target_dir, new_vp, embedding_space)?;
-    write_json_atomic(&target_dir.join("voiceprints.json"), &merged)?;
-    Ok(())
 }
 
 type SnippetBlob = (String, Vec<u8>);
@@ -704,7 +690,7 @@ mod tests {
             "embedding_space": "space-b",
             "profiles": [{"name": "Голос"}],
         });
-        assert!(merge_voiceprints(&target, &new_vp, "space-b").is_err());
+        assert!(prepare_voiceprints(&target, &new_vp, "space-b").is_err());
         assert_eq!(
             std::fs::read_to_string(target.join("voiceprints.json")).unwrap(),
             existing
@@ -818,7 +804,8 @@ mod tests {
         std::fs::create_dir_all(&target).unwrap();
         std::fs::write(target.join("people.json"), r#"[{"name": "Анна"}]"#).unwrap();
         let new = json!([{"name": "Борис"}]);
-        merge_people(&target, &new).unwrap();
+        let merged = prepare_people(&target, &new).unwrap();
+        write_json_atomic(&target.join("people.json"), &merged).unwrap();
         let text = std::fs::read_to_string(target.join("people.json")).unwrap();
         assert!(text.contains("Анна") && text.contains("Борис"));
     }
@@ -830,7 +817,8 @@ mod tests {
         std::fs::create_dir_all(&target).unwrap();
         std::fs::write(target.join("voiceprints.json"), r#"[1,2]"#).unwrap();
         let new_vp = json!({"version": 2, "profiles": [{"name": "Голос"}]});
-        merge_voiceprints(&target, &new_vp, "space-a").unwrap();
+        let merged = prepare_voiceprints(&target, &new_vp, "space-a").unwrap();
+        write_json_atomic(&target.join("voiceprints.json"), &merged).unwrap();
         let v: Value = serde_json::from_str(
             &std::fs::read_to_string(target.join("voiceprints.json")).unwrap(),
         )
@@ -858,7 +846,8 @@ mod tests {
                 {"name": "Профиль B", "embedding": [3.0]},
             ],
         });
-        merge_voiceprints(&target, &new_vp, "s").unwrap();
+        let merged = prepare_voiceprints(&target, &new_vp, "s").unwrap();
+        write_json_atomic(&target.join("voiceprints.json"), &merged).unwrap();
         let v: Value = serde_json::from_str(
             &std::fs::read_to_string(target.join("voiceprints.json")).unwrap(),
         )
@@ -875,7 +864,7 @@ mod tests {
         let target = crate::packs_root_dir(&app).join("default");
         std::fs::create_dir_all(&target).unwrap();
         std::fs::write(target.join("voiceprints.json"), "не json").unwrap();
-        assert!(merge_voiceprints(&target, &json!({}), "s").is_err());
+        assert!(prepare_voiceprints(&target, &json!({}), "s").is_err());
         assert_eq!(
             std::fs::read_to_string(target.join("voiceprints.json")).unwrap(),
             "не json"

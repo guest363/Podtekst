@@ -172,8 +172,13 @@ pub(crate) fn encode_text_ids(tokenizer: &Tokenizer, text: &str) -> Vec<i64> {
         .with_encode_special_tokens(true)
         .without_padding()
         .without_truncation();
-    let Ok(mut encodings) = tokenizer.encode(text, &options).wait() else {
-        return Vec::new();
+    let mut encodings = match tokenizer.encode(text, &options).wait() {
+        Ok(encodings) => encodings,
+        Err(error) => {
+            // Текст в лог не пишем [P12]: причины и длины достаточно.
+            log::warn!("токенизатор не принял текст ({} байт): {error}", text.len());
+            return Vec::new();
+        }
     };
     encodings
         .pop()

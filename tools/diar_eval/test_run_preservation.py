@@ -109,8 +109,33 @@ class RunPreservationTest(unittest.TestCase):
                 row = _run_record(record, 1, 1, options, root, root / "saved", root / "app", None)
                 self.assertEqual(row["error"], "")
                 self.assertEqual(Path(row["reference_snapshot"]).read_bytes(), original)
-                self.assertEqual(reference.read_bytes(), original)
-                self.assertEqual(seen["ref"], "альфа бета")
+            self.assertEqual(reference.read_bytes(), original)
+            self.assertEqual(seen["ref"], "альфа бета")
+
+    def test_launch_failure_also_reports_unrestored_reference(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "input.wav").write_bytes(b"audio")
+            (root / "input.txt").write_bytes("альфа бета".encode("utf-8"))
+            options = argparse.Namespace(engine=None, language=None, ctc=None, timeout=60)
+            record = {
+                "id": "sample",
+                "audio": "input.wav",
+                "duration": 1,
+                "ref_text": "input.txt",
+            }
+
+            def failed_launch(*_args):
+                raise OSError("app not found")
+
+            with patch.multiple(
+                "run_batch",
+                _run_process=failed_launch,
+                _restore_file=lambda *_a: False,
+            ), contextlib.redirect_stderr(io.StringIO()):
+                row = _run_record(record, 1, 1, options, root, root / "saved", root / "app", None)
+            self.assertIn("не удалось запустить приложение", row["error"])
+            self.assertIn("эталон не восстановлен", row["error"])
 
     def test_saved_artifacts_require_a_unique_new_matching_input(self):
         with tempfile.TemporaryDirectory() as directory:

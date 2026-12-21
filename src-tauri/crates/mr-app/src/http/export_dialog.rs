@@ -62,7 +62,7 @@ fn dialog_backend_available() -> bool {
 static NATIVE_UI_AVAILABLE: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", feature = "tauri-ui"))]
 pub(crate) fn set_native_ui_available() {
     NATIVE_UI_AVAILABLE.store(true, std::sync::atomic::Ordering::Relaxed);
 }

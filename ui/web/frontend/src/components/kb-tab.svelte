@@ -55,7 +55,6 @@ onMount(() => {
   void loadKbStatus()
   return () => {
     stopStatusPoll()
-    stopKb()
     if (copiedTimer !== null) {
       clearTimeout(copiedTimer)
       copiedTimer = null

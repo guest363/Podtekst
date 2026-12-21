@@ -403,13 +403,13 @@ static LIFECYCLE_SNAPSHOT: Mutex<Option<RecordingState>> = Mutex::new(None);
 /// Состояние записи с учётом идущего lifecycle: читатели не должны видеть
 /// пустой `Default`, пока открываются устройства или финализируется WAV.
 pub(crate) fn effective_state(state: &Arc<Mutex<RecordingState>>) -> RecordingState {
-    let mut current = state.lock().unwrap_or_else(|e| e.into_inner()).clone();
-    if let Ok(snapshot) = LIFECYCLE_SNAPSHOT.lock() {
-        if let Some(snapshot) = snapshot.as_ref() {
-            current = snapshot.clone();
-        }
+    let guard = state.lock().unwrap_or_else(|e| e.into_inner());
+    // Снимок читаем под локом состояния: иначе lifecycle успевает завершиться
+    // между двумя локами, и читатель видит пустой `Default` вместо нового состояния.
+    match LIFECYCLE_SNAPSHOT.lock() {
+        Ok(snapshot) => snapshot.as_ref().unwrap_or(&*guard).clone(),
+        Err(_) => guard.clone(),
     }
-    current
 }
 
 fn publish_lifecycle_state(st: &RecordingState) {

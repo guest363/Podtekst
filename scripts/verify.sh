@@ -69,6 +69,10 @@ p11_refs() {
   if upstream="$(git rev-parse --abbrev-ref --symbolic-full-name '@{u}' 2>/dev/null)"; then
     printf '%s\n' "$upstream...HEAD"
     found=1
+    # После полного push диапазон upstream пуст: проверяем ещё и всю ветку от main.
+    if [ "$upstream" != "origin/main" ] && git rev-parse --verify --quiet origin/main >/dev/null; then
+      printf '%s\n' 'origin/main...HEAD'
+    fi
   elif git rev-parse --verify --quiet origin/main >/dev/null; then
     printf '%s\n' 'origin/main...HEAD'
     found=1

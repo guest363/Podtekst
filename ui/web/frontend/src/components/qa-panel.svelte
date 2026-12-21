@@ -97,7 +97,6 @@ $effect(() => {
     loadQaForFile(file)
   }
   return () => {
-    stopQa()
     if (copiedTimer !== null) {
       clearTimeout(copiedTimer)
       copiedTimer = null

@@ -169,19 +169,23 @@ fn process_name_impl(_pid: u32) -> Option<String> {
     None
 }
 
-/// Убиваем только свой sidecar: имя `llama-server` и точное время старта.
+/// Убиваем только свой sidecar: имя движка и точное время старта.
 pub fn should_reap(pid: u32, recorded_start: &str) -> bool {
     if pid == 0 || pid > i32::MAX as u32 {
         return false;
     }
-    let name = process_name(pid).map(|n| n.to_ascii_lowercase());
-    let name_ok = name
-        .as_deref()
-        .is_some_and(|n| n == "llama-server" || n == "llama-server.exe");
+    let name_ok = process_name(pid)
+        .map(|n| n.to_ascii_lowercase())
+        .is_some_and(|n| is_sidecar_name(&n));
     if !name_ok {
         return false;
     }
     start_time(pid).is_some_and(|now| now == recorded_start)
+}
+
+/// `comm` усекает имя процесса до 15 знаков, поэтому Strata узнаём по префиксу.
+fn is_sidecar_name(name: &str) -> bool {
+    name == "llama-server" || name == "llama-server.exe" || name.starts_with("rustingstrata")
 }
 
 #[cfg(unix)]
@@ -245,6 +249,15 @@ mod tests {
         let stat = format!("42 (pod tekst (x)) {}", tokens.join(" "));
         assert_eq!(parse_linux_starttime(&stat), Some(999));
         assert_eq!(parse_linux_starttime("broken"), None);
+    }
+
+    #[test]
+    fn sidecar_names_include_truncated_strata() {
+        assert!(is_sidecar_name("llama-server"));
+        assert!(is_sidecar_name("llama-server.exe"));
+        assert!(is_sidecar_name("rustingstrata-li"));
+        assert!(is_sidecar_name("rustingstrata-windows-x86_64.exe"));
+        assert!(!is_sidecar_name("podtekst"));
     }
 
     #[test]

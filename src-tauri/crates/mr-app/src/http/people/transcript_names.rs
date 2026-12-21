@@ -11,11 +11,6 @@ use super::voiceprints::{parse_profiles, vp_v3_with_space};
 use crate::config::{app_data_dir, save_dir};
 use crate::fsutil::write_atomic;
 use crate::http::media::inside_save_dir;
-/// Переименовывает профили голоса во всех базах, чтобы привязка не потерялась.
-#[cfg(test)]
-pub(super) fn rename_voiceprint_names(old: &str, new: &str) -> bool {
-    rename_voiceprint_names_scoped(old, new, None)
-}
 
 /// Ограниченный набор пакетов: правка одного пакета не переименовывает
 /// одноимённого участника в другом пакете.
