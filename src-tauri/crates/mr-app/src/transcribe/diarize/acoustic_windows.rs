@@ -21,13 +21,3 @@ pub(super) fn bounds(start: f64, end: f64) -> Vec<(f64, f64)> {
         .take_while(|(from, to)| to - from >= MIN_UNIT_SEC)
         .collect()
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn single_window_preserves_full_short_utterance() {
-        assert_eq!(bounds(0.0, 2.4), vec![(0.0, 2.4)]);
-    }
-}

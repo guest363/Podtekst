@@ -1,84 +1,48 @@
-#[derive(Clone, Copy, Default)]
-pub struct Cx {
-    pub re: f32,
-    pub im: f32,
+use std::sync::Arc;
+
+use realfft::num_complex::Complex32;
+use realfft::{RealFftPlanner, RealToComplex};
+
+pub struct RealFft {
+    forward: Arc<dyn RealToComplex<f32>>,
+    spectrum: Vec<Complex32>,
+    scratch: Vec<Complex32>,
+    power: Vec<f32>,
 }
 
-impl Cx {
-    pub fn new(re: f32, im: f32) -> Self {
-        Self { re, im }
-    }
-
-    pub(crate) fn mul(self, o: Cx) -> Cx {
-        Cx::new(
-            self.re * o.re - self.im * o.im,
-            self.re * o.im + self.im * o.re,
-        )
-    }
-
-    pub(crate) fn mul_conj(self, o: Cx) -> Cx {
-        Cx::new(
-            self.re * o.re + self.im * o.im,
-            self.im * o.re - self.re * o.im,
-        )
-    }
-
-    pub(crate) fn scale(self, s: f32) -> Cx {
-        Cx::new(self.re * s, self.im * s)
-    }
-
-    pub fn norm2(self) -> f32 {
-        self.re * self.re + self.im * self.im
-    }
-}
-
-pub fn transform(data: &mut [Cx], inverse: bool) {
-    let n = data.len();
-    assert!(n.is_power_of_two() && n >= 2);
-    let bits = n.trailing_zeros();
-    for i in 0..n {
-        let j = i.reverse_bits() >> (usize::BITS - bits);
-        if j > i {
-            data.swap(i, j);
+impl RealFft {
+    pub fn new(len: usize) -> Self {
+        let mut planner = RealFftPlanner::<f32>::new();
+        let forward = planner.plan_fft_forward(len);
+        let spectrum = forward.make_output_vec();
+        let scratch = forward.make_scratch_vec();
+        let power = vec![0.0; spectrum.len()];
+        Self {
+            forward,
+            spectrum,
+            scratch,
+            power,
         }
     }
-    let sign = if inverse { 1.0f32 } else { -1.0f32 };
-    let mut len = 2;
-    while len <= n {
-        let ang = sign * std::f32::consts::TAU / len as f32;
-        let w_step = Cx::new(ang.cos(), ang.sin());
-        for start in (0..n).step_by(len) {
-            let mut w = Cx::new(1.0, 0.0);
-            let half = len / 2;
-            for k in 0..half {
-                let a = data[start + k];
-                let b = data[start + k + half].mul(w);
-                data[start + k] = Cx::new(a.re + b.re, a.im + b.im);
-                data[start + k + half] = Cx::new(a.re - b.re, a.im - b.im);
-                w = w.mul(w_step);
-            }
+
+    pub fn power_spectrum(&mut self, input: &mut [f32]) -> &[f32] {
+        self.forward
+            .process_with_scratch(input, &mut self.spectrum, &mut self.scratch)
+            .expect("realfft: длина входа и план совпадают");
+        for (dst, bin) in self.power.iter_mut().zip(&self.spectrum) {
+            *dst = bin.norm_sqr();
         }
-        len *= 2;
-    }
-}
-
-pub fn fft(data: &mut [Cx]) {
-    transform(data, false);
-}
-
-pub fn ifft(data: &mut [Cx]) {
-    let s = 1.0 / data.len() as f32;
-    transform(data, true);
-    for x in data.iter_mut() {
-        *x = x.scale(s);
+        &self.power
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use realfft::num_complex::Complex32;
 
-    fn naive_dft(input: &[f32]) -> Vec<Cx> {
+    use super::RealFft;
+
+    fn naive_dft(input: &[f32]) -> Vec<Complex32> {
         let n = input.len();
         (0..n)
             .map(|k| {
@@ -88,43 +52,29 @@ mod tests {
                     re += x * ang.cos();
                     im += x * ang.sin();
                 }
-                Cx::new(re, im)
+                Complex32::new(re, im)
             })
             .collect()
     }
 
     #[test]
-    fn matches_naive_dft_and_roundtrip() {
-        let mut seed = 0x9E3779B97F4A7C15u64;
-        let mut next = move || {
-            seed ^= seed << 13;
-            seed ^= seed >> 7;
-            seed ^= seed << 17;
-            (seed >> 11) as f32 / (1u64 << 53) as f32 * 2.0 - 1.0
-        };
-        let n = 32;
-        let signal: Vec<f32> = (0..n).map(|_| next()).collect();
-        let mut buf: Vec<Cx> = signal.iter().map(|&x| Cx::new(x, 0.0)).collect();
-        fft(&mut buf);
+    fn real_fft_matches_naive_dft() {
+        let mut seed = 0x2545F4914F6CDD1Du64;
+        let signal: Vec<f32> = (0..32)
+            .map(|_| {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                (seed >> 11) as f32 / (1u64 << 53) as f32 * 2.0 - 1.0
+            })
+            .collect();
         let expected = naive_dft(&signal);
-        for (got, want) in buf.iter().zip(expected) {
-            assert!(
-                (got.re - want.re).abs() < 1e-3,
-                "re {} vs {}",
-                got.re,
-                want.re
-            );
-            assert!(
-                (got.im - want.im).abs() < 1e-3,
-                "im {} vs {}",
-                got.im,
-                want.im
-            );
-        }
-        ifft(&mut buf);
-        for (got, &want) in buf.iter().zip(&signal) {
-            assert!((got.re - want).abs() < 1e-4);
-            assert!(got.im.abs() < 1e-4);
+        let mut input = signal;
+        let mut fft = RealFft::new(input.len());
+        let powers = fft.power_spectrum(&mut input);
+        assert_eq!(powers.len(), expected.len() / 2 + 1);
+        for (bin, want) in powers.iter().zip(&expected) {
+            assert!((bin - want.norm_sqr()).abs() < 1e-3, "{bin} vs {want}");
         }
     }
 }

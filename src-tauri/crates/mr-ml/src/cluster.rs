@@ -348,6 +348,59 @@ fn link_blocked(labels: &[usize], cannot_link: &[(usize, usize)], a: usize, b: u
         })
 }
 
+/// Центроид кластера без копирования эмбеддингов: та же формула, что `weighted_centroid`.
+fn centroid_for_label(
+    embeddings: &[Vec<f64>],
+    weights: &[f64],
+    labels: &[usize],
+    label: usize,
+) -> Vec<f64> {
+    let mut acc: Vec<f64> = Vec::new();
+    let mut dim = None;
+    let mut total = 0.0;
+    let mut first: Option<&Vec<f64>> = None;
+    for (index, &value) in labels.iter().enumerate() {
+        if value != label || index >= embeddings.len() {
+            continue;
+        }
+        let vector = &embeddings[index];
+        if first.is_none() {
+            first = Some(vector);
+        }
+        match dim {
+            None => {
+                dim = Some(vector.len());
+                acc = vec![0.0; vector.len()];
+            }
+            Some(expected) if vector.len() != expected => {
+                continue;
+            }
+            _ => {}
+        }
+        if vector.iter().any(|x| !x.is_finite()) {
+            continue;
+        }
+        let weight = weights.get(index).copied().unwrap_or(1.0);
+        let ww = if weight.is_finite() {
+            weight.max(1e-6)
+        } else {
+            1e-6
+        };
+        for (slot, value) in vector.iter().enumerate() {
+            acc[slot] += value * ww;
+        }
+        total += ww;
+    }
+    let Some(first) = first else {
+        return Vec::new();
+    };
+    if dim.is_none() || !total.is_finite() || total <= 1e-12 {
+        return first.clone();
+    }
+    let mean: Vec<f64> = acc.iter().map(|x| x / total).collect();
+    crate::l2_normalize(&mean)
+}
+
 /// Сливает кластеры, чьи центроиды ближе порога: AHC может развести один
 /// голос на два из-за акустических условий. Ограничения cannot-link
 /// сохраняются, чтобы не склеить двух локальных спикеров одной реплики.
@@ -371,13 +424,10 @@ pub fn merge_by_centroid_cosine(
         let centroids: Vec<(usize, Vec<f64>)> = unique
             .iter()
             .map(|&label| {
-                let members: Vec<usize> = (0..n).filter(|&i| labels[i] == label).collect();
-                let vecs: Vec<Vec<f64>> = members.iter().map(|&i| embeddings[i].clone()).collect();
-                let ws: Vec<f64> = members
-                    .iter()
-                    .map(|&i| weights.get(i).copied().unwrap_or(1.0).max(1e-6))
-                    .collect();
-                (label, crate::weighted_centroid(&vecs, &ws))
+                (
+                    label,
+                    centroid_for_label(embeddings, weights, labels, label),
+                )
             })
             .collect();
         let mut best: Option<(usize, usize, f64)> = None;
@@ -480,15 +530,6 @@ mod tests {
         unique.sort_unstable();
         unique.dedup();
         unique.len()
-    }
-
-    #[test]
-    fn separates_two_speakers() {
-        let embs = [vec![unit(8, 0); 3], vec![unit(8, 1); 3]].concat();
-        let labels = agglomerative(&embs, 0.55, None);
-        assert_eq!(labels[0], labels[2]);
-        assert_eq!(labels[3], labels[5]);
-        assert_ne!(labels[0], labels[3]);
     }
 
     #[allow(clippy::needless_range_loop)]

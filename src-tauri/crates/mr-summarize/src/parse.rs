@@ -178,10 +178,11 @@ pub fn parse(output: &str, preset: &Preset) -> Result<ParsedSummary, SummaryErro
             continue;
         }
 
-        let continuation = raw.len() - raw.trim_start().len() >= 2
-            || last_raw.ends_with(',')
-            || last_raw.ends_with(';')
-            || last_raw.ends_with(':');
+        let continuation = last.is_some()
+            && (raw.len() - raw.trim_start().len() >= 2
+                || last_raw.ends_with(',')
+                || last_raw.ends_with(';')
+                || last_raw.ends_with(':'));
         if continuation {
             let Some((section, item)) = last else {
                 last_raw = trimmed.to_owned();
@@ -274,6 +275,12 @@ fn strip_envelope<'a>(output: &'a str, preset: &Preset) -> Cow<'a, str> {
         let rest = rest.strip_prefix('\n').unwrap_or(rest);
         if let Some(inner) = rest.strip_suffix("```") {
             text = inner.trim();
+        }
+    }
+    if let Some((first, rest)) = text.split_once('\n') {
+        let first = first.trim();
+        if first.starts_with("# ") && !first.starts_with("##") {
+            text = rest.trim_start();
         }
     }
     let lines: Vec<&str> = text.lines().collect();
@@ -398,6 +405,9 @@ fn parse_flat(output: &str, preset: &Preset) -> Result<ParsedSummary, SummaryErr
     for raw in output.lines() {
         let trimmed = raw.trim();
         if trimmed.is_empty() {
+            continue;
+        }
+        if heading(trimmed).is_some() || bare_heading(trimmed).is_some() {
             continue;
         }
         let (label, text) = match label_line(trimmed) {
@@ -637,11 +647,53 @@ fn extract_citations(raw: &str) -> (String, Vec<usize>) {
     (collapsed.trim().to_owned(), evidence)
 }
 
+fn is_task_field_label(label: &str) -> bool {
+    matches!(
+        label.trim().to_lowercase().as_str(),
+        "срок" | "deadline" | "due" | "кто" | "ответственный" | "who" | "assignee" | "owner"
+    )
+}
+
 fn apply_task_field(item: &mut ParsedItem, label: &str, value: &str) {
+    if item.task.is_none() {
+        return;
+    }
+    if value.contains(';') {
+        let parts: Vec<&str> = value
+            .split(';')
+            .map(str::trim)
+            .filter(|part| !part.is_empty())
+            .collect();
+        let labelled: Vec<(&str, &str)> = parts
+            .iter()
+            .filter_map(|part| part.split_once(':'))
+            .filter(|(next_label, _)| is_task_field_label(next_label))
+            .collect();
+        if !labelled.is_empty() && labelled.len() == parts.len() && labelled.len() > 1 {
+            for (next_label, next_value) in labelled {
+                apply_task_field(item, next_label.trim(), next_value.trim());
+            }
+            return;
+        }
+        if !labelled.is_empty() && parts.len() > 1 {
+            if let Some(first) = parts.first() {
+                if first
+                    .split_once(':')
+                    .is_none_or(|(k, _)| !is_task_field_label(k))
+                {
+                    apply_task_field(item, label, first);
+                }
+            }
+            for (next_label, next_value) in labelled {
+                apply_task_field(item, next_label.trim(), next_value.trim());
+            }
+            return;
+        }
+    }
     let Some(task) = item.task.as_mut() else {
         return;
     };
-    match label {
+    match label.trim().to_lowercase().as_str() {
         "срок" | "deadline" | "due" => {
             if !is_no_deadline(value) {
                 task.deadline = Some(value.to_owned());
@@ -701,7 +753,7 @@ fn normalize_task_delimiters(raw: &str) -> String {
     static RE: OnceLock<regex::Regex> = OnceLock::new();
     let re = RE.get_or_init(|| {
         regex::Regex::new(
-            r"(?i)(?:[,.\u{2014}-]\s*|\s+)(кто|ответственный|who|assignee|owner|срок|deadline|due)\s*:",
+            r"(?i)(?:[,.\u{2014}-]\s*|\s+)(кто|ответственный|who|assignee|owner|срок|deadline|due|задача|что|task|what)\s*:",
         )
         .expect("task delimiter regex")
     });

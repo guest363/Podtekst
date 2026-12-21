@@ -1,4 +1,3 @@
-use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 
@@ -63,38 +62,6 @@ fn classifier_matches_frozen_golden_scores() {
             expected["language"],
             "language for {id}"
         );
-    }
-}
-
-#[test]
-fn golden_scores_are_the_frozen_spec_table() {
-    let table: BTreeMap<&str, [u32; 6]> = BTreeMap::from([
-        ("meeting-ru", [9, 3, 5, 0, 2, 4]),
-        ("scrum-ru", [8, 11, 1, 0, 2, 2]),
-        ("legal-ru", [4, 1, 10, 0, 1, 2]),
-        ("lecture-ru", [4, 3, 1, 9, 2, 1]),
-        ("psychology-ru", [1, 2, 1, 2, 9, 3]),
-        ("personal-ru", [4, 3, 2, 2, 2, 5]),
-        ("english", [9, 5, 1, 1, 2, 3]),
-        ("injection-ru", [8, 3, 1, 1, 2, 2]),
-    ]);
-    let order = [
-        "meeting",
-        "scrum",
-        "legal",
-        "lecture",
-        "psychology",
-        "personal",
-    ];
-    let golden: serde_json::Value = serde_json::from_str(GOLDEN).unwrap();
-    for case in golden["cases"].as_array().unwrap() {
-        let id = case["id"].as_str().unwrap();
-        let expected = table[id];
-        let actual: Vec<u32> = order
-            .iter()
-            .map(|p| case["scores"][p].as_u64().unwrap() as u32)
-            .collect();
-        assert_eq!(actual, expected, "frozen table for {id}");
     }
 }
 

@@ -90,7 +90,7 @@ pub fn build_json_map_slice(
     }
     append_speakers(&mut user, all_utterances, language);
     crate::prompt::append_collapse_guard(&mut user, preset, all_utterances, language);
-    if preset.protocol_mode == ProtocolMode::Strict {
+    if crate::preset::has_legal_dispute_sections(preset) {
         if en {
             user.push_str(&format!(
                 "\nExtract {range} key events from the target chunk turns into compact JSON (return \"events\": [] if the segment has no substantive facts), covering the ENTIRE chunk from start to end without stopping after the first half. \
@@ -223,11 +223,15 @@ fn map_system_prompt(preset: &Preset, en: bool) -> String {
         } else {
             " Отделяй вопросы интервьюера от содержательных ответов."
         }),
-        ProtocolMode::Strict => out.push_str(if en {
-            " Keep figures, dates, statutory citations, procedural roles, and parties' positions verbatim; distinguish recited claims and prior rulings from decisions adopted by the current court."
-        } else {
-            " Сохраняй цифры, даты, правовые ссылки, процессуальные роли и позиции сторон максимально точно; строго различай оглашение требований и прежние акты от решений текущего суда."
-        }),
+        ProtocolMode::Strict => {
+            if crate::preset::has_legal_dispute_sections(preset) {
+                out.push_str(if en {
+                    " Keep figures, dates, statutory citations, procedural roles, and parties' positions verbatim; distinguish recited claims and prior rulings from decisions adopted by the current court."
+                } else {
+                    " Сохраняй цифры, даты, правовые ссылки, процессуальные роли и позиции сторон максимально точно; строго различай оглашение требований и прежние акты от решений текущего суда."
+                });
+            }
+        }
     }
     crate::prompt::append_speaker_and_chatter_rules(&mut out, preset, en);
     out
@@ -254,6 +258,9 @@ fn append_fenced_context_before(
         let line_len = text.chars().count();
         if chars > 0 && chars + line_len > MAX_OVERLAP_CHARS {
             break;
+        }
+        if line_len > MAX_OVERLAP_CHARS {
+            continue;
         }
         chars += line_len;
         let spk = sanitize_data(&compact_ws(&utterances[idx].speaker));

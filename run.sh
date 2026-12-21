@@ -10,7 +10,15 @@ export PATH="$HOME/.cargo/bin:$HOME/.local/bin:$PATH"
 # Запуск с иконки идёт без терминала: ошибки не увидеть. Пишем их в лог
 # и показываем уведомление, иначе клик выглядит как «ничего не произошло».
 LOG="${XDG_STATE_HOME:-$HOME/.local/state}/podtekst/run.log"
-if [ ! -t 1 ]; then
+IS_CLI=0
+for arg in "$@"; do
+    case "$arg" in
+        --transcribe|--transcribe=*|--engine=*|--web|--browser|--help|-h|--version|-V|--diagnostics)
+            IS_CLI=1
+            ;;
+    esac
+done
+if [ ! -t 1 ] && [ "$IS_CLI" = 0 ]; then
     mkdir -p "$(dirname "$LOG")"
     exec >>"$LOG" 2>&1
 fi
@@ -83,7 +91,8 @@ if [ "$WANT_BUILD" = 1 ]; then
     NEEDS_FRONT_BUILD=1
 elif [ ! -f "$SCRIPT_DIR/ui/web/static/js/app.js" ] || [ ! -f "$FRONT_STAMP" ]; then
     NEEDS_FRONT_BUILD=1
-elif [ -n "$(find "$FRONT_DIR/src" "$FRONT_DIR/index.html" "$FRONT_DIR/vite.config.ts" -type f -newer "$FRONT_STAMP" 2>/dev/null | head -n 1)" ]; then
+elif [ -n "$(find "$FRONT_DIR/src" "$FRONT_DIR/index.html" "$FRONT_DIR/package.json" \
+    "$FRONT_DIR/yarn.lock" "$FRONT_DIR/vite.config.ts" -type f -newer "$FRONT_STAMP" 2>/dev/null | head -n 1)" ]; then
     NEEDS_FRONT_BUILD=1
 fi
 
@@ -174,7 +183,12 @@ if [ "$NEEDS_RUST_BUILD" = 1 ]; then
         fi
         if [ "$WANT_DEV" = 0 ]; then
             mkdir -p "$SCRIPT_DIR/dist"
-            cp "$BIN" "$SCRIPT_DIR/dist/podtekst-linux$SUFFIX"
+            case "$(uname -s)" in
+                Darwin) PLATFORM_NAME="macos" ;;
+                MINGW*|MSYS*|CYGWIN*) PLATFORM_NAME="windows" ;;
+                *) PLATFORM_NAME="linux" ;;
+            esac
+            cp "$BIN" "$SCRIPT_DIR/dist/podtekst-$PLATFORM_NAME$SUFFIX"
         fi
     fi
 fi

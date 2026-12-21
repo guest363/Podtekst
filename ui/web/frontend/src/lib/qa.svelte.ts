@@ -1,3 +1,5 @@
+import { isRecord } from './guards.ts'
+
 export type QaChatItem = {
   id: number
   question: string
@@ -28,13 +30,42 @@ export const qaState = $state<{
   streaming: false,
 })
 
+const sanitizeItems = (raw: unknown): QaChatItem[] => {
+  if (!Array.isArray(raw)) return []
+  const items: QaChatItem[] = []
+  for (const value of raw) {
+    if (!isRecord(value) || typeof value.question !== 'string') continue
+    const question = value.question.trim()
+    if (!question) continue
+    const item: QaChatItem = {
+      id: typeof value.id === 'number' ? value.id : 0,
+      question,
+      answer: typeof value.answer === 'string' ? value.answer : '',
+      citations: Array.isArray(value.citations)
+        ? value.citations.filter((v): v is number => typeof v === 'number')
+        : [],
+      streaming: false,
+    }
+    if (value.mode === 'full' || value.mode === 'retrieved') item.mode = value.mode
+    if (typeof value.turnsConsidered === 'number') item.turnsConsidered = value.turnsConsidered
+    if (typeof value.error === 'string') item.error = value.error
+    items.push(item)
+  }
+  return items.slice(-MAX_ITEMS_PER_FILE)
+}
+
 const readStore = (): Record<string, QaChatItem[]> => {
   if (typeof localStorage === 'undefined') return {}
   try {
     const raw = localStorage.getItem(STORAGE_KEY)
     if (!raw) return {}
-    const parsed = JSON.parse(raw) as Record<string, QaChatItem[]>
-    return parsed && typeof parsed === 'object' ? parsed : {}
+    const parsed: unknown = JSON.parse(raw)
+    if (!isRecord(parsed)) return {}
+    const store: Record<string, QaChatItem[]> = {}
+    for (const [file, items] of Object.entries(parsed)) {
+      store[file] = sanitizeItems(items)
+    }
+    return store
   } catch {
     return {}
   }
@@ -74,7 +105,7 @@ export const loadQaForFile = (file: string): void => {
   stopQa()
   qaState.file = file
   const saved = readStore()[file] ?? []
-  qaState.items = saved.map((it) => ({ ...it, streaming: false }))
+  qaState.items = saved
   const maxId = qaState.items.reduce((acc, it) => Math.max(acc, it.id || 0), 0)
   nextId = Math.max(nextId, maxId + 1)
 }

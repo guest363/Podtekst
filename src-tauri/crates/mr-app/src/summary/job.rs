@@ -429,6 +429,7 @@ pub fn generate(input: &GenerateInput, recording: bool) -> Result<StartOutcome, 
         model_sha,
     };
     let worker_job = job.clone();
+    clear_last_error(&job.file);
     let spawn = std::thread::Builder::new()
         .name("summary-job".to_string())
         .spawn(move || {
@@ -490,7 +491,6 @@ pub fn generate(input: &GenerateInput, recording: bool) -> Result<StartOutcome, 
             "Внутренняя ошибка итогов. Повторите и посмотрите лог.",
         ));
     }
-    clear_last_error(&job.file);
     arm_timeout(reservation.disarm());
     Ok(StartOutcome::Started { job_id })
 }

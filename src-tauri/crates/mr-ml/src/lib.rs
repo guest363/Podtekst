@@ -292,9 +292,20 @@ pub fn weighted_centroid(vecs: &[Vec<f64>], weights: &[f64]) -> Vec<f64> {
     l2_normalize(&mean)
 }
 
-pub fn score_speaker_similarity(query: &[f64], profile: &SpeakerProfile) -> f64 {
-    let q = l2_normalize(query);
-    if q.is_empty() {
+fn cosine_with_normalized_query(q: &[f64], p: &[f64]) -> f64 {
+    if q.is_empty() || p.is_empty() || q.len() != p.len() {
+        return 0.0;
+    }
+    let dot: f64 = q.iter().zip(p.iter()).map(|(x, y)| x * y).sum();
+    let np = p.iter().map(|x| x * x).sum::<f64>().sqrt();
+    if !dot.is_finite() || !np.is_finite() || np < 1e-12 {
+        return 0.0;
+    }
+    (dot / np).clamp(-1.0, 1.0)
+}
+
+fn score_speaker_similarity_normalized(q: &[f64], profile: &SpeakerProfile) -> f64 {
+    if q.iter().all(|x| *x == 0.0) {
         return 0.0;
     }
     let mut sims: Vec<(f64, f64)> = profile
@@ -303,11 +314,11 @@ pub fn score_speaker_similarity(query: &[f64], profile: &SpeakerProfile) -> f64 
         .filter(|p| p.embedding.len() == q.len())
         .map(|p| {
             let quality = (p.duration_sec.min(6.0) * p.quality).max(0.1);
-            (cosine_similarity(&q, &p.embedding), quality)
+            (cosine_with_normalized_query(q, &p.embedding), quality)
         })
         .collect();
     let c_sim = if profile.embedding.len() == q.len() {
-        cosine_similarity(&q, &profile.embedding)
+        cosine_with_normalized_query(q, &profile.embedding)
     } else {
         -1.0
     };
@@ -338,14 +349,27 @@ pub fn score_speaker_similarity(query: &[f64], profile: &SpeakerProfile) -> f64 
     base
 }
 
+pub fn score_speaker_similarity(query: &[f64], profile: &SpeakerProfile) -> f64 {
+    let q = l2_normalize(query);
+    if q.is_empty() {
+        return 0.0;
+    }
+    score_speaker_similarity_normalized(&q, profile)
+}
+
 pub fn best_profile_match<'a>(
     embedding: &[f64],
     profiles: &'a [SpeakerProfile],
 ) -> Option<(&'a SpeakerProfile, f64, f64)> {
+    let q = l2_normalize(embedding);
     let (mut best, mut second) = (f64::NEG_INFINITY, f64::NEG_INFINITY);
     let mut best_profile: Option<&'a SpeakerProfile> = None;
     for profile in profiles {
-        let score = score_speaker_similarity(embedding, profile);
+        let score = if q.is_empty() {
+            0.0
+        } else {
+            score_speaker_similarity_normalized(&q, profile)
+        };
         if score > best {
             second = best;
             best = score;
@@ -359,96 +383,47 @@ pub fn best_profile_match<'a>(
 
 pub fn linear_sum_assignment_max(score: &[Vec<f64>]) -> Vec<(usize, usize)> {
     let n_rows = score.len();
-    if n_rows == 0 {
+    let n_cols = score.first().map_or(0, Vec::len);
+    if n_rows == 0 || n_cols == 0 {
         return vec![];
     }
-    let n_cols = score[0].len();
-    if n_cols == 0 {
-        return vec![];
-    }
-    let (mat, n, m, transposed): (Vec<Vec<f64>>, usize, usize, bool) = if n_rows > n_cols {
-        let mut t = vec![vec![0.0; n_rows]; n_cols];
-        for r in 0..n_rows {
-            for c in 0..n_cols {
-                t[c][r] = score[r][c];
-            }
+    // kuhn_munkres требует Ord; нормализация к шкале i64 сохраняет порядок конечных весов.
+    let sanitize = |x: f64| if x.is_finite() { x.max(0.0) } else { 0.0 };
+    let max = score
+        .iter()
+        .flatten()
+        .map(|&x| sanitize(x))
+        .fold(0.0_f64, f64::max);
+    let weight = |x: f64| {
+        if max > 0.0 {
+            (sanitize(x) / max * 1e12).round() as i64
+        } else {
+            0
         }
-        (t, n_cols, n_rows, true)
-    } else {
-        (score.to_vec(), n_rows, n_cols, false)
     };
-    // Нефинитное сходство (inf/nan) превращало cost в NaN: `cur < minv[j]`
-    // никогда не срабатывал, и венгерский цикл не находил j1 (зависание).
-    let score_of = |x: f64| if x.is_finite() { x.max(0.0) } else { 0.0 };
-    let max_val = mat
-        .iter()
-        .flat_map(|r| r.iter())
-        .map(|&x| score_of(x))
-        .fold(0.0_f64, f64::max)
-        + 1.0;
-    let cost: Vec<Vec<f64>> = mat
-        .iter()
-        .map(|row| row.iter().map(|&x| max_val - score_of(x)).collect())
+    let transposed = n_rows > n_cols;
+    let (rows, cols) = if transposed {
+        (n_cols, n_rows)
+    } else {
+        (n_rows, n_cols)
+    };
+    let matrix = pathfinding::prelude::Matrix::from_fn(rows, cols, |(row, col)| {
+        if transposed {
+            weight(score[col][row])
+        } else {
+            weight(score[row][col])
+        }
+    });
+    let (_, assignment) = pathfinding::prelude::kuhn_munkres(&matrix);
+    let mut pairs: Vec<(usize, usize)> = assignment
+        .into_iter()
+        .enumerate()
+        .map(|(row, col)| if transposed { (col, row) } else { (row, col) })
         .collect();
-    let mut u = vec![0.0; n + 1];
-    let mut v = vec![0.0; m + 1];
-    let mut p = vec![0usize; m + 1];
-    let mut way = vec![0usize; m + 1];
-    for i in 1..=n {
-        p[0] = i;
-        let mut j0 = 0usize;
-        let mut minv = vec![f64::INFINITY; m + 1];
-        let mut used = vec![false; m + 1];
-        loop {
-            used[j0] = true;
-            let i0 = p[j0];
-            let mut delta = f64::INFINITY;
-            let mut j1 = 0usize;
-            for j in 1..=m {
-                if !used[j] {
-                    let cur = cost[i0 - 1][j - 1] - u[i0] - v[j];
-                    if cur < minv[j] {
-                        minv[j] = cur;
-                        way[j] = j0;
-                    }
-                    if minv[j] < delta {
-                        delta = minv[j];
-                        j1 = j;
-                    }
-                }
-            }
-            for j in 0..=m {
-                if used[j] {
-                    u[p[j]] += delta;
-                    v[j] -= delta;
-                } else {
-                    minv[j] -= delta;
-                }
-            }
-            j0 = j1;
-            if p[j0] == 0 {
-                break;
-            }
-        }
-        loop {
-            let j1 = way[j0];
-            p[j0] = p[j1];
-            j0 = j1;
-            if j0 == 0 {
-                break;
-            }
-        }
-    }
-    let mut pairs = Vec::new();
-    for (j, &pj) in p.iter().enumerate().skip(1) {
-        if pj > 0 {
-            let (r, c) = (pj - 1, j - 1);
-            if transposed {
-                pairs.push((c, r));
-            } else {
-                pairs.push((r, c));
-            }
-        }
+    if transposed {
+        pairs.sort_unstable_by_key(|&(row, _)| row);
+    } else {
+        pairs.sort_unstable_by_key(|&(_, col)| col);
     }
     pairs
 }
@@ -565,9 +540,16 @@ pub fn match_voiceprints_matrix_with_f0(
     let sim: Vec<Vec<f64>> = cluster_embeddings
         .iter()
         .map(|c| {
+            let q = l2_normalize(c);
             profiles
                 .iter()
-                .map(|p| score_speaker_similarity(c, p))
+                .map(|p| {
+                    if q.is_empty() {
+                        0.0
+                    } else {
+                        score_speaker_similarity_normalized(&q, p)
+                    }
+                })
                 .collect()
         })
         .collect();

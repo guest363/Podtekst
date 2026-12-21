@@ -166,7 +166,7 @@ pub fn parse_verdicts_json(raw: &str) -> Result<Vec<VerifyVerdict>, String> {
 /// идут одним непрерывным фрагментом.
 fn quote_part_in_window(norm_part: &str, norm_window: &str, window_stems: &[String]) -> bool {
     debug_assert!(!norm_part.is_empty());
-    if norm_window.contains(norm_part) {
+    if crate::text::contains_phrase_normalized(norm_window, norm_part) {
         return true;
     }
     let quote_stems: Vec<String> = norm_part.split_whitespace().map(text::stem_token).collect();

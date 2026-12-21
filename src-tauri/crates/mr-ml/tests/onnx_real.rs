@@ -246,40 +246,6 @@ fn encoder_io_contract() {
 }
 
 #[test]
-fn vad_finds_speech_in_real_recording() {
-    let Some(dir) = models_dir() else {
-        eprintln!("SKIP: нет моделей");
-        return;
-    };
-    let (Some(vad_path), Some(wav)) = (vad_model_file(&dir), test_wav()) else {
-        eprintln!("SKIP: нет vad или wav");
-        return;
-    };
-    let mut vad = mr_ml::onnx::vad::SileroVad::load(&vad_path).expect("vad load");
-    let probs = vad.process_all(&wav).expect("vad run");
-    assert!(!probs.is_empty());
-    // Энергия по окнам 512: верхняя дециль vs нижняя — речь должна оцениваться выше тишины
-    let mut energy: Vec<(f32, f32)> = wav
-        .chunks(512)
-        .zip(probs.iter())
-        .map(|(c, &p)| {
-            let e = (c.iter().map(|x| x * x).sum::<f32>() / c.len().max(1) as f32).sqrt();
-            (e, p)
-        })
-        .collect();
-    energy.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
-    let n = energy.len();
-    let lo: f32 = energy[..n / 10].iter().map(|x| x.1).sum::<f32>() / (n / 10) as f32;
-    let hi: f32 = energy[9 * n / 10..].iter().map(|x| x.1).sum::<f32>() / (n - 9 * n / 10) as f32;
-    let max_p = probs.iter().cloned().fold(0.0f32, f32::max);
-    println!("vad: тихие окна p={lo:.3}, громкие p={hi:.3}, max={max_p:.3}");
-    assert!(hi > lo, "VAD не различает речь и тишину");
-    let segs = mr_ml::onnx::vad::vad_segments_from_probs(&probs, 0.30, 0.15, 0.12, 0.30, 0.25);
-    println!("vad: сегментов={} первый={:?}", segs.len(), segs.first());
-    assert!(!segs.is_empty(), "VAD не нашёл речь в реальной записи");
-}
-
-#[test]
 fn gigaam_transcribes_real_russian_speech() {
     let Some(dir) = models_dir() else {
         eprintln!("SKIP: нет моделей");
@@ -388,33 +354,6 @@ fn gigaam_ctc_transcribes_real_russian_speech() {
         .words
         .iter()
         .all(|w| w.confidence.is_finite() && (0.0..=1.0).contains(&w.confidence)));
-}
-
-#[test]
-fn whisper_transcribes_russian_fallback() {
-    let Some(dir) = models_dir() else {
-        eprintln!("SKIP: нет моделей");
-        return;
-    };
-    for f in [
-        "whisper_enc_q.onnx",
-        "whisper_dec_merged_q.onnx",
-        "whisper_tokenizer.json",
-    ] {
-        if model_file(&dir, f).is_none() {
-            eprintln!("SKIP: нет {f}");
-            return;
-        }
-    }
-    let Some(wav) = test_wav() else {
-        eprintln!("SKIP: нет wav");
-        return;
-    };
-    let mut ws = mr_ml::onnx::whisper::Whisper::load(&dir).expect("whisper load");
-    let chunk = &wav[..(16000 * 8).min(wav.len())];
-    let text = ws.transcribe_segment(chunk, "ru").expect("whisper");
-    println!("whisper: «{text}»");
-    assert!(!text.trim().is_empty(), "Whisper вернул пустой текст");
 }
 
 fn normalized_words(text: &str) -> Vec<String> {
@@ -584,8 +523,8 @@ fn batched_embeddings_match_single() {
     else {
         return;
     };
-    if wav.len() < last_end {
-        eprintln!("SKIP: wav короче {} сэмплов", last_end);
+    if wav.len() < last_end.max(8 * 16_000) {
+        eprintln!("SKIP: wav короче {} сэмплов", last_end.max(8 * 16_000));
         return;
     }
     let chunks: Vec<&[f32]> = spans

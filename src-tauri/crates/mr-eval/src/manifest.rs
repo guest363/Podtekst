@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 
-use crate::metrics::{canonical_terms, count_terms, tokens};
+use crate::metrics::{tokens, words_of, Vocabulary};
 
 #[derive(Debug, Deserialize)]
 pub struct Manifest {
@@ -46,15 +46,41 @@ impl Manifest {
     }
 
     pub fn validate(&self, base: &Path) -> Result<(), String> {
+        self.validate_inner(Some(base))
+    }
+
+    pub fn validate_for_score(&self) -> Result<(), String> {
+        self.validate_inner(None)
+    }
+
+    fn validate_inner(&self, base: Option<&Path>) -> Result<(), String> {
         if self.records.is_empty() {
             return Err("manifest: records[] is empty".to_string());
         }
-        let canonical = canonical_terms(&self.vocabulary);
-        let allowed: BTreeSet<&str> = canonical.iter().map(String::as_str).collect();
+        let vocabulary = Vocabulary::new(&self.vocabulary);
+        let allowed: BTreeSet<&str> = vocabulary.canonical().iter().map(String::as_str).collect();
         let mut ids = BTreeSet::new();
         for record in &self.records {
             if record.id.trim().is_empty() {
                 return Err("manifest: empty record id".to_string());
+            }
+            // Идентификатор становится именем файла сайдкара только в `run`;
+            // для `score` это метка, и старые манифесты должны читаться [P9].
+            if base.is_some() {
+                let path = Path::new(&record.id);
+                let mut components = path.components();
+                let safe_id = matches!(components.next(), Some(std::path::Component::Normal(_)))
+                    && components.next().is_none()
+                    && !record.id.contains('/')
+                    && !record.id.contains('\\')
+                    && !record.id.contains(':')
+                    && !record.id.chars().any(char::is_control);
+                if !safe_id {
+                    return Err(format!(
+                        "manifest: record id {} must be a safe file name",
+                        record.id
+                    ));
+                }
             }
             if !ids.insert(record.id.as_str()) {
                 return Err(format!("manifest: duplicate record id {}", record.id));
@@ -65,10 +91,9 @@ impl Manifest {
                     record.id
                 ));
             }
-            let reference = record.reference_text(base)?;
             let mut expected = Vec::new();
             for term in &record.expected_terms {
-                let key = crate::metrics::words_of(term).join(" ");
+                let key = words_of(term).join(" ");
                 if key.is_empty() {
                     return Err(format!("{}: empty expected term", record.id));
                 }
@@ -87,21 +112,25 @@ impl Manifest {
                     counts
                 },
             );
-            let actual = count_terms(&tokens(&reference), &canonical);
-            let actual: std::collections::BTreeMap<String, usize> =
-                actual.into_iter().filter(|(_, count)| *count > 0).collect();
-            if expected_counts != actual {
-                return Err(format!(
-                    "{}: expected_terms do not match the reference text",
-                    record.id
-                ));
-            }
             if record.group == "term" && expected_counts.is_empty() {
                 return Err(format!("{}: term clip needs expected_terms", record.id));
             }
             if record.group != "term" && !expected_counts.is_empty() {
                 return Err(format!(
                     "{}: non-term clip must not expect terms",
+                    record.id
+                ));
+            }
+            let Some(base) = base else {
+                continue;
+            };
+            let reference = record.reference_text(base)?;
+            let actual = vocabulary.count_terms(&tokens(&reference));
+            let actual: std::collections::BTreeMap<String, usize> =
+                actual.into_iter().filter(|(_, count)| *count > 0).collect();
+            if expected_counts != actual {
+                return Err(format!(
+                    "{}: expected_terms do not match the reference text",
                     record.id
                 ));
             }
@@ -169,6 +198,34 @@ mod tests {
         assert!(drift.validate(Path::new(".")).is_err());
         let ordinary = manifest(vec![record("ordinary", "ordinary", "альфа", &[])]);
         assert!(ordinary.validate(Path::new(".")).is_err());
+    }
+
+    #[test]
+    fn validates_aliases_and_rejects_unsafe_ids() {
+        let mut alias_manifest = manifest(vec![record(
+            "term",
+            "term",
+            "юзер флоу готов",
+            &["User Flow"],
+        )]);
+        alias_manifest.vocabulary = vec!["юзер флоу => User Flow".to_string()];
+        assert!(alias_manifest.validate(Path::new(".")).is_ok());
+
+        let unsafe_id = manifest(vec![record("../escape", "ordinary", "план", &[])]);
+        assert!(unsafe_id.validate(Path::new(".")).is_err());
+        assert!(unsafe_id.validate_for_score().is_ok());
+        let dot_id = manifest(vec![record("clip.v1", "ordinary", "план", &[])]);
+        assert!(dot_id.validate(Path::new(".")).is_ok());
+    }
+
+    #[test]
+    fn score_validation_does_not_read_reference_files() {
+        let mut missing = record("ordinary", "ordinary", "план", &[]);
+        missing.reference = None;
+        missing.ref_text = Some("missing.txt".to_string());
+        let manifest = manifest(vec![missing]);
+        assert!(manifest.validate(Path::new(".")).is_err());
+        assert!(manifest.validate_for_score().is_ok());
     }
 
     #[test]

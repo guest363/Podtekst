@@ -309,7 +309,13 @@ pub(crate) fn smooth_labels_mono(
     durs: &[f64],
     quals: &[f64],
     label_of: &mut HashMap<usize, usize>,
+    separated: &HashSet<(usize, usize)>,
 ) {
+    let initial = label_of.clone();
+    let mut cluster_speech: HashMap<usize, f64> = HashMap::new();
+    for (&index, &label) in &initial {
+        *cluster_speech.entry(label).or_default() += durs.get(index).copied().unwrap_or(0.0);
+    }
     let mut order: Vec<usize> = (0..utterances.len()).collect();
     order.sort_by(|&a, &b| utterances[a].start.total_cmp(&utterances[b].start));
     for _ in 0..2 {
@@ -317,7 +323,7 @@ pub(crate) fn smooth_labels_mono(
         ids.sort();
         ids.dedup();
         if ids.len() < 2 {
-            return;
+            break;
         }
         let centroids: Vec<Vec<f64>> = ids
             .iter()
@@ -392,6 +398,20 @@ pub(crate) fn smooth_labels_mono(
         for pos in (0..order.len()).rev() {
             label_of.insert(order[pos], ids[state]);
             state = back[pos][state];
+        }
+    }
+    // Не даём сглаживанию растворить маленький separated-кластер длинной записи.
+    if utterances.len() >= super::super::SEPARATED_CLUSTER_GUARD_MIN_UTTERANCES {
+        for (&index, &old) in &initial {
+            if let Some(&new) = label_of.get(&index) {
+                if old != new
+                    && cluster_speech.get(&old).copied().unwrap_or(0.0)
+                        < super::super::SEPARATED_CLUSTER_GUARD_MAX_SEC
+                    && separated.contains(&(old.min(new), old.max(new)))
+                {
+                    label_of.insert(index, old);
+                }
+            }
         }
     }
 }

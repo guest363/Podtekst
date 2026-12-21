@@ -9,6 +9,7 @@ use std::collections::{BTreeSet, HashSet};
 /// Факт из соседней реплики — не выдумка: сводка законно склеивает контекст.
 /// `support` уже нормализован вызывающим: нормализация всего транскрипта на
 /// каждый пункт была квадратичной по размеру встречи.
+#[cfg(test)]
 pub(super) fn hard_facts_supported(
     item: &str,
     known: &[String],

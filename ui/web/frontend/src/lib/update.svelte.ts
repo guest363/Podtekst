@@ -279,9 +279,15 @@ const pollProgress = async (): Promise<void> => {
     } else if (!p.running) {
       // Приложение перезапускается: сервер перестанет отвечать, опрос больше не нужен.
       stopProgress()
+      update.applying = false
     }
-  } catch {
+  } catch (e) {
     stopProgress()
+    if (update.applying) {
+      // Во время применения обновления сервер перезапускается и обрыв связи ожидаем.
+      update.applying = false
+      toast(`Связь с сервером прервана во время перезапуска (${errText(e)})`)
+    }
   }
 }
 

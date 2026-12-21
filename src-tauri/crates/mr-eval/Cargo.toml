@@ -1,6 +1,6 @@
 [package]
 name = "mr-eval"
-version = "1.8.11"
+version = "1.8.12"
 edition = "2021"
 publish = false
 
@@ -13,3 +13,4 @@ clap = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 unicode-normalization = "0.1"
+csv = "1.4"

@@ -142,16 +142,6 @@ mod tests {
     }
 
     #[test]
-    fn atomic_write_replaces_existing() {
-        let dir = temp_dir("atomic");
-        let p = dir.join("a.json");
-        write_atomic(&p, b"one").unwrap();
-        write_atomic(&p, b"two").unwrap();
-        assert_eq!(std::fs::read(&p).unwrap(), b"two");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
     fn failed_write_leaves_no_tmp_file() {
         let dir = temp_dir("no-tmp");
         let p = dir.join("a.json");

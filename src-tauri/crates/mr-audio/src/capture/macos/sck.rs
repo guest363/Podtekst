@@ -64,7 +64,7 @@ impl AudioSink {
         self.last_end_pts = Some(pts + dur);
         let samples = match self.resampler.as_mut() {
             Some(resampler) => {
-                self.resampled = resampler.push(&self.samples);
+                resampler.push_into(&self.samples, &mut self.resampled);
                 &self.resampled
             }
             None => &self.samples,
@@ -289,6 +289,15 @@ impl SckCapture {
         }
         drop(stream);
         if let Ok(mut sink) = sink.lock() {
+            let tail = sink
+                .resampler
+                .as_mut()
+                .map(StreamingResampler::flush)
+                .unwrap_or_default();
+            if !tail.is_empty() {
+                sink.level.update(&tail);
+                let _ = sink.writer.write_samples(&tail);
+            }
             let _ = sink.writer.flush();
         };
     }

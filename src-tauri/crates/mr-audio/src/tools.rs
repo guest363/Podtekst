@@ -219,19 +219,36 @@ fn source_of(path: &Path) -> &'static str {
 }
 
 fn run_version(path: &Path) -> Option<String> {
-    let mut child = external_command(path)
+    let mut command = external_command(path);
+    command
         .arg("-version")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
-    let status = wait_bounded(&mut child, PROBE_TIMEOUT)?;
+        .stderr(Stdio::null());
+    let mut attempt = 0u8;
+    let mut child = loop {
+        match command.spawn() {
+            Ok(child) => break child,
+            Err(error) if error.kind() == std::io::ErrorKind::ExecutableFileBusy && attempt < 5 => {
+                attempt += 1;
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(_) => return None,
+        }
+    };
+    let stdout = child.stdout.take()?;
+    let reader = std::thread::spawn(move || {
+        let mut stdout = stdout;
+        let mut out = String::new();
+        let _ = stdout.read_to_string(&mut out);
+        out
+    });
+    let status = wait_bounded(&mut child, PROBE_TIMEOUT);
+    let out = reader.join().unwrap_or_default();
+    let status = status?;
     if !status.success() {
         return None;
     }
-    let mut out = String::new();
-    child.stdout.take()?.read_to_string(&mut out).ok()?;
     let line = out.lines().find(|l| !l.trim().is_empty())?.trim();
     Some(line.to_string())
 }
@@ -243,7 +260,11 @@ fn wait_bounded(child: &mut Child, timeout: Duration) -> Option<ExitStatus> {
         match child.try_wait() {
             Ok(Some(status)) => return Some(status),
             Ok(None) => {}
-            Err(_) => return None,
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
         }
         if Instant::now() >= deadline {
             let _ = child.kill();

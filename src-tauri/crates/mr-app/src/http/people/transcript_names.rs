@@ -3,18 +3,46 @@ use std::path::Path;
 
 use serde_json::{json, Value};
 
+use mr_packs as packs;
+
 use super::lists::{people_json_files, same_name};
 use super::lock_voiceprints;
 use super::voiceprints::{parse_profiles, vp_v3_with_space};
 use crate::config::{app_data_dir, save_dir};
 use crate::fsutil::write_atomic;
 use crate::http::media::inside_save_dir;
-/// Переименовывает профили голоса во всех базах, чтобы привязка не потерялась.
-pub(super) fn rename_voiceprint_names(old: &str, new: &str) -> bool {
-    let mut files = vec![app_data_dir().join("voiceprints.json")];
-    for p in people_json_files() {
-        if let Some(dir) = p.parent() {
-            files.push(dir.join("voiceprints.json"));
+
+/// Ограниченный набор пакетов: правка одного пакета не переименовывает
+/// одноимённого участника в другом пакете.
+pub(super) fn rename_voiceprint_names_scoped(
+    old: &str,
+    new: &str,
+    scope: Option<&[String]>,
+) -> bool {
+    let mut files = Vec::new();
+    match scope {
+        Some(ids) => {
+            if ids.iter().any(|id| id == "default") {
+                files.push(app_data_dir().join("voiceprints.json"));
+            }
+            for id in ids {
+                if packs::validate_pack_id(id).is_err() {
+                    continue;
+                }
+                files.push(
+                    packs::packs_root_dir(&app_data_dir())
+                        .join(id)
+                        .join("voiceprints.json"),
+                );
+            }
+        }
+        None => {
+            files.push(app_data_dir().join("voiceprints.json"));
+            for p in people_json_files() {
+                if let Some(dir) = p.parent() {
+                    files.push(dir.join("voiceprints.json"));
+                }
+            }
         }
     }
     files.sort();
@@ -226,6 +254,9 @@ pub(crate) fn consolidate_speakers_info(speakers_info: &mut Vec<Value>, utteranc
     let mut grouped: HashMap<String, (Value, Vec<String>)> = HashMap::new();
 
     for info in speakers_info.drain(..) {
+        if !info.is_object() {
+            continue;
+        }
         let key = speaker_card_key(&info).unwrap_or_else(|| "спикер".to_string());
         let name = non_empty_str(&info, "name").map(str::to_string);
         let matched_name = non_empty_str(&info, "matched_name").map(str::to_string);

@@ -26,7 +26,7 @@ fn parse_config() -> Result<Option<serde_json::Value>, ()> {
     let text = match std::fs::read_to_string(config_path()) {
         Ok(text) => text,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(_) => return Ok(None),
+        Err(_) => return Err(()),
     };
     match serde_json::from_str::<serde_json::Value>(&text) {
         Ok(value) if value.is_object() => Ok(Some(value)),
@@ -217,27 +217,37 @@ pub(crate) fn save_dir() -> PathBuf {
         let _ = std::fs::create_dir_all(&p);
         return p;
     }
-    // На Windows HOME нет — записи падали бы в CWD; там домашняя папка в USERPROFILE.
-    let home = std::env::var("HOME")
-        .or_else(|_| std::env::var("USERPROFILE"))
-        .unwrap_or_else(|_| ".".to_string());
-    let p = PathBuf::from(home).join("Recordings");
+    // На Windows HOME нет — домашняя папка в USERPROFILE [P5].
+    let p = default_save_dir(home_dir().as_deref());
     let _ = std::fs::create_dir_all(&p);
     p
 }
 
-pub(crate) fn shellexpand(s: &str) -> String {
-    if s.starts_with("~/") || s.starts_with("~\\") {
-        let home = std::env::var("HOME")
-            .or_else(|_| std::env::var("USERPROFILE"))
-            .unwrap_or_default();
-        if !home.is_empty() {
-            let sep = if s.starts_with("~/") { "/" } else { "\\" };
-            let tail = &s[2..];
-            return format!("{home}{sep}{tail}");
-        }
+fn home_dir() -> Option<String> {
+    ["HOME", "USERPROFILE"]
+        .into_iter()
+        .find_map(|key| std::env::var(key).ok().filter(|v| !v.is_empty()))
+}
+
+fn default_save_dir(home: Option<&str>) -> PathBuf {
+    home.filter(|h| !h.is_empty())
+        .map(|home| PathBuf::from(home).join("Recordings"))
+        .unwrap_or_else(|| PathBuf::from("./Recordings"))
+}
+
+fn expand_tilde(s: &str, home: Option<&str>) -> String {
+    let Some(home) = home.filter(|h| !h.is_empty()) else {
+        return s.to_string();
+    };
+    // shellexpand разворачивает `~\` только на Windows, а конфиг хранит его и на других ОС.
+    if let Some(tail) = s.strip_prefix("~\\").filter(|_| !cfg!(windows)) {
+        return format!("{home}\\{tail}");
     }
-    s.to_string()
+    shellexpand::tilde_with_context(s, || Some(home)).into_owned()
+}
+
+pub(crate) fn shellexpand(s: &str) -> String {
+    expand_tilde(s, home_dir().as_deref())
 }
 
 pub(crate) fn static_dir() -> PathBuf {
@@ -351,6 +361,32 @@ mod tests {
             (saved["save_dir"].as_str(), saved["record_mode"].as_str()),
             (Some("/tmp/x"), Some("mix"))
         );
+    }
+
+    #[test]
+    fn tilde_expansion_keeps_home_contract() {
+        let home = Some("/home/user");
+        assert_eq!(expand_tilde("~/Recordings", home), "/home/user/Recordings");
+        assert_eq!(
+            expand_tilde("~\\Recordings", home),
+            "/home/user\\Recordings"
+        );
+        assert_eq!(expand_tilde("~", home), "/home/user");
+        assert_eq!(expand_tilde("relative/path", home), "relative/path");
+        assert_eq!(expand_tilde("~other/x", home), "~other/x");
+        assert_eq!(expand_tilde("~/Recordings", None), "~/Recordings");
+        assert_eq!(expand_tilde("~\\Recordings", None), "~\\Recordings");
+        assert_eq!(expand_tilde("~/Recordings", Some("")), "~/Recordings");
+    }
+
+    #[test]
+    fn default_save_dir_uses_home_or_fallback() {
+        assert_eq!(
+            default_save_dir(Some("/home/user")),
+            Path::new("/home/user").join("Recordings")
+        );
+        assert_eq!(default_save_dir(None), Path::new("./Recordings"));
+        assert_eq!(default_save_dir(Some("")), Path::new("./Recordings"));
     }
 
     #[test]

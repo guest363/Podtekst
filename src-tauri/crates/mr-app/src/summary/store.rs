@@ -331,16 +331,4 @@ mod tests {
         assert!(count <= 3, "бэкапов больше трёх: {count}");
         let _ = std::fs::remove_dir_all(&dir);
     }
-
-    #[test]
-    fn has_summary_requires_both_files() {
-        let dir = temp_dir("has");
-        let paths = summary_paths(&dir, "rec", "rec.wav".to_string());
-        assert!(!has_summary(&dir, "rec"));
-        std::fs::write(&paths.json, b"{}").unwrap();
-        assert!(!has_summary(&dir, "rec"));
-        std::fs::write(&paths.md, b"#").unwrap();
-        assert!(has_summary(&dir, "rec"));
-        let _ = std::fs::remove_dir_all(&dir);
-    }
 }

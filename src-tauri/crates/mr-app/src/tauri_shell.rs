@@ -172,24 +172,70 @@ fn setup_global_shortcut(app: &tauri::AppHandle<tauri::Wry>) -> bool {
 /// Занятый порт может отдать чужую страницу в окне «Подтекст», поэтому
 /// ждём ответ с нашим служебным заголовком, а не просто открытый сокет.
 #[cfg(feature = "tauri-ui")]
+fn server_is_ours(agent: &ureq::Agent, port: u16) -> bool {
+    use std::time::Duration;
+    let url = format!("http://127.0.0.1:{port}/api/status");
+    let has_marker =
+        |response: &ureq::Response| response.header(crate::http::SERVER_HEADER).is_some();
+    match agent.get(&url).timeout(Duration::from_secs(1)).call() {
+        Ok(response) => has_marker(&response),
+        Err(ureq::Error::Status(_, response)) => has_marker(&response),
+        Err(_) => false,
+    }
+}
+
+#[cfg(feature = "tauri-ui")]
 fn wait_for_own_server(port: u16) -> bool {
-    use std::io::{Read, Write};
+    use std::time::Duration;
+    let agent = ureq::AgentBuilder::new().redirects(0).build();
     for _ in 0..50 {
-        if let Ok(mut stream) = std::net::TcpStream::connect(format!("127.0.0.1:{port}")) {
-            let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(1)));
-            let request = format!("GET /api/status HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n");
-            if stream.write_all(request.as_bytes()).is_ok() {
-                let mut buf = [0u8; 4096];
-                if let Ok(read) = stream.read(&mut buf) {
-                    if String::from_utf8_lossy(&buf[..read]).contains(crate::http::SERVER_HEADER) {
-                        return true;
-                    }
-                }
-            }
+        if server_is_ours(&agent, port) {
+            return true;
         }
-        std::thread::sleep(std::time::Duration::from_millis(100));
+        std::thread::sleep(Duration::from_millis(100));
     }
     false
+}
+
+#[cfg(all(test, feature = "tauri-ui"))]
+mod tests {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    fn serve_once(status: &str, header: bool) -> u16 {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let status = status.to_string();
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = stream.read(&mut buf);
+            let extra = if header {
+                format!("{}: 1\r\n", crate::http::SERVER_HEADER)
+            } else {
+                String::new()
+            };
+            let response = format!(
+                "HTTP/1.1 {status}\r\n{extra}Content-Length: 2\r\nConnection: close\r\n\r\n{{}}"
+            );
+            let _ = stream.write_all(response.as_bytes());
+        });
+        port
+    }
+
+    #[test]
+    fn own_server_check_requires_marker_and_ignores_status() {
+        let agent = ureq::AgentBuilder::new().redirects(0).build();
+        assert!(super::server_is_ours(&agent, serve_once("200 OK", true)));
+        assert!(super::server_is_ours(
+            &agent,
+            serve_once("503 Service Unavailable", true)
+        ));
+        assert!(!super::server_is_ours(
+            &agent,
+            serve_once("404 Not Found", false)
+        ));
+    }
 }
 
 #[cfg(feature = "tauri-ui")]
@@ -243,6 +289,8 @@ pub fn run_tauri_window(state: Arc<Mutex<RecordingState>>, http_port: u16, visib
             }
         })
         .setup(move |app| {
+            #[cfg(target_os = "macos")]
+            crate::http::export_dialog::set_native_ui_available();
             // HTTP-сервер стартует раньше окна: отдаём ему handle для самообновления.
             crate::http::update::set_app(app.handle().clone());
 

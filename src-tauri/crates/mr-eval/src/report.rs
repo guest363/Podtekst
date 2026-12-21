@@ -3,7 +3,10 @@ use std::fmt::Write as _;
 use std::path::Path;
 
 use crate::manifest::Manifest;
-use crate::metrics::{clip_metrics, summarize, words_of, ClipMetrics, ClipResult, Summary};
+use crate::metrics::{
+    clip_metrics_with_vocab, normalize_engine, summarize, words_of, ClipMetrics, ClipResult,
+    Summary, Vocabulary,
+};
 
 fn vocabulary_key(items: &[String]) -> BTreeSet<String> {
     items
@@ -13,28 +16,29 @@ fn vocabulary_key(items: &[String]) -> BTreeSet<String> {
         .collect()
 }
 
-fn csv_field(value: &str) -> String {
-    if value.contains(',') || value.contains('"') || value.contains('\n') || value.contains('\r') {
-        format!("\"{}\"", value.replace('"', "\"\""))
-    } else {
-        value.to_string()
+fn csv_bytes(header: &str, rows: &[Vec<String>]) -> Result<Vec<u8>, String> {
+    let mut writer = csv::WriterBuilder::new().from_writer(Vec::new());
+    writer
+        .write_record(header.split(','))
+        .map_err(|error| error.to_string())?;
+    for row in rows {
+        writer
+            .write_record(row)
+            .map_err(|error| error.to_string())?;
     }
+    writer.into_inner().map_err(|error| error.to_string())
 }
 
-fn csv_line(fields: &[String]) -> String {
-    fields
-        .iter()
-        .map(|field| csv_field(field))
-        .collect::<Vec<_>>()
-        .join(",")
+fn write_csv(path: &Path, header: &str, rows: &[Vec<String>]) -> Result<(), String> {
+    std::fs::write(path, csv_bytes(header, rows)?).map_err(|error| error.to_string())
 }
 
 fn opt(value: Option<f64>) -> String {
     value.map_or_else(String::new, |value| format!("{value:.6}"))
 }
 
-fn metrics_line(row: &ClipMetrics) -> String {
-    csv_line(&[
+fn metrics_fields(row: &ClipMetrics) -> Vec<String> {
+    vec![
         row.variant.clone(),
         row.group.clone(),
         row.file_id.clone(),
@@ -66,11 +70,11 @@ fn metrics_line(row: &ClipMetrics) -> String {
             .map_or_else(String::new, |used| used.to_string()),
         row.exit_code.to_string(),
         row.error.clone(),
-    ])
+    ]
 }
 
-fn summary_line(row: &Summary) -> String {
-    csv_line(&[
+fn summary_fields(row: &Summary) -> Vec<String> {
+    vec![
         row.variant.clone(),
         row.group.clone(),
         row.files.to_string(),
@@ -95,7 +99,7 @@ fn summary_line(row: &Summary) -> String {
         row.wer_errors_outside.to_string(),
         opt(row.wer_outside),
         opt(row.ctc_used_rate),
-    ])
+    ]
 }
 
 fn percent(value: Option<f64>) -> String {
@@ -189,14 +193,47 @@ fn render_report(summary: &[Summary], failures: usize, records: usize) -> String
 }
 
 pub fn score(run: &Path, manifest: &Manifest, report: Option<&Path>) -> Result<(), String> {
+    score_inner(run, manifest, report, None)
+}
+
+pub fn score_selected(
+    run: &Path,
+    manifest: &Manifest,
+    report: Option<&Path>,
+    variants: &[String],
+) -> Result<(), String> {
+    score_inner(run, manifest, report, Some(variants))
+}
+
+fn score_inner(
+    run: &Path,
+    manifest: &Manifest,
+    report: Option<&Path>,
+    only_variants: Option<&[String]>,
+) -> Result<(), String> {
+    let vocabulary = Vocabulary::new(&manifest.vocabulary);
+    let expected_key = vocabulary_key(&manifest.vocabulary);
     let mut metrics = Vec::new();
     let mut failures = Vec::new();
     let mut records = 0usize;
-    for entry in std::fs::read_dir(run).map_err(|error| format!("{}: {error}", run.display()))? {
-        let entry = entry.map_err(|error| error.to_string())?;
+    let mut entries: Vec<_> = std::fs::read_dir(run)
+        .map_err(|error| format!("{}: {error}", run.display()))?
+        .map(|entry| entry.map_err(|error| error.to_string()))
+        .collect::<Result<Vec<_>, _>>()?;
+    entries.sort_by_key(|entry| entry.file_name());
+    for entry in entries {
         let variant_dir = entry.path();
         if !variant_dir.is_dir() {
             continue;
+        }
+        if let Some(only) = only_variants {
+            let name = entry.file_name();
+            if !only
+                .iter()
+                .any(|variant| variant.as_str() == name.to_string_lossy())
+            {
+                continue;
+            }
         }
         let raw_path = variant_dir.join("raw.json");
         if !raw_path.is_file() {
@@ -208,6 +245,8 @@ pub fn score(run: &Path, manifest: &Manifest, report: Option<&Path>) -> Result<(
             .map_err(|error| format!("{}: {error}", raw_path.display()))?;
         records += results.len();
         for result in results {
+            let mut result = result;
+            result.engine = normalize_engine(&result.engine);
             if result.exit_code != 0 || !result.error.is_empty() {
                 failures.push(result);
                 continue;
@@ -229,16 +268,22 @@ pub fn score(run: &Path, manifest: &Manifest, report: Option<&Path>) -> Result<(
                     continue;
                 }
             }
-            if result.variant != "off"
-                && vocabulary_key(&result.hotwords_applied) != vocabulary_key(&manifest.vocabulary)
-            {
+            if result.variant == "off" {
+                if !vocabulary_key(&result.hotwords_applied).is_empty() {
+                    failures.push(ClipResult {
+                        error: "off variant applied hotwords".to_string(),
+                        ..result
+                    });
+                    continue;
+                }
+            } else if vocabulary_key(&result.hotwords_applied) != expected_key {
                 failures.push(ClipResult {
                     error: "hotwords_applied mismatch".to_string(),
                     ..result
                 });
                 continue;
             }
-            match clip_metrics(&result, &manifest.vocabulary) {
+            match clip_metrics_with_vocab(&result, &vocabulary) {
                 Ok(row) => metrics.push(row),
                 Err(error) => failures.push(ClipResult { error, ..result }),
             }
@@ -248,45 +293,27 @@ pub fn score(run: &Path, manifest: &Manifest, report: Option<&Path>) -> Result<(
         return Err("score: no successful clips".to_string());
     }
     let summary = summarize(&metrics);
-    std::fs::write(
-        run.join("metrics.csv"),
-        metrics_header()
-            + &metrics
-                .iter()
-                .map(metrics_line)
-                .collect::<Vec<_>>()
-                .join("\n")
-            + "\n",
-    )
-    .map_err(|error| error.to_string())?;
-    std::fs::write(
-        run.join("summary.csv"),
-        summary_header()
-            + &summary
-                .iter()
-                .map(summary_line)
-                .collect::<Vec<_>>()
-                .join("\n")
-            + "\n",
-    )
-    .map_err(|error| error.to_string())?;
-    let failed = failures
+    let metrics_rows: Vec<_> = metrics.iter().map(metrics_fields).collect();
+    write_csv(&run.join("metrics.csv"), metrics_header(), &metrics_rows)?;
+    let summary_rows: Vec<_> = summary.iter().map(summary_fields).collect();
+    write_csv(&run.join("summary.csv"), summary_header(), &summary_rows)?;
+    let failure_rows: Vec<_> = failures
         .iter()
         .map(|result| {
-            csv_line(&[
+            vec![
                 result.variant.clone(),
                 result.file_id.clone(),
                 result.exit_code.to_string(),
                 result.error.clone(),
-            ])
+            ]
         })
-        .collect::<Vec<_>>()
-        .join("\n");
-    std::fs::write(
-        run.join("failures.csv"),
-        "variant,file_id,exit_code,error\n".to_string() + &failed + "\n",
-    )
-    .map_err(|error| error.to_string())?;
+        .collect();
+    let mut failure_bytes = csv_bytes(failures_header(), &failure_rows)?;
+    // [P9] пустой failures.csv исторически содержит лишнюю пустую строку.
+    if failure_rows.is_empty() {
+        failure_bytes.push(b'\n');
+    }
+    std::fs::write(run.join("failures.csv"), failure_bytes).map_err(|error| error.to_string())?;
     let report_path = report.map_or_else(|| run.join("report.md"), |path| path.to_path_buf());
     std::fs::write(
         &report_path,
@@ -297,10 +324,14 @@ pub fn score(run: &Path, manifest: &Manifest, report: Option<&Path>) -> Result<(
     Ok(())
 }
 
-fn metrics_header() -> String {
-    "variant,group,file_id,language,engine,duration,ref_words,wer_errors,wer,hyp_words,term_expected,term_observed,term_tp,term_fp,term_fn,term_recall,term_precision,clip_hit,false_insertions,false_insertions_per_1k,wer_termnorm,ref_words_termnorm,wer_errors_termnorm,wer_outside,ref_words_outside,wer_errors_outside,ctc_used,exit_code,error\n".to_string()
+fn metrics_header() -> &'static str {
+    "variant,group,file_id,language,engine,duration,ref_words,wer_errors,wer,hyp_words,term_expected,term_observed,term_tp,term_fp,term_fn,term_recall,term_precision,clip_hit,false_insertions,false_insertions_per_1k,wer_termnorm,ref_words_termnorm,wer_errors_termnorm,wer_outside,ref_words_outside,wer_errors_outside,ctc_used,exit_code,error"
 }
 
-fn summary_header() -> String {
-    "variant,group,files,term_expected,term_observed,term_tp,term_fp,term_fn,term_recall,term_precision,clip_hit_rate,false_insertions,false_insertions_per_1k,hyp_words,ref_words,wer_errors,wer,ref_words_termnorm,wer_errors_termnorm,wer_termnorm,ref_words_outside,wer_errors_outside,wer_outside,ctc_used_rate\n".to_string()
+fn summary_header() -> &'static str {
+    "variant,group,files,term_expected,term_observed,term_tp,term_fp,term_fn,term_recall,term_precision,clip_hit_rate,false_insertions,false_insertions_per_1k,hyp_words,ref_words,wer_errors,wer,ref_words_termnorm,wer_errors_termnorm,wer_termnorm,ref_words_outside,wer_errors_outside,wer_outside,ctc_used_rate"
+}
+
+fn failures_header() -> &'static str {
+    "variant,file_id,exit_code,error"
 }

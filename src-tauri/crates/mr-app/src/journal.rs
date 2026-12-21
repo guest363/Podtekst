@@ -112,10 +112,6 @@ pub(crate) fn transcription_finish(
     append_event(&journal_dir(), entry);
 }
 
-pub(crate) fn list(limit: usize) -> Vec<Value> {
-    list_from(&journal_dir(), limit)
-}
-
 pub(crate) fn export_redacted() -> String {
     export_redacted_in(&journal_dir())
 }
@@ -209,10 +205,14 @@ fn read_lines(path: &Path) -> Vec<Value> {
         .collect()
 }
 
-pub(crate) fn total() -> usize {
-    sessions_from(&journal_dir()).len()
+pub(crate) fn list_with_total(limit: usize) -> (Vec<Value>, usize) {
+    let mut sessions = sessions_from(&journal_dir());
+    let total = sessions.len();
+    sessions.truncate(limit);
+    (sessions, total)
 }
 
+#[cfg(test)]
 fn list_from(dir: &Path, limit: usize) -> Vec<Value> {
     let mut sessions = sessions_from(dir);
     sessions.truncate(limit);
@@ -451,20 +451,6 @@ mod tests {
         assert!(!text.contains("AirPods Pro Test"));
         assert!(!text.contains("take.wav"));
         assert!(!text.contains("/home/example"));
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn list_truncates_but_total_keeps_all() {
-        let dir = temp_dir("total");
-        for i in 0..25 {
-            append_event(
-                &dir,
-                json!({"event": "recording_start", "session": format!("s{i}")}),
-            );
-        }
-        assert_eq!(sessions_from(&dir).len(), 25);
-        assert_eq!(list_from(&dir, 10).len(), 10);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

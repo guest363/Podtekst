@@ -1,3 +1,41 @@
+import { isRecord } from './guards.ts'
+
+const textOf = (value: unknown): string => (typeof value === 'string' ? value : '')
+const numOf = (value: unknown): number =>
+  typeof value === 'number' && Number.isFinite(value) ? value : 0
+const optNumOf = (value: unknown): number | null =>
+  typeof value === 'number' && Number.isFinite(value) ? value : null
+
+const parseKbChunk = (raw: unknown): KbChunk | null => {
+  if (!isRecord(raw)) return null
+  if (typeof raw.text !== 'string' && typeof raw.file !== 'string') return null
+  return {
+    id: numOf(raw.id),
+    file: textOf(raw.file),
+    title: textOf(raw.title),
+    date: textOf(raw.date),
+    turn_start: numOf(raw.turn_start),
+    turn_end: numOf(raw.turn_end),
+    time_start: numOf(raw.time_start),
+    time_end: numOf(raw.time_end),
+    matched_turn: typeof raw.matched_turn === 'number' ? raw.matched_turn : undefined,
+    matched_time: typeof raw.matched_time === 'number' ? raw.matched_time : undefined,
+    speakers: Array.isArray(raw.speakers)
+      ? raw.speakers.filter((item): item is string => typeof item === 'string')
+      : [],
+    text: textOf(raw.text),
+    bm25_score: numOf(raw.bm25_score),
+    vector_score: optNumOf(raw.vector_score),
+    rerank_score: optNumOf(raw.rerank_score),
+    score: numOf(raw.score),
+  }
+}
+
+const parseKbChunks = (raw: unknown): KbChunk[] =>
+  Array.isArray(raw)
+    ? raw.map(parseKbChunk).filter((chunk): chunk is KbChunk => chunk !== null)
+    : []
+
 export type KbChunk = {
   id: number
   file: string
@@ -58,18 +96,29 @@ const readSavedEntries = (): KbHistoryEntry[] => {
   try {
     const raw = localStorage.getItem(STORAGE_KEY)
     if (!raw) return []
-    const parsed = JSON.parse(raw) as KbHistoryEntry[]
+    const parsed: unknown = JSON.parse(raw)
     if (!Array.isArray(parsed)) return []
     const clean = parsed
-      .filter((e) => e && typeof e.query === 'string' && e.query.trim())
+      .filter(
+        (e): e is Record<string, unknown> =>
+          isRecord(e) && typeof e.query === 'string' && e.query.trim().length > 0,
+      )
       .slice(0, MAX_STORED_ENTRIES)
       .map((e) => ({
-        ...e,
-        loading: false,
+        id: numOf(e.id),
+        query: textOf(e.query),
+        kind: e.kind === 'ask' ? ('ask' as const) : ('search' as const),
+        speaker: textOf(e.speaker),
+        answer: textOf(e.answer),
+        citedChunks: Array.isArray(e.citedChunks)
+          ? e.citedChunks.filter((v): v is number => typeof v === 'number')
+          : [],
+        results: parseKbChunks(e.results),
         stageLabel: '',
         stagePct: null,
-        results: Array.isArray(e.results) ? e.results : [],
-        citedChunks: Array.isArray(e.citedChunks) ? e.citedChunks : [],
+        loading: false,
+        error: textOf(e.error),
+        collapsed: typeof e.collapsed === 'boolean' ? e.collapsed : false,
       }))
     const maxId = clean.reduce((acc, e) => Math.max(acc, e.id || 0), 0)
     nextEntryId = Math.max(nextEntryId, maxId + 1)
@@ -141,58 +190,92 @@ const parseStatus = (body: Record<string, unknown>): KbStatus => ({
 })
 
 let statusPollTimer: ReturnType<typeof setInterval> | null = null
+let statusWatch = 0
 
 const startStatusPoll = (): void => {
   if (statusPollTimer !== null) return
   statusPollTimer = setInterval(() => {
-    void loadKbStatus()
+    void pollKbStatus()
   }, 1500)
 }
 
 export const stopStatusPoll = (): void => {
+  statusWatch += 1
+  // Идущий запрос после смены watch сам флаг не сбросит.
+  kbState.statusLoading = false
+  clearStatusPoll()
+}
+
+const clearStatusPoll = (): void => {
   if (statusPollTimer !== null) {
     clearInterval(statusPollTimer)
     statusPollTimer = null
   }
 }
 
+const fetchKbStatus = async (): Promise<void> => {
+  const res = await fetch('/api/kb/status')
+  if (!res.ok) return
+  const body: unknown = await res.json()
+  const parsed = isRecord(body) ? parseStatus(body) : parseStatus({})
+  kbState.status = parsed
+}
+
+const pollKbStatus = async (): Promise<void> => {
+  try {
+    await fetchKbStatus()
+    if (kbState.status?.indexing) {
+      if (statusPollTimer === null) return
+    } else if (!kbState.reindexing) {
+      clearStatusPoll()
+    }
+  } catch {
+    // статус обновится при следующем запросе
+  }
+}
+
 export const loadKbStatus = async (): Promise<void> => {
+  const watch = ++statusWatch
   kbState.statusLoading = true
   try {
-    const res = await fetch('/api/kb/status')
-    if (!res.ok) return
-    const body = (await res.json()) as Record<string, unknown>
-    kbState.status = parseStatus(body)
-    if (kbState.status.indexing) {
+    await fetchKbStatus()
+    if (watch !== statusWatch) return
+    if (kbState.status?.indexing) {
       startStatusPoll()
     } else if (!kbState.reindexing) {
-      stopStatusPoll()
+      clearStatusPoll()
     }
   } catch {
     // статус обновится при следующем запросе
   } finally {
-    kbState.statusLoading = false
+    if (watch === statusWatch) kbState.statusLoading = false
   }
 }
 
 export const reindexKb = async (): Promise<void> => {
   if (kbState.reindexing) return
+  const watch = statusWatch
   kbState.reindexing = true
   startStatusPoll()
   try {
     const res = await fetch('/api/kb/reindex', { method: 'POST' })
-    if (res.ok) {
+    if (res.ok && watch === statusWatch) {
       await loadKbStatus()
     }
   } catch {
     // тихий сбой: статус останется прежним
   } finally {
     kbState.reindexing = false
-    if (!kbState.status?.indexing) stopStatusPoll()
+    if (watch === statusWatch && !kbState.status?.indexing) clearStatusPoll()
   }
 }
 
 export const stopKb = (): void => {
+  if (activeSearchController) {
+    activeSearchController.abort()
+    activeSearchController = null
+  }
+  if (kbState.searching) kbState.searching = false
   if (activeAskController) {
     activeAskController.abort()
     activeAskController = null
@@ -272,17 +355,19 @@ export const searchKb = async (rawQuery = kbState.query): Promise<void> => {
       signal: controller.signal,
     })
 
-    const body = (await res.json().catch(() => ({}))) as Record<string, unknown>
+    const body: unknown = await res.json().catch(() => ({}))
+    const record = isRecord(body) ? body : {}
     if (!res.ok) {
-      entry.error = typeof body.error === 'string' ? body.error : `Ошибка поиска (${res.status}).`
+      entry.error =
+        typeof record.error === 'string' ? record.error : `Ошибка поиска (${res.status}).`
       return
     }
-    if (Array.isArray(body.results)) {
-      entry.results = body.results as KbChunk[]
+    if (Array.isArray(record.results)) {
+      entry.results = parseKbChunks(record.results)
     }
     if (
-      typeof body.total_chunks === 'number' &&
-      body.total_chunks !== kbState.status?.total_chunks
+      typeof record.total_chunks === 'number' &&
+      record.total_chunks !== kbState.status?.total_chunks
     ) {
       void loadKbStatus()
     }
@@ -354,18 +439,19 @@ export const askKb = async (rawQuery = kbState.query): Promise<void> => {
 
     const handleFrame = (name: string, rawData: string): void => {
       if (!rawData) return
-      let data: Record<string, unknown>
+      let parsedFrame: unknown
       try {
-        data = JSON.parse(rawData) as Record<string, unknown>
+        parsedFrame = JSON.parse(rawData)
       } catch {
         return
       }
+      const data = isRecord(parsedFrame) ? parsedFrame : {}
       if (name === 'stage') {
         if (typeof data.label === 'string') entry.stageLabel = data.label
         entry.stagePct = typeof data.pct === 'number' ? data.pct : null
       } else if (name === 'meta') {
         if (Array.isArray(data.chunks)) {
-          entry.results = data.chunks as KbChunk[]
+          entry.results = parseKbChunks(data.chunks)
         }
         if ((kbState.status?.total_chunks ?? 0) === 0) {
           void loadKbStatus()

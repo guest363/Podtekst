@@ -8,7 +8,8 @@ pub(crate) fn handle_journal(
     active: Option<&str>,
     current_file: Option<&str>,
 ) {
-    let mut sessions = crate::journal::list(limit.clamp(1, 100));
+    let limit = limit.clamp(1, 100);
+    let (mut sessions, total) = crate::journal::list_with_total(limit);
     if let Some(active) = active {
         let file_name = current_file
             .and_then(|path| path.rsplit(['/', '\\']).next())
@@ -22,7 +23,6 @@ pub(crate) fn handle_journal(
             }
         }
     }
-    let total = crate::journal::total();
     let truncated = total > sessions.len();
     json_response(
         request,

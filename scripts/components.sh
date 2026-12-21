@@ -55,6 +55,7 @@ import json
 import sys
 from pathlib import Path
 
+sys.stdout.reconfigure(newline="\n")
 path, os_name, arch = Path(sys.argv[1]), sys.argv[2], sys.argv[3]
 try:
     data = json.loads(path.read_text(encoding="utf-8"))
@@ -253,6 +254,7 @@ cmd_verify_ffmpeg() {
 
     local version format sha url provides
     while IFS=$'\t' read -r version format sha url provides; do
+        provides="${provides%$'\r'}"
         verify_package "$version" "$format" "$sha" "$url" "$provides" || return 1
     done <<< "$rows"
     echo "verify-ffmpeg: OK ($host_os/$host_arch)"

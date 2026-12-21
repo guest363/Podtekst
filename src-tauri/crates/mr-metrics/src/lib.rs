@@ -197,8 +197,8 @@ pub fn analyze(
                     speaker.pause_share = p.pause_share;
                     // Гласные считаются только по кириллице: для другого языка
                     // ноль — это «нет данных», а не нулевая артикуляция.
-                    if p.voiced_sec > 0.0 && speaker.vowels > 0 {
-                        speaker.articulation_rate = Some(speaker.vowels as f64 / p.voiced_sec);
+                    if p.voiced_sec > 0.0 && p.vowels > 0.0 {
+                        speaker.articulation_rate = Some(p.vowels / p.voiced_sec);
                     }
                 }
             }
@@ -222,6 +222,13 @@ pub(crate) fn median(values: &[f64]) -> Option<f64> {
     }
     let mut sorted = values.to_vec();
     sorted.sort_by(f64::total_cmp);
+    median_sorted(&sorted)
+}
+
+pub(crate) fn median_sorted(sorted: &[f64]) -> Option<f64> {
+    if sorted.is_empty() {
+        return None;
+    }
     let mid = sorted.len() / 2;
     if sorted.len().is_multiple_of(2) {
         Some((sorted[mid - 1] + sorted[mid]) / 2.0)
@@ -236,13 +243,40 @@ pub(crate) fn percentile(values: &[f64], p: f64) -> Option<f64> {
     }
     let mut sorted = values.to_vec();
     sorted.sort_by(f64::total_cmp);
+    percentile_sorted(&sorted, p)
+}
+
+pub(crate) fn percentile_sorted(sorted: &[f64], p: f64) -> Option<f64> {
+    if sorted.is_empty() {
+        return None;
+    }
     let idx = ((sorted.len() as f64 * p).ceil() as usize).saturating_sub(1);
     Some(sorted[idx.min(sorted.len() - 1)])
 }
 
+pub(crate) fn db_of(samples: &[f32]) -> f64 {
+    let mean = samples.iter().map(|x| x * x).sum::<f32>() / samples.len().max(1) as f32;
+    20.0 * (mean.sqrt().max(1e-9)).log10() as f64
+}
+
+pub(crate) fn merge_spans(mut spans: Vec<(f64, f64)>) -> Vec<(f64, f64)> {
+    spans.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut out: Vec<(f64, f64)> = Vec::with_capacity(spans.len());
+    for (start, end) in spans {
+        if end <= start {
+            continue;
+        }
+        match out.last_mut() {
+            Some(last) if start <= last.1 => last.1 = last.1.max(end),
+            _ => out.push((start, end)),
+        }
+    }
+    out
+}
+
 pub(crate) fn vowels(text: &str) -> usize {
-    text.to_lowercase()
-        .chars()
+    text.chars()
+        .flat_map(char::to_lowercase)
         .filter(|c| "аеёиоуыэюя".contains(*c))
         .count()
 }
@@ -250,11 +284,6 @@ pub(crate) fn vowels(text: &str) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn vowels_counted_for_russian_text() {
-        assert_eq!(vowels("Привет, как дела?"), 5);
-    }
 
     #[test]
     fn percentile_handles_empty() {

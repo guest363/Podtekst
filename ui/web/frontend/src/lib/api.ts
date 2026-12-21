@@ -67,13 +67,7 @@ export const isCoreModel = (m: ModelInfo): boolean => {
 }
 
 export type SummaryPhase =
-  | 'idle'
-  | 'loading'
-  | 'suggest'
-  | 'confirm-sensitive'
-  | 'generating'
-  | 'result'
-  | 'error'
+  'idle' | 'loading' | 'suggest' | 'confirm-sensitive' | 'generating' | 'result' | 'error'
 export type SummaryStateName = 'missing' | 'fresh' | 'stale' | 'unsupported' | 'corrupt'
 export type Confidence = 'high' | 'medium' | 'low'
 export type SummaryDetail = 'short' | 'normal' | 'long'
@@ -687,8 +681,8 @@ export const fmtClock = (sec: number): string => {
 }
 
 export const fmtClockShort = (sec: number): string => {
-  const s = Math.max(0, Number(sec) || 0)
-  return `${String(Math.floor(s / 60)).padStart(2, '0')}:${(s % 60).toFixed(0).padStart(2, '0')}`
+  const total = Math.floor(Math.max(0, Number(sec) || 0))
+  return `${String(Math.floor(total / 60)).padStart(2, '0')}:${String(total % 60).padStart(2, '0')}`
 }
 
 export type FormattedRecDate = {

@@ -158,12 +158,30 @@ fn strip_trailing_deadline(text: &str, deadline: &str) -> String {
         return text.to_owned();
     }
     let (lower, offsets) = lower_char_offsets(text);
-    let Some(position) = lower.rfind("срок") else {
+    let mut occurrence = None;
+    let mut search_from = 0usize;
+    while let Some(rel) = lower[search_from..].find("срок") {
+        let position = search_from + rel;
+        let end = position + "срок".len();
+        let before_ok = lower[..position]
+            .chars()
+            .next_back()
+            .is_none_or(|c| !c.is_alphanumeric());
+        let after_ok = lower[end..]
+            .chars()
+            .next()
+            .is_none_or(|c| !c.is_alphanumeric());
+        if before_ok && after_ok {
+            occurrence = Some((position, end));
+        }
+        search_from = end;
+    }
+    let Some((position, after_pos)) = occurrence else {
         return text.to_owned();
     };
     let pos_chars = lower[..position].chars().count();
     let orig_pos = offsets[pos_chars];
-    let after_word = offsets[pos_chars + "срок".chars().count()];
+    let after_word = offsets[lower[..after_pos].chars().count()];
     let tail = text[after_word..]
         .trim_matches(|c: char| c.is_whitespace() || matches!(c, '—' | '-' | ':' | '.'));
     let Some(last) = text::normalize(tail)

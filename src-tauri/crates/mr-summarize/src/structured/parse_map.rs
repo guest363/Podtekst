@@ -124,7 +124,7 @@ struct RawMapEvent {
 
 fn clean_opt(raw: Option<String>) -> Option<String> {
     let val = clean_event_text(&raw?);
-    let lower = val.to_ascii_lowercase();
+    let lower = val.to_lowercase();
     if val.is_empty() || matches!(lower.as_str(), "null" | "none" | "нет" | "-") {
         None
     } else {

@@ -177,6 +177,38 @@ def _safe_id(value: str) -> str:
     return cleaned or "file"
 
 
+def _preserve_file(path: Path | None) -> tuple[bytes, int, int, int] | None:
+    if path is None or not path.is_file():
+        return None
+    try:
+        stat = path.stat()
+        return (
+            path.read_bytes(),
+            stat.st_mode & 0o7777,
+            stat.st_atime_ns,
+            stat.st_mtime_ns,
+        )
+    except OSError:
+        return None
+
+
+def _restore_file(path: Path, saved: tuple[bytes, int, int, int]) -> bool:
+    data, mode, atime_ns, mtime_ns = saved
+    try:
+        unchanged = path.is_file() and path.read_bytes() == data
+    except OSError:
+        unchanged = False
+    try:
+        if not unchanged:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(data)
+        os.chmod(path, mode)
+        os.utime(path, ns=(atime_ns, mtime_ns))
+    except OSError:
+        return False
+    return True
+
+
 def load_manifest(path: Path) -> list[dict]:
     payload = json.loads(path.read_text(encoding="utf-8"))
     records = payload.get("records") if isinstance(payload, dict) else payload
@@ -509,6 +541,22 @@ def _run_record(
         expected_transcript.stat().st_mtime_ns if expected_transcript.is_file() else None
     )
 
+    ref_rttm_value = record.get("ref_rttm")
+    ref_rttm = _resolve(data_root, ref_rttm_value)
+    ref_rttm_present = ref_rttm is not None and ref_rttm.is_file()
+    ref_text_value = record.get("ref_text")
+    ref_text = _resolve(data_root, ref_text_value)
+    ref_text_present = ref_text is not None and ref_text.is_file()
+    protected: list[tuple[Path, tuple[bytes, int, int, int]]] = []
+    ref_text_bytes: bytes | None = None
+    for path in (ref_rttm, ref_text):
+        saved = _preserve_file(path)
+        if saved is None or path is None:
+            continue
+        protected.append((path, saved))
+        if path == ref_text:
+            ref_text_bytes = saved[0]
+
     command = [
         str(app),
         "--transcribe",
@@ -527,15 +575,23 @@ def _run_record(
         extra_env["MR_PERF"] = "1"
     # Личные профили и хотворды делают метрики невоспроизводимыми.
     if data_dir := getattr(options, "data_dir", None):
-        extra_env["MEETING_RECORDER_DATA_DIR"] = str(data_dir.resolve())
+        resolved = str(data_dir.resolve())
+        extra_env["MEETING_RECORDER_DATA_DIR"] = resolved
+        extra_env["PODTEKST_DATA_DIR"] = resolved
     extra_env = extra_env or None
     try:
         run = _run_process(command, options.timeout, time_bin, extra_env)
     except OSError as exc:
         errors.append(f"не удалось запустить приложение: {exc}")
-        row["error"] = _error_text(errors)
         print(f"[{index}/{total}] {file_id}: ошибка (запуск)", file=sys.stderr, flush=True)
         return row
+    finally:
+        # Ошибку собираем после восстановления эталонов: иначе сбой запуска
+        # в строке CSV скрывает «эталон не восстановлен».
+        for path, saved in protected:
+            if not _restore_file(path, saved):
+                errors.append(f"эталон не восстановлен: {path}")
+        row["error"] = _error_text(errors)
     row["wall_sec"] = run["wall_sec"]
     row["peak_rss_kb"] = run["peak_rss_kb"]
     row["exit_code"] = run["exit_code"]
@@ -620,11 +676,9 @@ def _run_record(
         duration = _probe_duration(audio)
     row["duration"] = duration if duration and duration > 0 else math.nan
 
-    ref_rttm_value = record.get("ref_rttm")
-    ref_rttm = _resolve(data_root, ref_rttm_value)
-    if ref_rttm_value not in (None, "") and (ref_rttm is None or not ref_rttm.is_file()):
+    if ref_rttm_value not in (None, "") and (ref_rttm is None or not ref_rttm_present):
         errors.append(f"эталонный RTTM не найден: {ref_rttm}")
-    elif ref_rttm is not None and ref_rttm.is_file():
+    elif ref_rttm is not None and ref_rttm_present:
         try:
             by_uri = _rttm_speakers(ref_rttm)
             if not by_uri:
@@ -635,32 +689,38 @@ def _run_record(
             hyp_rttm = out / "rttm" / f"{safe}.rttm"
             write_rttm(hyp_rttm, conversion.lines)
             if by_uri:
-                der = compute_der(
-                    ref_rttm,
-                    hyp_rttm,
-                    collar=options.collar,
-                    skip_overlap=options.skip_overlap,
-                )
-                row["DER"] = der["der"]
-                row["der_ref_sec"] = der["ref_sec"]
-                row["der_miss_sec"] = der["miss_sec"]
-                row["der_false_alarm_sec"] = der["false_alarm_sec"]
-                row["der_confusion_sec"] = der["confusion_sec"]
+                try:
+                    der = compute_der(
+                        ref_rttm,
+                        hyp_rttm,
+                        collar=options.collar,
+                        skip_overlap=options.skip_overlap,
+                    )
+                except RuntimeError as exc:
+                    if "pyannote" not in str(exc):
+                        raise
+                    print(f"предупреждение: DER пропущен: {exc}", file=sys.stderr)
+                else:
+                    row["DER"] = der["der"]
+                    row["der_ref_sec"] = der["ref_sec"]
+                    row["der_miss_sec"] = der["miss_sec"]
+                    row["der_false_alarm_sec"] = der["false_alarm_sec"]
+                    row["der_confusion_sec"] = der["confusion_sec"]
             if row["speakers_ref"] is None and by_uri:
                 counts = [len(speakers) for speakers in by_uri.values()]
                 row["speakers_ref"] = max(counts) if counts else None
         except (OSError, ValueError, RuntimeError) as exc:
             errors.append(f"DER: {exc}")
 
-    ref_text_value = record.get("ref_text")
-    ref_text = _resolve(data_root, ref_text_value)
-    if ref_text_value not in (None, "") and (ref_text is None or not ref_text.is_file()):
+    if ref_text_value not in (None, "") and (ref_text is None or not ref_text_present):
         errors.append(f"эталонный текст не найден: {ref_text}")
-    elif ref_text is not None and ref_text.is_file():
+    elif ref_text is not None and ref_text_present:
         try:
             reference_snapshot = out / "references" / f"{safe}{ref_text.suffix}"
             reference_snapshot.parent.mkdir(parents=True, exist_ok=True)
-            reference_snapshot.write_bytes(ref_text.read_bytes())
+            reference_snapshot.write_bytes(
+                ref_text_bytes if ref_text_bytes is not None else ref_text.read_bytes()
+            )
             reference = load_segments(reference_snapshot)
             row["reference_snapshot"] = str(reference_snapshot.resolve())
         except (OSError, ValueError, json.JSONDecodeError) as exc:
@@ -999,7 +1059,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--app", type=Path, help="release-бинарник podtekst")
     parser.add_argument("--engine", choices=["auto", "gigaam", "whisper"])
     parser.add_argument("--language")
-    parser.add_argument("--ctc", choices=["auto", "off"], help="CTC-уточнение GigaAM")
+    parser.add_argument("--ctc", choices=["auto", "off", "on"], help="CTC-уточнение GigaAM")
     parser.add_argument("--limit", type=int)
     parser.add_argument("--timeout", type=float, default=3600.0)
     parser.add_argument("--collar", type=float, default=0.0)

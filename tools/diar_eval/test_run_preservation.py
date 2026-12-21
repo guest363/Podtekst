@@ -64,6 +64,79 @@ class RunPreservationTest(unittest.TestCase):
                 self.assertTrue(failed["error"])
                 self.assertNotIn("transcript_snapshot", failed)
 
+    def test_overwritten_reference_text_is_read_before_run_and_restored(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            audio = root / "input.wav"
+            audio.write_bytes(b"audio")
+            reference = root / "input.txt"
+            original = "альфа бета".encode("utf-8")
+            reference.write_bytes(original)
+            transcript = root / "input.transcript.json"
+            hypothesis = json.dumps(
+                {"utterances": [{"speaker": "A", "start": 0, "end": 1, "text": "альфа бета"}]},
+                ensure_ascii=False,
+            ).encode("utf-8")
+            options = argparse.Namespace(engine=None, language=None, ctc=None, timeout=60)
+            record = {
+                "id": "sample",
+                "audio": "input.wav",
+                "duration": 1,
+                "ref_text": "input.txt",
+            }
+
+            def process(*_args):
+                reference.write_bytes("[00:00:01] Собеседник: чужая гипотеза\n".encode("utf-8"))
+                transcript.write_bytes(hypothesis)
+                return {
+                    "stdout": json.dumps({"type": "done", "code": 0, "json": str(transcript)}),
+                    "stderr": "", "exit_code": 0, "timed_out": False, "wall_sec": 1.0, "peak_rss_kb": None,
+                }
+
+            seen: dict[str, str] = {}
+
+            def wer(ref, hyp):
+                seen["ref"] = ref
+                return {"wer": 0.0, "ref_words": 2, "errors": 0}
+
+            with patch.multiple(
+                "run_batch",
+                _run_process=process,
+                wer_details=wer,
+                cer_details=lambda *_a: {"cer": 0.0, "ref_chars": 10, "errors": 0},
+                cpwer=lambda *_a: {"cpwer": 0.0, "version": "speaker-stream-v2", "ref_words": 2, "errors": 0},
+            ), contextlib.redirect_stderr(io.StringIO()):
+                row = _run_record(record, 1, 1, options, root, root / "saved", root / "app", None)
+                self.assertEqual(row["error"], "")
+                self.assertEqual(Path(row["reference_snapshot"]).read_bytes(), original)
+            self.assertEqual(reference.read_bytes(), original)
+            self.assertEqual(seen["ref"], "альфа бета")
+
+    def test_launch_failure_also_reports_unrestored_reference(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "input.wav").write_bytes(b"audio")
+            (root / "input.txt").write_bytes("альфа бета".encode("utf-8"))
+            options = argparse.Namespace(engine=None, language=None, ctc=None, timeout=60)
+            record = {
+                "id": "sample",
+                "audio": "input.wav",
+                "duration": 1,
+                "ref_text": "input.txt",
+            }
+
+            def failed_launch(*_args):
+                raise OSError("app not found")
+
+            with patch.multiple(
+                "run_batch",
+                _run_process=failed_launch,
+                _restore_file=lambda *_a: False,
+            ), contextlib.redirect_stderr(io.StringIO()):
+                row = _run_record(record, 1, 1, options, root, root / "saved", root / "app", None)
+            self.assertIn("не удалось запустить приложение", row["error"])
+            self.assertIn("эталон не восстановлен", row["error"])
+
     def test_saved_artifacts_require_a_unique_new_matching_input(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

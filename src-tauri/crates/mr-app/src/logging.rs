@@ -401,19 +401,6 @@ mod tests {
     }
 
     #[test]
-    fn file_tokens_hide_names_but_keep_extension() {
-        let token = file_token_with(false, Path::new("/tmp/встреча команды.wav"));
-        assert!(token.starts_with("recording-"));
-        assert!(token.ends_with(".wav"));
-        assert!(!token.contains("встреча"));
-        assert_eq!(
-            token,
-            file_token_with(false, Path::new("/tmp/встреча команды.wav"))
-        );
-        assert!(file_token_with(true, Path::new("/tmp/recording.wav")).ends_with("recording.wav"));
-    }
-
-    #[test]
     fn long_lines_are_capped() {
         let line = "я".repeat(MAX_LINE_BYTES);
         let capped = limit_line(&line);

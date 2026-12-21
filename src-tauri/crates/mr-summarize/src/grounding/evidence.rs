@@ -377,7 +377,7 @@ fn plain_needs_verification(
                 .get(i)
                 .map(|u| u.speaker.as_str())
                 .unwrap_or_default();
-            ((i + 1)..=(i + 4))
+            (i.saturating_add(1)..=i.saturating_add(4).min(utterances.len().saturating_sub(1)))
                 .filter_map(|n| utterances.get(n).map(|nu| (n, nu)))
                 .any(|(n, nu)| {
                     (nu.speaker != spk || extract::is_placeholder_name(spk))

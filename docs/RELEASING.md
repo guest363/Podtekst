@@ -9,7 +9,7 @@ GitHub Release.
 
 Обновите версию в:
 
-* `src-tauri/crates/*/Cargo.toml` (7 крейтов из `[workspace] members`);
+* `src-tauri/crates/*/Cargo.toml` (8 крейтов из `[workspace] members`);
 * `src-tauri/crates/mr-app/tauri.conf.json`;
 * `ui/web/frontend/package.json`;
 * `CHANGELOG.md`;

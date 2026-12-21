@@ -2,6 +2,7 @@
 import { onDestroy, tick } from 'svelte'
 import type { SpeakerSample, SpeechMetrics, TranscriptData } from '../lib/api'
 import { baseName, encPath, fmtClockShort, readJsonSafe, speakerColor } from '../lib/api'
+import { claimAudio, releaseAudio } from '../lib/audio-bus.ts'
 import { errText } from '../lib/guards.ts'
 import { peopleState } from '../lib/people.svelte.ts'
 import { toast } from '../lib/toast.svelte.ts'
@@ -59,6 +60,7 @@ const stopSample = (): void => {
   if (sampleAudio) {
     // Хендлеры глушим до abort: load() без src в части браузеров кидает error.
     sampleAudio.onended = sampleAudio.onpause = sampleAudio.onerror = null
+    releaseAudio(sampleAudio)
     sampleAudio.pause()
     // Прерываем недокачанный запрос: без этого он догружается в фоне.
     sampleAudio.removeAttribute('src')
@@ -82,10 +84,12 @@ const toggleSample = (key: string, start: number, end: number, channel?: number 
   // Новый элемент на каждый клик: переиспользованный в WebKit иногда остаётся
   // на старом currentTime и играет файл с начала.
   const audio = new Audio()
+  claimAudio(audio)
   sampleAudio = audio
   audio.preload = 'auto'
   playingKey = key
   const done = (): void => {
+    releaseAudio(audio)
     if (sampleAudio === audio) playingKey = ''
   }
   audio.onended = done
@@ -105,7 +109,10 @@ const toggleSample = (key: string, start: number, end: number, channel?: number 
 }
 
 onDestroy(() => {
-  sampleAudio?.pause()
+  if (sampleAudio) {
+    releaseAudio(sampleAudio)
+    sampleAudio.pause()
+  }
   sampleAudio = null
 })
 
@@ -148,13 +155,14 @@ const saveVoiceprint = async (
 }
 
 const unmatchSpeaker = async (speakerName: string, spkKey: string): Promise<void> => {
-  if (!ui.currentTranscriptPath || !speakerName) return
+  const path = ui.currentTranscriptPath
+  if (!path || !speakerName) return
   try {
     const r = await fetch('/api/transcript/edit', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
-        file: ui.currentTranscriptPath,
+        file: path,
         old_speaker: speakerName,
         speaker: speakerName,
         unmatch: true,
@@ -168,8 +176,8 @@ const unmatchSpeaker = async (speakerName: string, spkKey: string): Promise<void
       delete inputValues[spkKey]
       delete cardPack[spkKey]
       toast(`Опознание спикера «${speakerName}» снято в этой записи`)
-      if (Array.isArray(d.utterances)) applyTranscriptState(d, ui.currentTranscriptPath)
-      else emit('transcript-reload')
+      if (Array.isArray(d.utterances)) applyTranscriptState(d, path)
+      else if (path === ui.currentTranscriptPath) emit('transcript-reload')
     } else {
       toast(`Не удалось снять опознание: ${d.error || 'ошибка'}`, 'error')
     }

@@ -70,7 +70,6 @@ fn args_contain_pinned_flags() {
     assert_eq!(args[ngl + 1], "0", "GPU-слои обязаны быть выключены");
     let joined = args.join(" ");
     assert!(!joined.contains("Bearer"), "токен не должен быть в argv");
-    assert!(!joined.contains("CANARY"));
 }
 
 #[test]
@@ -123,7 +122,7 @@ fn sanitize_strips_thinking_and_tokens_without_touching_body() {
 
 #[test]
 fn strata_args_enable_gpu_q8_and_disable_thinking() {
-    let args = build_strata_args(Path::new("/models/q4.gguf"), 9123, "tok", 32768, true);
+    let args = build_strata_args(Path::new("/models/q4.gguf"), 9123, 32768, true);
     assert_eq!(args.first().map(String::as_str), Some("serve"));
     for pair in [
         ["--ctx", "32768"],
@@ -139,11 +138,11 @@ fn strata_args_enable_gpu_q8_and_disable_thinking() {
     assert!(args.iter().any(|a| a == "--gpu"));
     assert!(args.iter().any(|a| a == "--no-webui"));
 
-    let cpu_args = build_strata_args(Path::new("/models/q4.gguf"), 9123, "tok", 32768, false);
+    let cpu_args = build_strata_args(Path::new("/models/q4.gguf"), 9123, 32768, false);
     assert!(!cpu_args.iter().any(|a| a == "--gpu"));
     assert!(!cpu_args.iter().any(|a| a == "--device"));
 
-    let args_100k = build_strata_args(Path::new("/models/q4.gguf"), 9123, "tok", 102_400, true);
+    let args_100k = build_strata_args(Path::new("/models/q4.gguf"), 9123, 102_400, true);
     assert!(args_100k.windows(2).any(|w| w == ["--ctx", "102400"]));
     assert!(args_100k.windows(2).any(|w| w == ["--kv", "q8"]));
     assert!(args_100k.windows(2).any(|w| w == ["--parallel", "1"]));

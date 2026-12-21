@@ -81,6 +81,14 @@ fn speech_with_pauses(total_sec: f64, pauses_sec: &[(f64, f64)]) -> Vec<f32> {
     samples
 }
 
+fn fill_tone(samples: &mut [f32], start_s: f64, end_s: f64, amp: f32) {
+    let lo = (start_s * 16_000.0) as usize;
+    let hi = (end_s * 16_000.0) as usize;
+    for (i, slot) in samples[lo..hi].iter_mut().enumerate() {
+        *slot = amp * (std::f32::consts::TAU * 300.0 * i as f32 / 16_000.0).sin();
+    }
+}
+
 fn run_post_assign(
     embs: &[Option<Vec<f64>>],
     durs: &[f64],
@@ -595,10 +603,6 @@ fn merge_quiet_short_with_evidence_cases() {
     let samples = vec![0.005f32; 6 * 16000];
     let system = vec![0.05f32; 6 * 16000];
     let pair = vec![(0.0, 1.0), (2.0, 3.0)];
-    assert_eq!(
-        merge_quiet_short(&samples, pair.clone(), 0),
-        vec![(0.0, 3.0)]
-    );
 
     for (groups, spans, sys, expected) in [
         (
@@ -848,16 +852,8 @@ fn pause_discrimination_distinguishes_closures_from_dialog_turns() {
 #[test]
 fn split_at_pauses_handles_mostly_silent_and_quiet_speaker_channels() {
     let mut sparse = vec![0.0f32; 16_000 * 40];
-    let fill = |buf: &mut [f32], start_s: f64, end_s: f64, amp: f32| {
-        for (i, slot) in buf[(start_s * 16_000.0) as usize..(end_s * 16_000.0) as usize]
-            .iter_mut()
-            .enumerate()
-        {
-            *slot = amp * (std::f32::consts::TAU * 300.0 * i as f32 / 16_000.0).sin();
-        }
-    };
-    fill(&mut sparse, 10.0, 11.8, 0.2);
-    fill(&mut sparse, 12.2, 14.0, 0.2);
+    fill_tone(&mut sparse, 10.0, 11.8, 0.2);
+    fill_tone(&mut sparse, 12.2, 14.0, 0.2);
     let split = split_at_pauses(
         &sparse,
         &[utt(10.0, 14.0, "Собеседник 1", 1, "первая вторая")],
@@ -865,17 +861,40 @@ fn split_at_pauses_handles_mostly_silent_and_quiet_speaker_channels() {
     assert_eq!(split.len(), 2, "{split:?}");
     assert!((split[0].end - 12.0).abs() < 0.35);
 
-    let mut dense = vec![0.0f32; 16_000 * 16];
-    fill(&mut dense, 0.5, 5.5, 0.2);
-    fill(&mut dense, 8.0, 12.0, 0.2 * 0.125);
+    let mut dense = vec![0.0f32; 16_000 * 35];
+    fill_tone(&mut dense, 0.5, 1.0, 0.2);
+    fill_tone(&mut dense, 1.35, 5.5, 0.2);
+    fill_tone(&mut dense, 6.0, 20.0, 0.2);
+    fill_tone(&mut dense, 24.5, 25.2, 0.2 * 0.125);
+    fill_tone(&mut dense, 25.45, 28.5, 0.2 * 0.125);
     let dense_split = split_at_pauses(
         &dense,
         &[
             utt(0.5, 5.5, "Собеседник 1", 1, "громкая реплика"),
-            utt(8.0, 12.0, "Собеседник 2", 1, "тихая реплика"),
+            utt(24.5, 28.5, "Собеседник 2", 1, "тихая реплика"),
         ],
     );
-    assert_eq!(dense_split.iter().filter(|u| u.start >= 7.5).count(), 1);
+    assert_eq!(dense_split.iter().filter(|u| u.start < 6.0).count(), 1);
+    assert_eq!(dense_split.iter().filter(|u| u.start >= 24.0).count(), 1);
+}
+
+#[test]
+fn tiny_quiet_utterance_does_not_switch_channel_min_unit() {
+    let mut samples = vec![0.0f32; 16_000 * 35];
+    fill_tone(&mut samples, 0.5, 1.0, 0.2);
+    fill_tone(&mut samples, 1.35, 5.5, 0.2);
+    fill_tone(&mut samples, 6.0, 20.0, 0.2);
+    fill_tone(&mut samples, 24.5, 25.2, 0.2 * 0.125);
+    let split = split_at_pauses(
+        &samples,
+        &[
+            utt(0.5, 5.5, "Собеседник 1", 1, "громкая реплика"),
+            utt(6.0, 20.0, "Собеседник 1", 1, "фоновая речь"),
+            utt(24.5, 25.2, "Собеседник 2", 1, "короткий ответ"),
+        ],
+    );
+    assert_eq!(split.iter().filter(|u| u.start < 6.0).count(), 2);
+    assert_eq!(split.iter().filter(|u| u.start >= 24.0).count(), 1);
 }
 
 #[test]
@@ -1120,6 +1139,7 @@ fn promoted_utterances_survive_coverage_renumbering_and_viterbi_smoothing() {
         &[3.0, 1.2, 3.6],
         &[1.0; 3],
         &mut smooth_labels,
+        &std::collections::HashSet::new(),
     );
     assert_eq!(smooth_labels[&1], 0);
     restore_protected(&mut smooth_labels, &smooth_promoted);
@@ -1218,7 +1238,14 @@ fn temporal_smoothing_removes_single_utterance_flip() {
         Some(a.clone()),
     ];
     let mut labels = HashMap::from([(0, 10), (1, 10), (2, 11), (3, 10), (4, 10)]);
-    smooth_labels_mono(&utts, &embs, &[1.0; 5], &[1.0; 5], &mut labels);
+    smooth_labels_mono(
+        &utts,
+        &embs,
+        &[1.0; 5],
+        &[1.0; 5],
+        &mut labels,
+        &std::collections::HashSet::new(),
+    );
     assert!(labels.values().all(|&l| l == 10));
 
     let b = vec![0.0, 1.0];
@@ -1230,10 +1257,55 @@ fn temporal_smoothing_removes_single_utterance_flip() {
         Some(b),
     ];
     let mut labels_two = HashMap::from([(0, 0), (1, 0), (2, 1), (3, 1), (4, 1)]);
-    smooth_labels_mono(&utts, &embs_two, &[1.0; 5], &[1.0; 5], &mut labels_two);
+    smooth_labels_mono(
+        &utts,
+        &embs_two,
+        &[1.0; 5],
+        &[1.0; 5],
+        &mut labels_two,
+        &std::collections::HashSet::new(),
+    );
     assert_eq!(labels_two[&0], labels_two[&1]);
     assert_eq!(labels_two[&2], labels_two[&4]);
     assert_ne!(labels_two[&0], labels_two[&2]);
+}
+
+#[test]
+fn smoothing_restores_small_separated_cluster_on_long_recording() {
+    let utts: Vec<Utterance> = (0..40)
+        .map(|i| utt(i as f64, i as f64 + 0.5, "Я", 0, "x"))
+        .collect();
+    let a = vec![1.0, 0.0];
+    let mut embs: Vec<Option<Vec<f64>>> = vec![Some(a); 40];
+    embs[20] = Some(vec![0.9, 0.1]);
+    let durs = vec![0.5; 40];
+    let quals = vec![1.0; 40];
+    let initial = || {
+        let mut labels: HashMap<usize, usize> = (0..40).map(|i| (i, 0)).collect();
+        labels.insert(20, 1);
+        labels
+    };
+    let mut no_constraint = initial();
+    smooth_labels_mono(
+        &utts,
+        &embs,
+        &durs,
+        &quals,
+        &mut no_constraint,
+        &std::collections::HashSet::new(),
+    );
+    assert_eq!(no_constraint[&20], 0);
+
+    let mut separated = initial();
+    smooth_labels_mono(
+        &utts,
+        &embs,
+        &durs,
+        &quals,
+        &mut separated,
+        &std::collections::HashSet::from([(0, 1)]),
+    );
+    assert_eq!(separated[&20], 1);
 }
 
 #[test]

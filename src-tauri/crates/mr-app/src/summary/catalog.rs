@@ -192,10 +192,10 @@ fn sha_sidecar_path(path: &std::path::Path) -> std::path::PathBuf {
     path.with_extension("sha256.json")
 }
 
-fn mtime_secs(mtime: std::time::SystemTime) -> u64 {
+fn mtime_stamp(mtime: std::time::SystemTime) -> u64 {
     mtime
         .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
+        .map(|d| d.as_nanos().min(u64::MAX as u128) as u64)
         .unwrap_or(0)
 }
 
@@ -206,7 +206,8 @@ fn read_sha_sidecar(
 ) -> Option<String> {
     let text = std::fs::read_to_string(sha_sidecar_path(path)).ok()?;
     let value: Value = serde_json::from_str(&text).ok()?;
-    if value.get("len")?.as_u64()? != len || value.get("mtime")?.as_u64()? != mtime_secs(mtime) {
+    if value.get("len")?.as_u64()? != len || value.get("mtime_ns")?.as_u64()? != mtime_stamp(mtime)
+    {
         return None;
     }
     let sha = value.get("sha")?.as_str()?.to_string();
@@ -214,7 +215,7 @@ fn read_sha_sidecar(
 }
 
 fn write_sha_sidecar(path: &std::path::Path, len: u64, mtime: std::time::SystemTime, sha: &str) {
-    let body = json!({"len": len, "mtime": mtime_secs(mtime), "sha": sha});
+    let body = json!({"len": len, "mtime_ns": mtime_stamp(mtime), "sha": sha});
     let _ = crate::fsutil::write_atomic(&sha_sidecar_path(path), body.to_string().as_bytes());
 }
 
@@ -446,6 +447,13 @@ pub fn update_settings(body: &Value) -> Result<Value, ApiError> {
             settings.profile = parsed;
             profile_changed = true;
         }
+    }
+    if profile_changed && super::qa::is_active() {
+        return Err(ApiError::new(
+            409,
+            "busy_qa",
+            "Формируется ответ на вопрос. Дождитесь окончания.",
+        ));
     }
     config::save(&settings).map_err(|_| {
         ApiError::new(

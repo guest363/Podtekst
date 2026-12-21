@@ -67,6 +67,12 @@ pub(super) const MIN_SHORT_NAME_SEC: f64 = 0.9;
 pub(super) const SHORT_NAME_MIN_SIM: f64 = 0.95;
 pub(super) const SHORT_NAME_MIN_MARGIN: f64 = 0.05;
 
+/// Маленький separated-кластер в длинной записи легко теряется при сглаживании
+/// и переназначении по окнам PyAnnote. Возвращаем ему исходную метку, если
+/// суммарная чистая речь кластера короче порога.
+pub(crate) const SEPARATED_CLUSTER_GUARD_MAX_SEC: f64 = 4.0;
+pub(crate) const SEPARATED_CLUSTER_GUARD_MIN_UTTERANCES: usize = 40;
+
 struct AcoustUnit {
     utterance: usize,
     start: f64,

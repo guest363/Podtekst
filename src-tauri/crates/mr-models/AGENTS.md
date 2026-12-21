@@ -13,14 +13,16 @@
   Summary, reranker и embedder не входят в core/onboarding/readiness; их `model-done` не
   инвалидирует ASR-кэш, только summary-кэш. Поля `ram_mb/required_free_mb/
   context_tokens/min_system_ram_mb/license_url/source_url/quant` — additive с serde-defaults.
-  Единственную запись `kind: summary` используют приложение и релизные проверки.
+  Записи `kind: summary` (их в манифесте две) используют приложение и релизные проверки.
   Единственную запись `kind: reranker` использует конвейер итогов для отбора и сверки фактов.
-  Запись `kind: embedder` (`kb-embedder-frida-int8`) используется локальным поиском по архиву.
+  Единственную запись `kind: embedder` (`kb-embedder-frida-int8`) используется локальным поиском по архиву.
   Для новых весов нужен новый ID, чтобы версии могли храниться отдельно.
 
 ## 2. Ключевые файлы
 
-- `src/lib.rs` - реестр моделей, загрузчик по HTTPS, проверка целостности файлов и отслеживание прогресса.
+- `src/lib.rs` - фасад крейта и контрольные суммы; реестр и проверка манифеста — `manifest.rs`,
+  загрузчик `.part`/Range/SHA-256 — `download.rs`, установка/публикация/восстановление — `install.rs`,
+  состояние — `state.rs`, статусы — `status.rs`.
   `download_asset` — тот же `.part`/Range/SHA-256 для одиночного файла (необязательный GPU-пакет).
 - `models-manifest.json` - встроенный канонический манифест версий моделей.
 

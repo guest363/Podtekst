@@ -160,9 +160,11 @@ pub(crate) fn ensure_recovered(root: &Path) {
     let Some(_lock) = lock_install(root) else {
         return;
     };
-    if INSTALL_SLOT.try_lock().is_err() {
-        return;
-    }
+    let _slot = match INSTALL_SLOT.try_lock() {
+        Ok(guard) => guard,
+        Err(std::sync::TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => return,
+    };
     let _ = recover_interrupted(root);
     let _ = DONE.set(());
 }
@@ -253,26 +255,33 @@ pub fn download_or_update_model_cancellable(
         return Err(ModelsError::Cancelled);
     }
     // Путь строим из id манифеста: даже при коллизии входа инвариант не зависит от порядка.
+    crate::manifest::check_id(&spec.id).map_err(ModelsError::Other)?;
+    for file in &spec.files {
+        crate::manifest::check_filename(&spec.id, &file.filename).map_err(ModelsError::Other)?;
+    }
     let root = models_dir(app_data);
     let _install = begin_install(&root)?;
     recover_interrupted(&root)?;
     let total: u64 = spec.files.iter().map(|f| f.size_bytes).sum();
     check_space(&root, total)?;
-    let staging = root.join(format!("{}{STAGING_SUFFIX}", spec.id));
-    let _ = fs::remove_dir_all(&staging);
-    fs::create_dir_all(&staging)?;
     // `.tmp` живёт в рабочем каталоге модели, а не в staging: перезапуск
-    // удаляет staging, но обязан сохранить `.part` для докачки.
+    // удаляет staging, но обязан сохранить `.part` и уже проверенные файлы.
     let tmp = tmp_dir(&root.join(&spec.id));
     fs::create_dir_all(&tmp)?;
     for file in &spec.files {
         if should_abort() {
             return Err(ModelsError::Cancelled);
         }
-        fetch_file(&tmp, &staging, file, should_abort, on_progress)?;
+        fetch_file(&tmp, file, should_abort, on_progress)?;
     }
     if should_abort() {
         return Err(ModelsError::Cancelled);
+    }
+    let staging = root.join(format!("{}{STAGING_SUFFIX}", spec.id));
+    let _ = fs::remove_dir_all(&staging);
+    fs::create_dir_all(&staging)?;
+    for file in &spec.files {
+        fs::rename(tmp.join(&file.filename), staging.join(&file.filename))?;
     }
     publish(&root, &staging, &spec.id)?;
     let info = installed_info(spec);
@@ -286,6 +295,16 @@ pub fn remove_model(app_data: &Path, model_id: &str) -> Result<()> {
     crate::manifest::check_id(model_id).map_err(ModelsError::Other)?;
     let root = models_dir(app_data);
     let _guards = begin_install(&root)?;
+    let old_prefix = format!("{model_id}{OLD_MARK}");
+    let staging_name = format!("{model_id}{STAGING_SUFFIX}");
+    if let Ok(entries) = fs::read_dir(&root) {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            if name == staging_name || name.starts_with(&old_prefix) {
+                let _ = fs::remove_dir_all(entry.path());
+            }
+        }
+    }
     let target = root.join(model_id);
     if target.exists() {
         fs::remove_dir_all(&target)?;
@@ -323,7 +342,6 @@ fn now_secs() -> String {
 
 fn fetch_file(
     tmp: &Path,
-    staging: &Path,
     file: &ModelFile,
     should_abort: &dyn Fn() -> bool,
     on_progress: &dyn Fn(ProgressEvent),
@@ -331,14 +349,13 @@ fn fetch_file(
     if should_abort() {
         return Err(ModelsError::Cancelled);
     }
-    let target = staging.join(&file.filename);
+    let target = tmp.join(&file.filename);
     if target.is_file() && file_matches(&target, file.size_bytes, &file.sha256) {
         return Ok(());
     }
     let part = tmp.join(format!("{}.part", file.filename));
     let _lock = DownloadLock::acquire(tmp, &file.filename)?;
     if part.is_file() && file_matches(&part, file.size_bytes, &file.sha256) {
-        let _ = fs::remove_file(&target);
         fs::rename(&part, &target)?;
         return Ok(());
     }
@@ -353,8 +370,6 @@ fn fetch_file(
         match download_with_resume(url, &part, file.size_bytes, should_abort, on_progress) {
             Ok(()) => match verify_file(&part, file) {
                 Ok(()) => {
-                    // Windows не переименовывает поверх существующего файла.
-                    let _ = fs::remove_file(&target);
                     fs::rename(&part, &target)?;
                     return Ok(());
                 }
@@ -485,7 +500,6 @@ mod tests {
         let tmp = testdir::new("resume");
         let root = models_dir(&tmp);
         let model = root.join("m");
-        let staging = root.join("m.new");
         fs::create_dir_all(model.join(".tmp")).unwrap();
         let body = b"0123456789abcdef".to_vec();
         let prefix = 6;
@@ -524,7 +538,6 @@ mod tests {
             model.join(".tmp/a.onnx.part").is_file(),
             "докачка сохранена"
         );
-        fs::create_dir_all(&staging).unwrap();
         let file = ModelFile {
             filename: "a.onnx".to_string(),
             url_hf: url,
@@ -533,8 +546,8 @@ mod tests {
             sha256: crate::hex::encode(Sha256::digest(&body)),
             optional: false,
         };
-        fetch_file(&model.join(".tmp"), &staging, &file, &|| false, &|_| {}).expect("докачка");
-        assert_eq!(fs::read(staging.join("a.onnx")).unwrap(), body);
+        fetch_file(&model.join(".tmp"), &file, &|| false, &|_| {}).expect("докачка");
+        assert_eq!(fs::read(model.join(".tmp/a.onnx")).unwrap(), body);
         assert!(!model.join(".tmp/a.onnx.part").exists());
         assert!(server.join().unwrap().is_some(), "запрос Range");
         let _ = fs::remove_dir_all(&tmp);

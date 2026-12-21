@@ -57,6 +57,11 @@ fn bundled() -> bool {
 }
 
 fn pack_dir() -> PathBuf {
+    // Явный путь к установленному пакету (state.json + библиотека backend):
+    // нужен тестам и стенду, которые работают с изолированным каталогом данных.
+    if let Some(dir) = std::env::var_os("MR_SUMMARY_GPU_DIR").filter(|value| !value.is_empty()) {
+        return PathBuf::from(dir);
+    }
     crate::config::app_data_dir()
         .join("runtime")
         .join("gpu")
@@ -439,6 +444,13 @@ pub fn install() -> Result<(), ApiError> {
             "Идёт сборка итогов. Дождитесь окончания или остановите её.",
         ));
     }
+    if super::qa::is_active() {
+        return Err(ApiError::new(
+            409,
+            "busy_qa",
+            "Формируется ответ на вопрос. Дождитесь окончания.",
+        ));
+    }
     if !supported() {
         return Err(ApiError::new(
             501,
@@ -494,7 +506,7 @@ pub fn install() -> Result<(), ApiError> {
     });
     drop(guard);
     // Повторная проверка после публикации флага исключает гонку с одновременным job::generate.
-    if super::is_active() {
+    if super::is_active() || super::qa::is_active() {
         *INSTALL.lock().unwrap_or_else(|e| e.into_inner()) = None;
         return Err(ApiError::new(
             409,
@@ -577,6 +589,13 @@ pub fn remove() -> Result<Value, ApiError> {
             409,
             "gpu_summary_busy",
             "Идёт сборка итогов. Дождитесь окончания или остановите её.",
+        ));
+    }
+    if super::qa::is_active() {
+        return Err(ApiError::new(
+            409,
+            "busy_qa",
+            "Формируется ответ на вопрос. Дождитесь окончания.",
         ));
     }
     {
@@ -682,7 +701,7 @@ fn install_worker(pack: &Pack, cancel: &AtomicBool) -> Result<(), InstallError> 
         return Err(InstallError::Cancelled);
     }
     stage(82, "Проверяю SHA-256…");
-    if super::is_active() {
+    if super::is_active() || super::qa::is_active() {
         return Err(InstallError::Busy);
     }
     // Windows не даст заменить загруженную DLL: гасим sidecar до распаковки.

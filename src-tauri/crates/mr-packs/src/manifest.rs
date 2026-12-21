@@ -149,9 +149,17 @@ pub fn set_pack_enabled(app_data: &Path, pack_id: &str, enabled: bool) -> Result
         return Ok(false);
     }
     // Патчим только поле enabled в существующем JSON — чужие поля сохраняются.
-    let mut m = read_manifest(&dir)?;
-    m.enabled = enabled;
-    write_json_atomic(&manifest_path, &m)?;
+    let m = read_manifest(&dir)?;
+    let mut value: serde_json::Value = match fs::read_to_string(&manifest_path) {
+        Ok(text) => serde_json::from_str(&text)?,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => serde_json::to_value(&m)?,
+        Err(error) => return Err(error.into()),
+    };
+    let Some(object) = value.as_object_mut() else {
+        return Err(PacksError::Other("manifest.json повреждён".to_string()));
+    };
+    object.insert("enabled".to_string(), json!(enabled));
+    write_json_atomic(&manifest_path, &value)?;
     Ok(true)
 }
 
@@ -173,6 +181,7 @@ pub fn create_pack_with_space(
             "Название пакета не может быть пустым".to_string(),
         ));
     }
+    ensure_default_pack(app_data)?;
     let root = packs_root_dir(app_data);
     let mut pid = super::slugify(clean);
     let base = pid.clone();
@@ -182,7 +191,6 @@ pub fn create_pack_with_space(
         idx += 1;
     }
     let dir = root.join(&pid);
-    fs::create_dir_all(dir.join("snippets"))?;
     let m = PackManifest {
         id: pid.clone(),
         name: clean.to_string(),
@@ -191,12 +199,22 @@ pub fn create_pack_with_space(
         description: description.trim().to_string(),
         created_at: now_epoch_secs(),
     };
-    write_json_atomic(&dir.join("manifest.json"), &m)?;
-    write_json_atomic(&dir.join("people.json"), &json!([]))?;
-    write_json_atomic(
-        &dir.join("voiceprints.json"),
-        &super::voiceprints_v3(vec![], embedding_space),
-    )?;
+    let staging = super::transfer::staging_dir_path(&root, &pid);
+    let result = (|| -> Result<()> {
+        fs::create_dir_all(staging.join("snippets"))?;
+        write_json_atomic(&staging.join("manifest.json"), &m)?;
+        write_json_atomic(&staging.join("people.json"), &json!([]))?;
+        write_json_atomic(
+            &staging.join("voiceprints.json"),
+            &super::voiceprints_v3(vec![], embedding_space),
+        )?;
+        fs::rename(&staging, &dir)?;
+        Ok(())
+    })();
+    if let Err(err) = result {
+        let _ = fs::remove_dir_all(&staging);
+        return Err(err);
+    }
     Ok(PackInfo {
         id: m.id,
         name: m.name,
@@ -291,6 +309,22 @@ mod tests {
         let active = get_active_packs(&app).unwrap();
         assert!(active.iter().any(|p| p.ends_with("default")));
         assert_eq!(active.len(), 1);
+    }
+
+    #[test]
+    fn toggle_preserves_unknown_manifest_fields() {
+        let (_g, app) = tmp_app("toggle-extra");
+        let pack = create_pack(&app, "Пакет", "").unwrap();
+        let file = packs_root_dir(&app).join(&pack.id).join("manifest.json");
+        let mut value: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+        value["future_field"] = json!("keep");
+        std::fs::write(&file, serde_json::to_string(&value).unwrap()).unwrap();
+        assert!(set_pack_enabled(&app, &pack.id, false).unwrap());
+        let after: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+        assert_eq!(after["enabled"], false);
+        assert_eq!(after["future_field"], "keep");
     }
 
     #[test]

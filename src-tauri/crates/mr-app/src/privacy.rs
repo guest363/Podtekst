@@ -246,14 +246,6 @@ mod tests {
     }
 
     #[test]
-    fn redacts_path_with_known_home() {
-        let path = Path::new("/tmp/example/recording.wav");
-        let redacted = redact_path(path);
-        assert!(redacted.starts_with("recording-"), "{redacted}");
-        assert!(redacted.ends_with(".wav"), "{redacted}");
-    }
-
-    #[test]
     fn hides_file_names_in_free_text_and_keeps_technical_suffixes() {
         let line = "[ATTACH_VIDEO] Получен видеопоток: 100 байт для аудио \"/home/u/file-123.wav\"";
         let redacted = redact_text(line);

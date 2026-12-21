@@ -103,6 +103,10 @@ const seek = (e: MouseEvent): void => {
     <video bind:this={media} {src} id={mediaId || undefined} preload="auto" hidden
       aria-label={`Слушать ${fileName}`}
       onplay={() => (playing = true)} onpause={() => (playing = false)}
+      onended={() => {
+        playing = false
+        syncTime()
+      }}
       onseeked={syncTime} ontimeupdate={syncTime} onerror={onMediaError}
       ondurationchange={() => media && Number.isFinite(media.duration) && (mediaDur = media.duration || 0)}
       onloadedmetadata={() => media && Number.isFinite(media.duration) && (mediaDur = media.duration || 0)}></video>
@@ -110,6 +114,10 @@ const seek = (e: MouseEvent): void => {
     <audio bind:this={media} {src} id={mediaId || undefined} preload="auto" hidden
       aria-label={`Слушать ${fileName}`}
       onplay={() => (playing = true)} onpause={() => (playing = false)}
+      onended={() => {
+        playing = false
+        syncTime()
+      }}
       onseeked={syncTime} ontimeupdate={syncTime} onerror={onMediaError}
       ondurationchange={() => media && Number.isFinite(media.duration) && (mediaDur = media.duration || 0)}
       onloadedmetadata={() => media && Number.isFinite(media.duration) && (mediaDur = media.duration || 0)}></audio>

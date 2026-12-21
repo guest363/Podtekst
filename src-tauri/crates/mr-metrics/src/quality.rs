@@ -1,10 +1,9 @@
 use std::path::Path;
 
 use hound::WavReader;
-use mr_audio::decode::decode_wav_range_16k;
-use mr_audio::echo::fft::{fft, Cx};
+use mr_audio::echo::fft::RealFft;
 
-use super::{percentile, Grade, Quality, Turn};
+use super::{db_of, merge_spans, percentile, Grade, Quality, Turn, PROSODY_BAND_HZ};
 
 const FRAME: usize = 320;
 const HOP: usize = 160;
@@ -12,26 +11,26 @@ const FFT_SIZE: usize = 512;
 const SAMPLE_RATE: f64 = 16_000.0;
 const CHUNK_SEC: f64 = 30.0;
 const BANDWIDTH_FRAMES: usize = 40;
+const CLIPPING_RATIO: f64 = 0.001;
 
 pub fn analyze(
     path: &Path,
     turns: &[Turn],
     channels: usize,
 ) -> mr_audio::Result<(Quality, Vec<String>)> {
-    let reader = WavReader::open(path).map_err(wav_err)?;
+    let mut reader = WavReader::open(path).map_err(wav_err)?;
     let spec = reader.spec();
     if spec.sample_rate != 16_000 {
         return Err(mr_audio::AudioError::Other("WAV не 16 кГц".to_string()));
     }
-    let total_sec = reader.duration() as f64 / SAMPLE_RATE;
+    let total_frames = reader.duration() as usize;
     let usable = channels.min(spec.channels as usize).max(1);
-    drop(reader);
 
     let channels_known = turns.iter().any(|turn| turn.channel.is_some());
     let intervals: Vec<Vec<(f64, f64)>> = (0..usable)
         .map(|channel| {
             let selected = if channels_known { Some(channel) } else { None };
-            speech_intervals(turns, selected)
+            speech_intervals(turns, selected, usable)
         })
         .collect();
     let mut clipping = vec![0usize; usable];
@@ -41,14 +40,24 @@ pub fn analyze(
     let mut spectra: Vec<Vec<f64>> = vec![vec![0.0_f64; FFT_SIZE / 2 + 1]; usable];
     let mut spectrum_frames = vec![0usize; usable];
 
+    let chunk_frames = (CHUNK_SEC * SAMPLE_RATE) as usize;
+    let mut remaining = total_frames;
     let mut start = 0.0;
-    while start < total_sec {
-        let end = (start + CHUNK_SEC).min(total_sec);
+    while remaining > 0 {
+        let frames = remaining.min(chunk_frames);
+        let chunk_start_frame = total_frames - remaining;
+        remaining -= frames;
+        if reader.seek(chunk_start_frame as u32).is_err() {
+            start += frames as f64 / SAMPLE_RATE;
+            continue;
+        }
+        let Ok(by_channel) = read_wav_chunk(&mut reader, spec, frames, usable) else {
+            start += frames as f64 / SAMPLE_RATE;
+            continue;
+        };
         for channel in 0..usable {
-            let Ok(samples) = decode_wav_range_16k(path, start, end, Some(channel)) else {
-                continue;
-            };
-            for (index, db) in frame_db(&samples).into_iter().enumerate() {
+            let samples = &by_channel[channel];
+            for (index, db) in frame_db(samples).into_iter().enumerate() {
                 let center = start + (index * HOP + FRAME / 2) as f64 / SAMPLE_RATE;
                 if in_speech(&intervals[channel], center) {
                     speech_db[channel].push(db);
@@ -60,14 +69,14 @@ pub fn analyze(
             sample_count[channel] += samples.len();
             let limit = BANDWIDTH_FRAMES.saturating_sub(spectrum_frames[channel]);
             spectrum_frames[channel] += collect_spectrum(
-                &samples,
+                samples,
                 start,
                 &intervals[channel],
                 &mut spectra[channel],
                 limit,
             );
         }
-        start = end;
+        start += frames as f64 / SAMPLE_RATE;
     }
 
     let mut snr_values = Vec::new();
@@ -113,10 +122,10 @@ pub fn analyze(
     if snr_db.is_some_and(|v| v < 15.0) {
         warnings.push("low_snr".to_string());
     }
-    if clipping_ratio.is_some_and(|v| v > 0.001) {
+    if clipping_ratio.is_some_and(|v| v > CLIPPING_RATIO) {
         warnings.push("clipping".to_string());
     }
-    if bandwidth_hz.is_some_and(|v| v < 6_400.0) {
+    if bandwidth_hz.is_some_and(|v| v < PROSODY_BAND_HZ) {
         warnings.push("narrow_band".to_string());
     }
     if channel_balance_db.is_some_and(|v| v.abs() > 12.0) {
@@ -136,7 +145,10 @@ pub fn analyze(
         } else {
             Grade::Degraded
         }
-    } else if quality.clipping_ratio.is_none_or(|value| value <= 0.001) {
+    } else if quality
+        .clipping_ratio
+        .is_none_or(|value| value <= CLIPPING_RATIO)
+    {
         Grade::Good
     } else {
         Grade::Degraded
@@ -147,6 +159,48 @@ pub fn analyze(
 
 fn wav_err(error: hound::Error) -> mr_audio::AudioError {
     mr_audio::AudioError::Other(format!("wav: {error}"))
+}
+
+fn sanitize_sample(sample: f32) -> f32 {
+    if sample.is_finite() {
+        sample.clamp(-1.0, 1.0)
+    } else {
+        0.0
+    }
+}
+
+fn read_wav_chunk<R: std::io::Read>(
+    reader: &mut WavReader<R>,
+    spec: hound::WavSpec,
+    frames: usize,
+    usable: usize,
+) -> mr_audio::Result<Vec<Vec<f32>>> {
+    let channels = spec.channels.max(1) as usize;
+    let need = frames * channels;
+    let mut out: Vec<Vec<f32>> = (0..usable).map(|_| Vec::with_capacity(frames)).collect();
+    match spec.sample_format {
+        hound::SampleFormat::Float => {
+            for (index, sample) in reader.samples::<f32>().take(need).enumerate() {
+                let sample = sample.map_err(wav_err)?;
+                let channel = index % channels;
+                if channel < usable {
+                    out[channel].push(sanitize_sample(sample));
+                }
+            }
+        }
+        hound::SampleFormat::Int => {
+            let bits = spec.bits_per_sample.clamp(1, 32);
+            let scale = 1.0 / (1i64 << (bits - 1)) as f32;
+            for (index, sample) in reader.samples::<i32>().take(need).enumerate() {
+                let sample = sample.map_err(wav_err)?;
+                let channel = index % channels;
+                if channel < usable {
+                    out[channel].push((sample as f32 * scale).clamp(-1.0, 1.0));
+                }
+            }
+        }
+    }
+    Ok(out)
 }
 
 fn frame_db(samples: &[f32]) -> Vec<f64> {
@@ -162,27 +216,18 @@ fn frame_db(samples: &[f32]) -> Vec<f64> {
     out
 }
 
-fn db_of(samples: &[f32]) -> f64 {
-    let mean = samples.iter().map(|x| x * x).sum::<f32>() / samples.len().max(1) as f32;
-    20.0 * (mean.sqrt().max(1e-9)).log10() as f64
-}
-
-fn speech_intervals(turns: &[Turn], channel: Option<usize>) -> Vec<(f64, f64)> {
-    let mut sorted: Vec<(f64, f64)> = turns
+fn speech_intervals(turns: &[Turn], channel: Option<usize>, usable: usize) -> Vec<(f64, f64)> {
+    let spans = turns
         .iter()
         .filter(|t| t.end > t.start)
-        .filter(|t| channel.is_none_or(|expected| t.channel == Some(expected)))
+        .filter(|t| {
+            channel.is_none_or(|expected| {
+                t.channel.unwrap_or(0).min(usable.saturating_sub(1)) == expected
+            })
+        })
         .map(|t| (t.start, t.end))
         .collect();
-    sorted.sort_by(|a, b| a.0.total_cmp(&b.0));
-    let mut out: Vec<(f64, f64)> = Vec::new();
-    for (start, end) in sorted {
-        match out.last_mut() {
-            Some(last) if start <= last.1 => last.1 = last.1.max(end),
-            _ => out.push((start, end)),
-        }
-    }
-    out
+    merge_spans(spans)
 }
 
 fn in_speech(intervals: &[(f64, f64)], time: f64) -> bool {
@@ -192,6 +237,17 @@ fn in_speech(intervals: &[(f64, f64)], time: f64) -> bool {
         .is_some_and(|(start, end)| *start <= time && time <= *end)
 }
 
+fn hann_window() -> &'static [f32; FFT_SIZE] {
+    static WINDOW: std::sync::OnceLock<[f32; FFT_SIZE]> = std::sync::OnceLock::new();
+    WINDOW.get_or_init(|| {
+        let mut out = [0.0_f32; FFT_SIZE];
+        for (i, value) in out.iter_mut().enumerate() {
+            *value = 0.5 - 0.5 * (std::f32::consts::TAU * i as f32 / (FFT_SIZE - 1) as f32).cos();
+        }
+        out
+    })
+}
+
 fn collect_spectrum(
     samples: &[f32],
     chunk_start: f64,
@@ -199,21 +255,26 @@ fn collect_spectrum(
     acc: &mut [f64],
     limit: usize,
 ) -> usize {
+    if limit == 0 {
+        return 0;
+    }
+    let window = hann_window();
+    let mut fft = RealFft::new(FFT_SIZE);
+    let mut buffer = vec![0.0f32; FFT_SIZE];
     let mut used = 0;
     let mut offset = 0;
     while offset + FFT_SIZE <= samples.len() && used < limit {
         let center = chunk_start + (offset + FFT_SIZE / 2) as f64 / SAMPLE_RATE;
         if in_speech(intervals, center) {
-            let mut buffer: Vec<Cx> = (0..FFT_SIZE)
-                .map(|i| {
-                    let window = 0.5
-                        - 0.5 * (std::f32::consts::TAU * i as f32 / (FFT_SIZE - 1) as f32).cos();
-                    Cx::new(samples[offset + i] * window, 0.0)
-                })
-                .collect();
-            fft(&mut buffer);
-            for (bin, value) in buffer.iter().take(FFT_SIZE / 2 + 1).enumerate() {
-                acc[bin] += value.norm2() as f64;
+            for (dst, (&sample, &weight)) in buffer
+                .iter_mut()
+                .zip(samples[offset..offset + FFT_SIZE].iter().zip(window))
+            {
+                *dst = sample * weight;
+            }
+            let powers = fft.power_spectrum(&mut buffer);
+            for (bin, power) in acc.iter_mut().zip(powers) {
+                *bin += *power as f64;
             }
             used += 1;
         }
@@ -245,7 +306,21 @@ mod tests {
     fn band_edge_of_tone_is_low() {
         let mut spectrum = vec![0.0; FFT_SIZE / 2 + 1];
         spectrum[10] = 100.0;
-        assert!(band_edge(&spectrum) < 1_000.0);
+        assert!((300.0..=325.0).contains(&band_edge(&spectrum)));
+    }
+
+    #[test]
+    fn speech_intervals_use_normalized_channel() {
+        let turns = vec![Turn {
+            start: 0.0,
+            end: 1.0,
+            speaker: "A".into(),
+            channel: Some(1),
+            text: String::new(),
+        }];
+        assert_eq!(speech_intervals(&turns, Some(0), 1), vec![(0.0, 1.0)]);
+        assert!(speech_intervals(&turns, Some(0), 2).is_empty());
+        assert_eq!(speech_intervals(&turns, Some(1), 2), vec![(0.0, 1.0)]);
     }
 
     #[test]

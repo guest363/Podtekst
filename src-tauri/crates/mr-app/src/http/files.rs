@@ -37,8 +37,35 @@ fn other_media_with_stem(dir: &Path, stem: &str, exclude: &Path) -> bool {
 /// Переименование без перезаписи: `rename` на Unix молча заменяет приёмник,
 /// поэтому имя занимаем жёсткой ссылкой (та же папка — та же ФС).
 fn rename_no_replace(from: &Path, to: &Path) -> std::io::Result<()> {
-    std::fs::hard_link(from, to)?;
-    std::fs::remove_file(from)
+    match std::fs::hard_link(from, to) {
+        Ok(()) => std::fs::remove_file(from),
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Err(error),
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::Unsupported
+                    | std::io::ErrorKind::InvalidInput
+                    | std::io::ErrorKind::PermissionDenied
+            ) =>
+        {
+            let mut src = std::fs::File::open(from)?;
+            let mut dst = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(to)?;
+            let copied = std::io::copy(&mut src, &mut dst)
+                .and_then(|_| dst.sync_all())
+                .and_then(|_| std::fs::set_permissions(to, src.metadata()?.permissions()));
+            drop(dst);
+            drop(src);
+            if let Err(error) = copied {
+                let _ = std::fs::remove_file(to);
+                return Err(error);
+            }
+            std::fs::remove_file(from)
+        }
+        Err(error) => Err(error),
+    }
 }
 
 pub(super) fn handle_recording_rename(
@@ -252,18 +279,26 @@ pub(super) fn handle_recording_delete(
         .unwrap_or_default();
     let shared_sidecars = other_media_with_stem(&dir, &stem, &p);
     let mut deleted = Vec::new();
-    let removed = std::fs::remove_file(&p).is_ok();
-    if removed {
-        crate::media_registry::unmark_owned(&p);
-        #[cfg(feature = "onnx")]
-        crate::transcribe::remove_from_queue(&path);
-        deleted.push(
-            p.file_name()
-                .map(|s| s.to_string_lossy().to_string())
-                .unwrap_or_default(),
-        );
+    match std::fs::remove_file(&p) {
+        Ok(()) => {}
+        Err(error) => {
+            json_response(
+                request,
+                json!({"ok": false, "error": format!("Не удалось удалить файл: {error}")}),
+                500,
+            );
+            return;
+        }
     }
-    if removed && !shared_sidecars {
+    crate::media_registry::unmark_owned(&p);
+    #[cfg(feature = "onnx")]
+    crate::transcribe::remove_from_queue(&path);
+    deleted.push(
+        p.file_name()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_default(),
+    );
+    if !shared_sidecars {
         for suffix in SIDECAR_SUFFIXES {
             let side = dir.join(format!("{stem}{suffix}"));
             if side.exists() && std::fs::remove_file(&side).is_ok() {
@@ -704,6 +739,7 @@ pub(super) fn handle_attach_video(mut request: tiny_http::Request, blocked: bool
     }
 
     if !success {
+        let _ = std::fs::remove_file(&final_video);
         let transcode_args = if is_mp4 {
             vec![
                 "-c:v",
@@ -771,6 +807,7 @@ pub(super) fn handle_attach_video(mut request: tiny_http::Request, blocked: bool
             200,
         );
     } else {
+        let _ = std::fs::remove_file(&final_video);
         crate::note!(
             "[ATTACH_VIDEO] Ошибка склейки ffmpeg: {}",
             crate::privacy::redact_text(&last_err)

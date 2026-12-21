@@ -209,12 +209,15 @@ fn recover_one(dir: &Path, stem: &str) -> Result<u64, String> {
     let mic_path = dir.join(format!(".{stem}.mic.f32"));
     let sys_path = dir.join(format!(".{stem}.sys.f32"));
     let has_sys = sys_path.is_file();
+    let mix = std::fs::read_to_string(dir.join(format!(".{stem}.mode")))
+        .map(|mode| mode.trim() == "mix")
+        .unwrap_or(false);
     let out = dir.join(format!("{stem}.wav"));
     // shortcut: имя остаётся стартовым (без времени окончания) — досчитать его
     // из числа сэмплов можно, когда появится спрос на точное имя.
     let tmp = dir.join(format!(".{stem}.recover.wav"));
     let spec = hound::WavSpec {
-        channels: if has_sys { 2 } else { 1 },
+        channels: if mix || !has_sys { 1 } else { 2 },
         sample_rate: 16000,
         bits_per_sample: 16,
         sample_format: hound::SampleFormat::Int,
@@ -243,14 +246,42 @@ fn recover_one(dir: &Path, stem: &str) -> Result<u64, String> {
         if count == 0 {
             break;
         }
+        let mic_live = mic_block
+            .samples
+            .iter()
+            .fold(0.0f32, |a, &s| a.max(s.abs()))
+            >= 1e-5;
+        let sys_live = has_sys
+            && sys_block
+                .samples
+                .iter()
+                .fold(0.0f32, |a, &s| a.max(s.abs()))
+                >= 1e-5;
         for index in 0..count {
-            writer
-                .write_sample(pcm(mic_block.samples.get(index).copied().unwrap_or(0.0)))
-                .map_err(|e| e.to_string())?;
-            if has_sys {
+            let mic_sample = mic_block.samples.get(index).copied().unwrap_or(0.0);
+            let sys_sample = if has_sys {
+                sys_block.samples.get(index).copied().unwrap_or(0.0)
+            } else {
+                0.0
+            };
+            if mix {
+                let sample = match (mic_live, sys_live) {
+                    (true, true) => (mic_sample + sys_sample) * 0.5,
+                    (false, true) => sys_sample,
+                    _ => mic_sample,
+                };
                 writer
-                    .write_sample(pcm(sys_block.samples.get(index).copied().unwrap_or(0.0)))
+                    .write_sample(pcm(sample))
                     .map_err(|e| e.to_string())?;
+            } else {
+                writer
+                    .write_sample(pcm(mic_sample))
+                    .map_err(|e| e.to_string())?;
+                if has_sys {
+                    writer
+                        .write_sample(pcm(sys_sample))
+                        .map_err(|e| e.to_string())?;
+                }
             }
         }
         frames += count as u64;
@@ -264,6 +295,7 @@ fn recover_one(dir: &Path, stem: &str) -> Result<u64, String> {
         let _ = std::fs::remove_file(&tmp);
         let _ = std::fs::remove_file(&mic_path);
         let _ = std::fs::remove_file(&sys_path);
+        let _ = std::fs::remove_file(dir.join(format!(".{stem}.mode")));
         return Ok(0);
     }
     if std::fs::rename(&tmp, &out).is_err() {
@@ -273,6 +305,7 @@ fn recover_one(dir: &Path, stem: &str) -> Result<u64, String> {
     crate::note!("Восстановлен хвост прерванной записи: {} с", frames / 16000);
     let _ = std::fs::remove_file(&mic_path);
     let _ = std::fs::remove_file(&sys_path);
+    let _ = std::fs::remove_file(dir.join(format!(".{stem}.mode")));
     Ok(frames)
 }
 
@@ -365,6 +398,40 @@ pub(crate) fn notify_recording_state(is_recording: bool) {
 static RECORDING_ACTIVE: AtomicBool = AtomicBool::new(false);
 static RECORDING_AUTO: AtomicBool = AtomicBool::new(false);
 static LIFECYCLE_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+static LIFECYCLE_SNAPSHOT: Mutex<Option<RecordingState>> = Mutex::new(None);
+
+/// Состояние записи с учётом идущего lifecycle: читатели не должны видеть
+/// пустой `Default`, пока открываются устройства или финализируется WAV.
+pub(crate) fn effective_state(state: &Arc<Mutex<RecordingState>>) -> RecordingState {
+    let guard = state.lock().unwrap_or_else(|e| e.into_inner());
+    // Снимок читаем под локом состояния: иначе lifecycle успевает завершиться
+    // между двумя локами, и читатель видит пустой `Default` вместо нового состояния.
+    match LIFECYCLE_SNAPSHOT.lock() {
+        Ok(snapshot) => snapshot.as_ref().unwrap_or(&*guard).clone(),
+        Err(_) => guard.clone(),
+    }
+}
+
+fn publish_lifecycle_state(st: &RecordingState) {
+    if LIFECYCLE_IN_FLIGHT.load(Ordering::SeqCst) {
+        if let Ok(mut snapshot) = LIFECYCLE_SNAPSHOT.lock() {
+            *snapshot = Some(st.clone());
+        }
+    }
+}
+
+fn publish_lifecycle_path(path: &Path, started: u64, mode: &str) {
+    if LIFECYCLE_IN_FLIGHT.load(Ordering::SeqCst) {
+        if let Ok(mut snapshot) = LIFECYCLE_SNAPSHOT.lock() {
+            if let Some(current) = snapshot.as_mut() {
+                current.is_recording = true;
+                current.start_time = started;
+                current.mode = mode.to_string();
+                current.current_file = Some(path.to_string_lossy().to_string());
+            }
+        }
+    }
+}
 
 /// Факт записи без доступа к состоянию: замена бинарников ffmpeg не должна
 /// трогать файлы под работающим ffmpeg.
@@ -393,7 +460,13 @@ fn lifecycle<R>(
     static SERIAL: Mutex<()> = Mutex::new(());
     let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     LIFECYCLE_IN_FLIGHT.store(true, Ordering::SeqCst);
-    let taken = std::mem::take(&mut *state.lock().unwrap_or_else(|e| e.into_inner()));
+    let taken = {
+        let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Ok(mut snapshot) = LIFECYCLE_SNAPSHOT.lock() {
+            *snapshot = Some(guard.clone());
+        }
+        std::mem::take(&mut *guard)
+    };
     let mut slot = StateSlot { state, taken };
     run(&mut slot.taken)
 }
@@ -406,7 +479,12 @@ struct StateSlot<'a> {
 impl Drop for StateSlot<'_> {
     fn drop(&mut self) {
         let taken = std::mem::take(&mut self.taken);
-        *self.state.lock().unwrap_or_else(|e| e.into_inner()) = taken;
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = taken;
+        if let Ok(mut snapshot) = LIFECYCLE_SNAPSHOT.lock() {
+            *snapshot = None;
+        }
+        drop(guard);
         LIFECYCLE_IN_FLIGHT.store(false, Ordering::SeqCst);
     }
 }
@@ -537,7 +615,11 @@ pub(crate) fn start_recording_inner(
     let has_system = catalog.default_system.is_some();
     // Платформы без второго канала (например, macOS без BlackHole) не могут
     // писать split: он дал бы канал из нулей и зря удвоил файл и VAD.
-    let mode = if !has_system { "mix" } else { mode };
+    let mode = if mode == "mix" || !has_system {
+        "mix"
+    } else {
+        "split"
+    };
     let dir = save_dir();
     let _ = std::fs::create_dir_all(&dir);
     let started = now_secs();
@@ -548,6 +630,7 @@ pub(crate) fn start_recording_inner(
         .map(|s| s.to_string_lossy().to_string())
         .unwrap_or(fname);
     crate::media_registry::mark_owned(&out);
+    publish_lifecycle_path(&out, started, mode);
     // Тесты и машины без аудио: явный фейк вместо молчаливой тишины.
     if std::env::var("MR_FAKE_CAPTURE").is_ok() {
         let _ = mr_audio::write_stereo_wav(&out, &vec![0.0; 16000], &vec![0.0; 16000], 16000);
@@ -559,6 +642,7 @@ pub(crate) fn start_recording_inner(
         st.warnings.clear();
         st.session_id = Some(session_id.clone());
         crate::journal::start(&session_id, mode, "Тестовый захват", None, false);
+        publish_lifecycle_state(st);
         return json!({"ok": true, "file": out.to_string_lossy(), "filename": fname});
     }
     let mic_id = catalog.default_input.clone();
@@ -603,6 +687,7 @@ pub(crate) fn start_recording_inner(
     let sys_error = session.system_error.clone();
     // Если системный канал не открылся, честно пишем моно, а не стерео с нулями.
     let actual_mode = if has_sys { mode } else { "mix" };
+    let _ = std::fs::write(dir.join(format!(".{stem}.mode")), actual_mode);
     let checkpoint = match WavCheckpoint::start(
         &out,
         request.mic_path.clone(),
@@ -667,6 +752,7 @@ pub(crate) fn start_recording_inner(
         sys_label.as_deref(),
         screen_started,
     );
+    publish_lifecycle_state(st);
     json!({"ok": true, "file": out.to_string_lossy(), "filename": fname,
         "mic": mic_label, "mic_muted": muted,
         "sys": has_sys, "sys_error": sys_error,
@@ -867,6 +953,7 @@ pub(crate) fn stop_recording_inner(
         &st.warnings,
     );
     st.session_id = None;
+    publish_lifecycle_state(st);
     if !defer_autotranscribe {
         maybe_autotranscribe(&file);
     }
@@ -949,6 +1036,7 @@ fn finalize_tracks(
     for p in [mic_path, sys_path].into_iter().flatten() {
         let _ = std::fs::remove_file(p);
     }
+    let _ = std::fs::remove_file(parent.join(format!(".{stem}.mode")));
     let true_peak = mic
         .iter()
         .chain(sys.iter())
@@ -1132,7 +1220,10 @@ pub(crate) mod shutdown {
             if PENDING.load(Ordering::SeqCst) {
                 crate::note!("Завершение по сигналу: финализирую запись…");
                 crate::auto_detect::stop();
-                let recording = state.lock().unwrap_or_else(|e| e.into_inner()).is_recording;
+                while super::is_lifecycle_in_flight() {
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+                let recording = super::effective_state(&state).is_recording;
                 if recording {
                     let _ = super::stop_recording(&state, false);
                 }

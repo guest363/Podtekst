@@ -740,7 +740,14 @@ pub(crate) fn diarize_channel(
     // Одиночный шумный кусок не должен рвать монолог на два голоса.
     // При явно заданном минимуме спикеров не сглаживаем: метки важнее.
     if channel_idx != Some(0) && min_speakers == 0 {
-        smooth_labels_mono(utterances, &embs, &durs, &quals, &mut label_of);
+        smooth_labels_mono(
+            utterances,
+            &embs,
+            &durs,
+            &quals,
+            &mut label_of,
+            &separated_labels,
+        );
         // На ch=1 одиночные реплики неизвестного собеседника не должны
         // поглощаться соседом: дальнейшее уточнение делает speaker_assignment.
         if channel_idx == Some(1) {

@@ -322,7 +322,6 @@ const hasRecsOnDate = (d: Date): boolean => {
 }
 
 onMount(() => {
-  const offRecordings = on('recordings-changed', () => void loadRecordings())
   const onFocus = () => void loadRecordings()
   const refreshToday = (): void => {
     const fresh = startOfToday()
@@ -331,9 +330,7 @@ onMount(() => {
   window.addEventListener('focus', onFocus)
   document.addEventListener('visibilitychange', refreshToday)
   const dayTimer = setInterval(refreshToday, 60_000)
-  void loadRecordings()
   return () => {
-    offRecordings()
     window.removeEventListener('focus', onFocus)
     document.removeEventListener('visibilitychange', refreshToday)
     clearInterval(dayTimer)

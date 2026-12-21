@@ -13,7 +13,7 @@ use std::sync::atomic::Ordering;
 
 use super::cli;
 use super::pulse;
-use super::stream::{s16le_to_f32, RawWriter};
+use super::stream::{s16le_to_f32_into, RawWriter};
 use super::{AudioError, CaptureStream, DeviceCatalog, DeviceInfo, Result, StreamKind};
 
 pub fn devices() -> DeviceCatalog {
@@ -71,7 +71,8 @@ fn cli_catalog() -> DeviceCatalog {
         platform: "linux".to_string(),
         ..Default::default()
     };
-    for src in cli::pactl_sources() {
+    let sources = cli::pactl_sources();
+    for src in &sources {
         let monitor = src.ends_with(".monitor");
         let info = DeviceInfo {
             id: src.clone(),
@@ -80,7 +81,7 @@ fn cli_catalog() -> DeviceCatalog {
             name: if monitor {
                 src.clone()
             } else {
-                src.rsplit('.').next().unwrap_or(&src).to_string()
+                src.rsplit('.').next().unwrap_or(src).to_string()
             },
             muted: false,
             system: monitor,
@@ -92,7 +93,7 @@ fn cli_catalog() -> DeviceCatalog {
         }
     }
     catalog.default_input = catalog.inputs.first().map(|i| i.id.clone());
-    catalog.default_system = cli::pactl_default_monitor();
+    catalog.default_system = cli::pactl_default_monitor_from(&sources);
     catalog
 }
 
@@ -127,6 +128,37 @@ pub fn start_stream(
     cli::start(&device, path, rate)
 }
 
+/// Держит поток PulseAudio закрытым при любом выходе, включая сбой spawn потока.
+struct PulseHandle {
+    lib: &'static pulse::PulseLib,
+    handle: Option<pulse::StreamHandle>,
+}
+
+impl PulseHandle {
+    fn new(lib: &'static pulse::PulseLib, handle: pulse::StreamHandle) -> Self {
+        Self {
+            lib,
+            handle: Some(handle),
+        }
+    }
+
+    fn get(&self) -> &pulse::StreamHandle {
+        self.handle.as_ref().expect("поток открыт до закрытия")
+    }
+
+    fn close(&mut self) {
+        if let Some(handle) = self.handle.take() {
+            self.lib.close(handle);
+        }
+    }
+}
+
+impl Drop for PulseHandle {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
 /// Поток записи через `libpulse`: чтение s16le и запись в общий формат f32.
 ///
 /// Ошибки диска не глотаются молча: первая ошибка сохраняется и репортится
@@ -136,21 +168,17 @@ fn spawn_pulse(
     handle: pulse::StreamHandle,
     path: std::path::PathBuf,
 ) -> Result<CaptureStream> {
-    CaptureStream::spawn(path, move |path, level, stop| {
-        let mut writer = match RawWriter::create(path) {
-            Ok(w) => w,
-            Err(e) => {
-                eprintln!("Не удалось создать файл записи: {e}");
-                lib.close(handle);
-                return;
-            }
-        };
+    let mut handle = PulseHandle::new(lib, handle);
+    let mut writer = RawWriter::create(&path)
+        .map_err(|e| AudioError::Record(format!("не создан файл записи: {e}")))?;
+    let stream = CaptureStream::spawn(path.clone(), move |_path, level, stop| {
         let mut io_error: Option<std::io::Error> = None;
         let mut buf = vec![0u8; 1024];
+        let mut samples = Vec::new();
         while !stop.load(Ordering::Relaxed) {
-            match lib.read(&handle, &mut buf) {
+            match lib.read(handle.get(), &mut buf) {
                 Ok(n) => {
-                    let samples = s16le_to_f32(&buf[..n]);
+                    s16le_to_f32_into(&buf[..n], &mut samples);
                     if samples.is_empty() {
                         continue;
                     }
@@ -166,45 +194,14 @@ fn spawn_pulse(
                 }
             }
         }
-        lib.close(handle);
+        handle.close();
         let _ = writer.flush();
         if let Some(e) = io_error {
             eprintln!("Ошибка диска при записи звука: {e}");
         }
-    })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_linux_capture() {
-        let cat = devices();
-        // CI-раннер без звуковой карты — не повод падать: это hardware-тест.
-        if cat.inputs.is_empty() || cat.default_input.is_none() {
-            eprintln!("skip: микрофон не найден");
-            return;
-        }
-        let dir = std::env::temp_dir().join(format!("test_cap_{}", std::process::id()));
-        let _ = std::fs::create_dir_all(&dir);
-        let path = dir.join("test.f32");
-        let mut stream = start_stream(
-            StreamKind::Microphone,
-            cat.default_input.as_deref(),
-            &path,
-            16000,
-        )
-        .expect("start_stream failed");
-        std::thread::sleep(std::time::Duration::from_millis(300));
-        let t_stop = std::time::Instant::now();
-        stream.stop();
-        assert!(
-            t_stop.elapsed() < std::time::Duration::from_millis(300),
-            "остановка должна быть быстрой (< 300 мс)"
-        );
-        let samples = crate::capture::stream::read_raw_f32(&path).expect("read failed");
-        assert!(!samples.is_empty(), "должны быть записаны сэмплы");
-        let _ = std::fs::remove_dir_all(&dir);
+    });
+    if stream.is_err() {
+        let _ = std::fs::remove_file(&path);
     }
+    stream
 }

@@ -84,6 +84,7 @@ pub struct SegmentationModel {
     session: OrtSession,
     input_name: String,
     output_name: String,
+    input_buf: Vec<f32>,
 }
 
 fn pick_segmentation_input(session: &OrtSession) -> Result<String, String> {
@@ -128,6 +129,7 @@ impl SegmentationModel {
             session,
             input_name,
             output_name,
+            input_buf: Vec::new(),
         })
     }
 
@@ -228,17 +230,24 @@ impl SegmentationModel {
         counts: &mut Vec<u32>,
         windows: &mut Vec<SegmentationWindow>,
     ) -> Result<(), String> {
-        let mut input = vec![0.0f32; batch.len() * WINDOW_SAMPLES];
+        let mut input = std::mem::take(&mut self.input_buf);
+        input.clear();
+        input.resize(batch.len() * WINDOW_SAMPLES, 0.0);
         for (slot, &(start, valid)) in batch.iter().enumerate() {
             let offset = slot * WINDOW_SAMPLES;
             input[offset..offset + valid].copy_from_slice(&samples[start..start + valid]);
         }
-        let mut inputs = HashMap::new();
-        inputs.insert(
-            self.input_name.clone(),
-            (vec![batch.len() as i64, 1, WINDOW_SAMPLES as i64], input),
+        let result = self.session.run_mixed_views(
+            vec![(
+                self.input_name.as_str(),
+                vec![batch.len() as i64, 1, WINDOW_SAMPLES as i64],
+                input.as_slice(),
+            )],
+            Vec::new(),
+            Vec::new(),
         );
-        let outputs = match self.session.run_f32(inputs) {
+        self.input_buf = input;
+        let outputs = match result {
             Ok(outputs) => outputs,
             Err(_) if batch.len() > 1 => {
                 for &(start, valid) in batch {

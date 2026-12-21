@@ -189,7 +189,7 @@ pub(super) fn run(input: Input<'_>) -> (Vec<SpeakerInfo>, Vec<Utterance>, Vec<St
             opts.max_speakers,
         );
         super::geometry::write("pre-cluster", *ch, &diar_utts);
-        let (infos, voice_runs) = diarize::diarize_channel(
+        let (mut infos, mut voice_runs) = diarize::diarize_channel(
             samples,
             &mut diar_utts,
             ch_idx,
@@ -204,6 +204,26 @@ pub(super) fn run(input: Input<'_>) -> (Vec<SpeakerInfo>, Vec<Utterance>, Vec<St
             ch_max_speakers,
             &|pct, msg| on_event(pct, msg),
         );
+        let mut merged_into_primary = false;
+        if is_stereo && both_active && opts.max_speakers == 1 && *ch == 1 {
+            if let Some(primary) = speakers_info.first().cloned() {
+                for utterance in &mut diar_utts {
+                    utterance.speaker = primary.name.clone();
+                }
+                for info in &mut infos {
+                    info.name = primary.name.clone();
+                    info.matched = primary.matched;
+                    info.matched_name = primary.matched_name.clone();
+                    info.matched_pack_id = primary.matched_pack_id.clone();
+                    info.matched_pack_name = primary.matched_pack_name.clone();
+                    info.candidates = primary.candidates.clone();
+                }
+                for run in &mut voice_runs {
+                    run.speaker = primary.name.clone();
+                }
+                merged_into_primary = true;
+            }
+        }
         super::geometry::write("acoustic", *ch, &diar_utts);
         let tree = word_speakers::DiarIntervalTree::new(&diar_utts);
         let document = document_utterances(&source_utts, &tree);
@@ -220,7 +240,11 @@ pub(super) fn run(input: Input<'_>) -> (Vec<SpeakerInfo>, Vec<Utterance>, Vec<St
                 models.embed.as_mut(),
             );
         }
-        speakers_info.extend(infos);
+        // После слияния в первичного спикера карточка ch1 лишь дублировала бы его имя:
+        // общая статистика и так считается по имени реплики.
+        if !merged_into_primary {
+            speakers_info.extend(infos);
+        }
         if cfg!(debug_assertions) {
             let runs_dump: Vec<serde_json::Value> = voice_runs
                 .iter()
@@ -255,6 +279,9 @@ pub(super) fn run(input: Input<'_>) -> (Vec<SpeakerInfo>, Vec<Utterance>, Vec<St
         );
         if changed > 0 && evidence.is_strong() {
             clear_echo_poisoned_cards(&mut speakers_info, &all_utts, &pre_sec_by_speaker);
+        }
+        if changed > 0 {
+            diarize::refresh_speaker_stats(&mut speakers_info, &all_utts);
         }
         log::debug!(
             target: "diar",

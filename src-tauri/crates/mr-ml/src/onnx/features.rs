@@ -536,6 +536,10 @@ fn normalize_peak_if_quiet(samples: &[f32]) -> Cow<'_, [f32]> {
 }
 
 pub fn log_mel_frames(samples: &[f32], p: FrontendParams) -> Vec<Vec<f32>> {
+    log_mel_frames_gain(samples, p, 1.0)
+}
+
+fn log_mel_frames_gain(samples: &[f32], p: FrontendParams, gain: f32) -> Vec<Vec<f32>> {
     let sig: Cow<'_, [f32]> = if p.preemphasis > 0.0 && !p.kaldi_exact {
         let mut out = Vec::with_capacity(samples.len());
         let mut prev = 0.0f32;
@@ -587,7 +591,7 @@ pub fn log_mel_frames(samples: &[f32], p: FrontendParams) -> Vec<Vec<f32>> {
             }
         }
         for i in 0..p.win_length {
-            frame[i] *= win[i];
+            frame[i] *= win[i] * gain as f64;
         }
         fft_power_into(
             &frame,
@@ -711,8 +715,7 @@ pub fn nemo_mel_v4(samples: &[f32]) -> Vec<Vec<f32>> {
 /// `torchaudio.compliance.kaldi.fbank` (hann, преэмфасис и DC-смещение покадрово)
 /// и mean-нормализация из `speakerlab.process.postprocess.FBank`.
 pub fn eres2netv2_fbank(samples: &[f32]) -> Vec<Vec<f32>> {
-    let pcm16: Vec<f32> = samples.iter().map(|sample| sample * 32768.0).collect();
-    let mut frames = log_mel_frames(&pcm16, ERES2NETV2_FRONTEND);
+    let mut frames = log_mel_frames_gain(samples, ERES2NETV2_FRONTEND, 32768.0);
     cmn(&mut frames);
     frames
 }
@@ -776,14 +779,6 @@ mod tests {
         let tone_e: f32 = w.iter().map(|r| r.iter().sum::<f32>()).sum();
         let sil_e: f32 = sil.iter().map(|r| r.iter().sum::<f32>()).sum();
         assert!(tone_e > sil_e);
-    }
-
-    #[test]
-    fn frontend_tables_are_cached() {
-        let first = cached_filters(ERES2NETV2_FRONTEND, FilterKind::Kaldi);
-        let second = cached_filters(ERES2NETV2_FRONTEND, FilterKind::Kaldi);
-        assert!(Arc::ptr_eq(&first, &second));
-        assert_eq!(first.len(), ERES2NETV2_FRONTEND.n_mels);
     }
 
     /// 30 с при hop 160 и center=True дают ровно 3000 кадров, как у эталона.

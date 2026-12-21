@@ -71,8 +71,8 @@ const DONATE_TIPS_URL: &str = "https://tips.tips/000490393";
 /// `…/./файл.wav` и симлинк на каталог указывают на тот же файл.
 fn active_recording_path(state: &Arc<Mutex<RecordingState>>, path: &str) -> bool {
     let current = {
-        let st = state.lock().unwrap_or_else(|e| e.into_inner());
-        if !st.is_recording {
+        let st = crate::recording::effective_state(state);
+        if !st.is_recording && !crate::recording::is_lifecycle_in_flight() {
             return false;
         }
         match st.current_file.clone() {
@@ -256,31 +256,13 @@ fn request_slot() -> Option<RequestSlot> {
 }
 
 fn percent_decode(s: &str) -> String {
-    let mut out = Vec::new();
-    let b = s.as_bytes();
-    let mut i = 0;
-    while i < b.len() {
-        if b[i] == b'%' && i + 2 < b.len() {
-            if let (Some(&h), Some(&l)) = (b.get(i + 1), b.get(i + 2)) {
-                let hex = |c: u8| (c as char).to_digit(16);
-                if let (Some(h), Some(l)) = (hex(h), hex(l)) {
-                    out.push((h * 16 + l) as u8);
-                    i += 3;
-                    continue;
-                }
-            }
-        }
-        out.push(if b[i] == b'+' { b' ' } else { b[i] });
-        i += 1;
-    }
-    String::from_utf8_lossy(&out).into_owned()
+    percent_encoding::percent_decode_str(s)
+        .decode_utf8_lossy()
+        .into_owned()
 }
 
 fn query_param(query: &str, key: &str) -> Option<String> {
-    query.split('&').find_map(|pair| {
-        let (k, v) = pair.split_once('=')?;
-        (k == key).then(|| percent_decode(v))
-    })
+    form_urlencoded::parse(query.as_bytes()).find_map(|(k, v)| (k == key).then(|| v.into_owned()))
 }
 
 /// Импорт из .voicepack.zip/.json отдельным пакетом: чужой импорт не должен затирать свои голоса.
@@ -497,7 +479,8 @@ pub(crate) fn run_http_server(state: Arc<Mutex<RecordingState>>, port: u16) -> b
                         || p.starts_with("/api/qa/")
                         || p.starts_with("/api/kb/") =>
                 {
-                    let recording = state.lock().unwrap_or_else(|e| e.into_inner()).is_recording;
+                    let recording = crate::recording::effective_state(&state).is_recording
+                        || crate::recording::is_lifecycle_in_flight();
                     summary_api::dispatch(request, &method, p, &query, recording);
                 }
                 (tiny_http::Method::Get, "/") | (tiny_http::Method::Get, "/index.html") => {
@@ -510,7 +493,7 @@ pub(crate) fn run_http_server(state: Arc<Mutex<RecordingState>>, port: u16) -> b
                     serve_static(request, p)
                 }
                 (tiny_http::Method::Get, "/api/status") => {
-                    let st = state.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                    let st = crate::recording::effective_state(&state);
                     let elapsed = if st.is_recording {
                         now_secs().saturating_sub(st.start_time)
                     } else {
@@ -587,8 +570,8 @@ pub(crate) fn run_http_server(state: Arc<Mutex<RecordingState>>, port: u16) -> b
                 }
                 (tiny_http::Method::Post, "/api/update/apply") => {
                     let busy = {
-                        let st = state.lock().unwrap_or_else(|e| e.into_inner());
-                        st.is_recording
+                        let st = crate::recording::effective_state(&state);
+                        st.is_recording || crate::recording::is_lifecycle_in_flight()
                     };
                     #[cfg(feature = "onnx")]
                     let busy = busy || crate::transcribe::is_transcribe_running();
@@ -881,7 +864,7 @@ pub(crate) fn run_http_server(state: Arc<Mutex<RecordingState>>, port: u16) -> b
                 }
                 (tiny_http::Method::Get, "/api/system") => {
                     let (recording, elapsed, mode) = {
-                        let st = state.lock().unwrap_or_else(|e| e.into_inner());
+                        let st = crate::recording::effective_state(&state);
                         let elapsed = if st.is_recording {
                             now_secs().saturating_sub(st.start_time)
                         } else {
@@ -893,7 +876,8 @@ pub(crate) fn run_http_server(state: Arc<Mutex<RecordingState>>, port: u16) -> b
                 }
                 (tiny_http::Method::Post, "/api/system/check") => {
                     let body = read_body_to_json(&mut request);
-                    let recording = state.lock().unwrap_or_else(|e| e.into_inner()).is_recording;
+                    let recording = crate::recording::effective_state(&state).is_recording
+                        || crate::recording::is_lifecycle_in_flight();
                     handle_system_check(request, body, recording);
                 }
                 (tiny_http::Method::Post, "/api/system/open") => {
@@ -905,9 +889,11 @@ pub(crate) fn run_http_server(state: Arc<Mutex<RecordingState>>, port: u16) -> b
                         .and_then(|value| value.parse::<usize>().ok())
                         .unwrap_or(20);
                     let (active, current_file) = {
-                        let st = state.lock().unwrap_or_else(|e| e.into_inner());
+                        let st = crate::recording::effective_state(&state);
                         (
-                            st.is_recording.then(|| st.session_id.clone()).flatten(),
+                            (st.is_recording || crate::recording::is_lifecycle_in_flight())
+                                .then(|| st.session_id.clone())
+                                .flatten(),
                             st.current_file.clone(),
                         )
                     };
@@ -1069,6 +1055,17 @@ pub(crate) fn run_http_server(state: Arc<Mutex<RecordingState>>, port: u16) -> b
                         json_response(
                             request,
                             json!({"ok": false, "error": "Укажите имя участника"}),
+                            400,
+                        );
+                    } else if [pack_id.as_deref(), from_pack_id.as_deref()]
+                        .into_iter()
+                        .flatten()
+                        .filter(|id| !id.is_empty())
+                        .any(|id| mr_packs::validate_pack_id(id).is_err())
+                    {
+                        json_response(
+                            request,
+                            json!({"ok": false, "error": "Недопустимый идентификатор пакета"}),
                             400,
                         );
                     } else {
@@ -1243,8 +1240,16 @@ pub(crate) fn run_http_server(state: Arc<Mutex<RecordingState>>, port: u16) -> b
                         .get("screen")
                         .and_then(|v| v.as_bool())
                         .unwrap_or(false);
-                    let res = start_recording(&state, mode, screen);
-                    json_response(request, res, 200);
+                    if !matches!(mode, "split" | "mix") {
+                        json_response(
+                            request,
+                            json!({"ok": false, "error": "Режим записи должен быть split или mix"}),
+                            400,
+                        );
+                    } else {
+                        let res = start_recording(&state, mode, screen);
+                        json_response(request, res, 200);
+                    }
                 }
                 (tiny_http::Method::Post, "/api/record/stop") => {
                     let body = read_body_to_json(&mut request);
@@ -1300,10 +1305,8 @@ pub(crate) fn run_http_server(state: Arc<Mutex<RecordingState>>, port: u16) -> b
                     serve_transcribe_stream(request);
                 }
                 (tiny_http::Method::Post, "/api/transcribe/start") => {
-                    let recording = {
-                        let st = state.lock().unwrap_or_else(|e| e.into_inner());
-                        st.is_recording
-                    };
+                    let recording = crate::recording::effective_state(&state).is_recording
+                        || crate::recording::is_lifecycle_in_flight();
                     if recording {
                         json_response(
                             request,
@@ -1318,8 +1321,11 @@ pub(crate) fn run_http_server(state: Arc<Mutex<RecordingState>>, port: u16) -> b
                 (tiny_http::Method::Post, "/api/models/update") => {
                     let body = read_body_to_json(&mut request);
                     let (recording, screen) = {
-                        let st = state.lock().unwrap_or_else(|e| e.into_inner());
-                        (st.is_recording, st.screen_session.is_some())
+                        let st = crate::recording::effective_state(&state);
+                        (
+                            st.is_recording || crate::recording::is_lifecycle_in_flight(),
+                            st.screen_session.is_some(),
+                        )
                     };
                     if recording || screen {
                         let message = if recording {
@@ -1348,8 +1354,11 @@ pub(crate) fn run_http_server(state: Arc<Mutex<RecordingState>>, port: u16) -> b
                 (tiny_http::Method::Post, "/api/models/remove") => {
                     let body = read_body_to_json(&mut request);
                     let (recording, screen) = {
-                        let st = state.lock().unwrap_or_else(|e| e.into_inner());
-                        (st.is_recording, st.screen_session.is_some())
+                        let st = crate::recording::effective_state(&state);
+                        (
+                            st.is_recording || crate::recording::is_lifecycle_in_flight(),
+                            st.screen_session.is_some(),
+                        )
                     };
                     if recording || screen {
                         json_response(

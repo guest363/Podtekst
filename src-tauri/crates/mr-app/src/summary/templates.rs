@@ -86,7 +86,10 @@ fn read_store_locked() -> Result<TemplateStore, ApiError> {
             return Ok(TemplateStore::default())
         }
         Err(err) => {
-            log::warn!("summary templates read failed ({}): {err}", path.display());
+            log::warn!(
+                "summary templates read failed ({}): {err}",
+                crate::logging::file_token(&path)
+            );
             return Err(ApiError::new(
                 500,
                 "templates_read_failed",
@@ -95,7 +98,10 @@ fn read_store_locked() -> Result<TemplateStore, ApiError> {
         }
     };
     let store: TemplateStore = serde_json::from_slice(&bytes).map_err(|err| {
-        log::warn!("summary templates invalid JSON ({}): {err}", path.display());
+        log::warn!(
+            "summary templates invalid JSON ({}): {err}",
+            crate::logging::file_token(&path)
+        );
         ApiError::new(
             500,
             "templates_corrupt",

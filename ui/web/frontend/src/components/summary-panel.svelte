@@ -1,6 +1,7 @@
 <script lang="ts">
 import { tick } from 'svelte'
 import type { SummaryDetail, SummaryItem, Utterance } from '../lib/api'
+import { errText } from '../lib/guards.ts'
 import { settings } from '../lib/settings.svelte.ts'
 import {
   cancelSensitive,
@@ -16,6 +17,7 @@ import {
   updateStaleSummary,
 } from '../lib/summary.svelte.ts'
 import { summaryPreset } from '../lib/summary-ui.ts'
+import { toast } from '../lib/toast.svelte.ts'
 import { engine, transcript } from '../lib/transcript.svelte.ts'
 import Notice from './notice.svelte'
 import SummaryPresetPicker from './summary-preset-picker.svelte'
@@ -170,7 +172,12 @@ const regenerate = (): void => {
 const changeDetail = async (next: SummaryDetail): Promise<void> => {
   const cur = summaryState.settings?.detail ?? summaryState.record?.detail
   if (cur !== next) {
-    await saveSummarySettings({ detail: next })
+    try {
+      await saveSummarySettings({ detail: next })
+    } catch (e) {
+      toast(errText(e), 'error')
+      return
+    }
   }
   const record = summaryState.record
   if (record && next !== record.detail && canRegenerate) {

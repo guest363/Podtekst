@@ -582,8 +582,9 @@ pub fn decode_ctc_beam_timed(
     let boundaries = build_word_boundaries(vocab);
     let char_mode = is_char_vocab(vocab);
     let trie = (!hotword_ids.is_empty() && bonus > 0.0).then(|| HotwordTrie::build(hotword_ids));
+    let rows: Vec<Vec<f32>> = logprobs.iter().map(|row| to_log_row(row)).collect();
     decode_ctc_beam_with_trie(
-        logprobs,
+        &rows,
         vocab,
         blank,
         beam_width,
@@ -615,7 +616,7 @@ fn add_beam_prob(
 
 #[allow(clippy::too_many_arguments)]
 fn decode_ctc_beam_with_trie(
-    logprobs: &[Vec<f32>],
+    log_rows: &[Vec<f32>],
     vocab: &[String],
     blank: usize,
     beam_width: usize,
@@ -633,13 +634,11 @@ fn decode_ctc_beam_with_trie(
     };
     let mut epoch = 0u32;
     let mut beams: Vec<(Vec<i64>, f32, f32)> = vec![(Vec::new(), 0.0, f32::NEG_INFINITY)];
-    let mut log_rows: Vec<Vec<f32>> = Vec::with_capacity(logprobs.len());
     let mut order: Vec<usize> = Vec::new();
     let mut next: HashMap<Vec<i64>, (f32, f32)> = HashMap::new();
     let mut cand: Vec<i64> = Vec::new();
     let mut scored: Vec<(f32, Vec<i64>, f32, f32)> = Vec::new();
-    for row in logprobs {
-        let lp = to_log_row(row);
+    for lp in log_rows {
         order.clear();
         order.extend(0..lp.len());
         if order.len() > TOP_K {
@@ -690,7 +689,6 @@ fn decode_ctc_beam_with_trie(
         scored.truncate(bw);
         beams.clear();
         beams.extend(scored.drain(..).map(|(_, p, a, b)| (p, a, b)));
-        log_rows.push(lp);
     }
     let mut best_prefix: Vec<i64> = Vec::new();
     let mut best_score = f32::NEG_INFINITY;
@@ -706,7 +704,7 @@ fn decode_ctc_beam_with_trie(
             best_prefix = prefix.clone();
         }
     }
-    let (greedy, greedy_spans) = decode_ctc_greedy_rows(&log_rows, vocab, blank);
+    let (greedy, greedy_spans) = decode_ctc_greedy_rows(log_rows, vocab, blank);
     let beam_texts: Vec<String> = {
         let w = render_words(&best_prefix, &vec![1.0; best_prefix.len()], vocab, blank);
         w.into_iter().map(|x| x.text).collect()
@@ -963,6 +961,7 @@ pub fn align_to_reference_timed(
         return out;
     }
     let mut protected: Vec<(usize, usize)> = Vec::new();
+    let norm_words: Vec<String> = out.iter().map(|w| normalize_word(&w.text)).collect();
     for entry in &entries {
         let term: Vec<String> = entry
             .to_display
@@ -974,11 +973,7 @@ pub fn align_to_reference_timed(
             continue;
         }
         for start in 0..=out.len() - term.len() {
-            if out[start..start + term.len()]
-                .iter()
-                .zip(&term)
-                .all(|(word, expected)| normalize_word(&word.text) == *expected)
-            {
+            if norm_words[start..start + term.len()] == term[..] {
                 protected.push((start, start + term.len()));
             }
         }
@@ -989,12 +984,9 @@ pub fn align_to_reference_timed(
         let mut hit: Option<(&Vec<String>, usize)> = None;
         for (from, to) in &pairs {
             if out.len() - i >= from.len()
+                && norm_words[i..i + from.len()] == from[..]
                 && !crate::dictionary::has_protected_conflict(&protected, i, i + from.len())
                 && !has_inner_punct(&out[i..i + from.len()])
-                && out[i..i + from.len()]
-                    .iter()
-                    .zip(from)
-                    .all(|(w, f)| normalize_word(&w.text) == *f)
             {
                 hit = Some((to, from.len()));
                 break;
@@ -1004,14 +996,14 @@ pub fn align_to_reference_timed(
             let conf = out[i..i + n].iter().map(|w| w.confidence).sum::<f64>() / n as f64;
             let start_sec = out[i..i + n]
                 .iter()
+                .filter(|w| w.end_sec > 0.0)
                 .map(|w| w.start_sec)
-                .filter(|&x| x > 0.0)
                 .fold(f64::INFINITY, f64::min);
             let end_sec = out[i..i + n]
                 .iter()
                 .map(|w| w.end_sec)
                 .fold(0.0f64, f64::max);
-            let (start_sec, end_sec) = if start_sec.is_finite() {
+            let (start_sec, end_sec) = if start_sec.is_finite() && end_sec > 0.0 {
                 (start_sec, end_sec)
             } else {
                 (0.0, 0.0)
@@ -1291,20 +1283,21 @@ impl GigaCTC {
             .get(&self.out_lp)
             .ok_or_else(|| "нет выхода CTC".to_string())?;
         let v = self.vocab.len();
-        let frames: Vec<Vec<f32>> = if shape.len() == 3 && shape[0] == 1 && shape[2] as usize == v {
-            let te = shape[1] as usize;
-            (0..te).map(|t| data[t * v..(t + 1) * v].to_vec()).collect()
-        } else if shape.len() == 2 && shape[1] as usize == v {
-            let te = shape[0] as usize;
-            (0..te).map(|t| data[t * v..(t + 1) * v].to_vec()).collect()
-        } else if shape.len() == 3 && shape[0] == 1 && shape[1] as usize == v {
-            let te = shape[2] as usize;
-            (0..te)
-                .map(|t| (0..v).map(|k| data[k * te + t]).collect())
-                .collect()
-        } else {
-            return Err(format!("странный выход CTC: {shape:?}"));
-        };
+        let mut frames: Vec<Vec<f32>> =
+            if shape.len() == 3 && shape[0] == 1 && shape[2] as usize == v {
+                let te = shape[1] as usize;
+                (0..te).map(|t| data[t * v..(t + 1) * v].to_vec()).collect()
+            } else if shape.len() == 2 && shape[1] as usize == v {
+                let te = shape[0] as usize;
+                (0..te).map(|t| data[t * v..(t + 1) * v].to_vec()).collect()
+            } else if shape.len() == 3 && shape[0] == 1 && shape[1] as usize == v {
+                let te = shape[2] as usize;
+                (0..te)
+                    .map(|t| (0..v).map(|k| data[k * te + t]).collect())
+                    .collect()
+            } else {
+                return Err(format!("странный выход CTC: {shape:?}"));
+            };
         if frames.is_empty() {
             return Ok((
                 CtcHypothesis {
@@ -1313,6 +1306,9 @@ impl GigaCTC {
                 },
                 Vec::new(),
             ));
+        }
+        for row in &mut frames {
+            *row = to_log_row(row);
         }
         if hotwords != self.hw_cache_key.as_slice() {
             let (hw_ids, skipped) = build_hotword_ids(hotwords, &self.vocab);
@@ -1332,9 +1328,9 @@ impl GigaCTC {
         // Без хотвордов CTC поставляет только уверенность и таймкоды слов:
         // жадный декодер даёт их напрямую без beam-перебора и выравнивания.
         let (hypothesis, spans) = if blank_penalty > 0.0 {
-            decode_ctc_greedy_timed_penalized(&frames, &self.vocab, self.blank, blank_penalty)
+            decode_ctc_greedy_rows_penalized(&frames, &self.vocab, self.blank, blank_penalty)
         } else if self.hw_cache_ids.is_empty() {
-            decode_ctc_greedy_timed(&frames, &self.vocab, self.blank)
+            decode_ctc_greedy_rows(&frames, &self.vocab, self.blank)
         } else {
             decode_ctc_beam_with_trie(
                 &frames,

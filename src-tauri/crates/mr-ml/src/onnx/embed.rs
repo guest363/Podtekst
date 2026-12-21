@@ -352,7 +352,7 @@ fn run_group(
 ) -> Result<GroupOutput, String> {
     // Одно плохое окно не должно обнулять всю пачку: строки тензора
     // привязаны к индексам, поэтому отбрасываем только его.
-    let mut features = Vec::with_capacity(indices.len());
+    let mut flat: Vec<f32> = Vec::new();
     let mut rows: Vec<usize> = Vec::with_capacity(indices.len());
     let mut frames = 0usize;
     for &index in indices {
@@ -362,20 +362,17 @@ fn run_group(
             continue;
         }
         frames = fbank.len();
-        features.push(fbank);
+        flat.reserve(fbank.len() * 80);
+        for values in &fbank {
+            flat.extend_from_slice(values);
+        }
         rows.push(index);
     }
-    if features.is_empty() {
+    if rows.is_empty() {
         return Ok((0, Vec::new()));
     }
 
-    let batch = features.len();
-    let mut flat = Vec::with_capacity(batch * frames * 80);
-    for fbank in &features {
-        for values in fbank {
-            flat.extend_from_slice(values);
-        }
-    }
+    let batch = rows.len();
     let shape = vec![batch as i64, frames as i64, 80];
     let mut inputs = HashMap::new();
     inputs.insert(input_name.to_string(), (shape, flat));
@@ -422,19 +419,5 @@ impl BatchMode {
 
     fn quantize(self) -> bool {
         matches!(self, Self::Quantized)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn short_mode_accepts_200ms_without_quantizing_and_builds_fbank() {
-        assert_eq!(BatchMode::Exact.min_samples(), 6_400);
-        assert_eq!(BatchMode::Short.min_samples(), 3_200);
-        assert!(BatchMode::Quantized.quantize());
-        assert!(!BatchMode::Short.quantize());
-        assert_eq!(eres2netv2_fbank(&vec![0.0; MIN_SHORT_SAMPLES]).len(), 18);
     }
 }

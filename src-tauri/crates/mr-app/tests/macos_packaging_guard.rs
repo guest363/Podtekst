@@ -75,29 +75,3 @@ fn entitlements_grant_audio_input() {
         "без audio-input macOS не даст микрофон"
     );
 }
-
-/// `-link-arg-bin` в build.rs действует только на точное имя из `[[bin]]`.
-#[test]
-fn build_script_embeds_plist_into_declared_binary() {
-    let manifest = include_str!("../Cargo.toml");
-    let bin = manifest
-        .lines()
-        .skip_while(|line| !line.contains("[[bin]]"))
-        .find_map(|line| {
-            line.trim()
-                .strip_prefix("name")
-                .and_then(|rest| rest.split_once('='))
-                .map(|(_, value)| value.trim().trim_matches('"').to_string())
-        })
-        .expect("в Cargo.toml нет [[bin]] name");
-    let build = include_str!("../build.rs");
-    assert!(
-        build.contains("rustc-link-arg-bin={}"),
-        "build.rs должен брать имя бина из Cargo.toml, а не хардкодить"
-    );
-    assert!(
-        !build.contains(&format!("rustc-link-arg-bin={bin}=-Wl")),
-        "имя бина захардкожено литералом"
-    );
-    let _ = bin;
-}

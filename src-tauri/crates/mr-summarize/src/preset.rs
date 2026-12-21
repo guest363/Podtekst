@@ -508,7 +508,7 @@ pub static PRESETS: [Preset; 10] = [
         sections: Cow::Borrowed(MEETING_SECTIONS),
         speaker_primary: Cow::Borrowed(&[]),
         speaker_secondary: Cow::Borrowed(&[]),
-        prompt_version: Cow::Borrowed("meeting-v10"),
+        prompt_version: Cow::Borrowed("meeting-v11"),
     },
     Preset {
         id: Cow::Borrowed("scrum"),
@@ -528,7 +528,7 @@ pub static PRESETS: [Preset; 10] = [
         sections: Cow::Borrowed(SCRUM_SECTIONS),
         speaker_primary: Cow::Borrowed(&[]),
         speaker_secondary: Cow::Borrowed(&[]),
-        prompt_version: Cow::Borrowed("scrum-v10"),
+        prompt_version: Cow::Borrowed("scrum-v11"),
     },
     Preset {
         id: Cow::Borrowed("legal"),
@@ -553,7 +553,7 @@ pub static PRESETS: [Preset; 10] = [
             Cow::Borrowed("lawyer"),
         ]),
         speaker_secondary: Cow::Borrowed(&[]),
-        prompt_version: Cow::Borrowed("legal-v10"),
+        prompt_version: Cow::Borrowed("legal-v11"),
     },
     Preset {
         id: Cow::Borrowed("lecture"),
@@ -578,7 +578,7 @@ pub static PRESETS: [Preset; 10] = [
             Cow::Borrowed("teacher"),
         ]),
         speaker_secondary: Cow::Borrowed(&[Cow::Borrowed("студент"), Cow::Borrowed("student")]),
-        prompt_version: Cow::Borrowed("lecture-v10"),
+        prompt_version: Cow::Borrowed("lecture-v11"),
     },
     Preset {
         id: Cow::Borrowed("psychology"),
@@ -603,7 +603,7 @@ pub static PRESETS: [Preset; 10] = [
             Cow::Borrowed("therapist"),
             Cow::Borrowed("psychologist"),
         ]),
-        prompt_version: Cow::Borrowed("psychology-v10"),
+        prompt_version: Cow::Borrowed("psychology-v11"),
     },
     Preset {
         id: Cow::Borrowed("personal"),
@@ -623,7 +623,7 @@ pub static PRESETS: [Preset; 10] = [
         sections: Cow::Borrowed(PERSONAL_SECTIONS),
         speaker_primary: Cow::Borrowed(&[]),
         speaker_secondary: Cow::Borrowed(&[]),
-        prompt_version: Cow::Borrowed("personal-v10"),
+        prompt_version: Cow::Borrowed("personal-v11"),
     },
     Preset {
         id: Cow::Borrowed("universal"),
@@ -643,7 +643,7 @@ pub static PRESETS: [Preset; 10] = [
         sections: Cow::Borrowed(UNIVERSAL_SECTIONS),
         speaker_primary: Cow::Borrowed(&[]),
         speaker_secondary: Cow::Borrowed(&[]),
-        prompt_version: Cow::Borrowed("universal-v10"),
+        prompt_version: Cow::Borrowed("universal-v11"),
     },
     Preset {
         id: Cow::Borrowed("spin"),
@@ -663,7 +663,7 @@ pub static PRESETS: [Preset; 10] = [
         sections: Cow::Borrowed(SPIN_SECTIONS),
         speaker_primary: Cow::Borrowed(&[]),
         speaker_secondary: Cow::Borrowed(&[]),
-        prompt_version: Cow::Borrowed("spin-v4"),
+        prompt_version: Cow::Borrowed("spin-v5"),
     },
     Preset {
         id: Cow::Borrowed("star"),
@@ -683,7 +683,7 @@ pub static PRESETS: [Preset; 10] = [
         sections: Cow::Borrowed(STAR_SECTIONS),
         speaker_primary: Cow::Borrowed(&[]),
         speaker_secondary: Cow::Borrowed(&[]),
-        prompt_version: Cow::Borrowed("star-v4"),
+        prompt_version: Cow::Borrowed("star-v5"),
     },
     Preset {
         id: Cow::Borrowed("soap"),
@@ -703,7 +703,7 @@ pub static PRESETS: [Preset; 10] = [
         sections: Cow::Borrowed(SOAP_SECTIONS),
         speaker_primary: Cow::Borrowed(&[]),
         speaker_secondary: Cow::Borrowed(&[]),
-        prompt_version: Cow::Borrowed("soap-v3"),
+        prompt_version: Cow::Borrowed("soap-v4"),
     },
 ];
 
@@ -725,6 +725,12 @@ pub fn section<'a>(preset: &'a Preset, id: &str) -> Option<&'a SectionSpec> {
 
 pub(crate) fn is_question_section(id: &str) -> bool {
     matches!(id, "questions" | "open_topics")
+}
+
+pub fn has_legal_dispute_sections(preset: &Preset) -> bool {
+    ["parties", "norms"]
+        .iter()
+        .all(|id| preset.sections.iter().any(|section| section.id == *id))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

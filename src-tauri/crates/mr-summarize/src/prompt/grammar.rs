@@ -1,5 +1,5 @@
 use crate::grounding::{VerifyCandidate, VerifyKind};
-use crate::preset::{Preset, ProtocolMode};
+use crate::preset::Preset;
 use crate::text::{Language, Utterance};
 
 use super::{append_speakers, data_block, sanitize_data, Prompt};
@@ -188,7 +188,7 @@ pub fn build_verify_with_nonce(
     }
     // Строгий режим различает требования сторон и решения суда — это про действия; для обзора
     // и вопросов та же оговорка била по верным фактам о прежних актах и оглашённых требованиях.
-    if preset.protocol_mode == ProtocolMode::Strict
+    if crate::preset::has_legal_dispute_sections(preset)
         && candidates
             .iter()
             .any(|c| matches!(c.kind, VerifyKind::Decision | VerifyKind::Task))
@@ -199,7 +199,7 @@ pub fn build_verify_with_nonce(
             "Строгий юридический режим: ставь \"rejected\", если оглашение требований стороны или вопрос судьи поданы как решение суда по существу иска, ссылка на прежний акт — как новый вывод, либо перепутаны суд, истец и ответчик; подтверждай процессуальные определения по ходатайствам, требования о документах и назначенные даты заседаний.\n"
         });
     }
-    if preset.protocol_mode == ProtocolMode::Strict
+    if crate::preset::has_legal_dispute_sections(preset)
         || has_legal_dispute_in_windows(candidates, utterances)
     {
         user.push_str(if en {
@@ -225,7 +225,13 @@ pub fn build_verify_with_nonce(
     for turn_idx in all_turns {
         let u = &utterances[turn_idx];
         let spk = sanitize_data(&u.speaker.split_whitespace().collect::<Vec<_>>().join(" "));
-        let txt = sanitize_data(&u.text.split_whitespace().collect::<Vec<_>>().join(" "));
+        let raw_txt = u.text.split_whitespace().collect::<Vec<_>>().join(" ");
+        let txt = if raw_txt.chars().count() > 1600 {
+            let clipped: String = raw_txt.chars().take(1600).collect();
+            sanitize_data(&format!("{clipped}…"))
+        } else {
+            sanitize_data(&raw_txt)
+        };
         body.push_str(&crate::prompt::format_turn_line(turn_idx, &spk, &txt));
         body.push('\n');
     }

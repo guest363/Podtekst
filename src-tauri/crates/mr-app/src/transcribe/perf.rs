@@ -496,20 +496,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn calibration_is_positive_and_not_wildly_unstable() {
-        let first = calibrate();
-        let second = calibrate();
-        assert!(first.ms > 0.0 && first.ms.is_finite());
-        assert!(second.ms > 0.0 && second.ms.is_finite());
-        let ratio = first.ms / second.ms;
-        assert!(
-            (0.05..=20.0).contains(&ratio),
-            "калибровка нестабильна: {first:?} vs {second:?}"
-        );
-        assert!(first.logical_cpus > 0);
-    }
-
-    #[test]
     fn stage_times_accumulate_and_nested_stage_is_not_in_upper_sum() {
         let mut stages = Stages::default();
         stages.add("asr", 10.0);

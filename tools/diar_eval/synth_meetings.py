@@ -184,9 +184,9 @@ def build_meeting(
             else:
                 start = previous.end + int(round(rng.uniform(*PAUSE_SEC) * SAMPLE_RATE))
             take = clip.frames
-            if start + take > total:
-                remaining = total - start
-                take = remaining if remaining >= MIN_TAIL_SEC * SAMPLE_RATE else 0
+        if start + take > total:
+            remaining = total - start
+            take = remaining if remaining >= MIN_TAIL_SEC * SAMPLE_RATE else 0
         if take <= 0:
             break
         end = start + take

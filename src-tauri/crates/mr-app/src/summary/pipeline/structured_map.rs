@@ -61,7 +61,11 @@ pub(super) fn run_structured_map(
                     tokens_done: cursor as u32,
                     tokens_total: chunk_count as u32,
                 });
-                let take = map_wave_size(&items[cursor..], slots, ctx.info.n_ctx);
+                let take = map_wave_size(
+                    &items[cursor..],
+                    slots,
+                    backend.effective_n_ctx(ctx.info.n_ctx),
+                );
                 if take == 1 {
                     let (prompt_req, chunk) = &items[cursor];
                     let chunk_out =
@@ -137,6 +141,9 @@ pub(super) fn run_structured_map(
     });
 
     let chars = transcript.total_chars();
+    let effective_ctx = backend.effective_n_ctx(ctx.info.n_ctx);
+    let mut info = ctx.info.clone();
+    info.n_ctx = effective_ctx;
     let active_narr = structured::active_narrative_sections(preset, &reconciled);
     let (raw_synth, synth_injected) = if let (Some(prompt_s), Some(grammar_s)) = (
         structured::build_synthesis(
@@ -149,9 +156,9 @@ pub(super) fn run_structured_map(
         structured::synthesis_grammar_for(preset, ctx.detail, chars, &active_narr),
     ) {
         let mut req = request(
-            ctx.info,
+            &info,
             prompt_s,
-            budget::synthesis_max_tokens(ctx.detail, chars, ctx.info.n_ctx),
+            budget::synthesis_max_tokens(ctx.detail, chars, effective_ctx),
             Some(grammar_s),
         );
         req.req.temperature = 0.15;

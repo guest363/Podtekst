@@ -174,7 +174,6 @@ pub(super) fn strata_parallel_slots(n_ctx: u32) -> u32 {
 pub(super) fn build_strata_args(
     model_path: &Path,
     port: u16,
-    token: &str,
     n_ctx: u32,
     use_gpu: bool,
 ) -> Vec<String> {
@@ -194,9 +193,6 @@ pub(super) fn build_strata_args(
         "--no-webui".to_string(),
         "--parallel".to_string(),
         slots.to_string(),
-        // shortcut: RustingStrata принимает ключ только через --api-key; перейти на файл/env, когда появится.
-        "--api-key".to_string(),
-        token.to_string(),
         "--think".to_string(),
         "false".to_string(),
         "--reasoning-effort".to_string(),

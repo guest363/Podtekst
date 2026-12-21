@@ -1,6 +1,6 @@
 [package]
 name = "mr-ml"
-version = "1.8.11"
+version = "1.8.12"
 edition = "2021"
 rust-version = "1.92"
 description = "Математика диаризации v2: мульти-прототипы, Венгерский алгоритм, Margin Gate (ONNX-рантайм за фичей onnx)"
@@ -13,11 +13,13 @@ serde_json = { workspace = true }
 thiserror = { workspace = true }
 chrono = { workspace = true }
 log.workspace = true
-unicode-normalization.workspace = true
+
+pathfinding = "4.17"
+tokenizers = { version = "1.0", optional = true, default-features = false, features = ["bpe", "unigram", "normalizers", "convert", "regex"] }
 
 [features]
 default = []
-onnx = ["dep:ort"]
+onnx = ["dep:ort", "dep:tokenizers"]
 # Аппаратные Execution Providers (опционально; при недоступности — CPU-fallback):
 # ort-cuda (Linux/Windows), ort-directml (Windows), ort-coreml (macOS).
 ort-cuda = ["onnx", "ort/cuda", "ort/copy-dylibs"]

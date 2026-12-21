@@ -44,10 +44,10 @@ struct RunArgs {
     app: Option<PathBuf>,
     #[arg(long, default_value = "off,on")]
     variants: String,
-    #[arg(long, default_value = "gigaam")]
-    engine: String,
-    #[arg(long, default_value = "ru")]
-    language: String,
+    #[arg(long)]
+    engine: Option<String>,
+    #[arg(long)]
+    language: Option<String>,
     #[arg(long, default_value_t = 600)]
     timeout: u64,
 }
@@ -80,18 +80,14 @@ fn main() -> Result<(), String> {
                     app: &app,
                     out: &args.out,
                     variants: &variants,
-                    engine: &args.engine,
-                    language: &args.language,
+                    engine: args.engine.as_deref().unwrap_or(""),
+                    language: args.language.as_deref().unwrap_or(""),
                     timeout: Duration::from_secs(args.timeout),
                 })
             }
             Hotwords::Score(args) => {
                 let manifest = manifest::Manifest::load(&args.manifest)?;
-                let base = args
-                    .manifest
-                    .parent()
-                    .unwrap_or_else(|| std::path::Path::new("."));
-                manifest.validate(base)?;
+                manifest.validate_for_score()?;
                 report::score(&args.run, &manifest, args.report.as_deref())
             }
         },

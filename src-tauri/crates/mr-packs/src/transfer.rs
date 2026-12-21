@@ -69,7 +69,7 @@ impl Drop for TempGuard {
     }
 }
 
-fn staging_dir_path(root: &Path, pid: &str) -> PathBuf {
+pub(crate) fn staging_dir_path(root: &Path, pid: &str) -> PathBuf {
     use std::sync::atomic::{AtomicU64, Ordering};
     static SEQ: AtomicU64 = AtomicU64::new(0);
     let nanos = std::time::SystemTime::now()
@@ -108,7 +108,8 @@ pub fn export_pack(
     }
     let is_json = out_path.extension().is_some_and(|e| e == "json");
     if is_json {
-        let manifest = super::manifest::read_manifest(&dir)?;
+        // Манифест — как есть: неизвестные поля переживают экспорт/импорт, как в zip.
+        let manifest: Value = serde_json::from_slice(&fs::read(dir.join("manifest.json"))?)?;
         let people = read_json_or_empty(&dir.join("people.json"), json!([]))?;
         let voiceprints = read_json_or_empty(
             &dir.join("voiceprints.json"),
@@ -137,17 +138,14 @@ pub fn export_pack(
     let mut zipw = zip::ZipWriter::new(file);
     let opts = zip::write::SimpleFileOptions::default()
         .compression_method(zip::CompressionMethod::Deflated);
-    for fname in [
-        "manifest.json",
-        "people.json",
-        "external_people.json",
-        "voiceprints.json",
-    ] {
+    for fname in ["manifest.json", "people.json", "voiceprints.json"] {
         let src = dir.join(fname);
         if src.is_file() {
+            let bytes = fs::read(&src)?;
+            serde_json::from_slice::<Value>(&bytes)?;
             zipw.start_file(fname, opts)
                 .map_err(|e| PacksError::Zip(e.to_string()))?;
-            std::io::Write::write_all(&mut zipw, &fs::read(&src)?)?;
+            std::io::Write::write_all(&mut zipw, &bytes)?;
         }
     }
     if include_snippets {
@@ -237,9 +235,6 @@ fn classify_entry<R: Read>(f: &zip::read::ZipFile<'_, R>) -> Option<(EntryKind, 
     match (first.as_str(), second) {
         ("manifest.json", None) => Some((EntryKind::Json("manifest.json"), first.clone())),
         ("people.json", None) => Some((EntryKind::Json("people.json"), first.clone())),
-        ("external_people.json", None) => {
-            Some((EntryKind::Json("external_people.json"), first.clone()))
-        }
         ("voiceprints.json", None) => Some((EntryKind::Json("voiceprints.json"), first.clone())),
         ("snippets", Some(file)) => {
             let fname = file.as_os_str().to_str()?;
@@ -297,7 +292,6 @@ fn import_zip(
     let mut manifest_val: Option<Value> = None;
     let mut people_val: Option<Value> = None;
     let mut vp_val: Option<Value> = None;
-    let mut named: Vec<(&'static str, Vec<u8>)> = Vec::new();
     let mut snippet_blobs: Vec<(String, Vec<u8>)> = Vec::new();
     let mut consumed = 0u64;
     for i in 0..archive.len() {
@@ -325,26 +319,44 @@ fn import_zip(
                     "voiceprints.json" => vp_val = val,
                     _ => {}
                 }
-                named.push((tag, buf));
             }
             EntryKind::Snippet => snippet_blobs.push((fname, buf)),
         }
     }
-    let people_val = people_val.unwrap_or_else(|| json!([]));
+    let people_val = match people_val {
+        None | Some(Value::Null) => json!([]),
+        Some(v) if v.is_array() => v,
+        Some(_) => {
+            return Err(PacksError::Other(
+                "people.json в архиве повреждён — пакет не импортирован".to_string(),
+            ))
+        }
+    };
+    if manifest_val.as_ref().is_some_and(|m| !m.is_object()) {
+        return Err(PacksError::Other(
+            "manifest.json в архиве повреждён — пакет не импортирован".to_string(),
+        ));
+    }
     let vp_val = normalize_voiceprints(
         vp_val.unwrap_or_else(|| json!({"version": 3, "profiles": []})),
         embedding_space,
-    );
+    )?;
     ensure_has_pack_data(manifest_val.as_ref(), &people_val, &vp_val)?;
 
     if merge_into_default {
         let target = packs_root_dir(app_data).join("default");
-        merge_people(&target, &people_val)?;
-        merge_voiceprints(&target, &vp_val, embedding_space)?;
-        fs::create_dir_all(target.join("snippets"))?;
-        for (fname, blob) in snippet_blobs {
-            fs::write(target.join("snippets").join(fname), blob)?;
+        let snippets_dir = target.join("snippets");
+        fs::create_dir_all(&snippets_dir)?;
+        let (blobs, remap) = plan_snippets(&snippets_dir, snippet_blobs);
+        let merged_people = prepare_people(&target, &people_val)?;
+        let mut incoming_vp = vp_val.clone();
+        remap_snippet_paths(&mut incoming_vp, &remap);
+        let merged_vp = prepare_voiceprints(&target, &incoming_vp, embedding_space)?;
+        for (name, blob) in blobs {
+            fs::write(snippets_dir.join(name), blob)?;
         }
+        write_json_atomic(&target.join("people.json"), &merged_people)?;
+        write_json_atomic(&target.join("voiceprints.json"), &merged_vp)?;
         return pack_info_of(app_data, "default");
     }
 
@@ -355,35 +367,35 @@ fn import_zip(
     let mut guard = TempGuard::dir(staging_dir_path(&root, &pid));
     let staging = guard.path().to_path_buf();
     fs::create_dir_all(staging.join("snippets"))?;
-    for (name, buf) in named {
-        // Отпечатки пишем нормализованными ниже, иначе снова потеряем v3.
-        if name == "voiceprints.json" {
-            continue;
-        }
-        fs::write(staging.join(name), buf)?;
-    }
-    write_json_atomic(&staging.join("voiceprints.json"), &vp_val)?;
-    for (fname, blob) in snippet_blobs {
-        fs::write(staging.join("snippets").join(fname), blob)?;
-    }
-    let mut m = if staging.join("manifest.json").exists() {
-        super::manifest::read_manifest(&staging)?
-    } else {
-        PackManifest {
+    let mut manifest_value = manifest_val.clone().unwrap_or_else(|| json!({}));
+    let mut m: PackManifest = manifest_val
+        .as_ref()
+        .map(|v| serde_json::from_value(v.clone()))
+        .transpose()?
+        .unwrap_or(PackManifest {
             id: pid.clone(),
             name: pid.clone(),
             version: 2,
             enabled: true,
             description: String::new(),
             created_at: now_epoch_secs(),
-        }
-    };
+        });
     m.id = pid.clone();
-    m.enabled = true;
-    if m.name.is_empty() {
+    if m.name.trim().is_empty() {
         m.name = pid.clone();
     }
-    write_json_atomic(&staging.join("manifest.json"), &m)?;
+    manifest_value["id"] = json!(m.id);
+    manifest_value["name"] = json!(m.name);
+    manifest_value["version"] = json!(m.version);
+    manifest_value["enabled"] = json!(m.enabled);
+    manifest_value["description"] = json!(m.description);
+    manifest_value["created_at"] = json!(m.created_at);
+    write_json_atomic(&staging.join("manifest.json"), &manifest_value)?;
+    write_json_atomic(&staging.join("people.json"), &people_val)?;
+    write_json_atomic(&staging.join("voiceprints.json"), &vp_val)?;
+    for (fname, blob) in snippet_blobs {
+        fs::write(staging.join("snippets").join(fname), blob)?;
+    }
     fs::rename(&staging, &target)?;
     guard.disarm();
     pack_info_of(app_data, &pid)
@@ -405,18 +417,35 @@ fn import_json(
     }
     let text = fs::read_to_string(source)?;
     let raw: Value = serde_json::from_str(&text)?;
-    let people_val = raw.get("people").cloned().unwrap_or_else(|| json!([]));
+    if raw
+        .get("manifest")
+        .is_some_and(|m| !m.is_object() && !m.is_null())
+    {
+        return Err(PacksError::Other("manifest.json повреждён".to_string()));
+    }
+    let people_val = match raw.get("people") {
+        None | Some(Value::Null) => json!([]),
+        Some(v) if v.is_array() => v.clone(),
+        Some(_) => {
+            return Err(PacksError::Other(
+                "people.json в пакете повреждён".to_string(),
+            ))
+        }
+    };
     let vp_val = normalize_voiceprints(
-        raw.get("voiceprints")
-            .cloned()
-            .unwrap_or_else(|| json!({"version": 3, "profiles": []})),
+        match raw.get("voiceprints") {
+            None | Some(Value::Null) => json!({"version": 3, "profiles": []}),
+            Some(v) => v.clone(),
+        },
         embedding_space,
-    );
+    )?;
     ensure_has_pack_data(raw.get("manifest"), &people_val, &vp_val)?;
     if merge_into_default {
         let target = packs_root_dir(app_data).join("default");
-        merge_people(&target, &people_val)?;
-        merge_voiceprints(&target, &vp_val, embedding_space)?;
+        let merged_people = prepare_people(&target, &people_val)?;
+        let merged_vp = prepare_voiceprints(&target, &vp_val, embedding_space)?;
+        write_json_atomic(&target.join("people.json"), &merged_people)?;
+        write_json_atomic(&target.join("voiceprints.json"), &merged_vp)?;
         return pack_info_of(app_data, "default");
     }
     let hint = pack_id_hint(raw.get("manifest"), source);
@@ -426,19 +455,21 @@ fn import_json(
     let mut guard = TempGuard::dir(staging_dir_path(&root, &pid));
     let staging = guard.path().to_path_buf();
     fs::create_dir_all(staging.join("snippets"))?;
-    let m = PackManifest {
-        id: pid.clone(),
-        name: raw
-            .get("manifest")
-            .and_then(|m| m.get("name"))
-            .and_then(|v| v.as_str())
-            .unwrap_or(&pid)
-            .to_string(),
-        version: 2,
-        enabled: true,
-        description: "Импортированный голосовой пакет".to_string(),
-        created_at: now_epoch_secs(),
+    let mut m: PackManifest = match raw.get("manifest").filter(|v| !v.is_null()) {
+        Some(v) => serde_json::from_value(v.clone())?,
+        None => PackManifest {
+            id: String::new(),
+            name: String::new(),
+            version: 2,
+            enabled: true,
+            description: "Импортированный голосовой пакет".to_string(),
+            created_at: now_epoch_secs(),
+        },
     };
+    m.id = pid.clone();
+    if m.name.trim().is_empty() {
+        m.name = pid.clone();
+    }
     write_json_atomic(&staging.join("manifest.json"), &m)?;
     write_json_atomic(&staging.join("people.json"), &people_val)?;
     write_json_atomic(&staging.join("voiceprints.json"), &vp_val)?;
@@ -501,18 +532,17 @@ fn unique_pid(app_data: &Path, hint: &str) -> String {
 }
 
 /// Слияние людей: битый существующий файл — ошибка (иначе потеряем всех участников).
-fn merge_people(target_dir: &Path, new_people: &Value) -> Result<()> {
+fn prepare_people(target_dir: &Path, new_people: &Value) -> Result<Vec<Value>> {
     let p_file = target_dir.join("people.json");
-    let existing: Vec<Value> = match fs::read_to_string(&p_file) {
+    let mut merged: Vec<Value> = match fs::read_to_string(&p_file) {
         Ok(text) => serde_json::from_str(&text)?,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => vec![],
         Err(e) => return Err(e.into()),
     };
-    let mut seen: std::collections::HashSet<String> = existing
+    let mut seen: HashSet<String> = merged
         .iter()
         .filter_map(|p| p.get("name")?.as_str().map(|s| s.trim().to_lowercase()))
         .collect();
-    let mut merged = existing;
     if let Some(arr) = new_people.as_array() {
         for item in arr {
             if let Some(name) = item.get("name").and_then(|n| n.as_str()) {
@@ -524,28 +554,18 @@ fn merge_people(target_dir: &Path, new_people: &Value) -> Result<()> {
             }
         }
     }
-    write_json_atomic(&p_file, &merged)?;
-    Ok(())
+    Ok(merged)
 }
 
 /// Чужое пространство сохраняем: иначе импорт теряет привязку векторов.
-fn normalize_voiceprints(vp: Value, embedding_space: &str) -> Value {
-    let profiles = match &vp {
-        // Массив — legacy/повреждённый формат: не доверяем ему, начинаем с пустого.
-        Value::Array(_) => Vec::new(),
-        Value::Object(_) => vp
-            .get("profiles")
-            .and_then(|p| p.as_array())
-            .cloned()
-            .unwrap_or_default(),
-        _ => Vec::new(),
+fn normalize_voiceprints(vp: Value, embedding_space: &str) -> Result<Value> {
+    let (profiles, space) = super::voiceprint_parts(&vp)?;
+    let space = if space.is_empty() {
+        embedding_space.to_string()
+    } else {
+        space
     };
-    let space = vp
-        .get("embedding_space")
-        .and_then(|s| s.as_str())
-        .filter(|s| !s.is_empty())
-        .unwrap_or(embedding_space);
-    super::voiceprints_v3(profiles, space)
+    Ok(super::voiceprints_v3(profiles, &space))
 }
 
 fn profile_key(profile: &Value) -> Option<String> {
@@ -554,41 +574,92 @@ fn profile_key(profile: &Value) -> Option<String> {
 }
 
 /// Существующий профиль важнее импортированного: импорт не должен затирать
-/// накопленную биометрию.
-fn merge_voiceprints(target_dir: &Path, new_vp: &Value, embedding_space: &str) -> Result<()> {
+/// накопленную биометрию. Пространства не смешиваем: несовпадение — ошибка.
+fn prepare_voiceprints(target_dir: &Path, new_vp: &Value, embedding_space: &str) -> Result<Value> {
     let vp_file = target_dir.join("voiceprints.json");
-    let existing: Value = match fs::read_to_string(&vp_file) {
-        Ok(text) => serde_json::from_str(&text)?,
+    let existing = match fs::read_to_string(&vp_file) {
+        Ok(text) => serde_json::from_str::<Value>(&text)?,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            super::voiceprints_v3(vec![], embedding_space)
+            json!({"version": 3, "profiles": []})
         }
         Err(e) => return Err(e.into()),
     };
-    let existing = normalize_voiceprints(existing, embedding_space);
-    let incoming = normalize_voiceprints(new_vp.clone(), embedding_space);
-    let space = existing
-        .get("embedding_space")
-        .and_then(|s| s.as_str())
-        .or_else(|| incoming.get("embedding_space").and_then(|s| s.as_str()))
-        .unwrap_or(embedding_space);
-    let mut profiles: Vec<Value> = existing
-        .get("profiles")
-        .and_then(|p| p.as_array())
-        .cloned()
-        .unwrap_or_default();
+    let (mut profiles, existing_space) = super::voiceprint_parts(&existing)?;
+    let (incoming, incoming_space) = super::voiceprint_parts(new_vp)?;
+    if !existing_space.is_empty() && !incoming_space.is_empty() && existing_space != incoming_space
+    {
+        return Err(PacksError::Other(format!(
+            "несовместимые пространства отпечатков: {existing_space} vs {incoming_space}"
+        )));
+    }
+    let space = if !existing_space.is_empty() {
+        existing_space
+    } else if !incoming_space.is_empty() {
+        incoming_space
+    } else {
+        embedding_space.to_string()
+    };
     let mut seen: HashSet<String> = profiles.iter().filter_map(profile_key).collect();
-    if let Some(items) = incoming.get("profiles").and_then(|p| p.as_array()) {
-        for profile in items {
-            let Some(key) = profile_key(profile) else {
-                continue;
-            };
-            if seen.insert(key) {
-                profiles.push(profile.clone());
+    for profile in incoming {
+        let Some(key) = profile_key(&profile) else {
+            continue;
+        };
+        if seen.insert(key) {
+            profiles.push(profile);
+        }
+    }
+    Ok(super::voiceprints_v3(profiles, &space))
+}
+
+type SnippetBlob = (String, Vec<u8>);
+type SnippetRename = (String, String);
+
+/// Сниппеты из импорта не затирают чужие файлы: при совпадении имени выдаём
+/// новое имя и перенаправляем ссылки импортированных профилей.
+fn plan_snippets(dir: &Path, blobs: Vec<SnippetBlob>) -> (Vec<SnippetBlob>, Vec<SnippetRename>) {
+    let mut planned: HashSet<String> = HashSet::new();
+    let mut out = Vec::with_capacity(blobs.len());
+    let mut remap = Vec::new();
+    for (fname, blob) in blobs {
+        let mut new_name = fname.clone();
+        let mut idx = 2;
+        while dir.join(&new_name).exists() || planned.contains(&new_name) {
+            let stem = fname.strip_suffix(".wav").unwrap_or(&fname);
+            new_name = format!("{stem}-{idx}.wav");
+            idx += 1;
+        }
+        if new_name != fname {
+            remap.push((format!("snippets/{fname}"), format!("snippets/{new_name}")));
+        }
+        planned.insert(new_name.clone());
+        out.push((new_name, blob));
+    }
+    (out, remap)
+}
+
+fn remap_snippet_paths(vp: &mut Value, remap: &[(String, String)]) {
+    if remap.is_empty() {
+        return;
+    }
+    let Some(profiles) = vp.get_mut("profiles").and_then(Value::as_array_mut) else {
+        return;
+    };
+    for profile in profiles {
+        let Some(protos) = profile.get_mut("prototypes").and_then(Value::as_array_mut) else {
+            continue;
+        };
+        for proto in protos {
+            let current = proto
+                .get("snippet_relpath")
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            if let Some(current) = current {
+                if let Some((_, new)) = remap.iter().find(|(old, _)| old == &current) {
+                    proto["snippet_relpath"] = Value::String(new.clone());
+                }
             }
         }
     }
-    write_json_atomic(&vp_file, &super::voiceprints_v3(profiles, space))?;
-    Ok(())
 }
 
 #[cfg(test)]
@@ -605,6 +676,38 @@ mod tests {
             std::io::Write::write_all(&mut writer, data).unwrap();
         }
         writer.finish().unwrap();
+    }
+
+    #[test]
+    fn merge_voiceprints_rejects_mismatched_spaces() {
+        let (_g, app) = tmp_app("vp-space-mismatch");
+        let target = crate::packs_root_dir(&app).join("default");
+        std::fs::create_dir_all(&target).unwrap();
+        let existing = r#"{"version": 3, "embedding_space": "space-a", "profiles": []}"#;
+        std::fs::write(target.join("voiceprints.json"), existing).unwrap();
+        let new_vp = json!({
+            "version": 3,
+            "embedding_space": "space-b",
+            "profiles": [{"name": "Голос"}],
+        });
+        assert!(prepare_voiceprints(&target, &new_vp, "space-b").is_err());
+        assert_eq!(
+            std::fs::read_to_string(target.join("voiceprints.json")).unwrap(),
+            existing
+        );
+    }
+
+    #[test]
+    fn import_json_preserves_manifest_metadata() {
+        let (_g, app) = tmp_app("json-meta");
+        let pack = crate::create_pack(&app, "Пакет", "Описание пакета").unwrap();
+        crate::set_pack_enabled(&app, &pack.id, false).unwrap();
+        let out = app.join("pack.voicepack.json");
+        export_pack(&app, &pack.id, &out, false).unwrap();
+        let imported = import_pack(&app, &out, false).unwrap();
+        assert_eq!(imported.description, "Описание пакета");
+        assert_eq!(imported.version, 2);
+        assert!(!imported.enabled);
     }
 
     #[test]
@@ -629,6 +732,10 @@ mod tests {
         let imported = import_pack(&app, &out, false).unwrap();
         assert_ne!(imported.id, "default");
         assert_eq!((imported.people_count, imported.voiceprints_count), (1, 1));
+        assert_eq!(
+            imported.description,
+            "Локальная база участников и голосовых отпечатков"
+        );
     }
 
     #[test]
@@ -697,7 +804,8 @@ mod tests {
         std::fs::create_dir_all(&target).unwrap();
         std::fs::write(target.join("people.json"), r#"[{"name": "Анна"}]"#).unwrap();
         let new = json!([{"name": "Борис"}]);
-        merge_people(&target, &new).unwrap();
+        let merged = prepare_people(&target, &new).unwrap();
+        write_json_atomic(&target.join("people.json"), &merged).unwrap();
         let text = std::fs::read_to_string(target.join("people.json")).unwrap();
         assert!(text.contains("Анна") && text.contains("Борис"));
     }
@@ -709,7 +817,8 @@ mod tests {
         std::fs::create_dir_all(&target).unwrap();
         std::fs::write(target.join("voiceprints.json"), r#"[1,2]"#).unwrap();
         let new_vp = json!({"version": 2, "profiles": [{"name": "Голос"}]});
-        merge_voiceprints(&target, &new_vp, "space-a").unwrap();
+        let merged = prepare_voiceprints(&target, &new_vp, "space-a").unwrap();
+        write_json_atomic(&target.join("voiceprints.json"), &merged).unwrap();
         let v: Value = serde_json::from_str(
             &std::fs::read_to_string(target.join("voiceprints.json")).unwrap(),
         )
@@ -737,7 +846,8 @@ mod tests {
                 {"name": "Профиль B", "embedding": [3.0]},
             ],
         });
-        merge_voiceprints(&target, &new_vp, "s").unwrap();
+        let merged = prepare_voiceprints(&target, &new_vp, "s").unwrap();
+        write_json_atomic(&target.join("voiceprints.json"), &merged).unwrap();
         let v: Value = serde_json::from_str(
             &std::fs::read_to_string(target.join("voiceprints.json")).unwrap(),
         )
@@ -754,20 +864,11 @@ mod tests {
         let target = crate::packs_root_dir(&app).join("default");
         std::fs::create_dir_all(&target).unwrap();
         std::fs::write(target.join("voiceprints.json"), "не json").unwrap();
-        assert!(merge_voiceprints(&target, &json!({}), "s").is_err());
+        assert!(prepare_voiceprints(&target, &json!({}), "s").is_err());
         assert_eq!(
             std::fs::read_to_string(target.join("voiceprints.json")).unwrap(),
             "не json"
         );
-    }
-
-    #[test]
-    fn merge_people_errors_on_corrupted_existing() {
-        let (_g, app) = tmp_app("corrupt-people");
-        let target = crate::packs_root_dir(&app).join("default");
-        std::fs::create_dir_all(&target).unwrap();
-        std::fs::write(target.join("people.json"), "не json").unwrap();
-        assert!(merge_people(&target, &json!([])).is_err());
     }
 
     #[test]

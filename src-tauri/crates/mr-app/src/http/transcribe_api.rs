@@ -248,20 +248,18 @@ pub(super) fn handle_transcribe_start(request: tiny_http::Request, body: serde_j
     // Резолвим путь ДО проверок: иначе `exists()` смотрел бы в CWD процесса,
     // а конвейер писал бы артефакты рядом с файлом вне папки записей.
     let audio = resolve_media_path(&audio_file);
-    if audio_file.is_empty() || !audio.is_file() {
+    if audio_file.is_empty() || !inside_save_dir(&audio) {
         json_response(
             request,
-            json!({"ok": false, "error": "Аудиофайл не найден. Проверьте путь и повторите."}),
+            json!({"ok": false, "error": "Файл вне папки записей"}),
             400,
         );
         return;
     }
-    // Транскрибируем только записи из папки записей: результат (md/json)
-    // пишется рядом с исходником — произвольный путь означал бы запись на диск.
-    if !inside_save_dir(&audio) {
+    if !audio.is_file() {
         json_response(
             request,
-            json!({"ok": false, "error": "Файл вне папки записей"}),
+            json!({"ok": false, "error": "Аудиофайл не найден. Проверьте путь и повторите."}),
             400,
         );
         return;
@@ -432,6 +430,12 @@ fn install_blocker() -> Option<(&'static str, &'static str)> {
         return Some((
             "busy_summary",
             "Идут итоги. Дождитесь окончания и повторите.",
+        ));
+    }
+    if crate::summary::qa::is_active() {
+        return Some((
+            "busy_qa",
+            "Формируется ответ на вопрос. Дождитесь окончания и повторите.",
         ));
     }
     None

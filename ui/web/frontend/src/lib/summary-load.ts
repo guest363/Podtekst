@@ -1,6 +1,6 @@
 import type { SummaryPresetsResponse, SummaryResponse, SummarySettingsResponse } from './api'
 import { encPath } from './api'
-import { isAbortError } from './guards.ts'
+import { isAbortError, isTimeoutError } from './guards.ts'
 import { settings } from './settings.svelte.ts'
 import { apiJson, isMockMode, SummaryApiError } from './summary-api.ts'
 import { summaryState } from './summary-state.svelte.ts'
@@ -188,7 +188,14 @@ export const loadSummary = async (
     summaryState.phase = 'error'
     summaryState.error = {
       code,
-      message: summaryExpectedError(code, e instanceof SummaryApiError ? e.message : undefined),
+      message: summaryExpectedError(
+        code,
+        isTimeoutError(e)
+          ? 'Сервер не ответил вовремя.'
+          : e instanceof SummaryApiError
+            ? e.message
+            : undefined,
+      ),
       scope: 'load',
     }
   }

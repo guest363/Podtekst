@@ -422,7 +422,14 @@ fn refine_short_sentences(
         if spans.iter().all(|s| s.3.is_none()) {
             out.push(u);
         } else if spans.len() == 1 {
-            u.speaker = spans.pop().and_then(|s| s.3).unwrap_or(u.speaker);
+            let new_speaker = spans
+                .pop()
+                .and_then(|s| s.3)
+                .unwrap_or_else(|| u.speaker.clone());
+            if new_speaker != u.speaker {
+                u.speaker = new_speaker;
+                u.silhouette = 0.0;
+            }
             out.push(u);
         } else {
             let mut i = 0;
@@ -441,6 +448,9 @@ fn refine_short_sentences(
                     words,
                     ..u.clone()
                 };
+                if seg.speaker != u.speaker {
+                    seg.silhouette = 0.0;
+                }
                 if i > 0 || seg.speaker != u.speaker {
                     seg.start = lo;
                 }

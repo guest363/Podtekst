@@ -1,6 +1,6 @@
 import type { ModelInfo, OkResponse } from './api'
 import { fetchWithTimeout, readJsonSafe } from './api'
-import { errText, isAbortError, isRecord } from './guards.ts'
+import { errText, isAbortError, isRecord, isTimeoutError } from './guards.ts'
 import { toast } from './toast.svelte.ts'
 
 type SystemResponse = SystemSnapshot &
@@ -301,7 +301,7 @@ export const loadSystem = async (): Promise<void> => {
       system.unacknowledged = unacked
     }
   } catch (e) {
-    system.error = isAbortError(e) ? 'Сервер не ответил вовремя' : errText(e)
+    system.error = isTimeoutError(e) || isAbortError(e) ? 'Сервер не ответил вовремя' : errText(e)
   } finally {
     system.loading = false
   }
@@ -356,7 +356,9 @@ export const runChecks = async (probeAudio = true): Promise<void> => {
     system.checkedAt = String(d.checked_at || '')
   } catch (e) {
     toast(
-      `Проверка не выполнилась: ${isAbortError(e) ? 'сервер не ответил вовремя' : errText(e)}`,
+      `Проверка не выполнилась: ${
+        isTimeoutError(e) || isAbortError(e) ? 'сервер не ответил вовремя' : errText(e)
+      }`,
       'error',
     )
   } finally {

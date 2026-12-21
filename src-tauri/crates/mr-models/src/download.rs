@@ -34,6 +34,7 @@ pub fn download_asset(
             "некорректное описание файла".to_string(),
         ));
     }
+    crate::manifest::check_filename("asset", filename).map_err(ModelsError::Other)?;
     fs::create_dir_all(dest_dir)?;
     let target = dest_dir.join(filename);
     if target.is_file() && file_matches(&target, size_bytes, sha256) {
@@ -53,8 +54,6 @@ pub fn download_asset(
             actual,
         });
     }
-    // Windows не переименовывает поверх существующего файла.
-    let _ = fs::remove_file(&target);
     fs::rename(&part, &target)?;
     Ok(target)
 }
@@ -194,7 +193,7 @@ pub(crate) fn download_with_resume(
             resp.header("Content-Length").and_then(|v| {
                 v.parse::<u64>()
                     .ok()
-                    .map(|l| l + if append { already } else { 0 })
+                    .map(|l| l.saturating_add(if append { already } else { 0 }))
             })
         })
         .unwrap_or(already);
@@ -217,8 +216,16 @@ pub(crate) fn download_with_resume(
         if n == 0 {
             break;
         }
+        let next = done.saturating_add(n as u64);
+        if expected > 0 && next > expected {
+            drop(out);
+            let _ = fs::remove_file(dest_part);
+            return Err(ModelsError::Net(format!(
+                "сервер вернул больше {expected} байт"
+            )));
+        }
         out.write_all(&buf[..n])?;
-        done += n as u64;
+        done = next;
         let pct = if total > 0 {
             ((done as f64 / total as f64) * 100.0).min(100.0) as u8
         } else {
@@ -246,6 +253,26 @@ pub(crate) fn download_with_resume(
 mod tests {
     use super::*;
     use crate::testdir;
+
+    #[test]
+    fn asset_rejects_unsafe_filename() {
+        let tmp = testdir::new("asset-badname");
+        for name in ["../escape.bin", "sub/x.bin", "/tmp/x.bin", "x.bin.part"] {
+            assert!(
+                download_asset(
+                    &tmp,
+                    name,
+                    "https://example.invalid/x",
+                    0,
+                    &"a".repeat(64),
+                    &|| false,
+                    &|_| {}
+                )
+                .is_err(),
+                "{name}"
+            );
+        }
+    }
 
     #[test]
     fn content_range_is_parsed() {

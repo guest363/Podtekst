@@ -505,38 +505,13 @@ pub(super) fn guess_media_type(p: &Path) -> String {
 }
 
 pub(super) fn parse_byte_range(range_header: &str, file_size: u64) -> Option<(u64, u64)> {
-    if file_size == 0 {
+    let parsed = http_range_header::parse_range_header(range_header).ok()?;
+    if parsed.len() != 1 {
         return None;
     }
-    let spec = range_header.strip_prefix("bytes=")?;
-    let (s, e) = spec.split_once('-')?;
-    let s = s.trim();
-    let e = e.trim();
-    if s.is_empty() {
-        // Суффиксный диапазон: последние N байт (нужно плееру для чтения moov в конце MP4).
-        let suffix = e.parse::<u64>().ok()?;
-        if suffix == 0 {
-            return None;
-        }
-        let start = file_size.saturating_sub(suffix);
-        let end = file_size - 1;
-        Some((start, end))
-    } else {
-        let start = s.parse::<u64>().ok()?;
-        if start >= file_size {
-            return None;
-        }
-        let end = if e.is_empty() {
-            file_size - 1
-        } else {
-            e.parse::<u64>().ok()?.min(file_size - 1)
-        };
-        if start <= end {
-            Some((start, end))
-        } else {
-            None
-        }
-    }
+    let ranges = parsed.validate(file_size).ok()?;
+    let range = ranges.first()?;
+    Some((*range.start(), *range.end()))
 }
 
 /// Браузерный `<audio>` надёжно играет только несжатый PCM WAV (8/16/24/32 бит);
@@ -890,6 +865,9 @@ fn wav_byte_snippet(path: &Path, start: f64, end: f64, channel: Option<usize>) -
     let got = file.read(&mut head).unwrap_or(0);
     head.truncate(got);
     let info = parse_wav_header(&head)?;
+    if info.audio_format != 1 {
+        return None;
+    }
     let channel = channel.filter(|ch| *ch < info.channels as usize);
     if info.rate > MAX_SNIPPET_RATE || info.channels > MAX_SNIPPET_CHANNELS {
         return None;
@@ -951,7 +929,7 @@ pub(super) fn build_wav_snippet(
             let got = f.read(&mut head).unwrap_or(0);
             head.truncate(got);
             if let Some(info) = parse_wav_header(&head) {
-                if matches!(info.audio_format, 1 | 3) {
+                if info.audio_format == 1 {
                     return None;
                 }
             }

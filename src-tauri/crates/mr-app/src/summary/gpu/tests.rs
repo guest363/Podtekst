@@ -77,34 +77,134 @@ fn unsafe_archive_entries_are_rejected() {
     assert!(archive::safe_entry("llama-b12182/libggml-vulkan.so"));
 }
 
-#[cfg(unix)]
-#[test]
-fn tar_extracts_only_the_backend_library() {
+fn temp_dir(tag: &str) -> std::path::PathBuf {
     let base = std::env::temp_dir().join(format!(
-        "mr-gpu-tar-{}-{}",
+        "mr-gpu-{tag}-{}-{}",
         std::process::id(),
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_nanos()
     ));
-    let src = base.join("src/pkg");
+    std::fs::create_dir_all(&base).unwrap();
+    base
+}
+
+fn write_tar_gz(
+    path: &std::path::Path,
+    build: impl FnOnce(&mut tar::Builder<flate2::write::GzEncoder<std::fs::File>>),
+) {
+    let file = std::fs::File::create(path).unwrap();
+    let mut builder = tar::Builder::new(flate2::write::GzEncoder::new(
+        file,
+        flate2::Compression::default(),
+    ));
+    build(&mut builder);
+    builder.into_inner().unwrap().finish().unwrap();
+}
+
+#[test]
+fn tar_extracts_only_the_backend_library() {
+    let base = temp_dir("tar");
     let dest = base.join("dest");
-    std::fs::create_dir_all(&src).unwrap();
-    std::fs::write(src.join("libggml-vulkan.so"), b"vulkan-backend").unwrap();
     let archive = base.join("pack.tar.gz");
-    let status = std::process::Command::new("tar")
-        .args(["-czf"])
-        .arg(&archive)
-        .arg("-C")
-        .arg(base.join("src"))
-        .arg("pkg")
-        .status()
-        .unwrap();
-    assert!(status.success());
+    let payload = b"vulkan-backend";
+    write_tar_gz(&archive, |builder| {
+        let mut header = tar::Header::new_gnu();
+        header.set_size(payload.len() as u64);
+        header.set_mode(0o644);
+        builder
+            .append_data(&mut header, "pkg/libggml-vulkan.so", &payload[..])
+            .unwrap();
+    });
     let path = archive::extract_library(&archive, "tar.gz", "libggml-vulkan.so", &dest)
         .expect("tar extraction");
-    assert_eq!(std::fs::read(path).unwrap(), b"vulkan-backend");
+    assert_eq!(std::fs::read(path).unwrap(), payload);
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn tar_rejects_symlink_and_path_traversal() {
+    let base = temp_dir("tar-unsafe");
+    let dest = base.join("dest");
+
+    let symlink = base.join("symlink.tar.gz");
+    write_tar_gz(&symlink, |builder| {
+        let mut header = tar::Header::new_gnu();
+        header.set_entry_type(tar::EntryType::Symlink);
+        header.set_size(0);
+        header.set_link_name("pkg/real.so").unwrap();
+        header.set_path("pkg/libggml-vulkan.so").unwrap();
+        header.set_cksum();
+        builder.append(&header, &[][..]).unwrap();
+    });
+    let err = archive::extract_library(&symlink, "tar.gz", "libggml-vulkan.so", &dest).unwrap_err();
+    assert!(err.contains("симлинк"), "{err}");
+    assert!(!dest.join("libggml-vulkan.so").exists());
+    assert!(!dest.join("libggml-vulkan.so.part").exists());
+
+    let hardlink = base.join("hardlink.tar.gz");
+    write_tar_gz(&hardlink, |builder| {
+        let mut header = tar::Header::new_gnu();
+        header.set_entry_type(tar::EntryType::Link);
+        header.set_size(0);
+        header.set_link_name("pkg/real.so").unwrap();
+        header.set_path("pkg/libggml-vulkan.so").unwrap();
+        header.set_cksum();
+        builder.append(&header, &[][..]).unwrap();
+    });
+    let err =
+        archive::extract_library(&hardlink, "tar.gz", "libggml-vulkan.so", &dest).unwrap_err();
+    assert!(err.contains("жёсткая ссылка"), "{err}");
+    assert!(!dest.join("libggml-vulkan.so.part").exists());
+
+    let traversal = base.join("traversal.tar.gz");
+    write_tar_gz(&traversal, |builder| {
+        let mut header = tar::Header::new_gnu();
+        let name = b"../libggml-vulkan.so";
+        header.as_old_mut().name[..name.len()].copy_from_slice(name);
+        header.set_size(4);
+        header.set_mode(0o644);
+        header.set_cksum();
+        builder.append(&header, &b"evil"[..]).unwrap();
+    });
+    let err =
+        archive::extract_library(&traversal, "tar.gz", "libggml-vulkan.so", &dest).unwrap_err();
+    assert!(err.contains("нет libggml-vulkan.so"), "{err}");
+    assert!(!dest.join("libggml-vulkan.so").exists());
+    assert!(!dest.join("libggml-vulkan.so.part").exists());
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn tar_and_zip_reject_oversized_library() {
+    let base = temp_dir("limit");
+    let dest = base.join("dest");
+    std::fs::create_dir_all(&dest).unwrap();
+
+    let declared = base.join("declared.tar.gz");
+    write_tar_gz(&declared, |builder| {
+        let mut header = tar::Header::new_gnu();
+        header.set_size(archive::MAX_LIBRARY_BYTES + 1);
+        header.set_mode(0o644);
+        builder
+            .append_data(&mut header, "pkg/libggml-vulkan.so", &[][..])
+            .unwrap();
+    });
+    let err =
+        archive::extract_library(&declared, "tar.gz", "libggml-vulkan.so", &dest).unwrap_err();
+    assert!(err.contains("лимит"), "{err}");
+    assert!(!dest.join("libggml-vulkan.so").exists());
+    assert!(!dest.join("libggml-vulkan.so.part").exists());
+
+    let streamed = base.join("stream.part");
+    let err = archive::copy_limited(&b"12345"[..], &streamed, "lib.so", None, 4).unwrap_err();
+    assert!(err.contains("лимит"), "{err}");
+    assert!(!streamed.exists());
+    archive::copy_limited(&b"1234"[..], &streamed, "lib.so", None, 4).unwrap();
+    assert_eq!(std::fs::read(&streamed).unwrap(), b"1234");
+
     let _ = std::fs::remove_dir_all(&base);
 }
 

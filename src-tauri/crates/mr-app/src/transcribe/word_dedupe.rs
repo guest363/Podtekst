@@ -142,6 +142,7 @@ pub(crate) fn dedupe_words(
             if let Some((speaker, _)) = tree.assign_dominant_speaker(start, end) {
                 if !speaker.is_empty() && speaker != utterance.speaker {
                     utterance.speaker = speaker;
+                    utterance.silhouette = 0.0;
                 }
             }
         }

@@ -44,34 +44,6 @@ fn unit(utterance: usize, start: f64, end: f64, label: usize) -> AcoustUnit {
 }
 
 #[test]
-fn rejects_far_outlier_without_merging_supported_speakers() {
-    let mut units = vec![
-        unit(0, 0.0, 10.0, 0),
-        unit(1, 10.0, 20.0, 1),
-        unit(2, 20.0, 21.0, 0),
-    ];
-    units[2].embedding = vec![-std::f64::consts::FRAC_1_SQRT_2; 2];
-    let labels = reject_small_clusters(
-        &units,
-        &[0, 1, 2],
-        vec![0, 1, 2],
-        &[4.0, 4.0, 1.0],
-        &[],
-        None,
-    );
-    assert_ne!(labels.labels[0], labels.labels[1]);
-    assert_eq!(
-        labels
-            .labels
-            .iter()
-            .copied()
-            .collect::<std::collections::HashSet<_>>()
-            .len(),
-        2
-    );
-}
-
-#[test]
 fn reject_small_clusters_enforces_share_duration_and_min_speakers() {
     for (major_end, minor_end, minor_weight, speakers, expected_core) in [
         (70.0, 72.1, 2.1, 1..=8, vec![0]),
@@ -272,6 +244,7 @@ fn significant_coverage_survives_mono_smoothing_and_single_local_segmentation() 
         &smooth.durs,
         &[1.0; 3],
         &mut smooth.labels,
+        &std::collections::HashSet::new(),
     );
     restore_protected(&mut smooth.labels, &smooth.protected);
     assert_ne!(smooth.labels[&0], smooth.labels[&1]);

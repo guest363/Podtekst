@@ -340,6 +340,12 @@ fn apply_resolved_labels(
             && is_separated(old_label, new_label)
             && !multi_local_votes.contains(&(index, new_label))
     };
+    let mut cluster_speech: HashMap<usize, f64> = HashMap::new();
+    if initial_labels.len() >= super::diarize::SEPARATED_CLUSTER_GUARD_MIN_UTTERANCES {
+        for (&index, &label) in &initial_labels {
+            *cluster_speech.entry(label).or_default() += durs.get(index).copied().unwrap_or(0.0);
+        }
+    }
     let mut conflict_peers: HashMap<usize, Vec<usize>> = HashMap::new();
     for (&(i, j), &overlap) in cooccur {
         if overlap > COOCCUR_CONFLICT_MIN_OVERLAP {
@@ -372,6 +378,26 @@ fn apply_resolved_labels(
         {
             deferred.push((index, label));
             continue;
+        } else if let Some(&old_label) = initial_labels.get(&index) {
+            // Маленький separated-кластер длинной записи не перетираем голосом окна.
+            if old_label != label
+                && initial_labels.len() >= super::diarize::SEPARATED_CLUSTER_GUARD_MIN_UTTERANCES
+                && cluster_speech.get(&old_label).copied().unwrap_or(0.0)
+                    < super::diarize::SEPARATED_CLUSTER_GUARD_MAX_SEC
+                && is_separated(old_label, label)
+                && should_keep_self_cluster(
+                    index,
+                    old_label,
+                    embs,
+                    durs,
+                    &initial_labels,
+                    globals.get(&label).map(Vec::as_slice),
+                    true,
+                )
+            {
+                planned.insert(index, old_label);
+                continue;
+            }
         }
         label_of.insert(index, label);
     }

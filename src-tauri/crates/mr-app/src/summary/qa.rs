@@ -117,7 +117,7 @@ pub(super) fn acquire_qa_slot(recording: bool) -> Result<(CancelToken, QaSlotGua
             "Устанавливается ускорение GPU. Дождитесь окончания.",
         ));
     }
-    {
+    let guard = {
         let job = job_cell();
         if job.is_some() {
             return Err(ApiError::new(
@@ -133,8 +133,16 @@ pub(super) fn acquire_qa_slot(recording: bool) -> Result<(CancelToken, QaSlotGua
                 "Уже формируется ответ. Дождитесь завершения или остановите его.",
             ));
         }
-    }
-    let guard = QaSlotGuard;
+        if super::gpu::is_installing() {
+            QA_RUNNING.store(false, Ordering::SeqCst);
+            return Err(ApiError::new(
+                409,
+                "gpu_installing",
+                "Устанавливается ускорение GPU. Дождитесь окончания.",
+            ));
+        }
+        QaSlotGuard
+    };
     let cancel = CancelToken::new();
     *QA_CANCEL.lock().unwrap_or_else(|e| e.into_inner()) = Some(cancel.clone());
     Ok((cancel, guard))
@@ -170,6 +178,16 @@ pub(super) fn resolve_qa_model() -> Result<(std::path::PathBuf, String, u32), Ap
             "Модель итогов не читается. Скачайте её заново.",
         ));
     };
+    let allow_custom = std::env::var_os("MR_SUMMARY_ALLOW_CUSTOM").is_some_and(|v| v == "1")
+        && (std::env::var_os("MR_SUMMARY_MODEL").is_some()
+            || std::env::var_os("PODTEKST_SUMMARY_MODEL").is_some());
+    if !allow_custom && model_sha != config::model_sha256() {
+        return Err(ApiError::new(
+            422,
+            "model_corrupt",
+            "Модель итогов повреждена. Скачайте её заново.",
+        ));
+    }
     let sidecar_loaded = sidecar::loaded_model_sha().as_deref() == Some(model_sha.as_str());
     let mem = memory::precheck(sidecar_loaded)
         .map_err(|error| ApiError::new(422, "low_memory", &error.user_message()))?;
@@ -269,8 +287,10 @@ impl QaBackend {
     }
 
     pub(super) fn shutdown(&mut self) {
-        if let Self::Sidecar(b) = self {
-            b.shutdown();
+        match self {
+            Self::Sidecar(b) => b.shutdown(),
+            #[cfg(any(debug_assertions, test))]
+            Self::Fake(_) => {}
         }
     }
 }

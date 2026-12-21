@@ -219,7 +219,7 @@ fn transcribe_file_inner(
         let channel_grouped_ref = &channel_grouped;
         let diarization_ref = &diarization_samples;
         let channel_vad_ref = &channel_vad;
-        let (asr_res, precomputed) = std::thread::scope(|scope| {
+        let (asr_res, precomputed) = std::thread::scope(|scope| -> Result<_, String> {
             let seg_handle = scope.spawn(move || {
                 let _perf_guard = perf::enter(perf_ctx);
                 if !*diar_loaded {
@@ -267,9 +267,11 @@ fn transcribe_file_inner(
                 },
                 on_event,
             );
-            let precomputed = seg_handle.join().unwrap_or_default();
-            (asr_res, precomputed)
-        });
+            let precomputed = seg_handle
+                .join()
+                .map_err(|_| "Предрасчёт диаризации: поток упал".to_string())?;
+            Ok((asr_res, precomputed))
+        })?;
         (asr_res?, Some(precomputed))
     } else {
         let set = &mut *models;
@@ -853,18 +855,5 @@ mod tests {
         assert_eq!(quiet_blank_penalty(10.0, 0.011), 0.0);
         assert_eq!(quiet_blank_penalty(2.6, 0.0003), 0.0);
         assert_eq!(quiet_blank_penalty(2.6, 0.2), 0.0);
-    }
-
-    #[test]
-    fn blank_penalty_uses_raw_rms_not_normalized_peak() {
-        fn rms(samples: &[f32]) -> f32 {
-            (samples.iter().map(|x| x * x).sum::<f32>() / samples.len() as f32).sqrt()
-        }
-        // Тихая речь (−40 dBFS): после нормировки до пика 0.9 RMS стал бы 0.63,
-        // и штраф пропал бы ровно в том сценарии, ради которого он вводился.
-        let raw = vec![0.01f32; 16_000 * 3];
-        let normalized: Vec<f32> = raw.iter().map(|x| x * 90.0).collect();
-        assert_eq!(quiet_blank_penalty(3.0, rms(&raw)), 2.0);
-        assert_eq!(quiet_blank_penalty(3.0, rms(&normalized)), 0.0);
     }
 }

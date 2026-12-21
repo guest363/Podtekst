@@ -16,7 +16,7 @@ import {
   isVideoPath,
   readJsonSafe,
 } from './api'
-import { errText, isAbortError } from './guards.ts'
+import { errText, isAbortError, isTimeoutError } from './guards.ts'
 import { loadPeople } from './people.svelte.ts'
 import { loadQueue, type QueueItem, queueState } from './queue.svelte.ts'
 import { settings } from './settings.svelte.ts'
@@ -62,6 +62,7 @@ type TranscriptState = {
   markdown: string
   rev: string
   hasText: boolean
+  loading: boolean
   loadError: string
   extractVisible: boolean
   metrics: SpeechMetrics | null
@@ -75,6 +76,7 @@ export const transcript: TranscriptState = $state({
   markdown: '',
   rev: '',
   hasText: false,
+  loading: false,
   loadError: '',
   extractVisible: false,
   metrics: null,
@@ -130,7 +132,11 @@ const loadMetrics = async (rawPath: string): Promise<void> => {
   } catch (e) {
     if (token !== metricsToken || isAbortError(e)) return
     transcript.metrics = null
-    transcript.metricsError = isHttpStatus(e, 404) ? 'Для этой записи нет метрик.' : errText(e)
+    transcript.metricsError = isHttpStatus(e, 404)
+      ? 'Для этой записи нет метрик.'
+      : isTimeoutError(e)
+        ? 'Сервер не ответил вовремя.'
+        : errText(e)
   } finally {
     if (token === metricsToken) {
       transcript.metricsLoading = false
@@ -256,6 +262,7 @@ export const openTranscriptFile = async (rawPath: string): Promise<void> => {
   transcript.markdown = ''
   transcript.rev = ''
   transcript.hasText = false
+  transcript.loading = true
   transcript.loadError = ''
   transcript.extractVisible = isVideoPath(rawPath)
   resetMetrics()
@@ -273,6 +280,7 @@ export const openTranscriptFile = async (rawPath: string): Promise<void> => {
     d = await readJsonSafe<TranscriptData>(r)
   } catch (e) {
     if (seq !== openSeq || isAbortError(e)) return
+    transcript.loading = false
     transcript.hasText = false
     transcript.loadError = `Не удалось загрузить расшифровку: ${errText(e)}`
     return
@@ -284,6 +292,7 @@ export const openTranscriptFile = async (rawPath: string): Promise<void> => {
   transcript.markdown = d.markdown || ''
   transcript.rev = typeof d.rev === 'string' ? d.rev : ''
   transcript.hasText = Boolean(d.markdown?.trim() || transcript.utterances.length > 0)
+  transcript.loading = false
 }
 
 // Сервер возвращает новое состояние расшифровки: применяем его сразу, без
@@ -340,6 +349,7 @@ export const saveSpeakerVoiceprint = async (params: {
     toast('Выберите человека из списка или впишите имя')
     return false
   }
+  const path = ui.currentTranscriptPath
   try {
     const hasEmb = Boolean(params.embedding && params.embedding.length > 0)
     const r = await fetch('/api/voiceprints/save', {
@@ -349,7 +359,7 @@ export const saveSpeakerVoiceprint = async (params: {
         name: finalName,
         pack_id: params.packId || undefined,
         embedding: hasEmb ? params.embedding : null,
-        audio_file: ui.currentTranscriptPath,
+        audio_file: path,
         old_name: params.oldName,
         sample_start: params.sample?.start,
         sample_end: params.sample ? Math.max(params.sample.start, params.sample.end) : undefined,
@@ -368,8 +378,8 @@ export const saveSpeakerVoiceprint = async (params: {
     } else {
       toast(`Спикер «${params.oldName}» переименован в «${finalName}». Участник сохранён.`)
     }
-    if (Array.isArray(d.utterances)) applyTranscriptState(d, ui.currentTranscriptPath)
-    else emit('transcript-reload')
+    if (Array.isArray(d.utterances)) applyTranscriptState(d, path)
+    else if (path === ui.currentTranscriptPath) emit('transcript-reload')
     emit('voiceprints-changed')
     await loadPeople()
     return true
@@ -687,6 +697,7 @@ export const downloadModel = async (m: ModelInfo): Promise<boolean> => {
       downloadWaiters.delete(m.id)
       delete engine.downloading[m.id]
       delete downloadOutcome[m.id]
+      closeStreamIfIdle()
       if (notify) emit('models-changed')
       resolve(ok)
     }

@@ -1,70 +1,18 @@
 use std::collections::HashSet;
 use std::path::Path;
 
-use serde::Deserialize;
-use unicode_normalization::UnicodeNormalization;
-
-const NO_TOKEN: u32 = u32::MAX;
-const EMPTY_NODE: u32 = u32::MAX;
-const DEFAULT_UNK_PENALTY: f64 = 10.0;
-
-#[derive(Deserialize)]
-struct TokenizerJson {
-    #[serde(default)]
-    added_tokens: Vec<AddedTokenJson>,
-    #[serde(default)]
-    normalizer: Option<serde_json::Value>,
-    #[serde(default)]
-    pre_tokenizer: Option<serde_json::Value>,
-    model: ModelJson,
-}
-
-#[derive(Deserialize)]
-struct AddedTokenJson {
-    id: usize,
-    content: String,
-    #[serde(default)]
-    special: bool,
-}
-
-#[derive(Deserialize)]
-struct ModelJson {
-    #[serde(rename = "type")]
-    model_type: String,
-    #[serde(default)]
-    unk_id: Option<usize>,
-    vocab: Vec<(String, f64)>,
-}
-
-struct TrieNode {
-    byte: u8,
-    first_child: u32,
-    next_sibling: u32,
-    token_id: u32,
-    score: f64,
-}
-
-#[derive(Clone, Copy)]
-struct ViterbiCell {
-    prev: usize,
-    token_id: u32,
-    score: f64,
-    reached: bool,
-}
+use tokenizers::pipeline::Model;
+use tokenizers::{EncodeOptions, Tokenizer};
 
 /// Токенизатор SentencePiece Unigram из `tokenizer.json` для XLM-R / BGE-M3.
 pub struct UnigramTokenizer {
-    trie: Vec<TrieNode>,
+    tokenizer: Tokenizer,
     bos_id: i64,
     pad_id: i64,
     eos_id: i64,
-    unk_id: u32,
-    unk_score: f64,
+    unk_id: i64,
+    special_ids: HashSet<i64>,
     vocab_size: usize,
-    replacement: char,
-    add_prefix_space: bool,
-    split_metaspace: bool,
-    lowercase: bool,
 }
 
 impl UnigramTokenizer {
@@ -75,73 +23,53 @@ impl UnigramTokenizer {
     }
 
     pub fn from_json_str(raw: &str) -> Result<Self, String> {
-        let parsed: TokenizerJson =
-            serde_json::from_str(raw).map_err(|err| format!("Ошибка JSON токенизатора: {err}"))?;
-        if parsed.model.model_type != "Unigram" {
-            return Err(format!(
-                "Неподдерживаемый тип токенизатора: {}",
-                parsed.model.model_type
-            ));
-        }
-        if parsed.model.vocab.is_empty() {
+        let tokenizer = parse_tokenizer(raw)?;
+        Self::from_tokenizer(tokenizer)
+    }
+
+    pub(crate) fn from_tokenizer(tokenizer: Tokenizer) -> Result<Self, String> {
+        let unk_id = match tokenizer.get_model() {
+            Model::Unigram(model) => model.unk_id().map(i64::from),
+            other => {
+                return Err(format!(
+                    "Неподдерживаемый тип токенизатора: {}",
+                    model_kind(other)
+                ));
+            }
+        };
+        if tokenizer.get_vocab_size(false) == 0 {
             return Err("Пустой словарь Unigram".to_string());
         }
 
-        let bos_id = find_special_id(&parsed, "<s>").unwrap_or(0);
-        let pad_id = find_special_id(&parsed, "<pad>").unwrap_or(1);
-        let eos_id = find_special_id(&parsed, "</s>").unwrap_or(2);
-        let unk_id = parsed
-            .model
-            .unk_id
-            .or_else(|| find_special_id(&parsed, "<unk>"))
+        let bos_id = token_id(&tokenizer, "<s>").unwrap_or(0);
+        let pad_id = token_id(&tokenizer, "<pad>").unwrap_or(1);
+        let eos_id = token_id(&tokenizer, "</s>").unwrap_or(2);
+        let unk_id = unk_id
+            .or_else(|| token_id(&tokenizer, "<unk>"))
             .unwrap_or(3);
 
-        let mut skip_ids: HashSet<usize> = parsed
-            .added_tokens
-            .iter()
-            .filter(|t| t.special)
-            .map(|t| t.id)
+        let mut special_ids: HashSet<i64> = tokenizer
+            .get_added_vocabulary()
+            .get_added_tokens_decoder()
+            .filter(|(_, token)| token.special)
+            .map(|(id, _)| i64::from(id))
             .collect();
-        skip_ids.extend([bos_id, pad_id, eos_id, unk_id]);
+        special_ids.extend([bos_id, pad_id, eos_id, unk_id]);
 
-        let mut min_score = 0.0_f64;
-        let mut trie = vec![TrieNode {
-            byte: 0,
-            first_child: EMPTY_NODE,
-            next_sibling: EMPTY_NODE,
-            token_id: NO_TOKEN,
-            score: 0.0,
-        }];
-
-        for (idx, (piece, score)) in parsed.model.vocab.iter().enumerate() {
-            if piece.is_empty() || !score.is_finite() || skip_ids.contains(&idx) {
-                continue;
-            }
-            if *score < min_score {
-                min_score = *score;
-            }
-            if let Ok(token_id) = u32::try_from(idx) {
-                insert_piece(&mut trie, piece.as_bytes(), token_id, *score);
-            }
-        }
-
-        let (replacement, add_prefix_space, split_metaspace) =
-            extract_metaspace(parsed.pre_tokenizer.as_ref());
-        let lowercase = has_lowercase_normalizer(parsed.normalizer.as_ref());
-        let vocab_size = parsed.model.vocab.len();
-
+        let vocab_size = tokenizer
+            .get_vocab(true)
+            .map(|(_, id)| id as usize + 1)
+            .max()
+            .unwrap_or(0)
+            .max(tokenizer.get_vocab_size(false));
         Ok(Self {
-            trie,
-            bos_id: bos_id as i64,
-            pad_id: pad_id as i64,
-            eos_id: eos_id as i64,
-            unk_id: u32::try_from(unk_id).unwrap_or(3),
-            unk_score: min_score - DEFAULT_UNK_PENALTY,
             vocab_size,
-            replacement,
-            add_prefix_space,
-            split_metaspace,
-            lowercase,
+            tokenizer,
+            bos_id,
+            pad_id,
+            eos_id,
+            unk_id,
+            special_ids,
         })
     }
 
@@ -192,219 +120,70 @@ impl UnigramTokenizer {
     }
 
     pub fn encode_text(&self, text: &str) -> Vec<i64> {
-        let mut normalized: String = text.nfkc().collect();
-        if self.lowercase {
-            normalized = normalized.to_lowercase();
-        }
-
-        let words: Vec<&str> = normalized.split_whitespace().collect();
-        if words.is_empty() {
+        if text.trim().is_empty() {
             return Vec::new();
         }
-
-        let mut out = Vec::new();
-        if self.split_metaspace {
-            let mut segment = String::new();
-            for (idx, word) in words.iter().enumerate() {
-                segment.clear();
-                if idx > 0 || self.add_prefix_space {
-                    segment.push(self.replacement);
-                }
-                segment.push_str(word);
-                self.encode_segment(&segment, &mut out);
-            }
-        } else {
-            let mut full = String::with_capacity(normalized.len() + 4);
-            for (idx, word) in words.iter().enumerate() {
-                if idx > 0 || self.add_prefix_space {
-                    full.push(self.replacement);
-                }
-                full.push_str(word);
-            }
-            self.encode_segment(&full, &mut out);
-        }
-        out
-    }
-
-    fn encode_segment(&self, segment: &str, out: &mut Vec<i64>) {
-        let bytes = segment.as_bytes();
-        let n = bytes.len();
-        if n == 0 {
-            return;
-        }
-
-        let mut dp = vec![
-            ViterbiCell {
-                prev: 0,
-                token_id: self.unk_id,
-                score: f64::NEG_INFINITY,
-                reached: false,
-            };
-            n + 1
-        ];
-        dp[0].score = 0.0;
-        dp[0].reached = true;
-
-        for (i, ch) in segment.char_indices() {
-            let base = dp[i];
-            if !base.reached {
-                continue;
-            }
-
-            let mut node_idx = 0usize;
-            for (rel, &byte) in bytes[i..].iter().enumerate() {
-                let Some(next_node) = find_child(&self.trie, node_idx, byte) else {
-                    break;
-                };
-                node_idx = next_node;
-                let node = &self.trie[node_idx];
-                if node.token_id != NO_TOKEN {
-                    let j = i + rel + 1;
-                    let cand = base.score + node.score;
-                    if !dp[j].reached || cand > dp[j].score {
-                        dp[j] = ViterbiCell {
-                            prev: i,
-                            token_id: node.token_id,
-                            score: cand,
-                            reached: true,
-                        };
-                    }
-                }
-            }
-
-            let j = i + ch.len_utf8();
-            let unk_cand = base.score + self.unk_score;
-            if !dp[j].reached || unk_cand > dp[j].score {
-                dp[j] = ViterbiCell {
-                    prev: i,
-                    token_id: self.unk_id,
-                    score: unk_cand,
-                    reached: true,
-                };
+        let mut ids = encode_text_ids(&self.tokenizer, text);
+        for id in &mut ids {
+            if self.special_ids.contains(id) {
+                *id = self.unk_id;
             }
         }
-
-        let mut reversed = Vec::new();
-        let mut cursor = n;
-        while cursor > 0 {
-            let cell = dp[cursor];
-            if !cell.reached {
-                break;
-            }
-            reversed.push(cell.token_id);
-            cursor = cell.prev;
-        }
-
-        let mut prev_unk = false;
-        for id in reversed.into_iter().rev() {
-            let is_unk = id == self.unk_id;
-            if is_unk && prev_unk {
-                continue;
-            }
-            prev_unk = is_unk;
-            out.push(i64::from(id));
-        }
+        ids
     }
 }
 
-fn find_special_id(parsed: &TokenizerJson, content: &str) -> Option<usize> {
-    parsed
-        .added_tokens
-        .iter()
-        .find(|t| t.content == content)
-        .map(|t| t.id)
-        .or_else(|| parsed.model.vocab.iter().position(|(p, _)| p == content))
+fn token_id(tokenizer: &Tokenizer, token: &str) -> Option<i64> {
+    tokenizer.token_to_id(token).map(i64::from)
 }
 
-fn find_child(trie: &[TrieNode], parent: usize, byte: u8) -> Option<usize> {
-    let mut cur = trie[parent].first_child;
-    while cur != EMPTY_NODE {
-        let idx = cur as usize;
-        if trie[idx].byte == byte {
-            return Some(idx);
+pub(crate) fn model_kind(model: &Model) -> &'static str {
+    match model {
+        Model::BPE(_) => "BPE",
+        Model::Unigram(_) => "Unigram",
+        _ => "неизвестный",
+    }
+}
+
+pub(crate) fn parse_tokenizer(raw: &str) -> Result<Tokenizer, String> {
+    let value: serde_json::Value =
+        serde_json::from_str(raw).map_err(|err| format!("tokenizer.json: {err}"))?;
+    tokenizer_from_value(value)
+}
+
+pub(crate) fn tokenizer_from_value(mut value: serde_json::Value) -> Result<Tokenizer, String> {
+    if let Some(added) = value
+        .get_mut("added_tokens")
+        .and_then(serde_json::Value::as_array_mut)
+    {
+        added.retain(|token| {
+            token
+                .get("special")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(true)
+        });
+    }
+    let body = serde_json::to_string(&value).map_err(|err| format!("tokenizer.json: {err}"))?;
+    tokenizers::from_str(&body).map_err(|err| format!("tokenizer.json: {err}"))
+}
+
+pub(crate) fn encode_text_ids(tokenizer: &Tokenizer, text: &str) -> Vec<i64> {
+    let options = EncodeOptions::no_specials()
+        .with_encode_special_tokens(true)
+        .without_padding()
+        .without_truncation();
+    let mut encodings = match tokenizer.encode(text, &options).wait() {
+        Ok(encodings) => encodings,
+        Err(error) => {
+            // Текст в лог не пишем [P12]: причины и длины достаточно.
+            log::warn!("токенизатор не принял текст ({} байт): {error}", text.len());
+            return Vec::new();
         }
-        cur = trie[idx].next_sibling;
-    }
-    None
-}
-
-fn insert_piece(trie: &mut Vec<TrieNode>, piece: &[u8], token_id: u32, score: f64) {
-    let mut cur = 0usize;
-    for &b in piece {
-        if let Some(child) = find_child(trie, cur, b) {
-            cur = child;
-        } else {
-            let new_idx = trie.len() as u32;
-            let first = trie[cur].first_child;
-            trie.push(TrieNode {
-                byte: b,
-                first_child: EMPTY_NODE,
-                next_sibling: first,
-                token_id: NO_TOKEN,
-                score: 0.0,
-            });
-            trie[cur].first_child = new_idx;
-            cur = new_idx as usize;
-        }
-    }
-    if trie[cur].token_id == NO_TOKEN || score > trie[cur].score {
-        trie[cur].token_id = token_id;
-        trie[cur].score = score;
-    }
-}
-
-pub(crate) fn extract_metaspace(value: Option<&serde_json::Value>) -> (char, bool, bool) {
-    let Some(val) = value else {
-        return ('▁', true, true);
     };
-    if let Some(found) = find_pretokenizer_node(val, "Metaspace") {
-        let replacement = found
-            .get("replacement")
-            .and_then(|v| v.as_str())
-            .and_then(|s| s.chars().next())
-            .unwrap_or('▁');
-        let add_prefix = found
-            .get("prepend_scheme")
-            .and_then(|v| v.as_str())
-            .map(|scheme| scheme != "never")
-            .or_else(|| found.get("add_prefix_space").and_then(|v| v.as_bool()))
-            .unwrap_or(true);
-        let split = found.get("split").and_then(|v| v.as_bool()).unwrap_or(true);
-        return (replacement, add_prefix, split);
-    }
-    ('▁', true, true)
-}
-
-pub(crate) fn find_pretokenizer_node<'a>(
-    val: &'a serde_json::Value,
-    target_type: &str,
-) -> Option<&'a serde_json::Value> {
-    let kind = val.get("type").and_then(|v| v.as_str())?;
-    if kind == target_type {
-        return Some(val);
-    }
-    if kind == "Sequence" {
-        let items = val.get("pretokenizers")?.as_array()?;
-        return items
-            .iter()
-            .find_map(|item| find_pretokenizer_node(item, target_type));
-    }
-    None
-}
-
-pub(crate) fn has_lowercase_normalizer(val: Option<&serde_json::Value>) -> bool {
-    let Some(node) = val else {
-        return false;
-    };
-    if node.get("type").and_then(|v| v.as_str()) == Some("Lowercase") {
-        return true;
-    }
-    if node.get("lowercase").and_then(|v| v.as_bool()) == Some(true) {
-        return true;
-    }
-    node.get("normalizers")
-        .and_then(|v| v.as_array())
-        .is_some_and(|arr| arr.iter().any(|item| has_lowercase_normalizer(Some(item))))
+    encodings
+        .pop()
+        .map(|encoding| encoding.ids().iter().map(|&id| i64::from(id)).collect())
+        .unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -414,15 +193,15 @@ mod tests {
     fn sample_tokenizer() -> UnigramTokenizer {
         let raw = r#"{
             "added_tokens": [
-                {"id": 0, "content": "<s>", "special": true},
-                {"id": 1, "content": "<pad>", "special": true},
-                {"id": 2, "content": "</s>", "special": true},
-                {"id": 3, "content": "<unk>", "special": true}
+                {"id": 0, "content": "<s>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true, "control": false},
+                {"id": 1, "content": "<pad>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true, "control": false},
+                {"id": 2, "content": "</s>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true, "control": false},
+                {"id": 3, "content": "<unk>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true, "control": false}
             ],
             "pre_tokenizer": {
                 "type": "Metaspace",
                 "replacement": "▁",
-                "add_prefix_space": true,
+                "prepend_scheme": "always",
                 "split": true
             },
             "model": {
@@ -454,13 +233,6 @@ mod tests {
     }
 
     #[test]
-    fn prefers_higher_probability_segmentation_and_fuses_unk() {
-        let tok = sample_tokenizer();
-        let ids = tok.encode_text("привет xyz!");
-        assert_eq!(ids, vec![4, 3, 9]);
-    }
-
-    #[test]
     fn special_literal_in_text_is_not_matched_as_special_id() {
         let tok = sample_tokenizer();
         let ids = tok.encode_text("</s>");
@@ -478,5 +250,15 @@ mod tests {
         assert_eq!(ids[2], 2);
         assert_eq!(ids[3], 2);
         assert_eq!(ids[9], 2);
+    }
+
+    #[test]
+    fn empty_text_and_short_limits_keep_contract() {
+        let tok = sample_tokenizer();
+        assert!(tok.encode_text("").is_empty());
+        assert!(tok.encode_text("   ").is_empty());
+        assert_eq!(tok.encode_single("", 8), vec![0, 2]);
+        assert_eq!(tok.encode_single("привет", 1), vec![0, 2]);
+        assert_eq!(tok.pack_pair(&[], &[], 3), vec![0, 2, 2, 2]);
     }
 }

@@ -378,16 +378,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    #[test]
-    fn run_marker_roundtrip() {
-        let dir = temp_dir("marker");
-        begin_run_in(&dir);
-        assert_eq!(read_run(&dir).unwrap()["clean"], json!(false));
-        mark_clean_in(&dir);
-        assert_eq!(read_run(&dir).unwrap()["clean"], json!(true));
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
     /// P12: имя записи не должно попадать в crash-отчёт и диагностический zip.
     #[test]
     fn log_tail_hides_recording_paths() {

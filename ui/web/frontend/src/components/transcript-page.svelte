@@ -2,6 +2,7 @@
 import { tick } from 'svelte'
 import type { SummaryItem } from '../lib/api'
 import { baseName, fmtClock, fmtClockShort, pluralSpeakers, pluralUtterances } from '../lib/api'
+import { pauseActiveAudio } from '../lib/audio-bus.ts'
 import { exportDocx, exportSubtitles, printTranscript } from '../lib/export.ts'
 import { peopleState } from '../lib/people.svelte.ts'
 import { isQueued } from '../lib/queue.svelte.ts'
@@ -248,7 +249,9 @@ $effect(() => {
     speakersOpen = false
     selectedEvidence = null
     snippetQueue.stop()
-    void openTranscriptFile(ui.currentTranscriptPath).then(() => {
+    const path = ui.currentTranscriptPath
+    void openTranscriptFile(path).then(() => {
+      if (!ui.transcriptOpen || ui.currentTranscriptPath !== path) return
       speakersOpen = !narrow && hasUnmatchedSpeakers
       if (ui.pendingTurn !== null) {
         const turn = ui.pendingTurn
@@ -284,6 +287,7 @@ $effect(() => {
   if (!wrap) return
   const onMainPlay = (): void => {
     snippetQueue.stop()
+    pauseActiveAudio()
   }
   wrap.addEventListener('play', onMainPlay, true)
   return () => {
@@ -797,6 +801,10 @@ const onWindowKey = (e: KeyboardEvent): void => {
     <div class="transcript-empty">
       <div class="transcript-empty-title">Не получилось загрузить</div>
       <div class="help-text">{transcript.loadError}</div>
+    </div>
+  {:else if transcript.loading}
+    <div class="transcript-empty">
+      <div class="transcript-empty-title">Загружаю расшифровку…</div>
     </div>
   {:else if !transcript.hasText && !thisRunning}
     <div class="transcript-empty">

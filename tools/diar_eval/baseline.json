@@ -98,10 +98,10 @@
           "speakers_hyp": 2,
           "WER": 0.010417,
           "CER": 0.005051,
-          "DER": 0.239519,
+          "DER": 0.220493,
           "SCA": 1.0,
-          "cpWER": 0.46875,
-          "attribution": 0.770833
+          "cpWER": 0.427083,
+          "attribution": 0.791667
         },
         "synth-ru-2spk-60s-ov0-spk2-18db-quieter": {
           "language": "ru",
@@ -137,10 +137,10 @@
           "speakers_hyp": 3,
           "WER": 0.054054,
           "CER": 0.021421,
-          "DER": 0.396861,
+          "DER": 0.395703,
           "SCA": 0.0,
-          "cpWER": 0.585586,
-          "attribution": 0.714286
+          "cpWER": 0.567568,
+          "attribution": 0.72381
         }
       }
     },
@@ -6572,7 +6572,7 @@
       "speakers_hyp": 2
     },
     "synth-ru-2spk-60s-ov0": {
-      "DER": 0.239519,
+      "DER": 0.220493,
       "speakers_hyp": 2
     },
     "synth-ru-2spk-60s-ov0-spk2-18db-quieter": {
@@ -6584,7 +6584,7 @@
       "speakers_hyp": 2
     },
     "synth-ru-4spk-60s-ov15": {
-      "DER": 0.396861,
+      "DER": 0.395703,
       "speakers_hyp": 3
     }
   },

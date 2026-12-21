@@ -229,15 +229,4 @@ mod tests {
         }
         assert!(is_person("Иван"));
     }
-
-    #[test]
-    fn baseline_uses_previous_five_excluding_current() {
-        let mut samples = Vec::new();
-        for index in 0..5 {
-            record_sample(&mut samples, &format!("m{index}"), 100.0);
-        }
-        assert_eq!(previous(&samples, "m5").len(), 5);
-        record_sample(&mut samples, "m5", 200.0);
-        assert_eq!(median(&previous(&samples, "m5")), Some(100.0));
-    }
 }

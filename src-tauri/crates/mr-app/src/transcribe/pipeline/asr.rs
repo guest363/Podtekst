@@ -86,6 +86,27 @@ struct SegmentPrep<'a> {
     blank_penalty: f32,
 }
 
+#[allow(clippy::too_many_arguments)]
+fn next_whisper_segment<'a>(
+    spans: &[(f64, f64)],
+    cursor: &mut usize,
+    seg_index: &mut usize,
+    ch: usize,
+    label: &'a str,
+    samples: &'a [f32],
+    vad_probs: Option<&[f32]>,
+) -> Result<Option<SegmentPrep<'a>>, String> {
+    while let Some(&(s, e)) = spans.get(*cursor) {
+        *cursor += 1;
+        let idx = *seg_index;
+        *seg_index += 1;
+        if let Some(prep) = prepare_segment(idx, ch, label, (s, e), samples, vad_probs, None)? {
+            return Ok(Some(prep));
+        }
+    }
+    Ok(None)
+}
+
 fn vad_speech_sec_for_span(vad_probs: Option<&[f32]>, start_sec: f64, end_sec: f64) -> f64 {
     let Some(probs) = vad_probs else {
         return 0.0;
@@ -880,28 +901,35 @@ pub(super) fn run(
                 seg_index += 1;
             }
         } else {
-            let mut ready = Vec::with_capacity(channel_grouped[ch].len());
-            for &(s, e) in channel_grouped[ch].iter() {
-                if let Some(prep) =
-                    prepare_segment(seg_index, *ch, label, (s, e), samples, vad_probs, None)?
-                {
-                    ready.push(prep);
-                }
-                seg_index += 1;
-            }
-            if !ready.is_empty() {
+            let spans = &channel_grouped[ch];
+            let mut cursor = 0usize;
+            if let Some(mut cur) = next_whisper_segment(
+                spans,
+                &mut cursor,
+                &mut seg_index,
+                *ch,
+                label,
+                samples,
+                vad_probs,
+            )? {
                 let whisper = models.whisper.as_mut().ok_or("нет Whisper-модели")?;
                 let mut cur_enc = whisper
-                    .encode_segment(ready[0].chunk_buf.as_ref())
-                    .map_err(|error| {
-                        whisper_infer_error(ready[0].seg_index, ready[0].mel_frames, &error)
-                    })?;
-                for idx in 0..ready.len() {
-                    let cur = &ready[idx];
+                    .encode_segment(cur.chunk_buf.as_ref())
+                    .map_err(|error| whisper_infer_error(cur.seg_index, cur.mel_frames, &error))?;
+                loop {
+                    let next = next_whisper_segment(
+                        spans,
+                        &mut cursor,
+                        &mut seg_index,
+                        *ch,
+                        label,
+                        samples,
+                        vad_probs,
+                    )?;
                     perf::add_ms("asr_whisper_enc", cur_enc.enc_ms);
-                    let (next_enc_res, first_res) = if idx + 1 < ready.len() {
+                    let (next_enc_res, first_res) = if let Some(next) = &next {
                         whisper.encode_and_decode(
-                            ready[idx + 1].chunk_buf.as_ref(),
+                            next.chunk_buf.as_ref(),
                             &cur_enc,
                             &opts.language,
                             whisper_prompt.as_deref(),
@@ -949,7 +977,7 @@ pub(super) fn run(
                     };
                     let infer_ms = (cur_enc.enc_ms + dec_ms).round() as u64;
                     finish_segment(
-                        cur,
+                        &cur,
                         text,
                         infer_ms,
                         None,
@@ -967,11 +995,14 @@ pub(super) fn run(
                         &mut utts,
                         on_event,
                     );
-                    if idx + 1 < ready.len() {
-                        let next = &ready[idx + 1];
-                        cur_enc = next_enc_res.map_err(|error| {
-                            whisper_infer_error(next.seg_index, next.mel_frames, &error)
-                        })?;
+                    match next {
+                        Some(next) => {
+                            cur_enc = next_enc_res.map_err(|error| {
+                                whisper_infer_error(next.seg_index, next.mel_frames, &error)
+                            })?;
+                            cur = next;
+                        }
+                        None => break,
                     }
                 }
             }
