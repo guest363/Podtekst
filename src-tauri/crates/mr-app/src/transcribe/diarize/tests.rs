@@ -81,6 +81,14 @@ fn speech_with_pauses(total_sec: f64, pauses_sec: &[(f64, f64)]) -> Vec<f32> {
     samples
 }
 
+fn fill_tone(samples: &mut [f32], start_s: f64, end_s: f64, amp: f32) {
+    let lo = (start_s * 16_000.0) as usize;
+    let hi = (end_s * 16_000.0) as usize;
+    for (i, slot) in samples[lo..hi].iter_mut().enumerate() {
+        *slot = amp * (std::f32::consts::TAU * 300.0 * i as f32 / 16_000.0).sin();
+    }
+}
+
 fn run_post_assign(
     embs: &[Option<Vec<f64>>],
     durs: &[f64],
@@ -844,16 +852,8 @@ fn pause_discrimination_distinguishes_closures_from_dialog_turns() {
 #[test]
 fn split_at_pauses_handles_mostly_silent_and_quiet_speaker_channels() {
     let mut sparse = vec![0.0f32; 16_000 * 40];
-    let fill = |buf: &mut [f32], start_s: f64, end_s: f64, amp: f32| {
-        for (i, slot) in buf[(start_s * 16_000.0) as usize..(end_s * 16_000.0) as usize]
-            .iter_mut()
-            .enumerate()
-        {
-            *slot = amp * (std::f32::consts::TAU * 300.0 * i as f32 / 16_000.0).sin();
-        }
-    };
-    fill(&mut sparse, 10.0, 11.8, 0.2);
-    fill(&mut sparse, 12.2, 14.0, 0.2);
+    fill_tone(&mut sparse, 10.0, 11.8, 0.2);
+    fill_tone(&mut sparse, 12.2, 14.0, 0.2);
     let split = split_at_pauses(
         &sparse,
         &[utt(10.0, 14.0, "Собеседник 1", 1, "первая вторая")],
@@ -861,17 +861,40 @@ fn split_at_pauses_handles_mostly_silent_and_quiet_speaker_channels() {
     assert_eq!(split.len(), 2, "{split:?}");
     assert!((split[0].end - 12.0).abs() < 0.35);
 
-    let mut dense = vec![0.0f32; 16_000 * 16];
-    fill(&mut dense, 0.5, 5.5, 0.2);
-    fill(&mut dense, 8.0, 12.0, 0.2 * 0.125);
+    let mut dense = vec![0.0f32; 16_000 * 35];
+    fill_tone(&mut dense, 0.5, 1.0, 0.2);
+    fill_tone(&mut dense, 1.35, 5.5, 0.2);
+    fill_tone(&mut dense, 6.0, 20.0, 0.2);
+    fill_tone(&mut dense, 24.5, 25.2, 0.2 * 0.125);
+    fill_tone(&mut dense, 25.45, 28.5, 0.2 * 0.125);
     let dense_split = split_at_pauses(
         &dense,
         &[
             utt(0.5, 5.5, "Собеседник 1", 1, "громкая реплика"),
-            utt(8.0, 12.0, "Собеседник 2", 1, "тихая реплика"),
+            utt(24.5, 28.5, "Собеседник 2", 1, "тихая реплика"),
         ],
     );
-    assert_eq!(dense_split.iter().filter(|u| u.start >= 7.5).count(), 1);
+    assert_eq!(dense_split.iter().filter(|u| u.start < 6.0).count(), 1);
+    assert_eq!(dense_split.iter().filter(|u| u.start >= 24.0).count(), 1);
+}
+
+#[test]
+fn tiny_quiet_utterance_does_not_switch_channel_min_unit() {
+    let mut samples = vec![0.0f32; 16_000 * 35];
+    fill_tone(&mut samples, 0.5, 1.0, 0.2);
+    fill_tone(&mut samples, 1.35, 5.5, 0.2);
+    fill_tone(&mut samples, 6.0, 20.0, 0.2);
+    fill_tone(&mut samples, 24.5, 25.2, 0.2 * 0.125);
+    let split = split_at_pauses(
+        &samples,
+        &[
+            utt(0.5, 5.5, "Собеседник 1", 1, "громкая реплика"),
+            utt(6.0, 20.0, "Собеседник 1", 1, "фоновая речь"),
+            utt(24.5, 25.2, "Собеседник 2", 1, "короткий ответ"),
+        ],
+    );
+    assert_eq!(split.iter().filter(|u| u.start < 6.0).count(), 2);
+    assert_eq!(split.iter().filter(|u| u.start >= 24.0).count(), 1);
 }
 
 #[test]

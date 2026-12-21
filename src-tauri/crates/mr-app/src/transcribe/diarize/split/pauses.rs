@@ -12,6 +12,8 @@ pub(crate) fn split_at_pauses(samples: &[f32], utterances: &[Utterance]) -> Vec<
     const FRAME_SEC: f64 = 0.02;
     const DEFAULT_MIN_UNIT_SEC: f64 = 0.6;
     const QUIET_CHANNEL_MIN_UNIT_SEC: f64 = 1.3;
+    // Замеры: одиночный тихий артефакт — доли процента речи, тихий голос — от ~15%.
+    const QUIET_CHANNEL_MIN_SHARE: f64 = 0.05;
     const PAUSE_MAX_UNIT: f64 = 6.0;
     const MIN_PAUSE_FRAMES: usize = 5; // 5 сглаженных кадров = тишина от ~140 мс в сыром звуке (отсекает смычки согласных 30–100 мс)
     let frame = (FRAME_SEC * 16000.0) as usize;
@@ -63,16 +65,26 @@ pub(crate) fn split_at_pauses(samples: &[f32], utterances: &[Utterance]) -> Vec<
     let quiet = (median * 0.35)
         .max(noise_floor * 3.0)
         .min(speech_level * 0.2);
-    // Почти вся реплика лежит ниже порога паузы (тихий голос после AGC):
-    // дробление на микропаузы рвёт её на короткие юниты, поэтому увеличиваем
-    // общую минимальную длину, чтобы сохранить контекст голоса.
-    let quiet_channel = utterances.iter().any(|u| {
+    // Тихий голос занимает заметную долю речи канала: дробление на микропаузы
+    // рвёт его на короткие юниты, поэтому переводим канал на минимальную длину 1.3 с.
+    // Одиночная короткая реплика ниже порога паузы не должна менять нарезку всего канала.
+    let is_quiet = |u: &Utterance| {
         let lo = ((u.start.max(0.0) / FRAME_SEC).floor() as usize).min(smooth.len());
         let hi = ((u.end.max(u.start) / FRAME_SEC).ceil() as usize).min(smooth.len());
         hi > lo
             && smooth[lo..hi].iter().filter(|&&v| v <= quiet).count() as f64 / (hi - lo) as f64
                 > 0.999
-    });
+    };
+    let mut quiet_sec = 0.0;
+    let mut total_sec = 0.0;
+    for u in utterances {
+        let dur = (u.end - u.start).max(0.0);
+        total_sec += dur;
+        if is_quiet(u) {
+            quiet_sec += dur;
+        }
+    }
+    let quiet_channel = total_sec > 0.0 && quiet_sec / total_sec >= QUIET_CHANNEL_MIN_SHARE;
     let min_unit_sec = if quiet_channel {
         QUIET_CHANNEL_MIN_UNIT_SEC
     } else {
