@@ -284,6 +284,20 @@ impl SidecarBackend {
         }
     }
 
+    fn ensure_context(
+        &mut self,
+        req: &GenerateRequest,
+        cancel: &CancelToken,
+    ) -> Result<(), BackendError> {
+        let n_ctx = self.effective_n_ctx(req.n_ctx);
+        let input_tokens = self.count_input_tokens(req, cancel)?;
+        if u64::from(input_tokens) + u64::from(req.max_tokens) > u64::from(n_ctx) {
+            Err(BackendError::Oom)
+        } else {
+            Ok(())
+        }
+    }
+
     fn switch_to_cpu(&mut self, requested_ctx: u32) {
         self.runtime = self.fallback.take().expect("fallback checked");
         self.gpu_layers = 0;
@@ -516,11 +530,7 @@ impl SidecarBackend {
                 crate::note!("summary: GPU streaming crashed, CPU retry");
                 kill_current();
                 self.switch_to_cpu(req.n_ctx);
-                let n_ctx = self.effective_n_ctx(req.n_ctx);
-                let input_tokens = self.count_input_tokens(req, cancel)?;
-                if u64::from(input_tokens) + u64::from(req.max_tokens) > u64::from(n_ctx) {
-                    return Err(BackendError::Oom);
-                }
+                self.ensure_context(req, cancel)?;
                 self.run_generate_streaming(req, cancel, on_prefill, on_delta)
             }
             Err(error) => Err(error),
@@ -858,11 +868,7 @@ impl SummaryBackend for SidecarBackend {
                 crate::note!("summary: GPU generation crashed, CPU retry");
                 kill_current();
                 self.switch_to_cpu(req.n_ctx);
-                let n_ctx = self.effective_n_ctx(req.n_ctx);
-                let input_tokens = self.count_input_tokens(req, cancel)?;
-                if u64::from(input_tokens) + u64::from(req.max_tokens) > u64::from(n_ctx) {
-                    return Err(BackendError::Oom);
-                }
+                self.ensure_context(req, cancel)?;
                 self.run_generate(req, cancel, on_event)
             }
             Err(error) => Err(error),
@@ -889,16 +895,19 @@ impl SummaryBackend for SidecarBackend {
                 .map(|req| self.generate(req, cancel, on_event))
                 .collect();
         }
-        let (port, token) = match self.connection(&reqs[0], cancel) {
-            Ok(conn) => conn,
-            Err(err) => return reqs.iter().map(|_| Err(err.clone())).collect(),
-        };
         let mut results: Vec<Result<String, BackendError>> = Vec::with_capacity(reqs.len());
         for wave in reqs.chunks(slots) {
             if let Err(err) = cancel.check() {
                 results.extend(wave.iter().map(|_| Err(err.clone())));
                 continue;
             }
+            let (port, token) = match self.connection(&reqs[0], cancel) {
+                Ok(conn) => conn,
+                Err(err) => {
+                    results.extend(wave.iter().map(|_| Err(err.clone())));
+                    continue;
+                }
+            };
             let agent = &self.http_generate;
             let token_ref = token.as_str();
             let engine = self.engine;
@@ -956,7 +965,10 @@ impl SummaryBackend for SidecarBackend {
                             results.push(Ok(text));
                         }
                         Err(BackendError::Crashed) => {
-                            results.push(self.generate(req, cancel, on_event));
+                            let result = self
+                                .ensure_context(req, cancel)
+                                .and_then(|_| self.generate(req, cancel, on_event));
+                            results.push(result);
                         }
                         Err(err) => results.push(Err(err)),
                     }

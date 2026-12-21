@@ -286,7 +286,7 @@ const pollProgress = async (): Promise<void> => {
     if (update.applying) {
       // Во время применения обновления сервер перезапускается и обрыв связи ожидаем.
       update.applying = false
-      toast(`Связь с сервером прервана во время перезапуска (${errText(e)})`, 'info')
+      toast(`Связь с сервером прервана во время перезапуска (${errText(e)})`)
     }
   }
 }

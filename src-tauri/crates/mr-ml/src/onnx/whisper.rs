@@ -601,19 +601,30 @@ pub struct Gpt2Bpe {
 
 impl Gpt2Bpe {
     pub fn parse(tokenizer_json: &str) -> Result<Self, String> {
-        let tokenizer =
-            tokenizers::from_str(tokenizer_json).map_err(|e| format!("tokenizer.json: {e}"))?;
+        let value: serde_json::Value =
+            serde_json::from_str(tokenizer_json).map_err(|e| format!("tokenizer.json: {e}"))?;
+        let tokenizer = super::unigram::tokenizer_from_value(value.clone())?;
         if !matches!(tokenizer.get_model(), tokenizers::pipeline::Model::BPE(_)) {
             return Err("tokenizer.json: ожидается BPE".to_string());
         }
         let mut specials = HashMap::new();
         let mut skip_ids = HashSet::new();
-        for (id, token) in tokenizer.get_added_vocabulary().get_added_tokens_decoder() {
-            let id = i64::from(id);
-            if token.content.starts_with("<|") && token.content.ends_with("|>") {
+        for token in value
+            .get("added_tokens")
+            .and_then(serde_json::Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            let Some(content) = token.get("content").and_then(serde_json::Value::as_str) else {
+                continue;
+            };
+            let Some(id) = token.get("id").and_then(serde_json::Value::as_i64) else {
+                continue;
+            };
+            if content.starts_with("<|") && content.ends_with("|>") {
                 skip_ids.insert(id);
             }
-            specials.insert(token.content, id);
+            specials.insert(content.to_string(), id);
         }
         Ok(Self {
             tokenizer,

@@ -23,8 +23,7 @@ impl UnigramTokenizer {
     }
 
     pub fn from_json_str(raw: &str) -> Result<Self, String> {
-        let tokenizer = tokenizers::from_str(raw)
-            .map_err(|err| format!("Ошибка загрузки tokenizer.json: {err}"))?;
+        let tokenizer = parse_tokenizer(raw)?;
         Self::from_tokenizer(tokenizer)
     }
 
@@ -144,6 +143,28 @@ pub(crate) fn model_kind(model: &Model) -> &'static str {
         Model::Unigram(_) => "Unigram",
         _ => "неизвестный",
     }
+}
+
+pub(crate) fn parse_tokenizer(raw: &str) -> Result<Tokenizer, String> {
+    let value: serde_json::Value =
+        serde_json::from_str(raw).map_err(|err| format!("tokenizer.json: {err}"))?;
+    tokenizer_from_value(value)
+}
+
+pub(crate) fn tokenizer_from_value(mut value: serde_json::Value) -> Result<Tokenizer, String> {
+    if let Some(added) = value
+        .get_mut("added_tokens")
+        .and_then(serde_json::Value::as_array_mut)
+    {
+        added.retain(|token| {
+            token
+                .get("special")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(true)
+        });
+    }
+    let body = serde_json::to_string(&value).map_err(|err| format!("tokenizer.json: {err}"))?;
+    tokenizers::from_str(&body).map_err(|err| format!("tokenizer.json: {err}"))
 }
 
 pub(crate) fn encode_text_ids(tokenizer: &Tokenizer, text: &str) -> Vec<i64> {

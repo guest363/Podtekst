@@ -280,24 +280,21 @@ impl CoreAudioCapture {
                 let _ = AudioComponentInstanceDispose(unit);
             }
         }
-        let mut drain = |samples: &[f32]| {
+        while let Ok(samples) = self.rx.try_recv() {
             if samples.is_empty() {
-                return;
+                continue;
             }
             let out: &[f32] = match resampler.as_mut() {
                 Some(r) => {
-                    r.push_into(samples, &mut resampled);
+                    r.push_into(&samples, &mut resampled);
                     &resampled
                 }
-                None => samples,
+                None => &samples,
             };
             if !out.is_empty() {
                 level.update(out);
                 let _ = writer.write_samples(out);
             }
-        };
-        while let Ok(samples) = self.rx.try_recv() {
-            drain(&samples);
         }
         if let Some(r) = resampler.as_mut() {
             r.flush_into(&mut resampled);
@@ -306,7 +303,6 @@ impl CoreAudioCapture {
                 let _ = writer.write_samples(&resampled);
             }
         }
-        drop(drain);
         let _ = writer.flush();
         if let Some(e) = io_error {
             eprintln!("Ошибка диска при записи звука: {e}");

@@ -142,8 +142,8 @@ pub fn start(device: &str, path: &Path, rate: u32) -> Result<CaptureStream> {
     };
     let raw_for_thread = raw.clone();
     let log_for_thread = log.clone();
-    let path = path.to_path_buf();
-    let stream = CaptureStream::spawn(path, move |_path, level, stop| {
+    let path_for_thread = path.to_path_buf();
+    let stream = CaptureStream::spawn(path_for_thread, move |_path, level, stop| {
         let mut writer = writer;
         // Дескриптор держим открытым: переоткрытие — это 10 системных вызовов в секунду.
         let mut tail: Option<(std::fs::File, u64)> = None;
@@ -170,6 +170,7 @@ pub fn start(device: &str, path: &Path, rate: u32) -> Result<CaptureStream> {
         let _ = std::fs::remove_file(&log_for_thread);
     });
     if stream.is_err() {
+        let _ = std::fs::remove_file(path);
         let _ = std::fs::remove_file(&raw);
         let _ = std::fs::remove_file(&log);
     }

@@ -132,17 +132,19 @@ fn remove_person_from_one_pack(name: &str, pack_id: &str) -> bool {
         }
     };
     let mut files = vec![pack_voiceprint_file(pack_id)];
+    let mut ext_removed = false;
     if pack_id == "default" {
         files.push(app_data_dir().join("voiceprints.json"));
         let mut ext = load_external_people();
         let before = ext.len();
         ext.retain(|p| !same_name(p.get("name").and_then(|x| x.as_str()).unwrap_or(""), name));
         if ext.len() != before {
+            ext_removed = true;
             save_external_people(&ext);
         }
     }
     let vp_found = delete_voiceprint_files(name, files);
-    removed || vp_found
+    removed || vp_found || ext_removed
 }
 
 pub(crate) fn resolve_target_pack(name: &str, preferred_pack_id: Option<&str>) -> String {

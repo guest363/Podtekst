@@ -289,6 +289,8 @@ pub fn run_tauri_window(state: Arc<Mutex<RecordingState>>, http_port: u16, visib
             }
         })
         .setup(move |app| {
+            #[cfg(target_os = "macos")]
+            crate::http::export_dialog::set_native_ui_available();
             // HTTP-сервер стартует раньше окна: отдаём ему handle для самообновления.
             crate::http::update::set_app(app.handle().clone());
 

@@ -5,7 +5,7 @@ use serde::Deserialize;
 use tokenizers::pipeline::Model;
 use tokenizers::Tokenizer;
 
-use super::unigram::{encode_text_ids, model_kind, UnigramTokenizer};
+use super::unigram::{encode_text_ids, model_kind, parse_tokenizer, UnigramTokenizer};
 
 #[derive(Deserialize)]
 struct TokenizerHeader {
@@ -41,8 +41,7 @@ impl TextTokenizer {
     }
 
     pub fn from_json_str(raw: &str) -> Result<Self, String> {
-        let tokenizer = tokenizers::from_str(raw)
-            .map_err(|err| format!("Ошибка загрузки tokenizer.json: {err}"))?;
+        let tokenizer = parse_tokenizer(raw)?;
         match model_kind(tokenizer.get_model()) {
             "Unigram" => UnigramTokenizer::from_tokenizer(tokenizer).map(Self::Unigram),
             "BPE" => {
@@ -102,8 +101,7 @@ pub struct BpeTokenizer {
 impl BpeTokenizer {
     pub fn from_json_str(raw: &str) -> Result<Self, String> {
         let (model_unk, has_post_processor) = parse_header(raw);
-        let tokenizer = tokenizers::from_str(raw)
-            .map_err(|err| format!("Ошибка загрузки tokenizer.json: {err}"))?;
+        let tokenizer = parse_tokenizer(raw)?;
         Self::from_tokenizer(tokenizer, model_unk.as_deref(), has_post_processor)
     }
 

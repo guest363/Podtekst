@@ -63,15 +63,9 @@ pub fn run(
     let preset = &preset_owned;
     let rev = source.rev.clone();
     let hotwords = crate::config::effective_hotwords();
-    let transcript_owned = if hotwords.is_empty() {
-        std::borrow::Cow::Borrowed(raw_transcript)
-    } else {
-        std::borrow::Cow::Owned(mr_summarize::text::respell_transcript_with_hotwords(
-            raw_transcript,
-            &hotwords,
-        ))
-    };
-    let transcript = transcript_owned.as_ref();
+    let transcript_owned =
+        mr_summarize::text::respell_transcript_with_hotwords(raw_transcript, &hotwords);
+    let transcript = &transcript_owned;
     let respelled_rev = if hotwords.is_empty() {
         rev.clone()
     } else {

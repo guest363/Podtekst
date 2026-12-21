@@ -246,6 +246,17 @@ fn recover_one(dir: &Path, stem: &str) -> Result<u64, String> {
         if count == 0 {
             break;
         }
+        let mic_live = mic_block
+            .samples
+            .iter()
+            .fold(0.0f32, |a, &s| a.max(s.abs()))
+            >= 1e-5;
+        let sys_live = has_sys
+            && sys_block
+                .samples
+                .iter()
+                .fold(0.0f32, |a, &s| a.max(s.abs()))
+                >= 1e-5;
         for index in 0..count {
             let mic_sample = mic_block.samples.get(index).copied().unwrap_or(0.0);
             let sys_sample = if has_sys {
@@ -254,10 +265,10 @@ fn recover_one(dir: &Path, stem: &str) -> Result<u64, String> {
                 0.0
             };
             if mix {
-                let sample = if has_sys {
-                    (mic_sample + sys_sample) * 0.5
-                } else {
-                    mic_sample
+                let sample = match (mic_live, sys_live) {
+                    (true, true) => (mic_sample + sys_sample) * 0.5,
+                    (false, true) => sys_sample,
+                    _ => mic_sample,
                 };
                 writer
                     .write_sample(pcm(sample))
@@ -284,6 +295,7 @@ fn recover_one(dir: &Path, stem: &str) -> Result<u64, String> {
         let _ = std::fs::remove_file(&tmp);
         let _ = std::fs::remove_file(&mic_path);
         let _ = std::fs::remove_file(&sys_path);
+        let _ = std::fs::remove_file(dir.join(format!(".{stem}.mode")));
         return Ok(0);
     }
     if std::fs::rename(&tmp, &out).is_err() {
@@ -391,12 +403,13 @@ static LIFECYCLE_SNAPSHOT: Mutex<Option<RecordingState>> = Mutex::new(None);
 /// Состояние записи с учётом идущего lifecycle: читатели не должны видеть
 /// пустой `Default`, пока открываются устройства или финализируется WAV.
 pub(crate) fn effective_state(state: &Arc<Mutex<RecordingState>>) -> RecordingState {
+    let mut current = state.lock().unwrap_or_else(|e| e.into_inner()).clone();
     if let Ok(snapshot) = LIFECYCLE_SNAPSHOT.lock() {
-        if let Some(current) = snapshot.as_ref() {
-            return current.clone();
+        if let Some(snapshot) = snapshot.as_ref() {
+            current = snapshot.clone();
         }
     }
-    state.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    current
 }
 
 fn publish_lifecycle_state(st: &RecordingState) {
@@ -466,10 +479,12 @@ struct StateSlot<'a> {
 impl Drop for StateSlot<'_> {
     fn drop(&mut self) {
         let taken = std::mem::take(&mut self.taken);
-        *self.state.lock().unwrap_or_else(|e| e.into_inner()) = taken;
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = taken;
         if let Ok(mut snapshot) = LIFECYCLE_SNAPSHOT.lock() {
             *snapshot = None;
         }
+        drop(guard);
         LIFECYCLE_IN_FLIGHT.store(false, Ordering::SeqCst);
     }
 }

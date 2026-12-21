@@ -506,7 +506,7 @@ pub fn install() -> Result<(), ApiError> {
     });
     drop(guard);
     // Повторная проверка после публикации флага исключает гонку с одновременным job::generate.
-    if super::is_active() {
+    if super::is_active() || super::qa::is_active() {
         *INSTALL.lock().unwrap_or_else(|e| e.into_inner()) = None;
         return Err(ApiError::new(
             409,
@@ -746,12 +746,6 @@ fn install_worker(pack: &Pack, cancel: &AtomicBool) -> Result<(), InstallError> 
     set_last_integrated(integrated);
     stage(97, "Устанавливаю…");
     let final_library = dir.join(&pack.library);
-    if final_library.exists() {
-        std::fs::remove_file(&final_library).map_err(|e| {
-            cleanup_staging();
-            InstallError::Io(e.to_string())
-        })?;
-    }
     std::fs::rename(&staged, &final_library).map_err(|e| {
         cleanup_staging();
         InstallError::Io(e.to_string())

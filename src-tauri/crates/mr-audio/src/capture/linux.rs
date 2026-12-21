@@ -168,9 +168,9 @@ fn spawn_pulse(
     handle: pulse::StreamHandle,
     path: std::path::PathBuf,
 ) -> Result<CaptureStream> {
+    let mut handle = PulseHandle::new(lib, handle);
     let mut writer = RawWriter::create(&path)
         .map_err(|e| AudioError::Record(format!("не создан файл записи: {e}")))?;
-    let mut handle = PulseHandle::new(lib, handle);
     let stream = CaptureStream::spawn(path.clone(), move |_path, level, stop| {
         let mut io_error: Option<std::io::Error> = None;
         let mut buf = vec![0u8; 1024];

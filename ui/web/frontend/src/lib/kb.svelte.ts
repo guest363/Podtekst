@@ -201,6 +201,10 @@ const startStatusPoll = (): void => {
 
 export const stopStatusPoll = (): void => {
   statusWatch += 1
+  clearStatusPoll()
+}
+
+const clearStatusPoll = (): void => {
   if (statusPollTimer !== null) {
     clearInterval(statusPollTimer)
     statusPollTimer = null
@@ -221,7 +225,7 @@ const pollKbStatus = async (): Promise<void> => {
     if (kbState.status?.indexing) {
       if (statusPollTimer === null) return
     } else if (!kbState.reindexing) {
-      stopStatusPoll()
+      clearStatusPoll()
     }
   } catch {
     // статус обновится при следующем запросе
@@ -237,7 +241,7 @@ export const loadKbStatus = async (): Promise<void> => {
     if (kbState.status?.indexing) {
       startStatusPoll()
     } else if (!kbState.reindexing) {
-      stopStatusPoll()
+      clearStatusPoll()
     }
   } catch {
     // статус обновится при следующем запросе
@@ -260,7 +264,7 @@ export const reindexKb = async (): Promise<void> => {
     // тихий сбой: статус останется прежним
   } finally {
     kbState.reindexing = false
-    if (watch === statusWatch && !kbState.status?.indexing) stopStatusPoll()
+    if (watch === statusWatch && !kbState.status?.indexing) clearStatusPoll()
   }
 }
 

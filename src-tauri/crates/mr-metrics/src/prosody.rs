@@ -131,8 +131,9 @@ fn analyze_turn(samples: &[f32], acc: &mut Acc) {
         db.push(db_of(&decimated[offset..offset + FRAME]));
         offset += HOP;
     }
-    db.sort_by(f64::total_cmp);
-    let Some(noise) = percentile_sorted(&db, 0.1) else {
+    let mut sorted_db = db.clone();
+    sorted_db.sort_by(f64::total_cmp);
+    let Some(noise) = percentile_sorted(&sorted_db, 0.1) else {
         return;
     };
     let threshold = (noise + 10.0).clamp(-55.0, -30.0);

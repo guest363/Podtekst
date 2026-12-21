@@ -48,13 +48,21 @@ fn rename_no_replace(from: &Path, to: &Path) -> std::io::Result<()> {
                     | std::io::ErrorKind::PermissionDenied
             ) =>
         {
-            if to.exists() {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::AlreadyExists,
-                    "файл уже существует",
-                ));
+            let mut src = std::fs::File::open(from)?;
+            let mut dst = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(to)?;
+            let copied = std::io::copy(&mut src, &mut dst)
+                .and_then(|_| dst.sync_all())
+                .and_then(|_| std::fs::set_permissions(to, src.metadata()?.permissions()));
+            drop(dst);
+            drop(src);
+            if let Err(error) = copied {
+                let _ = std::fs::remove_file(to);
+                return Err(error);
             }
-            std::fs::rename(from, to)
+            std::fs::remove_file(from)
         }
         Err(error) => Err(error),
     }

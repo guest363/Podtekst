@@ -58,7 +58,21 @@ fn dialog_backend_available() -> bool {
     session_bus && portal_service_in_data_dirs(&data_dirs)
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(target_os = "macos")]
+static NATIVE_UI_AVAILABLE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(target_os = "macos")]
+pub(crate) fn set_native_ui_available() {
+    NATIVE_UI_AVAILABLE.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+#[cfg(target_os = "macos")]
+fn dialog_backend_available() -> bool {
+    NATIVE_UI_AVAILABLE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 fn dialog_backend_available() -> bool {
     true
 }
