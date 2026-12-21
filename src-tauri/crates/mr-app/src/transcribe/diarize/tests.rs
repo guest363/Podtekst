@@ -15,7 +15,8 @@ use super::reconcile::{
 };
 use super::segments::{
     fill_labels_by_time, fill_unit_labels_by_time, group_segments, merge_quiet_short_with_evidence,
-    merge_tiny_clusters, promote_unmatched_utterances, promoted_utterances, smooth_labels_mono,
+    merge_tiny_clusters, promote_unmatched_utterances, promoted_utterances, short_unit_matches,
+    smooth_labels_mono,
 };
 use super::split::{
     local_region, speaker_change_cuts, split_at_pauses, split_by_word_pauses,
@@ -2048,4 +2049,55 @@ fn post_assign_merge_consolidates_duplicates_and_respects_bimodal_separation() {
         1,
     );
     assert_eq!(clone_sim[&2], 0);
+}
+
+#[test]
+fn short_unit_assignment_requires_margin() {
+    assert!(!short_unit_matches(0.45, 0.43, 0.6));
+    assert!(short_unit_matches(0.50, 0.449999, 0.6));
+    assert!(!short_unit_matches(0.50, 0.450001, 0.6));
+    assert!(short_unit_matches(0.45, 0.30, 0.6));
+    assert!(!short_unit_matches(0.35, 0.10, 0.6));
+    assert!(short_unit_matches(0.40, f64::NEG_INFINITY, 0.6));
+    assert!(short_unit_matches(0.55, 0.54, 0.6));
+    assert!(short_unit_matches(0.45, 0.44, 1.0));
+}
+
+#[test]
+fn promote_short_fragment_requires_margin() {
+    let ambiguous_units = vec![
+        acoust_unit(0, 0.0, 2.0, cos_vec(0.45)),
+        acoust_unit(1, 3.0, 5.0, cos_vec(0.43)),
+        acoust_unit(2, 10.0, 10.9, vec![1.0, 0.0]),
+    ];
+    let mut labels = HashMap::from([(0usize, 0usize), (1usize, 1usize)]);
+    let mut next = 2usize;
+    assert!(promote_unmatched_utterances(
+        &ambiguous_units,
+        &mut labels,
+        &mut next,
+        0,
+        SpeechSupport::default(),
+        None
+    )
+    .is_empty());
+    assert!(!labels.contains_key(&2));
+
+    let clear_units = vec![
+        acoust_unit(0, 0.0, 2.0, cos_vec(0.45)),
+        acoust_unit(1, 3.0, 5.0, cos_vec(0.30)),
+        acoust_unit(2, 10.0, 10.9, vec![1.0, 0.0]),
+    ];
+    let mut clear_labels = HashMap::from([(0usize, 0usize), (1usize, 1usize)]);
+    let mut clear_next = 2usize;
+    assert!(promote_unmatched_utterances(
+        &clear_units,
+        &mut clear_labels,
+        &mut clear_next,
+        0,
+        SpeechSupport::default(),
+        None
+    )
+    .is_empty());
+    assert_eq!(clear_labels.get(&2), Some(&0));
 }

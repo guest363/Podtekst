@@ -198,6 +198,26 @@ pub(crate) fn short_join_threshold(dur: f64) -> f64 {
     MIN + SPAN * ((dur - 0.4) / 0.8).clamp(0.0, 1.0)
 }
 
+/// Слабый короткий юнит без отрыва от второго кластера — шумный эмбеддинг:
+/// метку берёт сосед по времени, а не случайный лидер.
+pub(crate) const SHORT_ASSIGN_MIN_MARGIN: f64 = 0.05;
+const SHORT_ASSIGN_MAX_DUR: f64 = 1.0;
+
+pub(crate) fn short_unit_matches(best: f64, second: f64, dur: f64) -> bool {
+    if best < short_join_threshold(dur) {
+        return false;
+    }
+    if dur >= SHORT_ASSIGN_MAX_DUR || best >= mr_ml::SINGLE_PROFILE_THRESHOLD {
+        return true;
+    }
+    let margin = if second.is_finite() {
+        best - second
+    } else {
+        best
+    };
+    margin >= SHORT_ASSIGN_MIN_MARGIN
+}
+
 /// Кластеры короче 2% речи — обычно шумные короткие эмбеддинги. Клеим их
 /// к ближайшему крупному голосу (косинус ≥ 0.45), а непохожие оставляем:
 /// это может быть третий человек, сказавший пару слов.

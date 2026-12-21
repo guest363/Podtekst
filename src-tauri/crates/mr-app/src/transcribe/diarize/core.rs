@@ -9,7 +9,7 @@ use super::profiles::{eligible_clusters, empty_match, pick_samples, reassign_sho
 use super::segments::{
     constraint_retry_needed, fallback_info, fill_labels_by_time, fill_unit_labels_by_time,
     log_cluster_summary, merge_tiny_clusters, promote_unmatched_utterances, promoted_utterances,
-    short_join_threshold, smooth_labels_mono,
+    short_join_threshold, short_unit_matches, smooth_labels_mono,
 };
 use super::{acoustic_units, coverage, diagnostics, turn_anchors};
 use super::{
@@ -610,6 +610,7 @@ pub(crate) fn diarize_channel(
             .map(|(_, score)| score)
             .unwrap_or(f64::NEG_INFINITY);
         let threshold = short_join_threshold(unit.dur);
+        let matched = short_unit_matches(best_score, second_score, unit.dur);
         log::debug!(
             target: "diar",
             ch = ch,
@@ -619,10 +620,10 @@ pub(crate) fn diarize_channel(
             top2_sim = if second_score.is_finite() { second_score } else { 0.0 },
             margin = if second_score.is_finite() { best_score - second_score } else { best_score },
             threshold = threshold,
-            matched = best_score >= threshold;
+            matched = matched;
             "ev=diar.assign"
         );
-        if best_score >= threshold {
+        if matched {
             unit_label.insert(index, best_label);
             if experiment.centroids == Centroids::Online {
                 unit_centroids = recompute_units(&unit_label);

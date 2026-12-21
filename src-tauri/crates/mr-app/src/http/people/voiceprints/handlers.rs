@@ -51,8 +51,9 @@ pub(crate) fn handle_voiceprint_save(request: tiny_http::Request, body: serde_js
     #[allow(unused_mut)]
     let mut extracted_f0: Option<f64> = None;
     #[cfg(feature = "onnx")]
-    if emb.is_empty() && !audio_file.is_empty() {
-        if crate::transcribe::is_transcribe_running() {
+    if !audio_file.is_empty() {
+        let need_embedding = emb.is_empty();
+        if need_embedding && crate::transcribe::is_transcribe_running() {
             json_response(
                 request,
                 json!({"ok": false, "error": "Дождитесь окончания расшифровки"}),
@@ -67,7 +68,9 @@ pub(crate) fn handle_voiceprint_save(request: tiny_http::Request, body: serde_js
             } else {
                 save_dir().join(audio_p)
             };
-            if inside_save_dir(&full_p) {
+            if inside_save_dir(&full_p)
+                && (need_embedding || !crate::transcribe::is_transcribe_running())
+            {
                 let channel_i32 = sample_channel.map(|c| c as i32);
                 match crate::transcribe::extract_utterance_embedding(
                     &full_p,
@@ -76,14 +79,21 @@ pub(crate) fn handle_voiceprint_save(request: tiny_http::Request, body: serde_js
                     channel_i32,
                 ) {
                     Ok(extracted) => {
-                        emb = extracted.embedding;
-                        extracted_quality = Some(extracted.quality);
-                        extracted_f0 = extracted.f0_median_hz;
+                        let (quality, f0) = apply_extracted_voiceprint(
+                            &mut emb,
+                            need_embedding,
+                            extracted.embedding,
+                            extracted.quality,
+                            extracted.f0_median_hz,
+                        );
+                        extracted_quality = quality;
+                        extracted_f0 = f0;
                     }
-                    Err(error) => {
+                    Err(error) if need_embedding => {
                         json_response(request, json!({"ok": false, "error": error}), 422);
                         return;
                     }
+                    Err(_) => {}
                 }
             }
         }
@@ -165,6 +175,20 @@ pub(crate) fn handle_voiceprint_save(request: tiny_http::Request, body: serde_js
         }
     }
     json_response(request, payload, 200);
+}
+
+#[cfg(feature = "onnx")]
+fn apply_extracted_voiceprint(
+    emb: &mut Vec<f64>,
+    need_embedding: bool,
+    extracted_embedding: Vec<f64>,
+    quality: f64,
+    f0_median_hz: Option<f64>,
+) -> (Option<f64>, Option<f64>) {
+    if need_embedding {
+        *emb = extracted_embedding;
+    }
+    (Some(quality), f0_median_hz)
 }
 
 #[cfg(not(feature = "onnx"))]
@@ -381,4 +405,25 @@ pub(crate) fn delete_voiceprint_internal(name: &str, audio_file: Option<&str>) -
         }
     }
     found
+}
+
+#[cfg(all(test, feature = "onnx"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extracted_metadata_is_kept_with_supplied_embedding() {
+        let mut emb = vec![0.25, 0.75];
+        let (quality, f0) =
+            apply_extracted_voiceprint(&mut emb, false, vec![9.0, 9.0], 0.8, Some(123.4));
+        assert_eq!(emb, vec![0.25, 0.75]);
+        assert_eq!(quality, Some(0.8));
+        assert_eq!(f0, Some(123.4));
+
+        let mut empty = Vec::new();
+        let (quality, f0) = apply_extracted_voiceprint(&mut empty, true, vec![9.0, 9.0], 0.7, None);
+        assert_eq!(empty, vec![9.0, 9.0]);
+        assert_eq!(quality, Some(0.7));
+        assert_eq!(f0, None);
+    }
 }

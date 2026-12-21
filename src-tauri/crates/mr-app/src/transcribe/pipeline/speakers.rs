@@ -1,5 +1,5 @@
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::Instant;
 
 use mr_ml::onnx::segmentation::{Segmentation, SegmentationModel};
@@ -239,6 +239,8 @@ pub(super) fn run(input: Input<'_>) -> (Vec<SpeakerInfo>, Vec<Utterance>, Vec<St
                 channel_vad.get(ch).map(Vec::as_slice),
                 models.embed.as_mut(),
             );
+        } else {
+            super::super::turn_refine::align_channel_turns(&mut document, &voice_runs);
         }
         // После слияния в первичного спикера карточка ch1 лишь дублировала бы его имя:
         // общая статистика и так считается по имени реплики.
@@ -332,6 +334,8 @@ pub(super) fn run(input: Input<'_>) -> (Vec<SpeakerInfo>, Vec<Utterance>, Vec<St
     }
     stage_end("diar", diar_stage);
     diarize::refresh_speaker_stats(&mut speakers_info, &merged);
+    gate_unconfirmed_packs(&mut speakers_info, &mut merged);
+    diarize::refresh_speaker_stats(&mut speakers_info, &merged);
     if cfg!(debug_assertions) {
         let speaker_summary: Vec<serde_json::Value> = speakers_info
             .iter()
@@ -393,6 +397,159 @@ fn extend_last_to_source_end(document: &mut [Utterance], source_utts: &[Utteranc
     if source_end > last.end && source_end - last.end <= f64::from(super::SEGMENT_GAP_SEC) {
         last.end = source_end;
     }
+}
+
+// Калибровка на реальных записях: ложные кросс-пакетные совпадения ≤ 0.613,
+// сильные личные/судебные ≥ 0.728; 2 с — MIN_NAMED_CLEAN_SEC, 1.5 с — MIN_VERIFY_SEC.
+const PACK_TRUST_SIM: f64 = 0.65;
+const PACK_TRUST_SEC: f64 = 2.0;
+const PACK_SHORT_TRUST_SIM: f64 = 0.85;
+const PACK_SHORT_TRUST_SEC: f64 = 1.5;
+const PACK_CORROBORATE_SIM: f64 = 0.55;
+const PACK_CORROBORATE_SEC: f64 = 2.0;
+const PACK_CORROBORATE_NAMES: usize = 2;
+const PACK_CORROBORATE_TOTAL_SEC: f64 = 30.0;
+
+fn pack_is_confirmed(infos: &[SpeakerInfo], pack_id: &str) -> bool {
+    let cards: Vec<&SpeakerInfo> = infos
+        .iter()
+        .filter(|info| info.matched && info.matched_pack_id.as_deref() == Some(pack_id))
+        .collect();
+    if cards
+        .iter()
+        .any(|card| card.similarity >= PACK_TRUST_SIM && card.total_speech_sec >= PACK_TRUST_SEC)
+    {
+        return true;
+    }
+    if cards.iter().any(|card| {
+        card.similarity >= PACK_SHORT_TRUST_SIM && card.total_speech_sec >= PACK_SHORT_TRUST_SEC
+    }) {
+        return true;
+    }
+    let total_speech: f64 = cards
+        .iter()
+        .map(|card| card.total_speech_sec.max(0.0))
+        .sum();
+    let mut corroborating: HashSet<&str> = HashSet::new();
+    for card in &cards {
+        if card.similarity >= PACK_CORROBORATE_SIM && card.total_speech_sec >= PACK_CORROBORATE_SEC
+        {
+            corroborating.insert(card.name.as_str());
+        }
+    }
+    corroborating.len() >= PACK_CORROBORATE_NAMES && total_speech >= PACK_CORROBORATE_TOTAL_SEC
+}
+
+/// Пакет с доменом записи должен подтвердиться сильным голосом в самой записи:
+/// иначе слабое совпадение из чужого пакета становится именем в рабочей встрече.
+fn gate_unconfirmed_packs(infos: &mut [SpeakerInfo], utterances: &mut [Utterance]) {
+    let untrusted_packs: HashSet<String> = infos
+        .iter()
+        .filter(|info| info.matched)
+        .filter_map(|info| info.matched_pack_id.as_deref())
+        .filter(|pack_id| !pack_id.is_empty() && *pack_id != "default")
+        .filter(|pack_id| !pack_is_confirmed(infos, pack_id))
+        .map(str::to_string)
+        .collect();
+    if untrusted_packs.is_empty() {
+        return;
+    }
+    let mut name_counts: HashMap<String, usize> = HashMap::new();
+    let mut key_counts: HashMap<(String, Option<i32>), usize> = HashMap::new();
+    for info in infos.iter() {
+        *name_counts.entry(info.name.clone()).or_default() += 1;
+        *key_counts
+            .entry((info.name.clone(), info.channel))
+            .or_default() += 1;
+    }
+    let demote: Vec<usize> = infos
+        .iter()
+        .enumerate()
+        .filter_map(|(index, info)| {
+            if !info.matched {
+                return None;
+            }
+            let pack_id = info.matched_pack_id.as_deref()?;
+            if pack_id.is_empty()
+                || pack_id == "default"
+                || !untrusted_packs.contains(pack_id)
+                || key_counts
+                    .get(&(info.name.clone(), info.channel))
+                    .copied()
+                    .unwrap_or(0)
+                    > 1
+            {
+                return None;
+            }
+            Some(index)
+        })
+        .collect();
+    if demote.is_empty() {
+        return;
+    }
+    let speech_sec: f64 = demote
+        .iter()
+        .map(|&index| infos[index].total_speech_sec.max(0.0))
+        .sum();
+    let mut used: HashSet<String> = infos
+        .iter()
+        .flat_map(|info| {
+            let mut names = vec![info.name.clone()];
+            names.extend(info.matched_name.iter().cloned());
+            names.extend(info.candidates.iter().map(|(name, _)| name.clone()));
+            names
+        })
+        .collect();
+    let mut name_map: HashMap<String, String> = HashMap::new();
+    let mut channel_map: HashMap<(String, Option<i32>), String> = HashMap::new();
+    for &index in &demote {
+        let old_name = infos[index].name.clone();
+        let channel = infos[index].channel;
+        let prefix = if channel == Some(0) {
+            "Участник"
+        } else {
+            "Собеседник"
+        };
+        let mut n = 1usize;
+        let anon = loop {
+            let candidate = format!("{prefix} {n}");
+            if !used.contains(&candidate) {
+                used.insert(candidate.clone());
+                break candidate;
+            }
+            n += 1;
+        };
+        if name_counts.get(&old_name).copied().unwrap_or(0) == 1 {
+            name_map.insert(old_name, anon.clone());
+        } else {
+            channel_map.insert((old_name, channel), anon.clone());
+        }
+        let info = &mut infos[index];
+        info.name = anon.clone();
+        info.id = match info.channel {
+            Some(ch) => format!("spk_ch{ch}_{anon}"),
+            None => format!("spk_{anon}"),
+        };
+        info.matched = false;
+        info.matched_name = None;
+        info.matched_pack_id = None;
+        info.matched_pack_name = None;
+    }
+    for utterance in utterances.iter_mut() {
+        if let Some(anon) = name_map.get(&utterance.speaker) {
+            utterance.speaker.clone_from(anon);
+        } else if let Some(anon) = channel_map.get(&(utterance.speaker.clone(), utterance.channel))
+        {
+            utterance.speaker.clone_from(anon);
+        }
+    }
+    log::debug!(
+        target: "diar",
+        packs = untrusted_packs.len(),
+        cards = demote.len(),
+        speech_sec = (speech_sec * 10.0).round() / 10.0;
+        "ev=diar.pack_gate"
+    );
 }
 
 /// Пустые VAD-группы участвуют только в диаризации: в документ они не идут.
@@ -523,6 +680,155 @@ mod tests {
         let mut doc_gap = vec![utterance(0.0, 59.8, "хвост")];
         extend_last_to_source_end(&mut doc_gap, &[utterance(0.0, 60.5, "хвост")]);
         assert!((doc_gap[0].end - 59.8).abs() < 1e-9);
+    }
+
+    fn pack_card(name: &str, channel: i32, pack: &str, similarity: f64, sec: f64) -> SpeakerInfo {
+        let mut card = speaker_info(name, Some(channel), true, None);
+        card.matched_name = Some(name.to_string());
+        card.matched_pack_id = Some(pack.to_string());
+        card.matched_pack_name = Some(pack.to_string());
+        card.similarity = similarity;
+        card.total_speech_sec = sec;
+        card.candidates = vec![("Кандидат".to_string(), similarity * 0.8)];
+        card
+    }
+
+    #[test]
+    fn foreign_pack_low_similarity_card_is_demoted() {
+        let mut infos = vec![
+            pack_card("Свой", 1, "default", 0.90, 10.0),
+            pack_card("Чужой", 1, "pack-b", 0.55, 8.0),
+        ];
+        let mut utts = vec![
+            utt(0.0, 2.0, "Свой", Some(1), "раз"),
+            utt(2.0, 4.0, "Чужой", Some(1), "два"),
+        ];
+        gate_unconfirmed_packs(&mut infos, &mut utts);
+        assert_eq!(infos.len(), 2);
+        assert!(infos[0].matched && infos[0].name == "Свой");
+        let demoted = &infos[1];
+        assert!(!demoted.matched);
+        assert!(demoted.matched_name.is_none());
+        assert!(demoted.matched_pack_id.is_none());
+        assert!(demoted.matched_pack_name.is_none());
+        assert!(demoted.name.starts_with("Собеседник "));
+        assert!(!demoted.name.contains("Чужой"));
+        assert_eq!(demoted.id, format!("spk_ch1_{}", demoted.name));
+        assert!(!demoted.id.contains("Чужой"));
+        assert!((demoted.similarity - 0.55).abs() < 1e-9);
+        assert_eq!(demoted.candidates.len(), 1);
+        assert_eq!(demoted.candidates[0].0, "Кандидат");
+        assert!((demoted.candidates[0].1 - 0.44).abs() < 1e-9);
+        assert!(utts.iter().all(|u| u.speaker != "Чужой"));
+        assert_eq!(utts[1].speaker, demoted.name);
+        diarize::refresh_speaker_stats(&mut infos, &utts);
+        assert_eq!(infos[1].utterances_count, 1);
+        assert!((infos[1].total_speech_sec - 2.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn foreign_pack_strong_or_corroborated_card_unlocks_pack() {
+        let mut strong = vec![
+            pack_card("Сильный", 1, "pack-a", 0.73, 386.0),
+            pack_card("Слабый", 1, "pack-a", 0.55, 8.0),
+        ];
+        let mut utts = vec![
+            utt(0.0, 2.0, "Сильный", Some(1), "раз"),
+            utt(2.0, 4.0, "Слабый", Some(1), "два"),
+        ];
+        gate_unconfirmed_packs(&mut strong, &mut utts);
+        assert!(strong.iter().all(|card| card.matched));
+
+        let mut short_strong = vec![
+            pack_card("Длинный", 1, "pack-a", 0.501, 120.0),
+            pack_card("Короткий", 1, "pack-a", 1.0, 1.6),
+        ];
+        gate_unconfirmed_packs(&mut short_strong, &mut utts);
+        assert!(short_strong.iter().all(|card| card.matched));
+
+        let mut corroborated = vec![
+            pack_card("Первый", 1, "pack-a", 0.554, 77.0),
+            pack_card("Второй", 1, "pack-a", 0.578, 64.0),
+        ];
+        gate_unconfirmed_packs(&mut corroborated, &mut utts);
+        assert!(corroborated.iter().all(|card| card.matched));
+
+        let mut single_weak = vec![pack_card("Один", 1, "pack-a", 0.55, 100.0)];
+        gate_unconfirmed_packs(&mut single_weak, &mut utts);
+        assert!(!single_weak[0].matched);
+    }
+
+    #[test]
+    fn demotion_preserves_voice_separation_and_skips_used_names() {
+        let mut infos = vec![
+            pack_card("Чужой1", 1, "pack-a", 0.52, 5.0),
+            pack_card("Чужой2", 0, "pack-a", 0.51, 4.0),
+            speaker_info("Собеседник 1", Some(1), false, None),
+        ];
+        infos[2].matched = false;
+        infos[2].matched_name = None;
+        let mut utts = vec![
+            utt(0.0, 1.0, "Чужой1", Some(1), "раз"),
+            utt(1.0, 2.0, "Чужой2", Some(0), "два"),
+            utt(2.0, 3.0, "Собеседник 1", Some(1), "три"),
+        ];
+        gate_unconfirmed_packs(&mut infos, &mut utts);
+        assert_ne!(infos[0].name, infos[1].name);
+        assert_eq!(infos[0].name, "Собеседник 2");
+        assert_eq!(infos[1].name, "Участник 1");
+        assert_eq!(infos[2].name, "Собеседник 1");
+        assert!(infos[0].id.starts_with("spk_ch1_"));
+        assert!(infos[1].id.starts_with("spk_ch0_"));
+        assert_eq!(utts[0].speaker, "Собеседник 2");
+        assert_eq!(utts[1].speaker, "Участник 1");
+        assert_eq!(utts[2].speaker, "Собеседник 1");
+    }
+
+    #[test]
+    fn demotion_does_not_touch_same_named_card_on_other_channel() {
+        let mut infos = vec![
+            pack_card("Собеседник 1", 1, "pack-a", 0.52, 5.0),
+            speaker_info("Собеседник 1", Some(0), false, None),
+        ];
+        infos[1].matched = false;
+        infos[1].matched_name = None;
+        let mut utts = vec![
+            utt(0.0, 1.0, "Собеседник 1", Some(1), "раз"),
+            utt(1.0, 2.0, "Собеседник 1", Some(0), "два"),
+        ];
+        gate_unconfirmed_packs(&mut infos, &mut utts);
+        assert!(!infos[0].matched);
+        assert_eq!(infos[0].name, "Собеседник 2");
+        assert_eq!(infos[1].name, "Собеседник 1");
+        assert_eq!(utts[0].speaker, "Собеседник 2");
+        assert_eq!(utts[1].speaker, "Собеседник 1");
+    }
+
+    #[test]
+    fn pack_confirmation_thresholds_are_inclusive() {
+        let confirmed = |cards: Vec<SpeakerInfo>| pack_is_confirmed(&cards, "pack-a");
+        assert!(confirmed(vec![pack_card("A", 1, "pack-a", 0.65, 2.0)]));
+        assert!(!confirmed(vec![pack_card("A", 1, "pack-a", 0.6499, 100.0)]));
+        assert!(!confirmed(vec![pack_card("A", 1, "pack-a", 0.65, 1.999)]));
+        assert!(confirmed(vec![pack_card("A", 1, "pack-a", 0.85, 1.5)]));
+        assert!(!confirmed(vec![pack_card("A", 1, "pack-a", 0.8499, 1.5)]));
+        assert!(!confirmed(vec![pack_card("A", 1, "pack-a", 0.85, 1.499)]));
+        assert!(confirmed(vec![
+            pack_card("A", 1, "pack-a", 0.55, 15.0),
+            pack_card("B", 1, "pack-a", 0.55, 15.0),
+        ]));
+        assert!(!confirmed(vec![
+            pack_card("A", 1, "pack-a", 0.55, 15.0),
+            pack_card("B", 1, "pack-a", 0.55, 14.9),
+        ]));
+        assert!(!confirmed(vec![
+            pack_card("A", 1, "pack-a", 0.5499, 15.0),
+            pack_card("B", 1, "pack-a", 0.55, 15.0),
+        ]));
+        assert!(!confirmed(vec![
+            pack_card("A", 1, "pack-a", 0.55, 15.0),
+            pack_card("A", 0, "pack-a", 0.55, 15.0),
+        ]));
     }
 
     #[test]

@@ -7,6 +7,7 @@ use crate::transcribe::echo::{segment_profile, EchoEvidence};
 use crate::transcribe::{SpeakerInfo, Utterance};
 
 use super::super::AcoustUnit;
+use super::merge::SHORT_ASSIGN_MIN_MARGIN;
 
 /// Минимальная доля чисто локальных кадров при сильном эхе: без порога
 /// остаточное эхо на микрофоне порождает фиктивные кластеры «Участник N».
@@ -195,18 +196,32 @@ pub(in crate::transcribe::diarize) fn promote_unmatched_utterances(
             continue;
         }
         let centroid = units_centroid(units, &indices);
-        if let Some((best_label, best_sim)) = existing
+        let mut ranked: Vec<(usize, f64)> = existing
             .iter()
             .map(|(label, candidate)| (*label, mr_ml::cosine_similarity(&centroid, candidate)))
-            .max_by(|a, b| a.1.total_cmp(&b.1).then_with(|| b.0.cmp(&a.0)))
-        {
+            .collect();
+        ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        if let Some(&(best_label, best_sim)) = ranked.first() {
+            let second = ranked.get(1).map_or(f64::NEG_INFINITY, |card| card.1);
+            let margin = if second.is_finite() {
+                best_sim - second
+            } else {
+                best_sim
+            };
             // Короткий (< 2 с) фрагмент уже отвергнут coverage: при сходстве ≥ 0.30
             // он не «явно чужой голос» и возвращается к top-1 кластеру, а не плодит
             // фантомного собеседника на тихих/дальних репликах.
-            if (clean < super::super::coverage::MIN_CLUSTER_SEC
-                && best_sim >= crate::transcribe::speaker_assignment::PROMOTED_OVERRIDE_MIN_SIM)
-                || best_sim >= mr_ml::SAME_SPEAKER_MERGE_SIM
+            if clean < super::super::coverage::MIN_CLUSTER_SEC
+                && best_sim >= crate::transcribe::speaker_assignment::PROMOTED_OVERRIDE_MIN_SIM
             {
+                if best_sim >= mr_ml::SAME_SPEAKER_MERGE_SIM || margin >= SHORT_ASSIGN_MIN_MARGIN {
+                    for index in indices {
+                        label_of.insert(index, best_label);
+                    }
+                }
+                continue;
+            }
+            if best_sim >= mr_ml::SAME_SPEAKER_MERGE_SIM {
                 for index in indices {
                     label_of.insert(index, best_label);
                 }

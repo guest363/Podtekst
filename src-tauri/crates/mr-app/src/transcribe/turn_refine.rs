@@ -16,6 +16,9 @@ const SHORT_MAX_SEC: f64 = 2.5;
 const LONG_PAUSE_BREAK_SEC: f64 = 0.70;
 const CLOSING_SEAM_MAX_SEC: f64 = 0.25;
 const CLOSING_SEAM_LONG_PAUSE_MAX_SEC: f64 = 0.35;
+const PUSH_OPENING_TAIL_SEAM_MAX_SEC: f64 = 0.25;
+const SHORT_LEFT_MAX_SEC: f64 = 1.0;
+const SHORT_LEFT_SEAM_MAX_SEC: f64 = 0.30;
 const RAW_SHORT_FALLBACK_MAX_SEC: f64 = 0.85;
 const BOUNDARY_MARGIN: f64 = 0.07;
 const INTERIOR_MARGIN: f64 = 0.10;
@@ -59,15 +62,31 @@ pub(super) fn refine_channel_turns(
     align_switch_boundaries(utterances, voice_runs);
 }
 
+pub(super) fn align_channel_turns(utterances: &mut Vec<Utterance>, voice_runs: &[Utterance]) {
+    if !utterances.is_empty() {
+        align_switch_boundaries(utterances, voice_runs);
+    }
+}
+
+fn ends_terminal(word: &str) -> bool {
+    word.trim_end_matches(['"', '\'', '»', '”', ')', ']'])
+        .ends_with(['.', '!', '?', '…'])
+}
+
 fn is_sentence_break(prev: &str, next: &str) -> bool {
     let t = prev.trim_end_matches(['"', '\'', '»', '”', ')', ']']);
-    t.ends_with(['.', '!', '?', '…']) || (t != "—" && t.ends_with('—')) || next.starts_with('—')
+    ends_terminal(prev) || (t != "—" && t.ends_with('—')) || next.starts_with('—')
 }
 
 fn starts_lowercase(word: &str) -> bool {
     word.chars()
         .find(|c| c.is_alphabetic())
         .is_some_and(char::is_lowercase)
+}
+
+fn starts_continuation(word: &str) -> bool {
+    let trimmed = word.trim_start_matches(['"', '\'', '«', '“']);
+    trimmed.chars().next().is_some_and(|c| c.is_ascii_digit()) || starts_lowercase(trimmed)
 }
 
 fn word_gap(l: &WordConf, r: &WordConf) -> Option<f64> {
@@ -172,49 +191,161 @@ fn can_push_opening_word(left: &Utterance, right: &Utterance, runs: &[&Utterance
             || (prev_gap >= 0.30 && prev_gap > seam + 0.15))
 }
 
+fn can_push_opening_tail(left: &Utterance, right: &Utterance, runs: &[&Utterance]) -> bool {
+    let n = left.words.len();
+    if n < 3 || right.words.is_empty() {
+        return false;
+    }
+    let (before, first, last, next) = (
+        &left.words[n - 3],
+        &left.words[n - 2],
+        &left.words[n - 1],
+        &right.words[0],
+    );
+    if !is_sentence_break(&before.w, &first.w)
+        || is_sentence_break(&first.w, &last.w)
+        || first.w.starts_with('—')
+        || !first.w.ends_with(',')
+        || ends_terminal(&last.w)
+        || !starts_continuation(&next.w)
+        || next.w.starts_with('—')
+    {
+        return false;
+    }
+    if clean_run_owner(first, runs) == Some(left.speaker.as_str())
+        || clean_run_owner(last, runs) == Some(left.speaker.as_str())
+    {
+        return false;
+    }
+    let Some(seam) = word_gap(last, next) else {
+        return false;
+    };
+    seam <= PUSH_OPENING_TAIL_SEAM_MAX_SEC
+}
+
+fn can_move_short_left(left: &Utterance, right: &Utterance) -> bool {
+    if left.words.is_empty()
+        || left.words.len() > 2
+        || right.words.len() < 2
+        || left.end - left.start > SHORT_LEFT_MAX_SEC
+    {
+        return false;
+    }
+    if left
+        .words
+        .iter()
+        .any(|w| ends_terminal(&w.w) || w.w.starts_with('—'))
+    {
+        return false;
+    }
+    let last = left.words.last().expect("непусто");
+    let next = &right.words[0];
+    if next.w.starts_with('—') || !starts_continuation(&next.w) {
+        return false;
+    }
+    let Some(seam) = word_gap(last, next) else {
+        return false;
+    };
+    seam <= SHORT_LEFT_SEAM_MAX_SEC
+}
+
+fn update_left_bounds(left: &mut Utterance) {
+    left.text = join_words(&left.words);
+    if let Some((_, end)) = timed_bounds(&left.words) {
+        left.end = end.max(left.start + 0.01);
+    }
+}
+
+fn update_right_bounds(right: &mut Utterance) {
+    right.text = join_words(&right.words);
+    if let Some((start, _)) = timed_bounds(&right.words) {
+        right.start = start.min((right.end - 0.01).max(0.0));
+    }
+}
+
+enum BoundaryAction {
+    None,
+    Pulled,
+    DroppedRight,
+    Pushed,
+    MergedLeft,
+}
+
 fn align_switch_boundaries(utterances: &mut Vec<Utterance>, voice_runs: &[Utterance]) {
     let mut runs: Vec<&Utterance> = voice_runs
         .iter()
         .filter(|r| !r.speaker.is_empty() && r.end > r.start)
         .collect();
     runs.sort_by(|a, b| a.start.total_cmp(&b.start));
-    let (mut pulled, mut pushed, mut idx) = (0usize, 0usize, 0usize);
+    let (mut pulled, mut pushed, mut merged_left, mut idx) = (0usize, 0usize, 0usize, 0usize);
     while idx + 1 < utterances.len() {
         let next_utt_start = utterances
             .get(idx + 2)
             .and_then(|u| timed_bounds(&u.words).map(|(s, _)| s).or(Some(u.start)));
-        let (ls, rs) = utterances.split_at_mut(idx + 1);
-        let (left, right) = (&mut ls[idx], &mut rs[0]);
-        if left.speaker == right.speaker || left.speaker.is_empty() || right.speaker.is_empty() {
-            idx += 1;
-            continue;
+        let action = {
+            let (ls, rs) = utterances.split_at_mut(idx + 1);
+            let (left, right) = (&mut ls[idx], &mut rs[0]);
+            if left.speaker == right.speaker || left.speaker.is_empty() || right.speaker.is_empty()
+            {
+                BoundaryAction::None
+            } else if can_move_short_left(left, right) {
+                let moved = std::mem::take(&mut left.words);
+                right.words.splice(0..0, moved);
+                update_right_bounds(right);
+                BoundaryAction::MergedLeft
+            } else if can_pull_closing_word(left, right, next_utt_start, &runs) {
+                left.words.push(right.words.remove(0));
+                update_left_bounds(left);
+                if right.words.is_empty() {
+                    BoundaryAction::DroppedRight
+                } else {
+                    update_right_bounds(right);
+                    BoundaryAction::Pulled
+                }
+            } else if can_push_opening_tail(left, right, &runs) {
+                let tail = left.words.split_off(left.words.len() - 2);
+                right.words.splice(0..0, tail);
+                update_left_bounds(left);
+                update_right_bounds(right);
+                BoundaryAction::Pushed
+            } else if can_push_opening_word(left, right, &runs) {
+                right.words.insert(0, left.words.pop().expect("len >= 2"));
+                update_left_bounds(left);
+                update_right_bounds(right);
+                BoundaryAction::Pushed
+            } else {
+                BoundaryAction::None
+            }
+        };
+        match action {
+            BoundaryAction::None => idx += 1,
+            BoundaryAction::Pulled => {
+                pulled += 1;
+                idx += 1;
+            }
+            BoundaryAction::DroppedRight => {
+                pulled += 1;
+                utterances.remove(idx + 1);
+            }
+            BoundaryAction::Pushed => {
+                pushed += 1;
+                idx += 1;
+            }
+            BoundaryAction::MergedLeft => {
+                merged_left += 1;
+                utterances.remove(idx);
+                idx = idx.saturating_sub(1);
+            }
         }
-        if can_pull_closing_word(left, right, next_utt_start, &runs) {
-            left.words.push(right.words.remove(0));
-            pulled += 1;
-        } else if can_push_opening_word(left, right, &runs) {
-            right.words.insert(0, left.words.pop().expect("len >= 2"));
-            pushed += 1;
-        } else {
-            idx += 1;
-            continue;
-        }
-        left.text = join_words(&left.words);
-        if let Some((_, end)) = timed_bounds(&left.words) {
-            left.end = end.max(left.start + 0.01);
-        }
-        if right.words.is_empty() {
-            utterances.remove(idx + 1);
-            continue;
-        }
-        right.text = join_words(&right.words);
-        if let Some((start, _)) = timed_bounds(&right.words) {
-            right.start = start.min((right.end - 0.01).max(0.0));
-        }
-        idx += 1;
     }
-    if pulled > 0 || pushed > 0 {
-        log::debug!(target: "diar", pulled = pulled, pushed = pushed; "ev=diar.turn_refine_boundary");
+    if pulled > 0 || pushed > 0 || merged_left > 0 {
+        log::debug!(
+            target: "diar",
+            pulled = pulled,
+            pushed = pushed,
+            merged_left = merged_left;
+            "ev=diar.turn_refine_boundary"
+        );
     }
 }
 
@@ -539,6 +670,188 @@ mod tests {
         align_switch_boundaries(&mut seam_kept, &[]);
         assert_eq!(seam_kept[0].text, "слово1 слово2");
         assert_eq!(seam_kept[1].text, "итог. Далее");
+    }
+
+    #[test]
+    fn two_word_opening_tail_moves_to_next_speaker() {
+        let mut list = vec![
+            wu(
+                0.0,
+                1.1,
+                "A",
+                &[("фраза.", 0.1, 0.5), ("ну,", 0.6, 0.8), ("вот", 0.9, 1.1)],
+            ),
+            wu(
+                1.2,
+                2.4,
+                "B",
+                &[("продолжение", 1.2, 1.8), ("ещё", 1.9, 2.4)],
+            ),
+        ];
+        align_switch_boundaries(&mut list, &[]);
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[0].text, "фраза.");
+        assert_eq!(list[1].text, "ну, вот продолжение ещё");
+        assert_eq!(list[1].speaker, "B");
+    }
+
+    #[test]
+    fn short_left_fragment_merges_with_continuation() {
+        let mut one = vec![
+            wu(0.1, 0.3, "A", &[("Ну,", 0.1, 0.3)]),
+            wu(
+                0.4,
+                1.2,
+                "B",
+                &[("продолжение", 0.4, 0.8), ("фразы", 0.9, 1.2)],
+            ),
+        ];
+        align_switch_boundaries(&mut one, &[]);
+        assert_eq!(one.len(), 1);
+        assert_eq!(one[0].speaker, "B");
+        assert_eq!(one[0].text, "Ну, продолжение фразы");
+        assert!((one[0].start - 0.1).abs() < 1e-9);
+
+        let mut two = vec![
+            wu(0.1, 0.7, "A", &[("ну,", 0.1, 0.3), ("вот", 0.5, 0.7)]),
+            wu(0.8, 1.6, "B", &[("дальше", 0.8, 1.1), ("фраза", 1.2, 1.6)]),
+        ];
+        align_switch_boundaries(&mut two, &[]);
+        assert_eq!(two.len(), 1);
+        assert_eq!(two[0].text, "ну, вот дальше фраза");
+    }
+
+    #[test]
+    fn natural_short_reply_not_moved() {
+        let mut terminal = vec![
+            wu(0.1, 0.4, "A", &[("Да.", 0.1, 0.4)]),
+            wu(
+                0.5,
+                1.3,
+                "B",
+                &[("продолжение", 0.5, 0.9), ("фразы", 1.0, 1.3)],
+            ),
+        ];
+        align_switch_boundaries(&mut terminal, &[]);
+        assert_eq!(terminal.len(), 2);
+        assert_eq!(terminal[0].text, "Да.");
+
+        let mut gap = vec![
+            wu(0.1, 0.3, "A", &[("Ну,", 0.1, 0.3)]),
+            wu(
+                0.8,
+                1.6,
+                "B",
+                &[("продолжение", 0.8, 1.2), ("фразы", 1.3, 1.6)],
+            ),
+        ];
+        align_switch_boundaries(&mut gap, &[]);
+        assert_eq!(gap.len(), 2);
+    }
+
+    #[test]
+    fn align_channel_turns_applies_without_short_refine() {
+        let mut list = vec![
+            wu(0.1, 0.3, "A", &[("Ну,", 0.1, 0.3)]),
+            wu(
+                0.4,
+                1.2,
+                "B",
+                &[("продолжение", 0.4, 0.8), ("фразы", 0.9, 1.2)],
+            ),
+        ];
+        align_channel_turns(&mut list, &[]);
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].text, "Ну, продолжение фразы");
+    }
+
+    #[test]
+    fn opening_tail_stays_when_voice_runs_own_it() {
+        let mut list = vec![
+            wu(
+                0.0,
+                1.1,
+                "A",
+                &[("фраза.", 0.1, 0.5), ("ну,", 0.6, 0.8), ("вот", 0.9, 1.1)],
+            ),
+            wu(
+                1.2,
+                2.4,
+                "B",
+                &[("продолжение", 1.2, 1.8), ("ещё", 1.9, 2.4)],
+            ),
+        ];
+        let runs = vec![utt(0.6, 1.1, "A", None, "")];
+        align_switch_boundaries(&mut list, &runs);
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[0].text, "фраза. ну, вот");
+        assert_eq!(list[1].text, "продолжение ещё");
+    }
+
+    #[test]
+    fn short_left_chain_rechecks_previous_boundary() {
+        let mut list = vec![
+            wu(0.1, 0.8, "A", &[("ну,", 0.1, 0.3), ("вот", 0.5, 0.8)]),
+            wu(1.0, 1.2, "B", &[("дальше", 1.0, 1.2)]),
+            wu(
+                1.3,
+                2.0,
+                "C",
+                &[("продолжение", 1.3, 1.7), ("фразы", 1.8, 2.0)],
+            ),
+        ];
+        align_switch_boundaries(&mut list, &[]);
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].speaker, "C");
+        assert_eq!(list[0].text, "ну, вот дальше продолжение фразы");
+    }
+
+    #[test]
+    fn boundary_thresholds_are_inclusive() {
+        let tail = |seam: f64| {
+            let mut list = vec![
+                wu(
+                    0.0,
+                    1.1,
+                    "A",
+                    &[("фраза.", 0.1, 0.5), ("ну,", 0.6, 0.8), ("вот", 0.9, 1.1)],
+                ),
+                wu(
+                    1.1 + seam,
+                    1.1 + seam + 1.0,
+                    "B",
+                    &[
+                        ("дальше", 1.1 + seam, 1.1 + seam + 0.4),
+                        ("ещё", 1.1 + seam + 0.5, 1.1 + seam + 1.0),
+                    ],
+                ),
+            ];
+            align_switch_boundaries(&mut list, &[]);
+            list[0].text.clone()
+        };
+        assert_eq!(tail(0.25), "фраза.");
+        assert_eq!(tail(0.2501), "фраза. ну, вот");
+
+        let left = |dur: f64, seam: f64| {
+            let mut list = vec![
+                wu(0.0, dur, "A", &[("ну,", 0.0, dur)]),
+                wu(
+                    dur + seam,
+                    dur + seam + 1.0,
+                    "B",
+                    &[
+                        ("дальше", dur + seam, dur + seam + 0.4),
+                        ("фраза", dur + seam + 0.5, dur + seam + 1.0),
+                    ],
+                ),
+            ];
+            align_switch_boundaries(&mut list, &[]);
+            list.len()
+        };
+        assert_eq!(left(1.0, 0.10), 1);
+        assert_eq!(left(1.0001, 0.10), 2);
+        assert_eq!(left(0.2, 0.30), 1);
+        assert_eq!(left(0.2, 0.3001), 2);
     }
 
     #[test]

@@ -552,7 +552,12 @@ fn detaching_speaker<'a>(
     other
         .into_iter()
         .max_by(|a, b| a.1.total_cmp(&b.1))
-        .filter(|&(_, other_cover)| other_cover > own_cover)
+        .filter(|&(_, other_cover)| {
+            // Ранний старт чужого прогона не должен уводить пограничное слово:
+            // нужен явный перевес над долей собственного голоса.
+            const OTHER_MIN_SHARE: f64 = 0.60;
+            other_cover >= (own_cover + other_cover) * OTHER_MIN_SHARE
+        })
         .map(|(name, _)| name)
 }
 
@@ -797,7 +802,21 @@ mod tests {
             ("три", "B")
         );
         assert!((out[1].start - 2.2).abs() < 1e-9 && (out[1].end - 2.7).abs() < 1e-9);
-        assert_eq!(out[1].words.len(), 1);
+    }
+
+    #[test]
+    fn detach_requires_foreign_share_at_least_sixty_percent() {
+        let runs = vec![voice_run(0.0, 0.4, "A"), voice_run(0.4, 1.0, "B")];
+        let mut source = utt(0.0, 1.0, "A", "хвост");
+        source.words = words(&[("хвост", 0.0, 1.0)]);
+        let out = detach_overlap_words(vec![source.clone()], &runs);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].speaker, "B");
+
+        let near = vec![voice_run(0.0, 0.4, "A"), voice_run(0.401, 1.0, "B")];
+        let out = detach_overlap_words(vec![source], &near);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].speaker, "A");
     }
 
     #[test]

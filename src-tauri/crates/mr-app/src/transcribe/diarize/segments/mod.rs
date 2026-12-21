@@ -8,6 +8,8 @@ pub(crate) use labels::{
 pub(super) use labels::{promote_unmatched_utterances, promoted_utterances};
 #[cfg_attr(not(test), allow(unused_imports))]
 pub(crate) use merge::merge_quiet_short;
+#[cfg_attr(not(test), allow(unused_imports))]
+pub(crate) use merge::short_unit_matches;
 pub(crate) use merge::{
     group_segments, merge_quiet_short_with_evidence, merge_tiny_clusters, short_join_threshold,
     smooth_labels_mono,
