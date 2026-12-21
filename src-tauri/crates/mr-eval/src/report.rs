@@ -16,28 +16,29 @@ fn vocabulary_key(items: &[String]) -> BTreeSet<String> {
         .collect()
 }
 
-fn csv_field(value: &str) -> String {
-    if value.contains(',') || value.contains('"') || value.contains('\n') || value.contains('\r') {
-        format!("\"{}\"", value.replace('"', "\"\""))
-    } else {
-        value.to_string()
+fn csv_bytes(header: &str, rows: &[Vec<String>]) -> Result<Vec<u8>, String> {
+    let mut writer = csv::WriterBuilder::new().from_writer(Vec::new());
+    writer
+        .write_record(header.split(','))
+        .map_err(|error| error.to_string())?;
+    for row in rows {
+        writer
+            .write_record(row)
+            .map_err(|error| error.to_string())?;
     }
+    writer.into_inner().map_err(|error| error.to_string())
 }
 
-fn csv_line(fields: &[String]) -> String {
-    fields
-        .iter()
-        .map(|field| csv_field(field))
-        .collect::<Vec<_>>()
-        .join(",")
+fn write_csv(path: &Path, header: &str, rows: &[Vec<String>]) -> Result<(), String> {
+    std::fs::write(path, csv_bytes(header, rows)?).map_err(|error| error.to_string())
 }
 
 fn opt(value: Option<f64>) -> String {
     value.map_or_else(String::new, |value| format!("{value:.6}"))
 }
 
-fn metrics_line(row: &ClipMetrics) -> String {
-    csv_line(&[
+fn metrics_fields(row: &ClipMetrics) -> Vec<String> {
+    vec![
         row.variant.clone(),
         row.group.clone(),
         row.file_id.clone(),
@@ -69,11 +70,11 @@ fn metrics_line(row: &ClipMetrics) -> String {
             .map_or_else(String::new, |used| used.to_string()),
         row.exit_code.to_string(),
         row.error.clone(),
-    ])
+    ]
 }
 
-fn summary_line(row: &Summary) -> String {
-    csv_line(&[
+fn summary_fields(row: &Summary) -> Vec<String> {
+    vec![
         row.variant.clone(),
         row.group.clone(),
         row.files.to_string(),
@@ -98,7 +99,7 @@ fn summary_line(row: &Summary) -> String {
         row.wer_errors_outside.to_string(),
         opt(row.wer_outside),
         opt(row.ctc_used_rate),
-    ])
+    ]
 }
 
 fn percent(value: Option<f64>) -> String {
@@ -292,45 +293,27 @@ fn score_inner(
         return Err("score: no successful clips".to_string());
     }
     let summary = summarize(&metrics);
-    std::fs::write(
-        run.join("metrics.csv"),
-        metrics_header()
-            + &metrics
-                .iter()
-                .map(metrics_line)
-                .collect::<Vec<_>>()
-                .join("\n")
-            + "\n",
-    )
-    .map_err(|error| error.to_string())?;
-    std::fs::write(
-        run.join("summary.csv"),
-        summary_header()
-            + &summary
-                .iter()
-                .map(summary_line)
-                .collect::<Vec<_>>()
-                .join("\n")
-            + "\n",
-    )
-    .map_err(|error| error.to_string())?;
-    let failed = failures
+    let metrics_rows: Vec<_> = metrics.iter().map(metrics_fields).collect();
+    write_csv(&run.join("metrics.csv"), metrics_header(), &metrics_rows)?;
+    let summary_rows: Vec<_> = summary.iter().map(summary_fields).collect();
+    write_csv(&run.join("summary.csv"), summary_header(), &summary_rows)?;
+    let failure_rows: Vec<_> = failures
         .iter()
         .map(|result| {
-            csv_line(&[
+            vec![
                 result.variant.clone(),
                 result.file_id.clone(),
                 result.exit_code.to_string(),
                 result.error.clone(),
-            ])
+            ]
         })
-        .collect::<Vec<_>>()
-        .join("\n");
-    std::fs::write(
-        run.join("failures.csv"),
-        "variant,file_id,exit_code,error\n".to_string() + &failed + "\n",
-    )
-    .map_err(|error| error.to_string())?;
+        .collect();
+    let mut failure_bytes = csv_bytes(failures_header(), &failure_rows)?;
+    // [P9] пустой failures.csv исторически содержит лишнюю пустую строку.
+    if failure_rows.is_empty() {
+        failure_bytes.push(b'\n');
+    }
+    std::fs::write(run.join("failures.csv"), failure_bytes).map_err(|error| error.to_string())?;
     let report_path = report.map_or_else(|| run.join("report.md"), |path| path.to_path_buf());
     std::fs::write(
         &report_path,
@@ -341,10 +324,35 @@ fn score_inner(
     Ok(())
 }
 
-fn metrics_header() -> String {
-    "variant,group,file_id,language,engine,duration,ref_words,wer_errors,wer,hyp_words,term_expected,term_observed,term_tp,term_fp,term_fn,term_recall,term_precision,clip_hit,false_insertions,false_insertions_per_1k,wer_termnorm,ref_words_termnorm,wer_errors_termnorm,wer_outside,ref_words_outside,wer_errors_outside,ctc_used,exit_code,error\n".to_string()
+fn metrics_header() -> &'static str {
+    "variant,group,file_id,language,engine,duration,ref_words,wer_errors,wer,hyp_words,term_expected,term_observed,term_tp,term_fp,term_fn,term_recall,term_precision,clip_hit,false_insertions,false_insertions_per_1k,wer_termnorm,ref_words_termnorm,wer_errors_termnorm,wer_outside,ref_words_outside,wer_errors_outside,ctc_used,exit_code,error"
 }
 
-fn summary_header() -> String {
-    "variant,group,files,term_expected,term_observed,term_tp,term_fp,term_fn,term_recall,term_precision,clip_hit_rate,false_insertions,false_insertions_per_1k,hyp_words,ref_words,wer_errors,wer,ref_words_termnorm,wer_errors_termnorm,wer_termnorm,ref_words_outside,wer_errors_outside,wer_outside,ctc_used_rate\n".to_string()
+fn summary_header() -> &'static str {
+    "variant,group,files,term_expected,term_observed,term_tp,term_fp,term_fn,term_recall,term_precision,clip_hit_rate,false_insertions,false_insertions_per_1k,hyp_words,ref_words,wer_errors,wer,ref_words_termnorm,wer_errors_termnorm,wer_termnorm,ref_words_outside,wer_errors_outside,wer_outside,ctc_used_rate"
+}
+
+fn failures_header() -> &'static str {
+    "variant,file_id,exit_code,error"
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn csv_escapes_commas_quotes_newlines_and_cr() {
+        let rows = vec![vec![
+            "a,b".to_string(),
+            "say \"hi\"".to_string(),
+            "line1\nline2".to_string(),
+            "cr\rhere".to_string(),
+        ]];
+        let bytes = csv_bytes("x,y,z,w", &rows).unwrap();
+        assert_eq!(
+            String::from_utf8(bytes).unwrap(),
+            "x,y,z,w\n\"a,b\",\"say \"\"hi\"\"\",\"line1\nline2\",\"cr\rhere\"\n"
+        );
+        assert_eq!(csv_bytes("x,y", &[]).unwrap(), b"x,y\n");
+    }
 }

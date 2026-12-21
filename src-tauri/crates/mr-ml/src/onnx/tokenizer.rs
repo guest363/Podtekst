@@ -1,86 +1,27 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::path::Path;
 
 use serde::Deserialize;
-use unicode_normalization::UnicodeNormalization;
+use tokenizers::pipeline::Model;
+use tokenizers::Tokenizer;
 
-use super::unigram::{
-    extract_metaspace, find_pretokenizer_node, has_lowercase_normalizer, UnigramTokenizer,
-};
-use super::whisper::{gpt2_byte_tables, gpt2_pretokenize};
-
-const UNMAPPED_SYM: u32 = u32::MAX;
+use super::unigram::{encode_text_ids, model_kind, UnigramTokenizer};
 
 #[derive(Deserialize)]
 struct TokenizerHeader {
-    model: ModelTypeOnly,
+    model: ModelHeader,
 }
 
 #[derive(Deserialize)]
-struct ModelTypeOnly {
-    #[serde(rename = "type")]
-    model_type: String,
-}
-
-#[derive(Deserialize)]
-struct BpeTokenizerJson {
-    #[serde(default)]
-    added_tokens: Vec<BpeAddedToken>,
-    #[serde(default)]
-    normalizer: Option<serde_json::Value>,
-    #[serde(default)]
-    pre_tokenizer: Option<serde_json::Value>,
-    #[serde(default)]
-    post_processor: Option<serde_json::Value>,
-    model: BpeModelJson,
-}
-
-#[derive(Deserialize)]
-struct BpeAddedToken {
-    id: i64,
-    content: String,
-    #[serde(default)]
-    special: bool,
-}
-
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum MergeEntry {
-    Str(String),
-    Pair(String, String),
-}
-
-#[derive(Deserialize)]
-struct BpeModelJson {
-    #[serde(rename = "type")]
-    model_type: String,
+struct ModelHeader {
     #[serde(default)]
     unk_token: Option<String>,
-    #[serde(default)]
-    continuing_subword_prefix: Option<String>,
-    #[serde(default)]
-    end_of_word_suffix: Option<String>,
-    #[serde(default)]
-    fuse_unk: bool,
-    #[serde(default)]
-    byte_fallback: bool,
-    vocab: HashMap<String, i64>,
-    #[serde(default)]
-    merges: Vec<MergeEntry>,
 }
 
-enum PreTokenizerKind {
-    ByteLevel {
-        add_prefix_space: bool,
-        use_regex: bool,
-    },
-    Metaspace {
-        replacement: char,
-        add_prefix_space: bool,
-        split: bool,
-    },
-    Whitespace,
-    None,
+fn model_unk_token(raw: &str) -> Option<String> {
+    serde_json::from_str::<TokenizerHeader>(raw)
+        .ok()
+        .and_then(|header| header.model.unk_token)
 }
 
 /// Единый токенизатор по HuggingFace `tokenizer.json` с автодетектом `Unigram` / `BPE`.
@@ -97,11 +38,12 @@ impl TextTokenizer {
     }
 
     pub fn from_json_str(raw: &str) -> Result<Self, String> {
-        let header: TokenizerHeader =
-            serde_json::from_str(raw).map_err(|err| format!("Ошибка JSON токенизатора: {err}"))?;
-        match header.model.model_type.as_str() {
-            "Unigram" => UnigramTokenizer::from_json_str(raw).map(Self::Unigram),
-            "BPE" => BpeTokenizer::from_json_str(raw)
+        let model_unk = model_unk_token(raw);
+        let tokenizer = tokenizers::from_str(raw)
+            .map_err(|err| format!("Ошибка загрузки tokenizer.json: {err}"))?;
+        match model_kind(tokenizer.get_model()) {
+            "Unigram" => UnigramTokenizer::from_tokenizer(tokenizer).map(Self::Unigram),
+            "BPE" => BpeTokenizer::from_tokenizer(tokenizer, model_unk.as_deref())
                 .map(Box::new)
                 .map(Self::Bpe),
             other => Err(format!("Неподдерживаемый тип токенизатора: {other}")),
@@ -143,135 +85,84 @@ impl TextTokenizer {
 
 /// Токенизатор BPE из HuggingFace `tokenizer.json` (ByteLevel / Metaspace).
 pub struct BpeTokenizer {
-    piece_to_sym: HashMap<String, u32>,
-    sym_to_vocab: Vec<Option<i64>>,
-    merges: HashMap<(u32, u32), (usize, u32)>,
-    byte_to_char: [char; 256],
+    tokenizer: Tokenizer,
     bos_id: Option<i64>,
     eos_id: Option<i64>,
     pad_id: i64,
     unk_id: i64,
     vocab_size: usize,
-    use_nfkc: bool,
-    lowercase: bool,
-    pre_tokenizer: PreTokenizerKind,
-    continuing_prefix: String,
-    end_suffix: String,
-    fuse_unk: bool,
-    byte_fallback: bool,
+    special_ids: HashSet<i64>,
 }
 
 impl BpeTokenizer {
     pub fn from_json_str(raw: &str) -> Result<Self, String> {
-        let parsed: BpeTokenizerJson =
-            serde_json::from_str(raw).map_err(|err| format!("Ошибка JSON токенизатора: {err}"))?;
-        if parsed.model.model_type != "BPE" {
+        let model_unk = model_unk_token(raw);
+        let tokenizer = tokenizers::from_str(raw)
+            .map_err(|err| format!("Ошибка загрузки tokenizer.json: {err}"))?;
+        Self::from_tokenizer(tokenizer, model_unk.as_deref())
+    }
+
+    pub(crate) fn from_tokenizer(
+        tokenizer: Tokenizer,
+        model_unk_token: Option<&str>,
+    ) -> Result<Self, String> {
+        if !matches!(tokenizer.get_model(), Model::BPE(_)) {
             return Err(format!(
                 "Неподдерживаемый тип токенизатора: {}",
-                parsed.model.model_type
+                model_kind(tokenizer.get_model())
             ));
         }
-        if parsed.model.vocab.is_empty() {
+        if tokenizer.get_vocab_size(false) == 0 {
             return Err("Пустой словарь BPE".to_string());
         }
 
-        let mut added_by_content: HashMap<String, i64> = HashMap::new();
-        let mut special_ids: HashSet<i64> = HashSet::new();
-        let mut max_id: i64 = 0;
-        for t in &parsed.added_tokens {
-            added_by_content.insert(t.content.clone(), t.id);
-            if t.special {
-                special_ids.insert(t.id);
-            }
-            max_id = max_id.max(t.id);
+        let template = tokenizer.get_post_processor().single();
+        let mut bos_id = template
+            .prefix
+            .first()
+            .map(|(token, _)| i64::from(token.id()));
+        let mut eos_id = template
+            .suffix
+            .last()
+            .map(|(token, _)| i64::from(token.id()));
+        if bos_id.is_none() && eos_id.is_none() {
+            bos_id = token_id(&tokenizer, "<s>")
+                .or_else(|| token_id(&tokenizer, "[CLS]"))
+                .or_else(|| token_id(&tokenizer, "<bos>"));
+            eos_id = token_id(&tokenizer, "</s>")
+                .or_else(|| token_id(&tokenizer, "[SEP]"))
+                .or_else(|| token_id(&tokenizer, "<eos>"));
         }
-        for &id in parsed.model.vocab.values() {
-            max_id = max_id.max(id);
-        }
-        let vocab_size = parsed
-            .model
-            .vocab
-            .len()
-            .max(usize::try_from(max_id.saturating_add(1)).unwrap_or(0));
 
-        let find_tok = |name: &str| -> Option<i64> {
-            added_by_content
-                .get(name)
-                .copied()
-                .or_else(|| parsed.model.vocab.get(name).copied())
-        };
-
-        let (post_bos, post_eos) = extract_post_specials(parsed.post_processor.as_ref(), &find_tok);
-        let (bos_id, eos_id) = if parsed.post_processor.is_some() {
-            (post_bos, post_eos)
-        } else {
-            (
-                find_tok("<s>")
-                    .or_else(|| find_tok("[CLS]"))
-                    .or_else(|| find_tok("<bos>")),
-                find_tok("</s>")
-                    .or_else(|| find_tok("[SEP]"))
-                    .or_else(|| find_tok("<eos>")),
-            )
-        };
-        let pad_id = find_tok("<pad>").or_else(|| find_tok("[PAD]")).unwrap_or(0);
-        let unk_id = parsed
-            .model
-            .unk_token
-            .as_deref()
-            .and_then(find_tok)
-            .or_else(|| find_tok("<unk>"))
-            .or_else(|| find_tok("[UNK]"))
+        let pad_id = token_id(&tokenizer, "<pad>")
+            .or_else(|| token_id(&tokenizer, "[PAD]"))
+            .unwrap_or(0);
+        let unk_id = model_unk_token
+            .and_then(|token| token_id(&tokenizer, token))
+            .or_else(|| token_id(&tokenizer, "<unk>"))
+            .or_else(|| token_id(&tokenizer, "[UNK]"))
             .unwrap_or(3);
-
-        let mut piece_to_sym: HashMap<String, u32> =
-            HashMap::with_capacity(parsed.model.vocab.len());
-        let mut sym_to_vocab: Vec<Option<i64>> = Vec::with_capacity(parsed.model.vocab.len());
-        for (piece, &id) in &parsed.model.vocab {
-            if piece.is_empty() || special_ids.contains(&id) {
-                continue;
-            }
-            let sym = u32::try_from(sym_to_vocab.len())
-                .map_err(|_| "Словарь BPE превысил лимит u32".to_string())?;
-            piece_to_sym.insert(piece.clone(), sym);
-            sym_to_vocab.push(Some(id));
-        }
-
-        let mut merges: HashMap<(u32, u32), (usize, u32)> =
-            HashMap::with_capacity(parsed.model.merges.len());
-        for (rank, entry) in parsed.model.merges.iter().enumerate() {
-            let Some((a, b)) = merge_pair_strs(entry) else {
-                continue;
-            };
-            let sym_a = intern_symbol(&mut piece_to_sym, &mut sym_to_vocab, a);
-            let sym_b = intern_symbol(&mut piece_to_sym, &mut sym_to_vocab, b);
-            let merged = format!("{a}{b}");
-            let sym_ab = intern_symbol(&mut piece_to_sym, &mut sym_to_vocab, &merged);
-            merges.entry((sym_a, sym_b)).or_insert((rank, sym_ab));
-        }
-
-        let (_, byte_to_char) = gpt2_byte_tables();
-        let use_nfkc = has_nfkc_normalizer(parsed.normalizer.as_ref());
-        let lowercase = has_lowercase_normalizer(parsed.normalizer.as_ref());
-        let pre_tokenizer = extract_bpe_pretokenizer(parsed.pre_tokenizer.as_ref());
+        let vocab_size = tokenizer
+            .get_vocab(true)
+            .map(|(_, id)| id as usize + 1)
+            .max()
+            .unwrap_or(0)
+            .max(tokenizer.get_vocab_size(false));
+        let special_ids: HashSet<i64> = tokenizer
+            .get_added_vocabulary()
+            .get_added_tokens_decoder()
+            .filter(|(_, token)| token.special)
+            .map(|(id, _)| i64::from(id))
+            .collect();
 
         Ok(Self {
-            piece_to_sym,
-            sym_to_vocab,
-            merges,
-            byte_to_char,
+            tokenizer,
             bos_id,
             eos_id,
             pad_id,
             unk_id,
             vocab_size,
-            use_nfkc,
-            lowercase,
-            pre_tokenizer,
-            continuing_prefix: parsed.model.continuing_subword_prefix.unwrap_or_default(),
-            end_suffix: parsed.model.end_of_word_suffix.unwrap_or_default(),
-            fuse_unk: parsed.model.fuse_unk,
-            byte_fallback: parsed.model.byte_fallback,
+            special_ids,
         })
     }
 
@@ -307,351 +198,18 @@ impl BpeTokenizer {
         if text.is_empty() {
             return Vec::new();
         }
-        let mut normalized = if self.use_nfkc {
-            text.nfkc().collect::<String>()
-        } else {
-            text.to_string()
-        };
-        if self.lowercase {
-            normalized = normalized.to_lowercase();
-        }
-        if normalized.is_empty() {
-            return Vec::new();
-        }
-
-        let mut out = Vec::new();
-        match self.pre_tokenizer {
-            PreTokenizerKind::ByteLevel {
-                add_prefix_space,
-                use_regex,
-            } => {
-                let owned;
-                let source = if add_prefix_space && !normalized.starts_with(' ') {
-                    owned = format!(" {normalized}");
-                    owned.as_str()
-                } else {
-                    normalized.as_str()
-                };
-                if use_regex {
-                    for chunk in gpt2_pretokenize(source) {
-                        self.encode_byte_level_chunk(chunk, &mut out);
-                    }
-                } else {
-                    self.encode_byte_level_chunk(source, &mut out);
-                }
-            }
-            PreTokenizerKind::Metaspace {
-                replacement,
-                add_prefix_space,
-                split,
-            } => {
-                let rep = replacement.to_string();
-                let mut replaced = normalized.replace(' ', &rep);
-                if add_prefix_space && !replaced.is_empty() && !replaced.starts_with(replacement) {
-                    replaced.insert(0, replacement);
-                }
-                if split {
-                    let mut start = 0usize;
-                    for (idx, ch) in replaced.char_indices() {
-                        if idx > 0 && ch == replacement {
-                            self.encode_raw_chunk(&replaced[start..idx], &mut out);
-                            start = idx;
-                        }
-                    }
-                    if start < replaced.len() {
-                        self.encode_raw_chunk(&replaced[start..], &mut out);
-                    }
-                } else {
-                    self.encode_raw_chunk(&replaced, &mut out);
-                }
-            }
-            PreTokenizerKind::Whitespace => {
-                for word in normalized.split_whitespace() {
-                    self.encode_raw_chunk(word, &mut out);
-                }
-            }
-            PreTokenizerKind::None => {
-                self.encode_raw_chunk(&normalized, &mut out);
+        let mut ids = encode_text_ids(&self.tokenizer, text);
+        for id in &mut ids {
+            if self.special_ids.contains(id) {
+                *id = self.unk_id;
             }
         }
-        out
-    }
-
-    fn encode_byte_level_chunk(&self, chunk: &str, out: &mut Vec<i64>) {
-        if chunk.is_empty() {
-            return;
-        }
-        let bytes = chunk.as_bytes();
-        let mut word = Vec::with_capacity(bytes.len());
-        let mut buf = [0u8; 4];
-        for (i, &b) in bytes.iter().enumerate() {
-            let mapped = self.byte_to_char[b as usize];
-            let s = mapped.encode_utf8(&mut buf);
-            let sym = if (!self.continuing_prefix.is_empty() && i > 0)
-                || (!self.end_suffix.is_empty() && i + 1 == bytes.len())
-            {
-                let mut decorated = String::new();
-                if !self.continuing_prefix.is_empty() && i > 0 {
-                    decorated.push_str(&self.continuing_prefix);
-                }
-                decorated.push_str(s);
-                if !self.end_suffix.is_empty() && i + 1 == bytes.len() {
-                    decorated.push_str(&self.end_suffix);
-                }
-                self.piece_to_sym.get(&decorated).copied()
-            } else {
-                self.piece_to_sym.get(s).copied()
-            };
-            word.push(sym.unwrap_or(UNMAPPED_SYM));
-        }
-        self.apply_bpe_merges(word, out);
-    }
-
-    fn encode_raw_chunk(&self, chunk: &str, out: &mut Vec<i64>) {
-        if chunk.is_empty() {
-            return;
-        }
-        let total = chunk.chars().count();
-        let mut word = Vec::with_capacity(total);
-        let mut buf = [0u8; 4];
-        for (i, ch) in chunk.chars().enumerate() {
-            let s = ch.encode_utf8(&mut buf);
-            let sym = if (!self.continuing_prefix.is_empty() && i > 0)
-                || (!self.end_suffix.is_empty() && i + 1 == total)
-            {
-                let mut decorated = String::new();
-                if !self.continuing_prefix.is_empty() && i > 0 {
-                    decorated.push_str(&self.continuing_prefix);
-                }
-                decorated.push_str(s);
-                if !self.end_suffix.is_empty() && i + 1 == total {
-                    decorated.push_str(&self.end_suffix);
-                }
-                self.piece_to_sym.get(&decorated).copied()
-            } else {
-                self.piece_to_sym.get(s).copied()
-            };
-            if let Some(found) = sym {
-                word.push(found);
-            } else if self.byte_fallback {
-                for &b in s.as_bytes() {
-                    let fb = format!("<0x{b:02X}>");
-                    word.push(self.piece_to_sym.get(&fb).copied().unwrap_or(UNMAPPED_SYM));
-                }
-            } else {
-                word.push(UNMAPPED_SYM);
-            }
-        }
-        self.apply_bpe_merges(word, out);
-    }
-
-    fn apply_bpe_merges(&self, mut word: Vec<u32>, out: &mut Vec<i64>) {
-        if word.len() > 1 && !self.merges.is_empty() {
-            loop {
-                let mut best_rank = usize::MAX;
-                let mut best_pair = (UNMAPPED_SYM, UNMAPPED_SYM);
-                let mut best_merged = UNMAPPED_SYM;
-                for pair in word.windows(2) {
-                    if pair[0] == UNMAPPED_SYM || pair[1] == UNMAPPED_SYM {
-                        continue;
-                    }
-                    if let Some(&(rank, merged)) = self.merges.get(&(pair[0], pair[1])) {
-                        if rank < best_rank {
-                            best_rank = rank;
-                            best_pair = (pair[0], pair[1]);
-                            best_merged = merged;
-                        }
-                    }
-                }
-                if best_rank == usize::MAX {
-                    break;
-                }
-                let mut next = Vec::with_capacity(word.len());
-                let mut idx = 0usize;
-                while idx < word.len() {
-                    if idx + 1 < word.len()
-                        && word[idx] == best_pair.0
-                        && word[idx + 1] == best_pair.1
-                    {
-                        next.push(best_merged);
-                        idx += 2;
-                    } else {
-                        next.push(word[idx]);
-                        idx += 1;
-                    }
-                }
-                word = next;
-                if word.len() < 2 {
-                    break;
-                }
-            }
-        }
-
-        let mut prev_unk = false;
-        for sym in word {
-            let vocab_id = if sym == UNMAPPED_SYM {
-                None
-            } else {
-                self.sym_to_vocab.get(sym as usize).and_then(|id| *id)
-            };
-            match vocab_id {
-                Some(id) => {
-                    prev_unk = false;
-                    out.push(id);
-                }
-                None => {
-                    if self.fuse_unk && prev_unk {
-                        continue;
-                    }
-                    prev_unk = true;
-                    out.push(self.unk_id);
-                }
-            }
-        }
+        ids
     }
 }
 
-fn merge_pair_strs(entry: &MergeEntry) -> Option<(&str, &str)> {
-    match entry {
-        MergeEntry::Str(s) => s.split_once(' '),
-        MergeEntry::Pair(a, b) => Some((a.as_str(), b.as_str())),
-    }
-}
-
-fn intern_symbol(
-    piece_to_sym: &mut HashMap<String, u32>,
-    sym_to_vocab: &mut Vec<Option<i64>>,
-    piece: &str,
-) -> u32 {
-    if let Some(&sym) = piece_to_sym.get(piece) {
-        return sym;
-    }
-    let sym = u32::try_from(sym_to_vocab.len()).unwrap_or(UNMAPPED_SYM - 1);
-    piece_to_sym.insert(piece.to_string(), sym);
-    sym_to_vocab.push(None);
-    sym
-}
-
-fn has_nfkc_normalizer(val: Option<&serde_json::Value>) -> bool {
-    let Some(node) = val else {
-        return false;
-    };
-    if matches!(
-        node.get("type").and_then(|v| v.as_str()),
-        Some("NFKC" | "Precompiled")
-    ) {
-        return true;
-    }
-    node.get("normalizers")
-        .and_then(|v| v.as_array())
-        .is_some_and(|arr| arr.iter().any(|item| has_nfkc_normalizer(Some(item))))
-}
-
-fn extract_bpe_pretokenizer(val: Option<&serde_json::Value>) -> PreTokenizerKind {
-    let Some(node) = val else {
-        return PreTokenizerKind::None;
-    };
-    if let Some(bl) = find_pretokenizer_node(node, "ByteLevel") {
-        let add_prefix_space = bl
-            .get("add_prefix_space")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
-        let use_regex = bl
-            .get("use_regex")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(true);
-        return PreTokenizerKind::ByteLevel {
-            add_prefix_space,
-            use_regex,
-        };
-    }
-    if find_pretokenizer_node(node, "Metaspace").is_some() {
-        let (replacement, add_prefix_space, split) = extract_metaspace(Some(node));
-        return PreTokenizerKind::Metaspace {
-            replacement,
-            add_prefix_space,
-            split,
-        };
-    }
-    if find_pretokenizer_node(node, "Whitespace").is_some()
-        || find_pretokenizer_node(node, "WhitespaceSplit").is_some()
-    {
-        return PreTokenizerKind::Whitespace;
-    }
-    PreTokenizerKind::None
-}
-
-fn extract_post_specials(
-    val: Option<&serde_json::Value>,
-    find_tok: &dyn Fn(&str) -> Option<i64>,
-) -> (Option<i64>, Option<i64>) {
-    let Some(node) = val else {
-        return (None, None);
-    };
-    let kind = node.get("type").and_then(|v| v.as_str()).unwrap_or("");
-    match kind {
-        "RobertaProcessing" | "BertProcessing" => {
-            let bos = extract_pair_token_id(node.get("cls"), find_tok);
-            let eos = extract_pair_token_id(node.get("sep"), find_tok);
-            (bos, eos)
-        }
-        "TemplateProcessing" => {
-            let specials = node.get("special_tokens");
-            let single = node.get("single").and_then(|v| v.as_array());
-            let mut bos = None;
-            let mut eos = None;
-            if let Some(seq) = single {
-                if let Some(first) = seq.first() {
-                    bos = resolve_template_special(first, specials, find_tok);
-                }
-                if let Some(last) = seq.last() {
-                    eos = resolve_template_special(last, specials, find_tok);
-                }
-            }
-            (bos, eos)
-        }
-        "Sequence" => {
-            let Some(items) = node.get("processors").and_then(|v| v.as_array()) else {
-                return (None, None);
-            };
-            for item in items {
-                let (b, e) = extract_post_specials(Some(item), find_tok);
-                if b.is_some() || e.is_some() {
-                    return (b, e);
-                }
-            }
-            (None, None)
-        }
-        _ => (None, None),
-    }
-}
-
-fn extract_pair_token_id(
-    val: Option<&serde_json::Value>,
-    find_tok: &dyn Fn(&str) -> Option<i64>,
-) -> Option<i64> {
-    let arr = val?.as_array()?;
-    arr.get(1)
-        .and_then(|v| v.as_i64())
-        .or_else(|| arr.first().and_then(|v| v.as_str()).and_then(find_tok))
-}
-
-fn resolve_template_special(
-    item: &serde_json::Value,
-    specials: Option<&serde_json::Value>,
-    find_tok: &dyn Fn(&str) -> Option<i64>,
-) -> Option<i64> {
-    let id_key = item
-        .get("SpecialToken")
-        .and_then(|st| st.get("id"))
-        .and_then(|v| v.as_str())?;
-    specials
-        .and_then(|map| map.get(id_key))
-        .and_then(|entry| entry.get("ids"))
-        .and_then(|ids| ids.as_array())
-        .and_then(|arr| arr.first())
-        .and_then(|v| v.as_i64())
-        .or_else(|| find_tok(id_key))
+fn token_id(tokenizer: &Tokenizer, token: &str) -> Option<i64> {
+    tokenizer.token_to_id(token).map(i64::from)
 }
 
 #[cfg(test)]
@@ -660,11 +218,14 @@ mod tests {
 
     fn sample_bpe_byte_level_json() -> &'static str {
         r#"{
+            "version": "1.0",
+            "truncation": null,
+            "padding": null,
             "added_tokens": [
-                {"id": 0, "content": "<pad>", "special": true},
-                {"id": 1, "content": "<s>", "special": true},
-                {"id": 2, "content": "</s>", "special": true},
-                {"id": 3, "content": "<unk>", "special": true}
+                {"id": 0, "content": "<pad>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true, "control": false},
+                {"id": 1, "content": "<s>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true, "control": false},
+                {"id": 2, "content": "</s>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true, "control": false},
+                {"id": 3, "content": "<unk>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true, "control": false}
             ],
             "normalizer": null,
             "pre_tokenizer": {
@@ -675,7 +236,15 @@ mod tests {
             "post_processor": {
                 "type": "RobertaProcessing",
                 "sep": ["</s>", 2],
-                "cls": ["<s>", 1]
+                "cls": ["<s>", 1],
+                "trim_offsets": true,
+                "add_prefix_space": false
+            },
+            "decoder": {
+                "type": "ByteLevel",
+                "add_prefix_space": true,
+                "trim_offsets": true,
+                "use_regex": true
             },
             "model": {
                 "type": "BPE",
@@ -716,7 +285,8 @@ mod tests {
                     "Ð¸Ð²": 33,
                     "ÐµÑĤ": 34,
                     "ĠÐ¿ÑĢÐ¸Ð²": 35,
-                    "ĠÐ¿ÑĢÐ¸Ð²ÐµÑĤ": 36
+                    "ĠÐ¿ÑĢÐ¸Ð²ÐµÑĤ": 36,
+                    "sear": 37
                 },
                 "merges": [
                     "s e",
@@ -746,10 +316,11 @@ mod tests {
         let tok = TextTokenizer::from_json_str(sample_bpe_byte_level_json()).unwrap();
         assert!(tok.is_bpe());
         assert_eq!(tok.pad_id(), 0);
-        assert_eq!(tok.vocab_size(), 37);
+        assert_eq!(tok.vocab_size(), 38);
 
         let ids = tok.encode_single("search_ привет", 512);
         assert_eq!(ids, vec![1, 24, 10, 36, 2]);
+        assert_eq!(tok.encode_text("search_ привет"), vec![24, 10, 36]);
     }
 
     #[test]
@@ -766,13 +337,59 @@ mod tests {
     }
 
     #[test]
+    fn bpe_empty_and_short_limits_keep_contract() {
+        let tok = TextTokenizer::from_json_str(sample_bpe_byte_level_json()).unwrap();
+        assert!(tok.encode_text("").is_empty());
+        assert_eq!(tok.encode_single("", 8), vec![1, 2]);
+        assert_eq!(tok.encode_single("search", 1), vec![1]);
+        assert!(tok.encode_single("search", 0).is_empty());
+    }
+
+    #[test]
     fn bpe_supports_metaspace_and_byte_fallback() {
-        let raw = r#"{
+        let mut vocab = serde_json::Map::new();
+        for (tok, id) in [
+            ("<pad>", 0),
+            ("<s>", 1),
+            ("</s>", 2),
+            ("<unk>", 3),
+            ("▁", 4),
+            ("т", 5),
+            ("е", 6),
+            ("с", 7),
+            ("▁т", 8),
+            ("ес", 9),
+            ("▁тес", 10),
+            ("<0x7A>", 11),
+        ] {
+            vocab.insert(tok.to_string(), serde_json::Value::from(id));
+        }
+        let mut next_id = 12;
+        for byte in 0..=255u16 {
+            let tok = format!("<0x{byte:02X}>");
+            if tok != "<0x7A>" {
+                vocab.insert(tok, serde_json::Value::from(next_id));
+                next_id += 1;
+            }
+        }
+        let added = |content: &str, id: i64| {
+            serde_json::json!({
+                "id": id,
+                "content": content,
+                "single_word": false,
+                "lstrip": false,
+                "rstrip": false,
+                "normalized": false,
+                "special": true,
+                "control": false
+            })
+        };
+        let raw = serde_json::json!({
             "added_tokens": [
-                {"id": 0, "content": "<pad>", "special": true},
-                {"id": 1, "content": "<s>", "special": true},
-                {"id": 2, "content": "</s>", "special": true},
-                {"id": 3, "content": "<unk>", "special": true}
+                added("<pad>", 0),
+                added("<s>", 1),
+                added("</s>", 2),
+                added("<unk>", 3)
             ],
             "pre_tokenizer": {
                 "type": "Metaspace",
@@ -783,11 +400,56 @@ mod tests {
             "model": {
                 "type": "BPE",
                 "byte_fallback": true,
+                "vocab": vocab,
+                "merges": [
+                    "▁ т",
+                    "е с",
+                    "▁т ес"
+                ]
+            }
+        })
+        .to_string();
+        let tok = TextTokenizer::from_json_str(&raw).unwrap();
+        assert!(tok.is_bpe());
+        assert_eq!(tok.encode_single("тес z", 32), vec![1, 10, 4, 11, 2]);
+    }
+
+    #[test]
+    fn bpe_uses_model_unk_token_from_json() {
+        let added = |content: &str, id: i64| {
+            serde_json::json!({
+                "id": id,
+                "content": content,
+                "single_word": false,
+                "lstrip": false,
+                "rstrip": false,
+                "normalized": false,
+                "special": true,
+                "control": false
+            })
+        };
+        let raw = serde_json::json!({
+            "version": "1.0",
+            "added_tokens": [
+                added("<pad>", 0),
+                added("<s>", 1),
+                added("</s>", 2),
+                added("<|unk|>", 11)
+            ],
+            "pre_tokenizer": {
+                "type": "Metaspace",
+                "replacement": "▁",
+                "prepend_scheme": "always",
+                "split": true
+            },
+            "model": {
+                "type": "BPE",
+                "unk_token": "<|unk|>",
+                "fuse_unk": true,
                 "vocab": {
                     "<pad>": 0,
                     "<s>": 1,
                     "</s>": 2,
-                    "<unk>": 3,
                     "▁": 4,
                     "т": 5,
                     "е": 6,
@@ -795,7 +457,7 @@ mod tests {
                     "▁т": 8,
                     "ес": 9,
                     "▁тес": 10,
-                    "<0x7A>": 11
+                    "<|unk|>": 11
                 },
                 "merges": [
                     "▁ т",
@@ -803,21 +465,28 @@ mod tests {
                     "▁т ес"
                 ]
             }
-        }"#;
-        let tok = TextTokenizer::from_json_str(raw).unwrap();
-        assert!(tok.is_bpe());
+        })
+        .to_string();
+        let tok = TextTokenizer::from_json_str(&raw).unwrap();
         assert_eq!(tok.encode_single("тес z", 32), vec![1, 10, 4, 11, 2]);
+        assert_eq!(tok.encode_text("<|unk|>"), vec![4, 11]);
     }
 
     #[test]
     fn autodetects_unigram_model() {
         let raw = r#"{
             "added_tokens": [
-                {"id": 0, "content": "<s>", "special": true},
-                {"id": 1, "content": "<pad>", "special": true},
-                {"id": 2, "content": "</s>", "special": true},
-                {"id": 3, "content": "<unk>", "special": true}
+                {"id": 0, "content": "<s>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true, "control": false},
+                {"id": 1, "content": "<pad>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true, "control": false},
+                {"id": 2, "content": "</s>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true, "control": false},
+                {"id": 3, "content": "<unk>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true, "control": false}
             ],
+            "pre_tokenizer": {
+                "type": "Metaspace",
+                "replacement": "▁",
+                "prepend_scheme": "always",
+                "split": true
+            },
             "model": {
                 "type": "Unigram",
                 "unk_id": 3,

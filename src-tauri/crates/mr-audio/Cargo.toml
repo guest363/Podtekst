@@ -17,6 +17,10 @@ symphonia.workspace = true
 # OGG/Opus (Telegram-голосовые): symphonia 0.5 знает контейнер, но не декодер.
 opus-decoder.workspace = true
 
+realfft = "3.5"
+biquad = "0.6"
+rubato = "5.1"
+
 # Linux (libpulse) грузится в рантайме через dlopen.
 [target.'cfg(target_os = "linux")'.dependencies]
 libc.workspace = true

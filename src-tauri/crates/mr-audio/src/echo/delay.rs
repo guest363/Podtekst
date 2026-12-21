@@ -1,4 +1,5 @@
-use super::fft::{self, Cx};
+use realfft::num_complex::Complex;
+use realfft::RealFftPlanner;
 
 const FRAME: usize = 1 << 14;
 
@@ -7,78 +8,79 @@ fn gcc_phat_curve(mic: &[f32], reference: &[f32]) -> Option<Vec<f32>> {
     if n < FRAME {
         return None;
     }
-    let spectrum_len = FRAME;
-    let mut acc = vec![Cx::default(); spectrum_len];
-    let mut csum = vec![Cx::default(); spectrum_len / 2];
-    let mut den_d = vec![0.0f32; spectrum_len / 2];
-    let mut den_x = vec![0.0f32; spectrum_len / 2];
+    const SPECTRUM_LEN: usize = FRAME;
+    const BINS: usize = SPECTRUM_LEN / 2 + 1;
+    let mut planner = RealFftPlanner::<f32>::new();
+    let forward = planner.plan_fft_forward(SPECTRUM_LEN);
+    let inverse = planner.plan_fft_inverse(SPECTRUM_LEN);
+    let mut acc = vec![Complex::new(0.0, 0.0); BINS];
+    let mut csum = vec![Complex::new(0.0, 0.0); BINS];
+    let mut den_d = vec![0.0f32; BINS];
+    let mut den_x = vec![0.0f32; BINS];
+    let mut d_time = vec![0.0f32; SPECTRUM_LEN];
+    let mut x_time = vec![0.0f32; SPECTRUM_LEN];
+    let mut d_spec = forward.make_output_vec();
+    let mut x_spec = forward.make_output_vec();
+    let mut scratch_forward = forward.make_scratch_vec();
+    let mut scratch_inverse = inverse.make_scratch_vec();
+    let mut curve = inverse.make_output_vec();
     let mut frames = 0usize;
-    let mut bins = 0usize;
-    let mut d_buf = vec![Cx::default(); spectrum_len];
-    let mut x_buf = vec![Cx::default(); spectrum_len];
+    let mut accepted_bins = 0usize;
     let low = (400.0 * FRAME as f32 / 16000.0) as usize;
-    let high = ((7800.0 * FRAME as f32 / 16000.0) as usize).min(spectrum_len / 2);
+    let high = ((7800.0 * FRAME as f32 / 16000.0) as usize).min(SPECTRUM_LEN / 2);
     // Узкополосный VoIP отсекает спектр выше 4 кГц: знаменатель разреженности
     // ограничиваем речевой полосой, чтобы пустые 4–8 кГц не браковали валидное эхо.
     let voice_high = ((4000.0 * FRAME as f32 / 16000.0) as usize).min(high);
-    let mut d_mag = vec![0.0f32; high];
     for start in (0..=(n - FRAME)).step_by(FRAME) {
-        for (i, b) in d_buf.iter_mut().enumerate() {
-            *b = Cx::new(mic[start + i], 0.0);
-        }
-        for (i, b) in x_buf.iter_mut().enumerate() {
-            *b = Cx::new(reference[start + i], 0.0);
-        }
-        fft::fft(&mut d_buf);
-        fft::fft(&mut x_buf);
-        if frame_power(&d_buf) < 1e-8 || frame_power(&x_buf) < 1e-8 {
+        d_time.copy_from_slice(&mic[start..start + FRAME]);
+        x_time.copy_from_slice(&reference[start..start + FRAME]);
+        forward
+            .process_with_scratch(&mut d_time, &mut d_spec, &mut scratch_forward)
+            .ok()?;
+        forward
+            .process_with_scratch(&mut x_time, &mut x_spec, &mut scratch_forward)
+            .ok()?;
+        if frame_power(&d_spec) < 1e-8 || frame_power(&x_spec) < 1e-8 {
             continue;
         }
         let mut max_mag = 0.0f32;
-        for k in 1..spectrum_len / 2 {
-            max_mag = max_mag.max(d_buf[k].norm2().sqrt() * x_buf[k].norm2().sqrt());
+        for k in 1..SPECTRUM_LEN / 2 {
+            max_mag = max_mag.max(d_spec[k].norm() * x_spec[k].norm());
         }
         let gate = max_mag * 0.01;
-        for k in low..high {
-            let dm = d_buf[k].norm2();
-            let cross = d_buf[k].mul_conj(x_buf[k]);
-            d_buf[k] = cross;
-            d_mag[k] = dm;
-        }
         let mut frame_bins = 0usize;
         for k in low..high {
-            let cross = d_buf[k];
-            let m = cross.norm2().sqrt();
+            let dm = d_spec[k].norm_sqr();
+            let cross = d_spec[k] * x_spec[k].conj();
+            let m = cross.norm();
             if m < gate {
                 continue;
             }
             frame_bins += 1;
-            let norm = Cx::new(cross.re / m, cross.im / m);
-            acc[k] = Cx::new(acc[k].re + norm.re, acc[k].im + norm.im);
-            acc[spectrum_len - k] = Cx::new(
-                acc[spectrum_len - k].re + norm.re,
-                acc[spectrum_len - k].im - norm.im,
-            );
-            csum[k] = Cx::new(csum[k].re + cross.re, csum[k].im + cross.im);
-            den_d[k] += d_mag[k];
-            den_x[k] += x_buf[k].norm2();
+            acc[k] += cross / m;
+            csum[k] += cross;
+            den_d[k] += dm;
+            den_x[k] += x_spec[k].norm_sqr();
         }
         if frame_bins > 0 {
-            bins += frame_bins;
+            accepted_bins += frame_bins;
             frames += 1;
         }
     }
-    if frames == 0 || bins < frames * (voice_high - low) / 20 {
+    if frames == 0 || accepted_bins < frames * (voice_high - low) / 20 {
         return None;
     }
     for k in low..high {
-        let coh = csum[k].norm2() / (den_d[k] * den_x[k] + 1e-12);
-        let w = coh.min(1.0);
-        acc[k] = acc[k].scale(w);
-        acc[spectrum_len - k] = acc[spectrum_len - k].scale(w);
+        let coh = csum[k].norm_sqr() / (den_d[k] * den_x[k] + 1e-12);
+        acc[k] *= coh.min(1.0);
     }
-    fft::ifft(&mut acc);
-    Some(acc.into_iter().map(|x| x.re / frames as f32).collect())
+    acc[0] = Complex::new(0.0, 0.0);
+    acc[BINS - 1] = Complex::new(0.0, 0.0);
+    inverse
+        .process_with_scratch(&mut acc, &mut curve, &mut scratch_inverse)
+        .ok()?;
+    let scale = 1.0 / (SPECTRUM_LEN as f32 * frames as f32);
+    Some(curve.into_iter().map(|x| x * scale).collect())
 }
 
 pub fn estimate(mic: &[f32], reference: &[f32], max_delay: usize) -> Option<(usize, f32)> {
@@ -120,8 +122,15 @@ pub fn near_zero_prominence(a: &[f32], b: &[f32], max_lag: usize) -> Option<(i32
         .map(|(lag, peak)| (lag, peak / mean_abs.max(1e-9)))
 }
 
-fn frame_power(spectrum: &[Cx]) -> f32 {
-    spectrum.iter().map(|x| x.norm2()).sum::<f32>() / spectrum.len() as f32
+fn frame_power(spectrum: &[Complex<f32>]) -> f32 {
+    let n = (spectrum.len() - 1) * 2;
+    let dc = spectrum[0].norm_sqr();
+    let nyquist = spectrum[spectrum.len() - 1].norm_sqr();
+    let middle: f32 = spectrum[1..spectrum.len() - 1]
+        .iter()
+        .map(Complex::norm_sqr)
+        .sum();
+    (dc + nyquist + 2.0 * middle) / n as f32
 }
 
 #[cfg(test)]

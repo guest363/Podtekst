@@ -1,85 +1,24 @@
-struct Biquad {
-    b0: f32,
-    b1: f32,
-    b2: f32,
-    a1: f32,
-    a2: f32,
-    x1: f32,
-    x2: f32,
-    y1: f32,
-    y2: f32,
+use biquad::{Biquad as _, Coefficients, DirectForm1, Hertz, Type};
+
+const SAMPLE_RATE_HZ: f32 = 16_000.0;
+
+fn filter(kind: Type<f32>, freq_hz: f32, q: f32) -> DirectForm1<f32> {
+    let fs = Hertz::from_hz(SAMPLE_RATE_HZ).expect("16 кГц валидна");
+    let f0 = Hertz::from_hz(freq_hz).expect("частота среза валидна");
+    let coeffs = Coefficients::from_params(kind, fs, f0, q).expect("параметры biquad валидны");
+    DirectForm1::new(coeffs)
 }
 
-impl Biquad {
-    fn from_coeffs(b0: f32, b1: f32, b2: f32, a0: f32, a1: f32, a2: f32) -> Self {
-        Self {
-            b0: b0 / a0,
-            b1: b1 / a0,
-            b2: b2 / a0,
-            a1: a1 / a0,
-            a2: a2 / a0,
-            x1: 0.0,
-            x2: 0.0,
-            y1: 0.0,
-            y2: 0.0,
-        }
-    }
+fn high_pass(cutoff_hz: f32) -> DirectForm1<f32> {
+    filter(Type::HighPass, cutoff_hz, std::f32::consts::FRAC_1_SQRT_2)
+}
 
-    fn high_pass(cutoff_hz: f32, sample_rate_hz: f32) -> Self {
-        let w0 = 2.0 * std::f32::consts::PI * cutoff_hz / sample_rate_hz;
-        let cos_w0 = w0.cos();
-        let alpha = w0.sin() / (2.0 * std::f32::consts::FRAC_1_SQRT_2);
-        Self::from_coeffs(
-            (1.0 + cos_w0) * 0.5,
-            -(1.0 + cos_w0),
-            (1.0 + cos_w0) * 0.5,
-            1.0 + alpha,
-            -2.0 * cos_w0,
-            1.0 - alpha,
-        )
-    }
+fn peaking_eq(freq_hz: f32, q: f32, gain_db: f32) -> DirectForm1<f32> {
+    filter(Type::PeakingEQ(gain_db), freq_hz, q)
+}
 
-    fn peaking_eq(freq_hz: f32, q: f32, gain_db: f32, sample_rate_hz: f32) -> Self {
-        let a = 10.0_f32.powf(gain_db / 40.0);
-        let w0 = 2.0 * std::f32::consts::PI * freq_hz / sample_rate_hz;
-        let cos_w0 = w0.cos();
-        let alpha = w0.sin() / (2.0 * q);
-        Self::from_coeffs(
-            1.0 + alpha * a,
-            -2.0 * cos_w0,
-            1.0 - alpha * a,
-            1.0 + alpha / a,
-            -2.0 * cos_w0,
-            1.0 - alpha / a,
-        )
-    }
-
-    fn high_shelf(freq_hz: f32, q: f32, gain_db: f32, sample_rate_hz: f32) -> Self {
-        let a = 10.0_f32.powf(gain_db / 40.0);
-        let w0 = 2.0 * std::f32::consts::PI * freq_hz / sample_rate_hz;
-        let cos_w0 = w0.cos();
-        let alpha = w0.sin() / (2.0 * q);
-        let two_sqrt_a_alpha = 2.0 * a.sqrt() * alpha;
-        Self::from_coeffs(
-            a * ((a + 1.0) + (a - 1.0) * cos_w0 + two_sqrt_a_alpha),
-            -2.0 * a * ((a - 1.0) + (a + 1.0) * cos_w0),
-            a * ((a + 1.0) + (a - 1.0) * cos_w0 - two_sqrt_a_alpha),
-            (a + 1.0) - (a - 1.0) * cos_w0 + two_sqrt_a_alpha,
-            2.0 * ((a - 1.0) - (a + 1.0) * cos_w0),
-            (a + 1.0) - (a - 1.0) * cos_w0 - two_sqrt_a_alpha,
-        )
-    }
-
-    fn push(&mut self, x: f32) -> f32 {
-        let y = self.b0 * x + self.b1 * self.x1 + self.b2 * self.x2
-            - self.a1 * self.y1
-            - self.a2 * self.y2;
-        self.x2 = self.x1;
-        self.x1 = x;
-        self.y2 = self.y1;
-        self.y1 = y;
-        y
-    }
+fn high_shelf(freq_hz: f32, q: f32, gain_db: f32) -> DirectForm1<f32> {
+    filter(Type::HighShelf(gain_db), freq_hz, q)
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -216,14 +155,14 @@ fn agc_plan(levels: &[f32]) -> AgcPlan {
 }
 
 fn filtered_levels(samples: &[f32]) -> Vec<f32> {
-    let mut filter = Biquad::high_pass(80.0, 16_000.0);
+    let mut filter = high_pass(80.0);
     samples
         .chunks(WINDOW)
         .map(|chunk| {
             let sum = chunk
                 .iter()
                 .map(|&x| {
-                    let y = filter.push(x);
+                    let y = filter.run(x);
                     y * y
                 })
                 .sum::<f32>();
@@ -284,11 +223,11 @@ pub fn agc_analysis_16k(samples: &[f32]) -> (AgcPlan, AgcStats) {
 }
 
 pub fn agc_apply_16k(samples: &mut [f32], plan: &AgcPlan) {
-    let mut filter = Biquad::high_pass(80.0, 16_000.0);
+    let mut filter = high_pass(80.0);
     for (index, chunk) in samples.chunks_mut(WINDOW).enumerate() {
         let len = chunk.len();
         for (position, sample) in chunk.iter_mut().enumerate() {
-            let filtered = filter.push(*sample);
+            let filtered = filter.run(*sample);
             let gain = window_gain(plan, index, position, len);
             *sample = if gain > 1.0 {
                 (filtered * gain).tanh()
@@ -310,16 +249,16 @@ pub fn far_field_clarity_16k(samples: &[f32]) -> Vec<f32> {
     if samples.is_empty() {
         return Vec::new();
     }
-    let mut hp = Biquad::high_pass(120.0, 16_000.0);
-    let mut eq_boom = Biquad::peaking_eq(240.0, 1.0, -10.0, 16_000.0);
-    let mut eq_box = Biquad::peaking_eq(450.0, 1.5, -5.0, 16_000.0);
-    let mut shelf = Biquad::high_shelf(1500.0, std::f32::consts::FRAC_1_SQRT_2, 8.0, 16_000.0);
+    let mut hp = high_pass(120.0);
+    let mut eq_boom = peaking_eq(240.0, 1.0, -10.0);
+    let mut eq_box = peaking_eq(450.0, 1.5, -5.0);
+    let mut shelf = high_shelf(1500.0, std::f32::consts::FRAC_1_SQRT_2, 8.0);
 
     let mut out = Vec::with_capacity(samples.len());
     let mut peak = 0.0f32;
     for &raw in samples {
         let clean = if raw.is_finite() { raw } else { 0.0 };
-        let y = shelf.push(eq_box.push(eq_boom.push(hp.push(clean))));
+        let y = shelf.run(eq_box.run(eq_boom.run(hp.run(clean))));
         peak = peak.max(y.abs());
         out.push(y);
     }
@@ -362,19 +301,19 @@ mod tests {
 
     #[test]
     fn high_pass_attenuates_dc_and_preserves_1khz() {
-        let mut dc_filter = Biquad::high_pass(80.0, 16_000.0);
+        let mut dc_filter = high_pass(80.0);
         let dc_tail: Vec<f32> = (0..16_000)
-            .map(|_| dc_filter.push(1.0))
+            .map(|_| dc_filter.run(1.0))
             .skip(12_000)
             .collect();
         let dc_peak = dc_tail.iter().fold(0.0f32, |acc, &x| acc.max(x.abs()));
         assert!(dc_peak < 1e-3, "DC не подавлен: {dc_peak}");
 
-        let mut tone_filter = Biquad::high_pass(80.0, 16_000.0);
+        let mut tone_filter = high_pass(80.0);
         let tone_tail: Vec<f32> = (0..16_000)
             .map(|i| {
                 let s = (std::f32::consts::TAU * 1_000.0 * i as f32 / 16_000.0).sin();
-                tone_filter.push(s)
+                tone_filter.run(s)
             })
             .skip(12_000)
             .collect();
@@ -469,22 +408,22 @@ mod tests {
         let out_mixed = far_field_clarity_16k(&mixed);
         assert!(out_mixed.iter().all(|x| x.is_finite() && x.abs() <= 1.0));
 
-        let mut hp = Biquad::high_pass(120.0, 16_000.0);
-        let mut eq_boom = Biquad::peaking_eq(240.0, 1.0, -10.0, 16_000.0);
-        let mut eq_box = Biquad::peaking_eq(450.0, 1.5, -5.0, 16_000.0);
-        let mut shelf = Biquad::high_shelf(1500.0, std::f32::consts::FRAC_1_SQRT_2, 8.0, 16_000.0);
+        let mut hp = high_pass(120.0);
+        let mut eq_boom = peaking_eq(240.0, 1.0, -10.0);
+        let mut eq_box = peaking_eq(450.0, 1.5, -5.0);
+        let mut shelf = high_shelf(1500.0, std::f32::consts::FRAC_1_SQRT_2, 8.0);
         let low_filtered: Vec<f32> = low_only
             .iter()
-            .map(|&x| shelf.push(eq_box.push(eq_boom.push(hp.push(x)))))
+            .map(|&x| shelf.run(eq_box.run(eq_boom.run(hp.run(x)))))
             .collect();
 
-        let mut hp2 = Biquad::high_pass(120.0, 16_000.0);
-        let mut eq_boom2 = Biquad::peaking_eq(240.0, 1.0, -10.0, 16_000.0);
-        let mut eq_box2 = Biquad::peaking_eq(450.0, 1.5, -5.0, 16_000.0);
-        let mut shelf2 = Biquad::high_shelf(1500.0, std::f32::consts::FRAC_1_SQRT_2, 8.0, 16_000.0);
+        let mut hp2 = high_pass(120.0);
+        let mut eq_boom2 = peaking_eq(240.0, 1.0, -10.0);
+        let mut eq_box2 = peaking_eq(450.0, 1.5, -5.0);
+        let mut shelf2 = high_shelf(1500.0, std::f32::consts::FRAC_1_SQRT_2, 8.0);
         let hi_filtered: Vec<f32> = hi_only
             .iter()
-            .map(|&x| shelf2.push(eq_box2.push(eq_boom2.push(hp2.push(x)))))
+            .map(|&x| shelf2.run(eq_box2.run(eq_boom2.run(hp2.run(x)))))
             .collect();
 
         let low_gain = rms_of(&low_filtered[16_000..]) / rms_of(&low_only[16_000..]);

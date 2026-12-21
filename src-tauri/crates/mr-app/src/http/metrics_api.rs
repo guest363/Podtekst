@@ -1,8 +1,10 @@
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
+use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::UNIX_EPOCH;
 
+use lru::LruCache;
 use mr_metrics::Metrics;
 use serde::Deserialize;
 
@@ -236,49 +238,27 @@ fn file_key(path: &Path) -> String {
 }
 
 fn cache_get(key: &str) -> Option<Metrics> {
-    let hit = cache()
+    cache()
         .lock()
         .unwrap_or_else(|error| error.into_inner())
         .get(key)
-        .cloned();
-    if hit.is_some() {
-        let mut order = order().lock().unwrap_or_else(|error| error.into_inner());
-        if let Some(position) = order.iter().position(|item| item == key) {
-            order.remove(position);
-        }
-        order.push_back(key.to_string());
-    }
-    hit
+        .cloned()
 }
 
 fn cache_put(key: String, metrics: Metrics) {
     cache()
         .lock()
         .unwrap_or_else(|error| error.into_inner())
-        .insert(key.clone(), metrics);
-    let mut order = order().lock().unwrap_or_else(|error| error.into_inner());
-    if let Some(position) = order.iter().position(|item| item == &key) {
-        order.remove(position);
-    }
-    order.push_back(key);
-    while order.len() > 8 {
-        if let Some(old) = order.pop_front() {
-            cache()
-                .lock()
-                .unwrap_or_else(|error| error.into_inner())
-                .remove(&old);
-        }
-    }
+        .put(key, metrics);
 }
 
-fn cache() -> &'static Mutex<HashMap<String, Metrics>> {
-    static CACHE: OnceLock<Mutex<HashMap<String, Metrics>>> = OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-fn order() -> &'static Mutex<VecDeque<String>> {
-    static ORDER: OnceLock<Mutex<VecDeque<String>>> = OnceLock::new();
-    ORDER.get_or_init(|| Mutex::new(VecDeque::new()))
+fn cache() -> &'static Mutex<LruCache<String, Metrics>> {
+    static CACHE: OnceLock<Mutex<LruCache<String, Metrics>>> = OnceLock::new();
+    CACHE.get_or_init(|| {
+        Mutex::new(LruCache::new(
+            NonZeroUsize::new(8).expect("ненулевая ёмкость кэша метрик"),
+        ))
+    })
 }
 
 #[cfg(test)]

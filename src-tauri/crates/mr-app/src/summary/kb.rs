@@ -4,6 +4,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Mutex;
 use std::time::UNIX_EPOCH;
 
+use half::f16;
 use mr_summarize::qa::{
     build_kb_qa_prompt, chunk_transcript, extract_citations, strip_citation_markers, KbChunkRef,
 };
@@ -605,83 +606,11 @@ pub fn sync_index(force: bool) -> Result<(usize, usize), ApiError> {
     Ok((indexed_meetings as usize, total_chunks as usize))
 }
 
-pub(crate) fn f32_to_f16(val: f32) -> u16 {
-    let bits = val.to_bits();
-    let sign = ((bits >> 16) & 0x8000) as u16;
-    let exp = ((bits >> 23) & 0xff) as i32;
-    let mant = bits & 0x007f_ffff;
-
-    if exp == 255 {
-        if mant == 0 {
-            return sign | 0x7c00;
-        }
-        let nan_mant = ((mant >> 13) as u16) | 0x0200;
-        return sign | 0x7c00 | nan_mant;
-    }
-
-    let new_exp = exp - 127 + 15;
-    if new_exp >= 31 {
-        return sign | 0x7c00;
-    }
-    if new_exp <= 0 {
-        if new_exp < -10 {
-            return sign;
-        }
-        let full_mant = mant | 0x0080_0000;
-        let shift = (14 - new_exp) as u32;
-        let half_mant = full_mant >> shift;
-        let rem = full_mant & ((1_u32 << shift) - 1);
-        let half = 1_u32 << (shift - 1);
-        let round = u32::from(rem > half || (rem == half && (half_mant & 1) != 0));
-        return sign | ((half_mant + round) as u16);
-    }
-
-    let half_mant = mant >> 13;
-    let rem = mant & 0x1fff;
-    let round = u32::from(rem > 0x1000 || (rem == 0x1000 && (half_mant & 1) != 0));
-    let rounded = ((new_exp as u32) << 10 | half_mant) + round;
-    if (rounded >> 10) >= 31 {
-        return sign | 0x7c00;
-    }
-    sign | (rounded as u16)
-}
-
-pub(crate) fn f16_to_f32(bits: u16) -> f32 {
-    let sign = u32::from(bits & 0x8000) << 16;
-    let exp = u32::from((bits >> 10) & 0x1f);
-    let mant = u32::from(bits & 0x03ff);
-
-    let f32_bits = if exp == 0 {
-        if mant == 0 {
-            sign
-        } else {
-            let mut m = mant;
-            let mut e = 127_u32 - 14;
-            while (m & 0x0400) == 0 {
-                m <<= 1;
-                e -= 1;
-            }
-            m &= 0x03ff;
-            sign | (e << 23) | (m << 13)
-        }
-    } else if exp == 31 {
-        if mant == 0 {
-            sign | 0x7f80_0000
-        } else {
-            sign | 0x7fc0_0000 | (mant << 13)
-        }
-    } else {
-        let new_exp = exp + (127 - 15);
-        sign | (new_exp << 23) | (mant << 13)
-    };
-    f32::from_bits(f32_bits)
-}
-
 pub(crate) fn encode_vec(v: &[f32]) -> Vec<u8> {
     let mut out = Vec::with_capacity(F16_BLOB_MAGIC.len() + v.len() * 2);
     out.extend_from_slice(&F16_BLOB_MAGIC);
     for &x in v {
-        out.extend_from_slice(&f32_to_f16(x).to_le_bytes());
+        out.extend_from_slice(&f16::from_f32(x).to_bits().to_le_bytes());
     }
     out
 }
@@ -696,7 +625,7 @@ pub(crate) fn decode_vec(bytes: &[u8]) -> Option<Vec<f32>> {
             chunks
                 .iter()
                 .copied()
-                .map(|b| f16_to_f32(u16::from_le_bytes(b)))
+                .map(|b| f16::from_bits(u16::from_le_bytes(b)).to_f32())
                 .collect(),
         );
     }
@@ -1907,21 +1836,26 @@ mod tests {
             *x /= norm;
         }
         for &x in &unit {
-            let decoded = f16_to_f32(f32_to_f16(x));
+            let decoded = f16::from_f32(x).to_f32();
             assert!((decoded - x).abs() < 1e-3, "{x} -> {decoded}");
         }
 
-        assert_eq!(f16_to_f32(f32_to_f16(0.0)).to_bits(), 0.0_f32.to_bits());
-        assert_eq!(f16_to_f32(f32_to_f16(-0.0)).to_bits(), (-0.0_f32).to_bits());
-        assert!(f16_to_f32(f32_to_f16(f32::NAN)).is_nan());
-        assert_eq!(f16_to_f32(f32_to_f16(f32::INFINITY)), f32::INFINITY);
-        assert_eq!(f16_to_f32(f32_to_f16(f32::NEG_INFINITY)), f32::NEG_INFINITY);
-        assert_eq!(f16_to_f32(f32_to_f16(1e5)), f32::INFINITY);
+        assert_eq!(f16::from_f32(0.0).to_f32().to_bits(), 0.0_f32.to_bits());
+        assert_eq!(f16::from_f32(-0.0).to_f32().to_bits(), (-0.0_f32).to_bits());
+        assert!(f16::from_f32(f32::NAN).to_f32().is_nan());
+        assert_eq!(f16::from_f32(f32::INFINITY).to_f32(), f32::INFINITY);
+        assert_eq!(f16::from_f32(f32::NEG_INFINITY).to_f32(), f32::NEG_INFINITY);
+        assert_eq!(f16::from_f32(1e5).to_f32(), f32::INFINITY);
 
         let sub = 2.0_f32.powi(-18);
-        let sub_rt = f16_to_f32(f32_to_f16(sub));
+        let sub_rt = f16::from_f32(sub).to_f32();
         assert!((sub_rt - sub).abs() < 1e-6);
-        assert_eq!(f16_to_f32(f32_to_f16(1e-10)), 0.0);
+        assert_eq!(f16::from_f32(1e-10).to_f32(), 0.0);
+        assert_eq!(f16::from_f32(1.0 + 2.0_f32.powi(-11)).to_bits(), 0x3c00);
+        assert_eq!(
+            f16::from_f32(1.0 + 1.5 * 2.0_f32.powi(-10)).to_bits(),
+            0x3c02
+        );
     }
 
     #[test]
@@ -1936,6 +1870,9 @@ mod tests {
         for (&x, &y) in a.iter().zip(&decoded) {
             assert!((x - y).abs() < 1e-3);
         }
+        let saved = [b'F', b'1', b'6', 1, 0x00, 0x38];
+        assert_eq!(encode_vec(&[0.5]), saved);
+        assert_eq!(decode_vec(&saved), Some(vec![0.5]));
 
         let mut legacy_f32 = Vec::new();
         for &x in &a {

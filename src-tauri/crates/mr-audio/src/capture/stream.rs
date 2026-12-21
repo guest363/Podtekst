@@ -11,6 +11,9 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 
+use rubato::audioadapter_buffers::direct::InterleavedSlice;
+use rubato::{Async, Fft, FixedAsync, FixedSync, Indexing, Resampler, SincInterpolationParameters};
+
 #[derive(Debug, Default)]
 pub struct LevelMeter {
     rms_milli: AtomicU32,
@@ -127,85 +130,164 @@ pub fn s16le_to_f32(bytes: &[u8]) -> Vec<f32> {
     out
 }
 
-const SINC_HALF_LOBES: usize = 4;
-const SINC_SUBSTEPS: usize = 256;
-const SINC_TABLE_LEN: usize = SINC_HALF_LOBES * SINC_SUBSTEPS + 1;
+const STREAM_CHUNK: usize = 256;
 
-fn sinc_hann_table() -> &'static [f32; SINC_TABLE_LEN] {
-    static TABLE: std::sync::OnceLock<[f32; SINC_TABLE_LEN]> = std::sync::OnceLock::new();
-    TABLE.get_or_init(|| {
-        let mut table = [0.0f32; SINC_TABLE_LEN];
-        table[0] = 1.0;
-        for (k, slot) in table.iter_mut().enumerate().skip(1) {
-            let u = k as f64 / SINC_SUBSTEPS as f64;
-            let sinc = (std::f64::consts::PI * u).sin() / (std::f64::consts::PI * u);
-            let window = 0.5 * (1.0 + (std::f64::consts::PI * u / SINC_HALF_LOBES as f64).cos());
-            *slot = (sinc * window) as f32;
-        }
-        table
-    })
+// Отражение относительно края сохраняет константу и линейный тренд без скачка производной.
+fn edge_sample(samples: &[f32], t: i128) -> f32 {
+    let m = samples.len().saturating_sub(1) as i128;
+    if m == 0 {
+        return samples[0];
+    }
+    let period = 2 * m;
+    let q = t.div_euclid(period);
+    let r = t.rem_euclid(period);
+    let value = if r <= m {
+        samples[r as usize]
+    } else {
+        2.0 * samples[m as usize] - samples[(2 * m - r) as usize]
+    };
+    value + q as f32 * 2.0 * (samples[m as usize] - samples[0])
+}
+
+fn gcd_u32(mut a: u32, mut b: u32) -> u32 {
+    while b != 0 {
+        let r = a % b;
+        a = b;
+        b = r;
+    }
+    a.max(1)
 }
 
 pub fn resample_to(samples: &[f32], from: u32, to: u32) -> Vec<f32> {
     if samples.is_empty() || from == to || from == 0 || to == 0 {
         return samples.to_vec();
     }
-    let target_len = (samples.len() as u64 * to as u64 / from as u64).max(1) as usize;
-    let step = samples.len() as f64 / target_len as f64;
-    let mut out = Vec::with_capacity(target_len);
-    if from > to {
-        // Понижение частоты без ФНЧ заворачивает полосу выше Nyquist в речевую.
-        let table = sinc_hann_table();
-        let cutoff = 0.9 * (to as f64 / from as f64);
-        let radius = (SINC_HALF_LOBES as f64 / cutoff).ceil() as isize;
-        let last = samples.len() as isize - 1;
-        for i in 0..target_len {
-            let center = i as f64 * step;
-            let lo = (center.floor() as isize - radius).max(0) as usize;
-            let hi = (center.ceil() as isize + radius).min(last) as usize;
-            let mut acc = 0.0f32;
-            let mut wsum = 0.0f32;
-            for (j, &sample) in samples.iter().enumerate().take(hi + 1).skip(lo) {
-                let u = (j as f64 - center).abs() * cutoff;
-                let scaled = u * SINC_SUBSTEPS as f64;
-                let idx = scaled as usize;
-                if idx + 1 >= SINC_TABLE_LEN {
-                    continue;
-                }
-                let frac = (scaled - idx as f64) as f32;
-                let w = table[idx] + (table[idx + 1] - table[idx]) * frac;
-                acc += sample * w;
-                wsum += w;
-            }
-            out.push(if wsum.abs() > 1e-6 { acc / wsum } else { 0.0 });
-        }
-        return out;
+    let Ok(mut resampler) = Fft::<f32>::new(from as usize, to as usize, 256, 1, FixedSync::Both)
+    else {
+        return samples.to_vec();
+    };
+    let pad = resampler.input_frames_next();
+    let pad_out = (pad as u128 * to as u128 / from as u128) as usize;
+    let target_len = ((samples.len() as u128 * to as u128 / from as u128) as usize).max(1);
+    let last_index = samples.len() as i128 - 1;
+    let mut padded = Vec::with_capacity(samples.len() + 2 * pad);
+    for k in (1..=pad).rev() {
+        padded.push(edge_sample(samples, -(k as i128)));
     }
-    for i in 0..target_len {
-        let pos = i as f64 * step;
-        let lo = pos.floor() as usize;
-        let hi = (lo + 1).min(samples.len() - 1);
-        let frac = (pos - lo as f64) as f32;
-        out.push(samples[lo] * (1.0 - frac) + samples[hi] * frac);
+    padded.extend_from_slice(samples);
+    for k in 1..=pad {
+        padded.push(edge_sample(samples, last_index + k as i128));
     }
-    out
+    let Ok(input) = InterleavedSlice::new(&padded, 1, padded.len()) else {
+        return samples.to_vec();
+    };
+    let Ok(output) = resampler.process_all(&input, padded.len(), None) else {
+        return samples.to_vec();
+    };
+    let data = output.take_data();
+    let start = pad_out;
+    let end = start + target_len;
+    if end > data.len() {
+        return samples.to_vec();
+    }
+    data[start..end].to_vec()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn process_chunk(
+    inner: &mut Async<f32>,
+    scratch: &mut [f32],
+    input: &[f32],
+    partial: Option<usize>,
+    trim: &mut usize,
+    out: &mut Vec<f32>,
+    limit: Option<usize>,
+) -> usize {
+    let produced = inner.output_frames_next();
+    if produced > scratch.len() {
+        return 0;
+    }
+    let Ok(adapter_in) = InterleavedSlice::new(input, 1, input.len()) else {
+        return 0;
+    };
+    let Ok(mut adapter_out) = InterleavedSlice::new_mut(&mut scratch[..produced], 1, produced)
+    else {
+        return 0;
+    };
+    let indexing = partial.map(|n| Indexing::new().partial_len(n));
+    let Ok((_, output_size)) =
+        inner.process_into_buffer(&adapter_in, &mut adapter_out, indexing.as_ref())
+    else {
+        return 0;
+    };
+    let mut start = 0;
+    if *trim > 0 {
+        let drop = (*trim).min(output_size);
+        *trim -= drop;
+        start = drop;
+    }
+    if start >= output_size {
+        return 0;
+    }
+    let available = &scratch[start..output_size];
+    let take = limit.map_or(available.len(), |l| l.min(available.len()));
+    out.extend_from_slice(&available[..take]);
+    take
 }
 
 /// Потоковый ресемплер для живого захвата: устройство отдаёт 44.1/48 кГц,
-/// моделям нужно 16 кГц. Усреднение по окну подавляет высокие частоты перед
-/// прореживанием, дробный шаг не даёт накопить дрейф за час записи.
+/// моделям нужно 16 кГц. Sinc-фильтр rubato подавляет частоты выше нового
+/// Найквиста перед прореживанием, дробный шаг не даёт накопить дрейф за час записи.
 pub struct StreamingResampler {
-    step: f64,
-    pos: f64,
+    inner: Async<f32>,
     pending: Vec<f32>,
+    filled: usize,
+    scratch: Vec<f32>,
+    trim: usize,
+    prime_in: usize,
+    prime_out: usize,
+    primed: bool,
+    last_sample: Option<f32>,
+    total_in: usize,
+    emitted: usize,
+    from: u64,
+    to: u64,
 }
 
 impl StreamingResampler {
     pub fn new(from: u32, to: u32) -> Option<Self> {
-        (from != to && from > 0 && to > 0).then(|| Self {
-            step: from as f64 / to as f64,
-            pos: 0.0,
-            pending: Vec::new(),
+        if from == 0 || to == 0 || from == to {
+            return None;
+        }
+        let params = SincInterpolationParameters::default();
+        let period_in = (from / gcd_u32(from, to)) as usize;
+        let prime_in = period_in * params.sinc_len.div_ceil(period_in);
+        let prime_out = (prime_in as u128 * to as u128 / from as u128) as usize;
+        let inner = Async::<f32>::new_sinc(
+            to as f64 / from as f64,
+            1.0,
+            &params,
+            STREAM_CHUNK,
+            1,
+            FixedAsync::Input,
+        )
+        .ok()?;
+        let trim = inner.output_delay();
+        let scratch_len = inner.output_frames_max();
+        Some(Self {
+            inner,
+            pending: vec![0.0; STREAM_CHUNK],
+            filled: 0,
+            scratch: vec![0.0; scratch_len],
+            trim,
+            prime_in,
+            prime_out,
+            primed: false,
+            last_sample: None,
+            total_in: 0,
+            emitted: 0,
+            from: from as u64,
+            to: to as u64,
         })
     }
 
@@ -217,45 +299,79 @@ impl StreamingResampler {
 
     pub fn push_into(&mut self, input: &[f32], out: &mut Vec<f32>) {
         out.clear();
-        self.pending.extend_from_slice(input);
-        if self.step > 1.5 {
-            while self.pos + self.step <= self.pending.len() as f64 {
-                let start = self.pos.floor() as usize;
-                let end = ((self.pos + self.step).ceil() as usize).min(self.pending.len());
-                if end <= start {
-                    break;
-                }
-                let sum: f32 = self.pending[start..end].iter().sum();
-                out.push(sum / (end - start) as f32);
-                self.pos += self.step;
-            }
-        } else {
-            loop {
-                let start = self.pos.floor() as usize;
-                if start >= self.pending.len() {
-                    break;
-                }
-                let frac = self.pos - start as f64;
-                if frac == 0.0 {
-                    out.push(self.pending[start]);
-                    self.pos += self.step;
-                } else if start + 1 < self.pending.len() {
-                    // Линейная интерполяция ждёт следующий сэмпл из нового блока.
-                    let f = frac.clamp(0.0, 1.0) as f32;
-                    let a = self.pending[start];
-                    let b = self.pending[start + 1];
-                    out.push(a * (1.0 - f) + b * f);
-                    self.pos += self.step;
-                } else {
-                    break;
-                }
+        if input.is_empty() {
+            return;
+        }
+        self.total_in += input.len();
+        self.last_sample = input.last().copied();
+        if !self.primed {
+            self.primed = true;
+            self.trim += self.prime_out;
+            let first = input[0];
+            self.feed_repeated(first, self.prime_in, out);
+        }
+        self.feed_input(input, out);
+    }
+
+    // Приминг истории sinc крайним сэмплом убирает краевой звон полки на старте и flush.
+    fn feed_repeated(&mut self, value: f32, mut count: usize, out: &mut Vec<f32>) {
+        while count > 0 {
+            let take = (STREAM_CHUNK - self.filled).min(count);
+            self.pending[self.filled..self.filled + take].fill(value);
+            self.filled += take;
+            count -= take;
+            if self.filled == STREAM_CHUNK {
+                self.filled = 0;
+                let n = process_chunk(
+                    &mut self.inner,
+                    &mut self.scratch,
+                    &self.pending,
+                    None,
+                    &mut self.trim,
+                    out,
+                    None,
+                );
+                self.emitted += n;
             }
         }
-        // Оставляем дробный хвост и один сэмпл контекста для следующего блока.
-        let consumed = (self.pos.floor() as usize).min(self.pending.len());
-        if consumed > 0 {
-            self.pending.drain(..consumed);
-            self.pos -= consumed as f64;
+    }
+
+    fn feed_input(&mut self, input: &[f32], out: &mut Vec<f32>) {
+        let mut cursor = 0;
+        while cursor < input.len() {
+            if self.filled == 0 && input.len() - cursor >= STREAM_CHUNK {
+                let chunk = &input[cursor..cursor + STREAM_CHUNK];
+                cursor += STREAM_CHUNK;
+                let n = process_chunk(
+                    &mut self.inner,
+                    &mut self.scratch,
+                    chunk,
+                    None,
+                    &mut self.trim,
+                    out,
+                    None,
+                );
+                self.emitted += n;
+            } else {
+                let take = (STREAM_CHUNK - self.filled).min(input.len() - cursor);
+                self.pending[self.filled..self.filled + take]
+                    .copy_from_slice(&input[cursor..cursor + take]);
+                self.filled += take;
+                cursor += take;
+                if self.filled == STREAM_CHUNK {
+                    self.filled = 0;
+                    let n = process_chunk(
+                        &mut self.inner,
+                        &mut self.scratch,
+                        &self.pending,
+                        None,
+                        &mut self.trim,
+                        out,
+                        None,
+                    );
+                    self.emitted += n;
+                }
+            }
         }
     }
 
@@ -268,28 +384,41 @@ impl StreamingResampler {
 
     pub fn flush_into(&mut self, out: &mut Vec<f32>) {
         out.clear();
-        if self.step < 1.0 && !self.pending.is_empty() {
-            loop {
-                let start = self.pos.floor() as usize;
-                if start >= self.pending.len() {
-                    break;
-                }
-                let frac = (self.pos - start as f64).clamp(0.0, 1.0) as f32;
-                if frac == 0.0 {
-                    out.push(self.pending[start]);
-                } else {
-                    let a = self.pending[start];
-                    let b = self.pending.get(start + 1).copied().unwrap_or(a);
-                    out.push(a * (1.0 - frac) + b * frac);
-                }
-                self.pos += self.step;
-                if self.pos >= self.pending.len() as f64 {
+        let target = if self.total_in == 0 {
+            0
+        } else {
+            ((self.total_in as u128 * self.to as u128 / self.from as u128) as usize).max(1)
+        };
+        let mut remaining = target.saturating_sub(self.emitted);
+        if remaining > 0 && self.primed {
+            let last = self.last_sample.unwrap_or(0.0);
+            while remaining > 0 {
+                let trim_before = self.trim;
+                self.pending[self.filled..].fill(last);
+                self.filled = 0;
+                let got = process_chunk(
+                    &mut self.inner,
+                    &mut self.scratch,
+                    &self.pending,
+                    None,
+                    &mut self.trim,
+                    out,
+                    Some(remaining),
+                );
+                self.emitted += got;
+                remaining -= got;
+                if got == 0 && self.trim == trim_before {
                     break;
                 }
             }
         }
-        self.pending.clear();
-        self.pos = 0.0;
+        self.inner.reset();
+        self.filled = 0;
+        self.trim = self.inner.output_delay();
+        self.total_in = 0;
+        self.emitted = 0;
+        self.primed = false;
+        self.last_sample = None;
     }
 }
 
@@ -349,6 +478,42 @@ mod tests {
     }
 
     #[test]
+    fn length_contract_is_floor_with_nonzero_min() {
+        let n = 44_101usize;
+        let silence = vec![0.0f32; n];
+        let expected = ((n as u128 * 16_000 / 44_100) as usize).max(1);
+        assert_eq!(resample_to(&silence, 44_100, 16_000).len(), expected);
+        assert_eq!(resample_to(&[0.0], 16_000, 8_000).len(), 1);
+        assert_eq!(resample_to(&[0.0], 48_000, 16_000).len(), 1);
+        let mut stream = StreamingResampler::new(44_100, 16_000).unwrap();
+        let mut total = stream.push(&silence);
+        total.extend(stream.flush());
+        assert_eq!(total.len(), expected);
+        for (rate, block, n) in [
+            (48_000u32, 137usize, 999usize),
+            (44_100, 480, 4_537),
+            (8_000, 1, 100),
+            (16_001, 4_096, 20_000),
+        ] {
+            let signal: Vec<f32> = (0..n).map(|i| (i as f32 * 0.01).sin()).collect();
+            let mut resampler = StreamingResampler::new(rate, 16_000).unwrap();
+            let mut out = Vec::new();
+            let mut part = Vec::new();
+            for chunk in signal.chunks(block) {
+                resampler.push_into(chunk, &mut part);
+                out.extend_from_slice(&part);
+            }
+            resampler.flush_into(&mut part);
+            out.extend_from_slice(&part);
+            let expected = ((n as u128 * 16_000 / rate as u128) as usize).max(1);
+            assert_eq!(out.len(), expected, "{rate}/{block}/{n}");
+            assert!(out.iter().all(|x| x.is_finite()));
+        }
+        assert!(StreamingResampler::new(16_000, 16_000).is_none());
+        assert!(StreamingResampler::new(0, 16_000).is_none());
+    }
+
+    #[test]
     fn resample_downsampling_attenuates_aliasing_above_nyquist() {
         let high: Vec<f32> = (0..48_000)
             .map(|i| (std::f32::consts::TAU * 12_000.0 * i as f32 / 48_000.0).sin())
@@ -372,18 +537,48 @@ mod tests {
 
     #[test]
     fn streaming_resampler_keeps_duration_and_level() {
-        for (rate, chunk_len, level) in [(48_000, 480, 0.5f32), (44_100, 441, 0.25f32)] {
+        for (rate, chunk_len, level) in [
+            (48_000, 480, 0.5f32),
+            (44_100, 441, 0.25f32),
+            (8_000, 80, 0.42f32),
+        ] {
             let mut resampler = StreamingResampler::new(rate, 16_000).unwrap();
             let mut out = Vec::new();
             for _ in 0..100 {
                 out.extend(resampler.push(&vec![level; chunk_len]));
             }
-            assert!(
-                (out.len() as i64 - 16_000).abs() <= 3,
-                "{rate}: {}",
-                out.len()
-            );
-            assert!(out.iter().all(|x| (*x - level).abs() < 1e-6), "{rate}");
+            out.extend(resampler.flush());
+            assert_eq!(out.len(), 16_000, "{rate}");
+            let max_err = out
+                .iter()
+                .map(|x| (*x - level).abs())
+                .fold(0.0f32, f32::max);
+            assert!(max_err < 1e-4, "{rate}: край/полка искажены: {max_err}");
+        }
+    }
+
+    #[test]
+    fn streaming_resampler_attenuates_aliasing_above_nyquist() {
+        let high: Vec<f32> = (0..96_000)
+            .map(|i| (std::f32::consts::TAU * 12_000.0 * i as f32 / 48_000.0).sin())
+            .collect();
+        let voice: Vec<f32> = (0..96_000)
+            .map(|i| (std::f32::consts::TAU * 1_000.0 * i as f32 / 48_000.0).sin())
+            .collect();
+        for (signal, peak_high) in [(high, true), (voice, false)] {
+            let mut resampler = StreamingResampler::new(48_000, 16_000).unwrap();
+            let mut out = Vec::new();
+            for chunk in signal.chunks(480) {
+                out.extend(resampler.push(chunk));
+            }
+            out.extend(resampler.flush());
+            let mid = &out[2_000..out.len() - 2_000];
+            let peak = mid.iter().map(|x| x.abs()).fold(0.0f32, f32::max);
+            if peak_high {
+                assert!(peak < 0.03, "алиасинг 12 кГц не подавлен: {peak}");
+            } else {
+                assert!(peak > 0.95, "полезный тон 1 кГц ослаблен: {peak}");
+            }
         }
     }
 
@@ -410,39 +605,146 @@ mod tests {
         out.extend(resampler.flush());
         // Одиночный сэмпл не паникует и не теряется: 100 входов дают ~200 выходов.
         assert_eq!(out.len(), 200);
-        // Экстраполяция (frac > 1) вывела бы значение за диапазон входов.
-        assert!(out.iter().all(|&x| (0.0..=0.99 + 1e-6).contains(&x)));
+        assert!(out
+            .iter()
+            .all(|x| x.is_finite() && (-0.05..=1.05).contains(x)));
+        // Внутри полосы sinc повторяет линейный сигнал; у краёв допустим звон фильтра.
+        let max_err = out[16..170]
+            .iter()
+            .enumerate()
+            .map(|(i, &value)| (value - (i + 17) as f32 * 0.005).abs())
+            .fold(0.0f32, f32::max);
+        assert!(max_err < 0.05, "отклонение от линейного сигнала: {max_err}");
+        assert!(
+            out[196..].iter().all(|x| (*x - 0.99).abs() < 0.03),
+            "хвост flush не удержал последний сэмпл"
+        );
     }
 
     #[test]
-    fn streaming_resampler_matches_resample_at_block_boundaries() {
-        let ramp = [0.0f32, 1.0, 2.0, 3.0];
-        let expected = resample_to(&ramp, 8_000, 16_000);
-        let mut resampler = StreamingResampler::new(8_000, 16_000).expect("8k→16k");
-        let mut all = Vec::new();
+    fn streaming_resampler_boundaries_and_resample_to_agree() {
+        let signal: Vec<f32> = (0..8_000)
+            .map(|i| (std::f32::consts::TAU * 100.0 * i as f32 / 8_000.0).sin())
+            .collect();
+        let expected = resample_to(&signal, 8_000, 16_000);
+        let mut whole = StreamingResampler::new(8_000, 16_000).expect("8k→16k");
+        let mut whole_out = Vec::new();
+        for chunk in signal.chunks(1_000) {
+            whole_out.extend(whole.push(chunk));
+        }
+        whole_out.extend(whole.flush());
+        let mut split = StreamingResampler::new(8_000, 16_000).expect("8k→16k");
+        let mut split_out = Vec::new();
         let mut chunk = Vec::new();
-        resampler.push_into(&ramp[..2], &mut chunk);
-        all.extend_from_slice(&chunk);
-        resampler.push_into(&ramp[2..], &mut chunk);
-        all.extend_from_slice(&chunk);
-        resampler.flush_into(&mut chunk);
-        all.extend_from_slice(&chunk);
-        assert_eq!(all, expected);
+        // Произвольные границы блоков не меняют поток.
+        let mut offset = 0usize;
+        for block in [1usize, 2, 255, 256, 257, 999, 3_000] {
+            if offset >= signal.len() {
+                break;
+            }
+            let end = (offset + block).min(signal.len());
+            split.push_into(&signal[offset..end], &mut chunk);
+            split_out.extend_from_slice(&chunk);
+            offset = end;
+        }
+        if offset < signal.len() {
+            split.push_into(&signal[offset..], &mut chunk);
+            split_out.extend_from_slice(&chunk);
+        }
+        split.flush_into(&mut chunk);
+        split_out.extend_from_slice(&chunk);
+        assert_eq!(whole_out, split_out);
+        assert_eq!(whole_out.len(), expected.len());
+        let (lo, hi) = (700, expected.len() - 700);
+        assert!(whole_out[lo..hi]
+            .iter()
+            .zip(&expected[lo..hi])
+            .all(|(a, b)| (a - b).abs() < 0.06));
     }
 
     #[test]
-    fn resample_8k_to_16k_interpolates_endpoints_midpoint_and_constant() {
+    fn resample_8k_to_16k_preserves_linear_ramp_and_constant() {
         let ramp = [0.0f32, 1.0, 2.0, 3.0];
         let up = resample_to(&ramp, 8_000, 16_000);
         assert_eq!(up.len(), 8);
-        assert!((up[0] - 0.0).abs() < 1e-6);
-        assert!((up[1] - 0.5).abs() < 1e-6);
-        assert!((up[2] - 1.0).abs() < 1e-6);
-        assert!((up[7] - 3.0).abs() < 1e-6);
+        for (index, &value) in up.iter().enumerate() {
+            let expected = index as f32 * 0.5;
+            assert!(
+                (value - expected).abs() < 1e-3,
+                "рамп[{index}] = {value}, ожидалось {expected}"
+            );
+        }
 
-        let constant = vec![0.42f32; 120];
-        let up_const = resample_to(&constant, 8_000, 16_000);
-        assert_eq!(up_const.len(), 240);
-        assert!(up_const.iter().all(|&x| (x - 0.42).abs() < 1e-6));
+        let long_ramp: Vec<f32> = (0..1024).map(|i| i as f32).collect();
+        let up_ramp = resample_to(&long_ramp, 8_000, 16_000);
+        assert_eq!(up_ramp.len(), 2048);
+        let max_err = up_ramp[200..up_ramp.len() - 200]
+            .iter()
+            .enumerate()
+            .map(|(i, &value)| (value - (i + 200) as f32 * 0.5).abs())
+            .fold(0.0f32, f32::max);
+        assert!(max_err < 0.01, "линейный сигнал искажён: {max_err}");
+        assert!((up_ramp[1024] - 512.0).abs() < 0.01);
+
+        for (rate, len, expected_len) in [(8_000u32, 120usize, 240usize), (4_000, 120, 480)] {
+            let constant = vec![0.42f32; len];
+            let up_const = resample_to(&constant, rate, 16_000);
+            assert_eq!(up_const.len(), expected_len);
+            let max_err = up_const
+                .iter()
+                .map(|x| (x - 0.42).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                max_err < 1e-5,
+                "{rate}: константа искажена на краях: {max_err}"
+            );
+        }
+
+        let long_const = vec![0.42f32; 4096];
+        let up_long = resample_to(&long_const, 8_000, 16_000);
+        assert_eq!(up_long.len(), 8192);
+        assert!(up_long.iter().all(|x| (x - 0.42).abs() < 1e-5));
+    }
+
+    #[test]
+    fn resample_short_low_rate_clip_keeps_tone() {
+        for (rate, freq, seconds) in [
+            (4_000u32, 440.0f32, 0.1f32),
+            (4_000, 440.0, 0.06),
+            (8_000, 200.0, 0.1),
+            (8_000, 440.0, 0.1),
+        ] {
+            let n = (seconds * rate as f32) as usize;
+            let input: Vec<f32> = (0..n)
+                .map(|i| 0.5 * (std::f32::consts::TAU * freq * i as f32 / rate as f32).sin())
+                .collect();
+            let out = resample_to(&input, rate, 16_000);
+            let expected_len = ((n as u128 * 16_000 / rate as u128) as usize).max(1);
+            assert_eq!(out.len(), expected_len, "{rate}");
+            let error = |index: usize, value: f32| {
+                let t = index as f32 / 16_000.0;
+                (value - 0.5 * (std::f32::consts::TAU * freq * t).sin()).abs()
+            };
+            let rms = (out
+                .iter()
+                .enumerate()
+                .map(|(i, &v)| error(i, v).powi(2))
+                .sum::<f32>()
+                / out.len() as f32)
+                .sqrt();
+            assert!(rms < 0.01, "{rate}/{freq}: rms={rms}");
+            let max_all = out
+                .iter()
+                .enumerate()
+                .map(|(i, &v)| error(i, v))
+                .fold(0.0f32, f32::max);
+            assert!(max_all < 0.2, "{rate}/{freq}: max={max_all}");
+            let max_inner = out[64..out.len() - 64]
+                .iter()
+                .enumerate()
+                .map(|(i, &v)| error(i + 64, v))
+                .fold(0.0f32, f32::max);
+            assert!(max_inner < 5e-3, "{rate}/{freq}: mid={max_inner}");
+        }
     }
 }

@@ -1,8 +1,9 @@
-use std::collections::{HashMap, VecDeque};
 use std::hash::Hash;
+use std::num::NonZeroUsize;
 use std::sync::{Mutex, OnceLock};
 use std::time::UNIX_EPOCH;
 
+use lru::LruCache;
 use mr_summarize::artifact::Warning;
 use mr_summarize::{
     classify, preset, structured::ReconciledPlan, text, Classification, Detail, Transcript,
@@ -25,44 +26,17 @@ pub struct CachedReconciled {
     pub injection_flagged: usize,
 }
 
-struct BoundedCache<K, V> {
-    cap: usize,
-    map: HashMap<K, V>,
-    order: VecDeque<K>,
-}
-
-impl<K: Eq + Hash + Clone, V: Clone> BoundedCache<K, V> {
-    fn new(cap: usize) -> Self {
-        Self {
-            cap,
-            map: HashMap::new(),
-            order: VecDeque::new(),
-        }
-    }
-
-    fn get(&self, key: &K) -> Option<V> {
-        self.map.get(key).cloned()
-    }
-
-    fn insert(&mut self, key: K, value: V) {
-        if self.map.contains_key(&key) {
-            self.order.retain(|k| k != &key);
-        }
-        self.map.insert(key.clone(), value);
-        self.order.push_back(key);
-        while self.order.len() > self.cap {
-            if let Some(old) = self.order.pop_front() {
-                self.map.remove(&old);
-            }
-        }
-    }
+fn cache<K: Hash + Eq, V>(cap: usize) -> Mutex<LruCache<K, V>> {
+    Mutex::new(LruCache::new(
+        NonZeroUsize::new(cap).expect("ненулевая ёмкость кэша"),
+    ))
 }
 
 type SourceKey = String;
 
-fn source_cache() -> &'static Mutex<BoundedCache<SourceKey, Source>> {
-    static CACHE: OnceLock<Mutex<BoundedCache<SourceKey, Source>>> = OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new(BoundedCache::new(8)))
+fn source_cache() -> &'static Mutex<LruCache<SourceKey, Source>> {
+    static CACHE: OnceLock<Mutex<LruCache<SourceKey, Source>>> = OnceLock::new();
+    CACHE.get_or_init(|| cache(8))
 }
 
 /// Ключ `(path,len,mtime)`: правка расшифровки меняет mtime и промахивается.
@@ -83,6 +57,7 @@ pub fn read(paths: &Paths) -> Result<Source, StoreError> {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .get(&key)
+        .cloned()
     {
         return Ok(hit);
     }
@@ -102,15 +77,15 @@ pub fn read(paths: &Paths) -> Result<Source, StoreError> {
     source_cache()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .insert(key, source.clone());
+        .put(key, source.clone());
     Ok(source)
 }
 
 type ClassKey = (String, u32, String);
 
-fn class_cache() -> &'static Mutex<BoundedCache<ClassKey, Classification>> {
-    static CACHE: OnceLock<Mutex<BoundedCache<ClassKey, Classification>>> = OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new(BoundedCache::new(64)))
+fn class_cache() -> &'static Mutex<LruCache<ClassKey, Classification>> {
+    static CACHE: OnceLock<Mutex<LruCache<ClassKey, Classification>>> = OnceLock::new();
+    CACHE.get_or_init(|| cache(64))
 }
 
 /// LRU 64 по `(source_rev, heuristic_version, spec_version)`; не персистится.
@@ -124,6 +99,7 @@ pub fn classify_cached(source: &Source) -> (Classification, bool) {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .get(&key)
+        .cloned()
     {
         return (hit, true);
     }
@@ -131,15 +107,15 @@ pub fn classify_cached(source: &Source) -> (Classification, bool) {
     class_cache()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .insert(key, result.clone());
+        .put(key, result.clone());
     (result, false)
 }
 
 type ReconciledKey = String;
 
-fn reconciled_cache() -> &'static Mutex<BoundedCache<ReconciledKey, CachedReconciled>> {
-    static CACHE: OnceLock<Mutex<BoundedCache<ReconciledKey, CachedReconciled>>> = OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new(BoundedCache::new(16)))
+fn reconciled_cache() -> &'static Mutex<LruCache<ReconciledKey, CachedReconciled>> {
+    static CACHE: OnceLock<Mutex<LruCache<ReconciledKey, CachedReconciled>>> = OnceLock::new();
+    CACHE.get_or_init(|| cache(16))
 }
 
 pub fn reconciled_key(
@@ -167,18 +143,21 @@ pub fn get_reconciled(key: &str) -> Option<CachedReconciled> {
     reconciled_cache()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .get(&key.to_owned())
+        .get(key)
+        .cloned()
 }
 
 pub fn put_reconciled(key: ReconciledKey, entry: CachedReconciled) {
     reconciled_cache()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .insert(key, entry);
+        .put(key, entry);
 }
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
+
     use super::*;
     use mr_summarize::Utterance;
 

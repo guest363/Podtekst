@@ -1,7 +1,7 @@
 use std::path::Path;
 
 use hound::WavReader;
-use mr_audio::echo::fft::{fft, Cx};
+use mr_audio::echo::fft::RealFft;
 
 use super::{db_of, merge_spans, percentile, Grade, Quality, Turn, PROSODY_BAND_HZ};
 
@@ -255,20 +255,26 @@ fn collect_spectrum(
     acc: &mut [f64],
     limit: usize,
 ) -> usize {
+    if limit == 0 {
+        return 0;
+    }
     let window = hann_window();
+    let mut fft = RealFft::new(FFT_SIZE);
+    let mut buffer = vec![0.0f32; FFT_SIZE];
     let mut used = 0;
     let mut offset = 0;
     while offset + FFT_SIZE <= samples.len() && used < limit {
         let center = chunk_start + (offset + FFT_SIZE / 2) as f64 / SAMPLE_RATE;
         if in_speech(intervals, center) {
-            let mut buffer: Vec<Cx> = window
-                .iter()
-                .enumerate()
-                .map(|(i, weight)| Cx::new(samples[offset + i] * weight, 0.0))
-                .collect();
-            fft(&mut buffer);
-            for (bin, value) in buffer.iter().take(FFT_SIZE / 2 + 1).enumerate() {
-                acc[bin] += value.norm2() as f64;
+            for (dst, (&sample, &weight)) in buffer
+                .iter_mut()
+                .zip(samples[offset..offset + FFT_SIZE].iter().zip(window))
+            {
+                *dst = sample * weight;
+            }
+            let powers = fft.power_spectrum(&mut buffer);
+            for (bin, power) in acc.iter_mut().zip(powers) {
+                *bin += *power as f64;
             }
             used += 1;
         }

@@ -6,13 +6,16 @@
 //! * шаги 1..N: только последний токен, `use_cache_branch=true`,
 //!   past = present-выходы предыдущего шага; стоп — `<|endoftext|>`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
+
+use tokenizers::{DecodeOptions, Tokenizer};
 
 use super::accel::{detected_accel, ExecutionProviderKind, SessionProfile};
 use super::features::whisper_mel;
 use super::onnx_patch::patch_matmul_u8_to_s8;
 use super::session::{outputs_are_finite, NamedTensors, OrtSession};
+use super::unigram::encode_text_ids;
 
 struct WhisperDecoder {
     dec: OrtSession,
@@ -591,173 +594,36 @@ fn argmax(v: &[f32]) -> usize {
 
 /// GPT-2 byte-level BPE (как в Whisper): кодек `token ↔ id`, слияния и спецтокены `<|...|>`.
 pub struct Gpt2Bpe {
-    id_to_token: Vec<String>,
-    token_to_id: HashMap<String, i64>,
-    merges: HashMap<(String, String), usize>,
-    special: HashMap<String, i64>,
-    byte_map: HashMap<char, u8>,
-    byte_to_char: [char; 256],
-}
-
-pub(crate) fn gpt2_byte_tables() -> (HashMap<char, u8>, [char; 256]) {
-    let mut bs: Vec<u32> = (0x21..=0x7E).collect();
-    bs.extend(0xA1..=0xAC);
-    bs.extend(0xAE..=0xFF);
-    let mut cs = bs.clone();
-    let mut n = 0u32;
-    for b in 0..256u32 {
-        if !bs.contains(&b) {
-            bs.push(b);
-            cs.push(0x100 + n);
-            n += 1;
-        }
-    }
-    let mut char_to_byte = HashMap::with_capacity(256);
-    let mut byte_to_char = ['\0'; 256];
-    for (b, c) in bs.iter().zip(&cs) {
-        if let Some(ch) = char::from_u32(*c) {
-            char_to_byte.insert(ch, *b as u8);
-            byte_to_char[*b as usize] = ch;
-        }
-    }
-    (char_to_byte, byte_to_char)
-}
-
-fn match_contraction(rest: &str) -> Option<usize> {
-    const CONTRS: [&str; 7] = ["'s", "'t", "'re", "'ve", "'m", "'ll", "'d"];
-    CONTRS
-        .iter()
-        .find(|pfx| rest.starts_with(*pfx))
-        .map(|pfx| pfx.len())
-}
-
-fn match_prefixed_run(rest: &str, pred: fn(char) -> bool) -> Option<usize> {
-    let (space_len, body) = match rest.strip_prefix(' ') {
-        Some(after) => (1, after),
-        None => (0, rest),
-    };
-    let mut chars = body.chars();
-    let first = chars.next()?;
-    if !pred(first) {
-        return None;
-    }
-    let mut consumed = first.len_utf8();
-    for ch in chars {
-        if pred(ch) {
-            consumed += ch.len_utf8();
-        } else {
-            break;
-        }
-    }
-    Some(space_len + consumed)
-}
-
-fn match_spaces(rest: &str) -> Option<usize> {
-    let mut ws_len = 0usize;
-    let mut ws_count = 0usize;
-    let mut prev_ws_len = 0usize;
-    for ch in rest.chars() {
-        if ch.is_whitespace() {
-            prev_ws_len = ws_len;
-            ws_len += ch.len_utf8();
-            ws_count += 1;
-        } else {
-            break;
-        }
-    }
-    if ws_len == 0 {
-        return None;
-    }
-    if ws_len < rest.len() && ws_count > 1 {
-        Some(prev_ws_len)
-    } else {
-        Some(ws_len)
-    }
-}
-
-pub(crate) fn gpt2_pretokenize(text: &str) -> Vec<&str> {
-    let mut chunks = Vec::new();
-    let mut i = 0;
-    while i < text.len() {
-        let rest = &text[i..];
-        let end = match_contraction(rest)
-            .or_else(|| match_prefixed_run(rest, char::is_alphabetic))
-            .or_else(|| match_prefixed_run(rest, char::is_numeric))
-            .or_else(|| match_prefixed_run(rest, |c| !c.is_whitespace() && !c.is_alphanumeric()))
-            .or_else(|| match_spaces(rest))
-            .unwrap_or_else(|| rest.chars().next().map(char::len_utf8).unwrap_or(1));
-        chunks.push(&text[i..i + end]);
-        i += end;
-    }
-    chunks
+    tokenizer: Tokenizer,
+    specials: HashMap<String, i64>,
+    skip_ids: HashSet<i64>,
 }
 
 impl Gpt2Bpe {
     pub fn parse(tokenizer_json: &str) -> Result<Self, String> {
-        let v: serde_json::Value =
-            serde_json::from_str(tokenizer_json).map_err(|e| format!("tokenizer.json: {e}"))?;
-        let model = v.get("model").ok_or("нет model в tokenizer.json")?;
-        let vocab = model
-            .get("vocab")
-            .and_then(|x| x.as_object())
-            .ok_or("нет vocab")?;
-        let mut max_id = 0usize;
-        for id in vocab.values().filter_map(|x| x.as_u64()) {
-            max_id = max_id.max(id as usize);
+        let tokenizer =
+            tokenizers::from_str(tokenizer_json).map_err(|e| format!("tokenizer.json: {e}"))?;
+        if !matches!(tokenizer.get_model(), tokenizers::pipeline::Model::BPE(_)) {
+            return Err("tokenizer.json: ожидается BPE".to_string());
         }
-        let mut id_to_token = vec![String::new(); max_id + 1];
-        let mut token_to_id = HashMap::with_capacity(vocab.len());
-        for (tok, id) in vocab {
-            if let Some(i) = id.as_u64() {
-                id_to_token[i as usize] = tok.clone();
-                token_to_id.insert(tok.clone(), i as i64);
+        let mut specials = HashMap::new();
+        let mut skip_ids = HashSet::new();
+        for (id, token) in tokenizer.get_added_vocabulary().get_added_tokens_decoder() {
+            let id = i64::from(id);
+            if token.content.starts_with("<|") && token.content.ends_with("|>") {
+                skip_ids.insert(id);
             }
+            specials.insert(token.content, id);
         }
-        let mut merges = HashMap::new();
-        if let Some(arr) = model.get("merges").and_then(|x| x.as_array()) {
-            for (rank, entry) in arr.iter().enumerate() {
-                if let Some((a, b)) = entry.as_str().and_then(|s| s.split_once(' ')) {
-                    merges.insert((a.to_string(), b.to_string()), rank);
-                } else if let Some(pair) = entry.as_array() {
-                    if let (Some(a), Some(b)) = (
-                        pair.first().and_then(|x| x.as_str()),
-                        pair.get(1).and_then(|x| x.as_str()),
-                    ) {
-                        merges.insert((a.to_string(), b.to_string()), rank);
-                    }
-                }
-            }
-        }
-        let mut special = HashMap::new();
-        if let Some(added) = v.get("added_tokens").and_then(|x| x.as_array()) {
-            for t in added {
-                let (Some(content), Some(id)) = (
-                    t.get("content").and_then(|x| x.as_str()),
-                    t.get("id").and_then(|x| x.as_i64()),
-                ) else {
-                    continue;
-                };
-                special.insert(content.to_string(), id);
-                let i = id as usize;
-                if i >= id_to_token.len() {
-                    id_to_token.resize(i + 1, String::new());
-                }
-                id_to_token[i] = content.to_string();
-            }
-        }
-        let (byte_map, byte_to_char) = gpt2_byte_tables();
         Ok(Self {
-            id_to_token,
-            token_to_id,
-            merges,
-            special,
-            byte_map,
-            byte_to_char,
+            tokenizer,
+            specials,
+            skip_ids,
         })
     }
 
     pub fn special(&self, tok: &str) -> Result<i64, String> {
-        self.special
+        self.specials
             .get(tok)
             .copied()
             .ok_or_else(|| format!("нет спецтокена {tok}"))
@@ -765,7 +631,7 @@ impl Gpt2Bpe {
 
     pub fn language_tokens(&self) -> Vec<i64> {
         let mut ids: Vec<i64> = self
-            .special
+            .specials
             .iter()
             .filter_map(|(tok, &id)| {
                 let code = tok.strip_prefix("<|")?.strip_suffix("|>")?;
@@ -779,54 +645,7 @@ impl Gpt2Bpe {
     }
 
     pub fn encode(&self, text: &str) -> Vec<i64> {
-        let mut out = Vec::new();
-        for chunk in gpt2_pretokenize(text) {
-            let mut word: Vec<String> = chunk
-                .as_bytes()
-                .iter()
-                .map(|&b| self.byte_to_char[b as usize].to_string())
-                .collect();
-            if word.len() > 1 && !self.merges.is_empty() {
-                loop {
-                    let mut best_rank = usize::MAX;
-                    let mut best_pair: Option<(String, String)> = None;
-                    for pair in word.windows(2) {
-                        let key = (pair[0].clone(), pair[1].clone());
-                        if let Some(&rank) = self.merges.get(&key) {
-                            if rank < best_rank {
-                                best_rank = rank;
-                                best_pair = Some(key);
-                            }
-                        }
-                    }
-                    let Some((a, b)) = best_pair else {
-                        break;
-                    };
-                    let merged = format!("{a}{b}");
-                    let mut next = Vec::with_capacity(word.len());
-                    let mut idx = 0;
-                    while idx < word.len() {
-                        if idx + 1 < word.len() && word[idx] == a && word[idx + 1] == b {
-                            next.push(merged.clone());
-                            idx += 2;
-                        } else {
-                            next.push(word[idx].clone());
-                            idx += 1;
-                        }
-                    }
-                    word = next;
-                    if word.len() < 2 {
-                        break;
-                    }
-                }
-            }
-            for tok in word {
-                if let Some(&id) = self.token_to_id.get(&tok) {
-                    out.push(id);
-                }
-            }
-        }
-        out
+        encode_text_ids(&self.tokenizer, text)
     }
 
     fn encode_prompt_bounded(&self, text: &str, max_tokens: usize) -> Vec<i64> {
@@ -839,14 +658,14 @@ impl Gpt2Bpe {
             return ids;
         }
         // Запас под точку на границе списка удерживает декодер от зацикливания.
-        let dot = self.token_to_id.get(".").copied();
+        let dot = self.tokenizer.token_to_id(".").map(i64::from);
         let limit = if dot.is_some() {
             max_tokens - 1
         } else {
             max_tokens
         };
         ids.truncate(limit);
-        if let Some(comma) = self.token_to_id.get(",").copied() {
+        if let Some(comma) = self.tokenizer.token_to_id(",").map(i64::from) {
             if let Some(last_comma) = ids.iter().rposition(|&id| id == comma) {
                 if last_comma > 0 {
                     ids.truncate(last_comma);
@@ -862,36 +681,15 @@ impl Gpt2Bpe {
     }
 
     pub fn decode(&self, ids: &[i64]) -> String {
-        let mut bytes: Vec<u8> = Vec::new();
-        for &id in ids {
-            let tok = self
-                .id_to_token
-                .get(id as usize)
-                .map(|s| s.as_str())
-                .unwrap_or("");
-            if tok.is_empty() || (tok.starts_with("<|") && tok.ends_with("|>")) {
-                continue;
-            }
-            if let Some(hex) = tok.strip_prefix("<0x").and_then(|s| s.strip_suffix('>')) {
-                if let Ok(b) = u8::from_str_radix(hex, 16) {
-                    bytes.push(b);
-                    continue;
-                }
-            }
-            for ch in tok.chars() {
-                // GPT-2 byte-level mapping: 'Ġ' (U+0120) = пробел 0x20, остальные —
-                // через обратную таблицу (U+0100.. = управляющие/непечатные байты).
-                let cp = ch as u32;
-                if cp == 0x0120 {
-                    bytes.push(b' ');
-                } else if let Some(&b) = self.byte_map.get(&ch) {
-                    bytes.push(b);
-                } else {
-                    bytes.extend_from_slice(ch.encode_utf8(&mut [0; 4]).as_bytes());
-                }
-            }
-        }
-        let text = String::from_utf8_lossy(&bytes).into_owned();
+        let ids: Vec<u32> = ids
+            .iter()
+            .filter(|&&id| !self.skip_ids.contains(&id))
+            .filter_map(|&id| u32::try_from(id).ok())
+            .collect();
+        let text = self
+            .tokenizer
+            .decode(&ids, &DecodeOptions::default())
+            .unwrap_or_default();
         text.split_whitespace().collect::<Vec<_>>().join(" ")
     }
 }
@@ -901,14 +699,54 @@ mod tests {
     use super::*;
 
     fn mini_tokenizer() -> String {
+        let added = |content: &str, id: i64| {
+            serde_json::json!({
+                "content": content,
+                "id": id,
+                "single_word": false,
+                "lstrip": false,
+                "rstrip": false,
+                "normalized": false,
+                "special": true,
+                "control": false
+            })
+        };
         serde_json::json!({
-            "model": {"vocab": {"hello": 31373, "Ġ": 220, "world": 995}},
+            "model": {
+                "type": "BPE",
+                "unk_token": null,
+                "fuse_unk": false,
+                "byte_fallback": false,
+                "vocab": {"Ġ": 0, "hello": 1, "world": 2},
+                "merges": []
+            },
+            "pre_tokenizer": {
+                "type": "ByteLevel",
+                "add_prefix_space": false,
+                "use_regex": true
+            },
+            "decoder": {
+                "type": "ByteLevel",
+                "add_prefix_space": true,
+                "trim_offsets": true,
+                "use_regex": true
+            },
             "added_tokens": [
-                {"content": "<|startoftranscript|>", "id": 50258},
-                {"content": "<|endoftext|>", "id": 50257},
-                {"content": "<|transcribe|>", "id": 50359},
-                {"content": "<|notimestamps|>", "id": 50363},
-                {"content": "<|ru|>", "id": 50263}
+                added("<|startoftranscript|>", 3),
+                added("<|endoftext|>", 4),
+                added("<|transcribe|>", 5),
+                added("<|notimestamps|>", 6),
+                added("<|ru|>", 7),
+                serde_json::json!({
+                    "content": "<|0.00|>",
+                    "id": 8,
+                    "single_word": false,
+                    "lstrip": false,
+                    "rstrip": false,
+                    "normalized": true,
+                    "special": false,
+                    "control": false
+                })
             ]
         })
         .to_string()
@@ -933,38 +771,97 @@ mod tests {
     #[test]
     fn gpt2_bpe_roundtrips_specials_and_merges() {
         let bpe = Gpt2Bpe::parse(&mini_tokenizer()).unwrap();
-        assert_eq!(bpe.special("<|startoftranscript|>").unwrap(), 50258);
-        assert_eq!(bpe.decode(&[220, 31373]), "hello");
-        assert_eq!(bpe.decode(&[50258, 220, 995, 50257]), "world");
+        assert_eq!(bpe.special("<|startoftranscript|>").unwrap(), 3);
+        assert_eq!(bpe.decode(&[0, 1]), "hello");
+        assert_eq!(bpe.decode(&[3, 0, 2, 4]), "world");
+        assert_eq!(bpe.decode(&[8, 0, 1]), "hello");
         assert!(bpe.special("<|xx|>").is_err());
-        assert_eq!(bpe.language_tokens(), vec![50263]);
+        assert_eq!(bpe.language_tokens(), vec![7]);
+        assert!(!bpe.encode("<|ru|>").contains(&7));
 
         let tok_json = serde_json::json!({
+            "version": "1.0",
             "model": {
+                "type": "BPE",
                 "vocab": {
-                    "Ġ": 1, "a": 2, "b": 3, "c": 4, "d": 5, ",": 6,
-                    "Ġa": 7, "bc": 8, "Ġabc": 9, "Ġb": 10, ".": 11
+                    "Ġ": 0, "a": 1, "b": 2, "c": 3, "d": 4, ",": 5,
+                    "Ġa": 6, "bc": 7, "Ġabc": 8, "Ġb": 9, ".": 10
                 },
                 "merges": ["Ġ a", "b c", "Ġa bc", "Ġ b"]
             },
-            "added_tokens": [{"content": "<|startofprev|>", "id": 50362}]
+            "pre_tokenizer": {
+                "type": "ByteLevel",
+                "add_prefix_space": false,
+                "use_regex": true
+            },
+            "post_processor": {
+                "type": "TemplateProcessing",
+                "single": [
+                    {"SpecialToken": {"id": "<|startofprev|>", "type_id": 0}},
+                    {"Sequence": {"id": "A", "type_id": 0}},
+                    {"SpecialToken": {"id": "<|endoftext|>", "type_id": 0}}
+                ],
+                "pair": [
+                    {"SpecialToken": {"id": "<|startofprev|>", "type_id": 0}},
+                    {"Sequence": {"id": "A", "type_id": 0}},
+                    {"Sequence": {"id": "B", "type_id": 1}},
+                    {"SpecialToken": {"id": "<|endoftext|>", "type_id": 1}}
+                ],
+                "special_tokens": {
+                    "<|startofprev|>": {"id": "<|startofprev|>", "ids": [11], "tokens": ["<|startofprev|>"]},
+                    "<|endoftext|>": {"id": "<|endoftext|>", "ids": [12], "tokens": ["<|endoftext|>"]}
+                }
+            },
+            "added_tokens": [
+                {
+                    "content": "<|startofprev|>",
+                    "id": 11,
+                    "single_word": false,
+                    "lstrip": false,
+                    "rstrip": false,
+                    "normalized": false,
+                    "special": true,
+                    "control": false
+                },
+                {
+                    "content": "<|endoftext|>",
+                    "id": 12,
+                    "single_word": false,
+                    "lstrip": false,
+                    "rstrip": false,
+                    "normalized": false,
+                    "special": true,
+                    "control": false
+                },
+                {
+                    "content": "<|0.00|>",
+                    "id": 13,
+                    "single_word": false,
+                    "lstrip": false,
+                    "rstrip": false,
+                    "normalized": true,
+                    "special": false,
+                    "control": false
+                }
+            ]
         })
         .to_string();
         let bpe = Gpt2Bpe::parse(&tok_json).unwrap();
-        assert_eq!(bpe.special("<|startofprev|>").unwrap(), 50362);
+        assert_eq!(bpe.special("<|startofprev|>").unwrap(), 11);
+        assert_eq!(bpe.special("<|endoftext|>").unwrap(), 12);
+        assert_eq!(bpe.special("<|0.00|>").unwrap(), 13);
         let ids = bpe.encode(" abc, bd");
-        assert_eq!(ids, vec![9, 6, 10, 5]);
+        assert_eq!(ids, vec![8, 5, 9, 4]);
         assert_eq!(bpe.decode(&ids), "abc, bd");
+        assert_eq!(bpe.decode(&[13, 8, 5, 9, 4, 12]), "abc, bd");
         let bounded = bpe.encode_prompt_bounded("abc, bd, abc.", 5);
         assert!(bounded.len() <= 5);
         assert_eq!(bpe.decode(&bounded), "abc.");
         let bounded6 = bpe.encode_prompt_bounded("abc, bd, abc.", 6);
         assert!(bounded6.len() <= 6);
         assert_eq!(bpe.decode(&bounded6), "abc, bd.");
-        assert_eq!(
-            gpt2_pretokenize("don't  test!"),
-            vec!["don", "'t", " ", " test", "!"]
-        );
+        assert!(bpe.encode("").is_empty());
+        assert!(bpe.encode_prompt_bounded("abc", 0).is_empty());
     }
 
     #[test]

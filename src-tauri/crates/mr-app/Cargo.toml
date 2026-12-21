@@ -45,6 +45,14 @@ lzma-rust2.workspace = true
 sha2.workspace = true
 rusqlite.workspace = true
 uuid = { version = "1", features = ["v4"] }
+flate2 = "1.1"
+half = "2.7"
+http-range-header = "1.1"
+lru = "0.19"
+percent-encoding = "2.3"
+form_urlencoded = "1.2"
+rfd = { version = "0.18", default-features = false, features = ["xdg-portal"] }
+shellexpand = { version = "3.1", default-features = false, features = ["base-0"] }
 
 # SIGINT/SIGTERM-финализация записи (unix).
 [target.'cfg(unix)'.dependencies]

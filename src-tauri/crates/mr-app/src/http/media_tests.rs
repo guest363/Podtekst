@@ -98,6 +98,7 @@ fn parse_byte_range_rfc7233() {
     assert_eq!(parse_byte_range("bytes=50-40", 100), None);
     assert_eq!(parse_byte_range("invalid", 100), None);
     assert_eq!(parse_byte_range("bytes=0-10", 0), None);
+    assert_eq!(parse_byte_range("bytes=0-9,20-29", 100), None);
 }
 
 #[test]

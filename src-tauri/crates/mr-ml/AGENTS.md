@@ -25,8 +25,8 @@
 - `src/onnx/embed.rs` - модель ERes2NetV2 (3D-Speaker) для извлечения 192-мерных отпечатков; батчевый инференс до 8 окон одинаковой длины без паддинга и warmup сессии при загрузке.
 - `src/onnx/segmentation.rs` - PyAnnote 3.0 Powerset: окна 10 с с шагом 2 с, VAD-гейт тишины, батчинг при динамической оси, маски перекрытий и локальные метки спикеров.
 - `src/onnx/features.rs` - вычисление 80-полосных лог-мел спектрограмм; in-place смешанное БПФ с переиспользуемыми буферами.
-- `src/onnx/unigram.rs` - чистый SentencePiece Unigram токенизатор по `tokenizer.json` (NFKC + Metaspace + Viterbi, до 8192 токенов).
-- `src/onnx/tokenizer.rs` - автодетект `Unigram` / `BPE` из `frida_tokenizer.json` / `tokenizer.json` (ByteLevel + Metaspace).
+- `src/onnx/unigram.rs` - адаптер SentencePiece Unigram поверх локальной библиотеки `tokenizers` (`tokenizer.json` без сети, до 8192 токенов).
+- `src/onnx/tokenizer.rs` - автодетект `Unigram` / `BPE` из `frida_tokenizer.json` / `tokenizer.json` (ByteLevel + Metaspace) через `tokenizers`; crate подключается только с фичей `onnx`.
 - `src/onnx/text_embedder.rs` - ONNX-эмбеддер (`TextEmbedder`: `frida_int8.onnx` / `model_int8.onnx`, CLS-пулинг, L2, авто-префиксы FRIDA `search_query:` / `search_document:`).
 - `src/onnx/reranker.rs` - локальный кросс-энкодер `BgeReranker` (`bge-reranker-v2-m3` INT8, CPU-сессия, батчинг по 4 пары с сортировкой по длине: 16 пар давали пики RSS ~28 ГиБ).
 - `src/dictionary.rs` - чистая пост-замена пар `услышано => термин` для текста без CTC.
