@@ -363,7 +363,6 @@ impl StreamingResampler {
                         &mut self.inner,
                         &mut self.scratch,
                         &self.pending,
-                        None,
                         &mut self.trim,
                         out,
                         None,

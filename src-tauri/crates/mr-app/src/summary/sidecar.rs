@@ -501,11 +501,14 @@ impl SidecarBackend {
         on_delta: &mut dyn FnMut(&str),
     ) -> Result<String, BackendError> {
         let mut emitted = false;
-        let mut tracked = |chunk: &str| {
-            emitted = true;
-            on_delta(chunk);
+        let result = {
+            let mut tracked = |chunk: &str| {
+                emitted = true;
+                on_delta(chunk);
+            };
+            self.run_generate_streaming(req, cancel, on_prefill, &mut tracked)
         };
-        match self.run_generate_streaming(req, cancel, on_prefill, &mut tracked) {
+        match result {
             Ok(text) => Ok(text),
             Err(BackendError::Crashed)
                 if !emitted && self.gpu_layers > 0 && self.fallback.is_some() =>
@@ -518,7 +521,7 @@ impl SidecarBackend {
                 if u64::from(input_tokens) + u64::from(req.max_tokens) > u64::from(n_ctx) {
                     return Err(BackendError::Oom);
                 }
-                self.run_generate_streaming(req, cancel, on_prefill, &mut tracked)
+                self.run_generate_streaming(req, cancel, on_prefill, on_delta)
             }
             Err(error) => Err(error),
         }
