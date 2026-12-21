@@ -67,13 +67,7 @@ export const isCoreModel = (m: ModelInfo): boolean => {
 }
 
 export type SummaryPhase =
-  | 'idle'
-  | 'loading'
-  | 'suggest'
-  | 'confirm-sensitive'
-  | 'generating'
-  | 'result'
-  | 'error'
+  'idle' | 'loading' | 'suggest' | 'confirm-sensitive' | 'generating' | 'result' | 'error'
 export type SummaryStateName = 'missing' | 'fresh' | 'stale' | 'unsupported' | 'corrupt'
 export type Confidence = 'high' | 'medium' | 'low'
 export type SummaryDetail = 'short' | 'normal' | 'long'

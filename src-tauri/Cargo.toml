@@ -31,7 +31,7 @@ ureq = { version = "2.12", default-features = false, features = ["tls"] }
 libc = "0.2"
 log = { version = "0.4", features = ["std", "kv"] }
 unicode-normalization = "0.1"
-rusqlite = { version = "0.43", features = ["bundled"] }
+rusqlite = { version = "0.44", features = ["bundled"] }
 
 # Для крейтов workspace оставляем line-tables-only (имена файлов и номера строк в
 # backtrace сохраняются, но PDB на Windows кратно меньше и быстрее линкуется);
