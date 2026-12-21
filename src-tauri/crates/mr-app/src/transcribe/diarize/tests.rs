@@ -1116,6 +1116,7 @@ fn promoted_utterances_survive_coverage_renumbering_and_viterbi_smoothing() {
         &[3.0, 1.2, 3.6],
         &[1.0; 3],
         &mut smooth_labels,
+        &std::collections::HashSet::new(),
     );
     assert_eq!(smooth_labels[&1], 0);
     restore_protected(&mut smooth_labels, &smooth_promoted);
@@ -1214,7 +1215,14 @@ fn temporal_smoothing_removes_single_utterance_flip() {
         Some(a.clone()),
     ];
     let mut labels = HashMap::from([(0, 10), (1, 10), (2, 11), (3, 10), (4, 10)]);
-    smooth_labels_mono(&utts, &embs, &[1.0; 5], &[1.0; 5], &mut labels);
+    smooth_labels_mono(
+        &utts,
+        &embs,
+        &[1.0; 5],
+        &[1.0; 5],
+        &mut labels,
+        &std::collections::HashSet::new(),
+    );
     assert!(labels.values().all(|&l| l == 10));
 
     let b = vec![0.0, 1.0];
@@ -1226,10 +1234,55 @@ fn temporal_smoothing_removes_single_utterance_flip() {
         Some(b),
     ];
     let mut labels_two = HashMap::from([(0, 0), (1, 0), (2, 1), (3, 1), (4, 1)]);
-    smooth_labels_mono(&utts, &embs_two, &[1.0; 5], &[1.0; 5], &mut labels_two);
+    smooth_labels_mono(
+        &utts,
+        &embs_two,
+        &[1.0; 5],
+        &[1.0; 5],
+        &mut labels_two,
+        &std::collections::HashSet::new(),
+    );
     assert_eq!(labels_two[&0], labels_two[&1]);
     assert_eq!(labels_two[&2], labels_two[&4]);
     assert_ne!(labels_two[&0], labels_two[&2]);
+}
+
+#[test]
+fn smoothing_restores_small_separated_cluster_on_long_recording() {
+    let utts: Vec<Utterance> = (0..40)
+        .map(|i| utt(i as f64, i as f64 + 0.5, "Я", 0, "x"))
+        .collect();
+    let a = vec![1.0, 0.0];
+    let mut embs: Vec<Option<Vec<f64>>> = vec![Some(a); 40];
+    embs[20] = Some(vec![0.9, 0.1]);
+    let durs = vec![0.5; 40];
+    let quals = vec![1.0; 40];
+    let initial = || {
+        let mut labels: HashMap<usize, usize> = (0..40).map(|i| (i, 0)).collect();
+        labels.insert(20, 1);
+        labels
+    };
+    let mut no_constraint = initial();
+    smooth_labels_mono(
+        &utts,
+        &embs,
+        &durs,
+        &quals,
+        &mut no_constraint,
+        &std::collections::HashSet::new(),
+    );
+    assert_eq!(no_constraint[&20], 0);
+
+    let mut separated = initial();
+    smooth_labels_mono(
+        &utts,
+        &embs,
+        &durs,
+        &quals,
+        &mut separated,
+        &std::collections::HashSet::from([(0, 1)]),
+    );
+    assert_eq!(separated[&20], 1);
 }
 
 #[test]

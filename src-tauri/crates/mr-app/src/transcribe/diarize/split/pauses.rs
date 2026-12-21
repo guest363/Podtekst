@@ -10,7 +10,8 @@ use super::bounds::split_utterance_by_bounds;
 /// одного голоса потом снова склеиваются в [`merge_utterances`].
 pub(crate) fn split_at_pauses(samples: &[f32], utterances: &[Utterance]) -> Vec<Utterance> {
     const FRAME_SEC: f64 = 0.02;
-    const MIN_UNIT_SEC: f64 = 0.6;
+    const DEFAULT_MIN_UNIT_SEC: f64 = 0.6;
+    const QUIET_CHANNEL_MIN_UNIT_SEC: f64 = 1.3;
     const PAUSE_MAX_UNIT: f64 = 6.0;
     const MIN_PAUSE_FRAMES: usize = 5; // 5 сглаженных кадров = тишина от ~140 мс в сыром звуке (отсекает смычки согласных 30–100 мс)
     let frame = (FRAME_SEC * 16000.0) as usize;
@@ -62,14 +63,29 @@ pub(crate) fn split_at_pauses(samples: &[f32], utterances: &[Utterance]) -> Vec<
     let quiet = (median * 0.35)
         .max(noise_floor * 3.0)
         .min(speech_level * 0.2);
+    // Почти вся реплика лежит ниже порога паузы (тихий голос после AGC):
+    // дробление на микропаузы рвёт её на короткие юниты, поэтому увеличиваем
+    // общую минимальную длину, чтобы сохранить контекст голоса.
+    let quiet_channel = utterances.iter().any(|u| {
+        let lo = ((u.start.max(0.0) / FRAME_SEC).floor() as usize).min(smooth.len());
+        let hi = ((u.end.max(u.start) / FRAME_SEC).ceil() as usize).min(smooth.len());
+        hi > lo
+            && smooth[lo..hi].iter().filter(|&&v| v <= quiet).count() as f64 / (hi - lo) as f64
+                > 0.999
+    });
+    let min_unit_sec = if quiet_channel {
+        QUIET_CHANNEL_MIN_UNIT_SEC
+    } else {
+        DEFAULT_MIN_UNIT_SEC
+    };
     let mut out = Vec::with_capacity(utterances.len());
     for u in utterances {
         let mut bounds = vec![u.start];
         // Режем в естественных тихих паузах (от 0.6 с, паузы от ~140 мс): короткие реплики-ответы
         // («Ну да», «Хорошо») часто примыкают к чужой речи внутри одного VAD-окна.
-        while *bounds.last().unwrap() + MIN_UNIT_SEC * 2.0 < u.end {
+        while *bounds.last().unwrap() + min_unit_sec * 2.0 < u.end {
             let from = *bounds.last().unwrap();
-            let lo = ((from + MIN_UNIT_SEC) / FRAME_SEC) as usize;
+            let lo = ((from + min_unit_sec) / FRAME_SEC) as usize;
             let hi = (((from + PAUSE_MAX_UNIT) / FRAME_SEC) as usize + 1)
                 .min(smooth.len())
                 .min((u.end / FRAME_SEC) as usize);
@@ -89,7 +105,7 @@ pub(crate) fn split_at_pauses(samples: &[f32], utterances: &[Utterance]) -> Vec<
                             .min_by(|&a, &b| smooth[a].total_cmp(&smooth[b]))
                             .unwrap();
                         let cut_time = best_i as f64 * FRAME_SEC;
-                        if cut_time + MIN_UNIT_SEC <= u.end && cut_time >= from + MIN_UNIT_SEC {
+                        if cut_time + min_unit_sec <= u.end && cut_time >= from + min_unit_sec {
                             cut = Some(cut_time);
                             break;
                         }
@@ -104,7 +120,7 @@ pub(crate) fn split_at_pauses(samples: &[f32], utterances: &[Utterance]) -> Vec<
                             .min_by(|&a, &b| smooth[a].total_cmp(&smooth[b]))
                             .unwrap();
                         let cut_time = best_i as f64 * FRAME_SEC;
-                        if cut_time + MIN_UNIT_SEC <= u.end && cut_time >= from + MIN_UNIT_SEC {
+                        if cut_time + min_unit_sec <= u.end && cut_time >= from + min_unit_sec {
                             cut = Some(cut_time);
                         }
                     }
@@ -113,7 +129,7 @@ pub(crate) fn split_at_pauses(samples: &[f32], utterances: &[Utterance]) -> Vec<
             let cut = match cut {
                 Some(c) if c > from + 0.2 => c,
                 _ => {
-                    if from + PAUSE_MAX_UNIT + MIN_UNIT_SEC <= u.end {
+                    if from + PAUSE_MAX_UNIT + min_unit_sec <= u.end {
                         from + PAUSE_MAX_UNIT
                     } else {
                         break;

@@ -244,6 +244,7 @@ fn significant_coverage_survives_mono_smoothing_and_single_local_segmentation() 
         &smooth.durs,
         &[1.0; 3],
         &mut smooth.labels,
+        &std::collections::HashSet::new(),
     );
     restore_protected(&mut smooth.labels, &smooth.protected);
     assert_ne!(smooth.labels[&0], smooth.labels[&1]);
