@@ -8,7 +8,9 @@ use screencapturekit::cm::{AudioBufferList, CMTime};
 use screencapturekit::prelude::*;
 use screencapturekit::stream::delegate_trait::StreamCallbacks;
 
-use crate::capture::stream::{f32le_to_samples, LevelMeter, RawWriter, StreamingResampler};
+use crate::capture::stream::{
+    f32le_to_samples, pad_to_pts, LevelMeter, RawWriter, StreamingResampler,
+};
 use crate::capture::{AudioError, CaptureStream, Result};
 
 // 48 кГц: 16 кГц хуже обкатано на Bluetooth/HFP; в 16 кГц уходим ресемплером.
@@ -35,17 +37,11 @@ impl AudioSink {
         if self.write_failed {
             return;
         }
-        if let Some(last) = self.last_end_pts {
-            let gap = pts - last;
-            // Отрицательный скачок или разрыв больше 10 минут — новый клок
-            // после переподключения/сна, не паддим.
-            if gap < 0.0 || gap > 600.0 {
-                self.last_end_pts = None;
-            } else if gap > 0.01 {
-                self.write_silence((gap * self.out_rate as f64) as usize);
-                if self.write_failed {
-                    return;
-                }
+        let silence = pad_to_pts(&mut self.last_end_pts, pts, self.out_rate);
+        if silence > 0 {
+            self.write_silence(silence);
+            if self.write_failed {
+                return;
             }
         }
         self.samples.clear();

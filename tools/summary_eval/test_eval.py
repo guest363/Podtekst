@@ -14,6 +14,7 @@ import eval as stand
 
 def artifact(*sections):
     return {
+        "preset": {"id": "meeting"},
         "source": {"chars": 100, "utterances": 6},
         "detail": "long",
         "generator": {"prompt_version": "test"},
@@ -238,6 +239,16 @@ class MergeTest(unittest.TestCase):
                 recordings.mkdir(parents=True)
                 (recordings / "t.summary.json").write_text(json.dumps(perfect()), encoding="utf-8")
             self.assertEqual([list(run) for run in stand.rescore([case()], [single, multi])], [["t"], ["t"]])
+
+    def test_rescore_skips_artifact_with_other_preset(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            run = Path(tmp) / "run"
+            recordings = run / "data" / "recordings"
+            recordings.mkdir(parents=True)
+            foreign = perfect()
+            foreign["preset"] = {"id": "lecture"}
+            (recordings / "t.summary.json").write_text(json.dumps(foreign), encoding="utf-8")
+            self.assertEqual(stand.rescore([case()], [run]), [])
 
 
 class CorpusTest(unittest.TestCase):

@@ -91,15 +91,9 @@ pub fn resolve(file: &str) -> Result<Paths, StoreError> {
     if file.is_empty() {
         return Err(StoreError::NoFile);
     }
-    let raw = PathBuf::from(file);
-    let audio = if raw.is_absolute() {
-        raw
-    } else {
-        save_dir().join(&raw)
-    };
-    if audio.file_name().is_none() || !crate::config::inside_save_dir(&audio) {
+    let Some(audio) = crate::config::resolve_in_save_dir(file) else {
         return Err(StoreError::Outside);
-    }
+    };
     let stem = audio
         .file_stem()
         .map(|s| s.to_string_lossy().to_string())

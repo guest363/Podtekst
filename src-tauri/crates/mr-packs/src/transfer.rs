@@ -293,6 +293,7 @@ fn import_zip(
     let mut people_val: Option<Value> = None;
     let mut vp_val: Option<Value> = None;
     let mut snippet_blobs: Vec<(String, Vec<u8>)> = Vec::new();
+    let mut snippet_names: HashSet<String> = HashSet::new();
     let mut consumed = 0u64;
     for i in 0..archive.len() {
         let mut f = archive
@@ -320,7 +321,16 @@ fn import_zip(
                     _ => {}
                 }
             }
-            EntryKind::Snippet => snippet_blobs.push((fname, buf)),
+            EntryKind::Snippet => {
+                // Одноимённые записи в архиве неразличимы по ссылке snippet_relpath:
+                // одна из них молча потерялась бы, поэтому архив считаем повреждённым.
+                if !snippet_names.insert(fname.clone()) {
+                    return Err(PacksError::Zip(format!(
+                        "сниппет {fname} встречается в архиве несколько раз"
+                    )));
+                }
+                snippet_blobs.push((fname, buf));
+            }
         }
     }
     let people_val = match people_val {
@@ -347,16 +357,29 @@ fn import_zip(
         let target = packs_root_dir(app_data).join("default");
         let snippets_dir = target.join("snippets");
         fs::create_dir_all(&snippets_dir)?;
-        let (blobs, remap) = plan_snippets(&snippets_dir, snippet_blobs);
         let merged_people = prepare_people(&target, &people_val)?;
         let mut incoming_vp = vp_val.clone();
+        let (blobs, remap) = plan_snippets(&snippets_dir, snippet_blobs);
         remap_snippet_paths(&mut incoming_vp, &remap);
         let merged_vp = prepare_voiceprints(&target, &incoming_vp, embedding_space)?;
+        // Профиль, отброшенный слиянием по имени, не должен оставлять сниппет:
+        // пишем только файлы, на которые ссылаются выжившие профили.
+        let referenced = referenced_snippets(&merged_vp);
+        let mut written = Vec::new();
         for (name, blob) in blobs {
-            fs::write(snippets_dir.join(name), blob)?;
+            if !referenced.contains(&format!("snippets/{name}")) {
+                continue;
+            }
+            let guard = TempGuard::file(snippets_dir.join(name));
+            fs::write(guard.path(), blob)?;
+            // JSON пишется после сниппетов; при его ошибке TempGuard удалит файлы.
+            written.push(guard);
         }
         write_json_atomic(&target.join("people.json"), &merged_people)?;
         write_json_atomic(&target.join("voiceprints.json"), &merged_vp)?;
+        for guard in &mut written {
+            guard.disarm();
+        }
         return pack_info_of(app_data, "default");
     }
 
@@ -672,6 +695,18 @@ fn remap_snippet_paths(vp: &mut Value, remap: &[(String, String)]) {
     }
 }
 
+fn referenced_snippets(vp: &Value) -> HashSet<String> {
+    vp.get("profiles")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|profile| profile.get("prototypes").and_then(Value::as_array))
+        .flatten()
+        .filter_map(|proto| proto.get("snippet_relpath").and_then(Value::as_str))
+        .map(str::to_string)
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -879,6 +914,59 @@ mod tests {
             std::fs::read_to_string(target.join("voiceprints.json")).unwrap(),
             "не json"
         );
+    }
+
+    #[test]
+    fn merge_writes_snippets_only_for_surviving_profiles() {
+        let (_g, app) = tmp_app("merge-snippets");
+        crate::ensure_default_pack(&app).unwrap();
+        let target = crate::packs_root_dir(&app).join("default");
+        fs::create_dir_all(target.join("snippets")).unwrap();
+        fs::write(
+            target.join("voiceprints.json"),
+            r#"{"version": 3, "embedding_space": "s", "profiles": [{"name": "Анна"}]}"#,
+        )
+        .unwrap();
+        let src = app.join("in.voicepack.zip");
+        write_zip(
+            &src,
+            &[
+                (
+                    "voiceprints.json",
+                    r#"{"version": 3, "embedding_space": "s", "profiles": [
+                        {"name": "Анна", "prototypes": [{"snippet_relpath": "snippets/anna.wav"}]},
+                        {"name": "Борис", "prototypes": [{"snippet_relpath": "snippets/boris.wav"}]}
+                    ]}"#
+                    .as_bytes(),
+                ),
+                ("snippets/anna.wav", b"anna"),
+                ("snippets/boris.wav", b"boris"),
+            ],
+        );
+        import_pack(&app, &src, true).unwrap();
+        assert!(!target.join("snippets/anna.wav").exists());
+        assert!(target.join("snippets/boris.wav").is_file());
+        let vp: Value =
+            serde_json::from_str(&fs::read_to_string(target.join("voiceprints.json")).unwrap())
+                .unwrap();
+        assert_eq!(vp["profiles"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn duplicate_snippet_names_in_archive_are_rejected() {
+        let (_g, app) = tmp_app("dup-snippets");
+        let src = app.join("dup.voicepack.zip");
+        write_zip(
+            &src,
+            &[
+                ("people.json", r#"[{"name": "Спикер 1"}]"#.as_bytes()),
+                ("snippets/a.wav", b"one"),
+                ("snippets/./a.wav", b"two"),
+            ],
+        );
+        let error = import_pack(&app, &src, false).unwrap_err();
+        assert!(error.to_string().contains("несколько раз"), "{error}");
+        assert_eq!(crate::list_packs(&app).unwrap().len(), 1);
     }
 
     #[test]

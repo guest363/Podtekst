@@ -16,6 +16,7 @@ mod runner;
 pub(crate) mod runtime_locator;
 mod sidecar;
 mod store;
+mod stream;
 pub mod templates;
 mod view;
 

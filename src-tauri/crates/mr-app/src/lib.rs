@@ -24,6 +24,7 @@ mod system;
 mod tauri_shell;
 #[cfg(feature = "onnx")]
 pub mod transcribe;
+mod version;
 mod voiceprints;
 #[cfg(feature = "onnx")]
 pub use transcribe::{transcribe_file, TranscribeOptions};

@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
@@ -152,12 +153,17 @@ fn remove_stale_parts(model_dir: &Path) {
 }
 
 pub(crate) fn ensure_recovered(root: &Path) {
-    static DONE: OnceLock<()> = OnceLock::new();
-    if DONE.get().is_some() {
+    static RECOVERED: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
+    let recovered = RECOVERED.get_or_init(|| Mutex::new(HashSet::new()));
+    let mut recovered = recovered
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if recovered.contains(root) {
         return;
     }
     // Чужой процесс ставит модель: восстановление уничтожило бы его staging.
-    // Флаг «выполнено» ставим только после реальной работы.
+    // Корень помечаем выполненным только после успешной работы, иначе ошибка
+    // ФС навсегда скрыла бы восстановление для этого каталога.
     let Some(_lock) = lock_install(root) else {
         return;
     };
@@ -166,8 +172,9 @@ pub(crate) fn ensure_recovered(root: &Path) {
         Err(std::sync::TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
         Err(std::sync::TryLockError::WouldBlock) => return,
     };
-    let _ = recover_interrupted(root);
-    let _ = DONE.set(());
+    if recover_interrupted(root).is_ok() {
+        recovered.insert(root.to_path_buf());
+    }
 }
 
 const RENAMED_IDS: [(&str, &str); 2] = [
@@ -467,6 +474,31 @@ mod tests {
         assert!(
             model.join(".tmp/b.onnx.part").is_file(),
             "недокачанный .part переживает перезапуск"
+        );
+    }
+
+    #[test]
+    fn ensure_recovered_memoizes_each_root_separately() {
+        let _lock = INSTALL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let tmp1 = testdir::new("ensure-root1");
+        let root1 = models_dir(&tmp1);
+        let tmp2 = testdir::new("ensure-root2");
+        let root2 = models_dir(&tmp2);
+        fs::create_dir_all(root1.join("m.new")).unwrap();
+        fs::create_dir_all(root2.join("m.new")).unwrap();
+        ensure_recovered(&root1);
+        ensure_recovered(&root2);
+        assert!(!root1.join("m.new").exists(), "первый корень восстановлен");
+        assert!(
+            !root2.join("m.new").exists(),
+            "второй корень не должен прятаться за глобальным флагом"
+        );
+
+        fs::create_dir_all(root1.join("again.new")).unwrap();
+        ensure_recovered(&root1);
+        assert!(
+            root1.join("again.new").exists(),
+            "уже обработанный корень повторно не сканируется"
         );
     }
 

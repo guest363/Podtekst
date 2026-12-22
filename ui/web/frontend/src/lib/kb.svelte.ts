@@ -1,3 +1,4 @@
+import { readEventStream } from './event-stream.ts'
 import { isRecord } from './guards.ts'
 
 const textOf = (value: unknown): string => (typeof value === 'string' ? value : '')
@@ -442,19 +443,15 @@ export const askKb = async (rawQuery = kbState.query): Promise<void> => {
       return
     }
 
-    const reader = res.body.getReader()
-    const decoder = new TextDecoder()
-    let buffer = ''
-    let eventName = 'message'
     let finished = false
 
-    const handleFrame = (name: string, rawData: string): void => {
-      if (!rawData) return
+    const handleFrame = (name: string, rawData: string): boolean => {
+      if (!rawData) return finished
       let parsedFrame: unknown
       try {
         parsedFrame = JSON.parse(rawData)
       } catch {
-        return
+        return finished
       }
       const data = isRecord(parsedFrame) ? parsedFrame : {}
       if (name === 'stage') {
@@ -493,27 +490,11 @@ export const askKb = async (rawQuery = kbState.query): Promise<void> => {
           kbState.asking = false
         }
       }
+      return finished
     }
 
-    while (!finished) {
-      const { value, done } = await reader.read()
-      if (done) break
-      buffer += decoder.decode(value, { stream: true })
-      const lines = buffer.split(/\r?\n/)
-      buffer = lines.pop() ?? ''
-      for (const line of lines) {
-        if (line.startsWith('event:')) {
-          eventName = line.slice(6).trim()
-        } else if (line.startsWith('data:')) {
-          handleFrame(eventName, line.slice(5).trim())
-        } else if (line === '') {
-          eventName = 'message'
-        }
-      }
-    }
-    if (finished) {
-      void reader.cancel().catch(() => {})
-    } else if (!entry.error && !entry.answer.trim()) {
+    await readEventStream(res, handleFrame)
+    if (!finished && !entry.error && !entry.answer.trim()) {
       entry.error = 'Соединение прервалось до завершения ответа.'
     }
   } catch (err) {

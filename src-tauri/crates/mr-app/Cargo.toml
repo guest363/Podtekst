@@ -90,9 +90,6 @@ tauri-build = { version = "2.1", optional = true , features = [] }
 [features]
 default = ["onnx"]
 onnx = ["mr-ml/onnx"]
-ort-cuda = ["onnx", "mr-ml/ort-cuda"]
-ort-directml = ["onnx", "mr-ml/ort-directml"]
-ort-coreml = ["onnx", "mr-ml/ort-coreml"]
 tauri-ui = [
   "dep:tauri",
   "dep:tauri-build",

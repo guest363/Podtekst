@@ -63,22 +63,14 @@ pub(super) fn serve_metrics(request: tiny_http::Request, query: &str) {
         );
         return;
     };
-    let media = {
-        let raw = PathBuf::from(&file);
-        if raw.is_absolute() {
-            raw
-        } else {
-            save_dir().join(raw)
-        }
-    };
-    if media.file_name().is_none() || !inside_save_dir(&media) {
+    let Some(media) = crate::config::resolve_in_save_dir(&file) else {
         json_response(
             request,
             serde_json::json!({"error": "Файл вне папки записей"}),
             404,
         );
         return;
-    }
+    };
     let stem = media
         .file_stem()
         .map(|value| value.to_string_lossy().to_string())

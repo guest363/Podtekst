@@ -154,8 +154,14 @@ fn live_profile_marker(data_dir: &Path) -> std::io::Result<Option<PathBuf>> {
 
 fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
     let temporary = path.with_extension(format!("tmp-{}", std::process::id()));
-    std::fs::write(&temporary, bytes).map_err(|error| error.to_string())?;
-    std::fs::rename(&temporary, path).map_err(|error| error.to_string())
+    let written =
+        std::fs::write(&temporary, bytes).and_then(|()| std::fs::rename(&temporary, path));
+    if let Err(error) = written {
+        // Ошибка rename не должна оставлять в каталоге временный файл.
+        let _ = std::fs::remove_file(&temporary);
+        return Err(error.to_string());
+    }
+    Ok(())
 }
 
 pub fn default_app() -> PathBuf {
@@ -468,6 +474,27 @@ mod tests {
         let restored: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
         assert_eq!(restored["record_mode"], "split");
         assert!(restored.get("hotwords").is_none());
+        let _ = std::fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn write_atomic_cleans_up_tmp_on_failure() {
+        let directory = temp_dir("atomic");
+        std::fs::create_dir_all(&directory).unwrap();
+        let target = directory.join("config.json");
+        // Каталог на месте файла заставляет rename упасть.
+        std::fs::create_dir_all(&target).unwrap();
+        assert!(write_atomic(&target, b"[]").is_err());
+        let leftovers: Vec<_> = std::fs::read_dir(&directory)
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.file_name())
+            .collect();
+        assert_eq!(
+            leftovers,
+            vec![std::ffi::OsString::from("config.json")],
+            "ошибка rename не должна оставлять tmp"
+        );
         let _ = std::fs::remove_dir_all(directory);
     }
 

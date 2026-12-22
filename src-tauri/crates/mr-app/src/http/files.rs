@@ -1,4 +1,5 @@
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde_json::json;
 
@@ -66,6 +67,27 @@ fn rename_no_replace(from: &Path, to: &Path) -> std::io::Result<()> {
             std::fs::remove_file(from)
         }
         Err(error) => Err(error),
+    }
+}
+
+/// Уникальное имя временного файла запроса: параллельные загрузки одного
+/// аудио не должны писать в один и тот же `.video_in`.
+fn request_temp_path(dir: &Path, stem: &str, kind: &str, ext: &str) -> PathBuf {
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    dir.join(format!(".{stem}.{kind}.{}.{seq}.{ext}", std::process::id()))
+}
+
+/// Публикация без перезаписи: между подбором имени и rename его мог занять
+/// другой запрос, поэтому при коллизии подбираем следующее.
+fn publish_unique(dir: &Path, fname: &str, temp: &Path) -> std::io::Result<PathBuf> {
+    loop {
+        let candidate = crate::recording::unique_media_path(dir, fname);
+        match rename_no_replace(temp, &candidate) {
+            Ok(()) => return Ok(candidate),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        }
     }
 }
 
@@ -464,16 +486,15 @@ pub(super) fn handle_extract_audio(request: tiny_http::Request, body: serde_json
         .and_then(|v| v.as_str())
         .unwrap_or("mp3")
         .to_string();
-    let src = super::media::resolve_media_path(&media);
     // Защита от зондирования чужих путей по тексту ошибки.
-    if media.is_empty() || !inside_save_dir(&src) {
+    let Some(src) = crate::config::resolve_in_save_dir(&media).filter(|_| !media.is_empty()) else {
         json_response(
             request,
             json!({"ok": false, "error": "Файл вне папки записей"}),
             400,
         );
         return;
-    }
+    };
     if !src.is_file() {
         json_response(
             request,
@@ -581,20 +602,16 @@ pub(super) fn handle_attach_video(mut request: tiny_http::Request, blocked: bool
         );
         return;
     }
-    let audio_path = PathBuf::from(audio_path_raw.trim());
-    let audio_path = if audio_path.is_absolute() {
-        audio_path
-    } else {
-        save_dir().join(audio_path)
-    };
-    if !audio_path.is_file() || !inside_save_dir(&audio_path) {
+    let Some(audio_path) =
+        crate::config::resolve_in_save_dir(audio_path_raw.trim()).filter(|p| p.is_file())
+    else {
         json_response(
             request,
             json!({"ok": false, "error": "Аудиозапись не найдена в папке записей"}),
             404,
         );
         return;
-    }
+    };
 
     let ctype = header_value(&request, "Content-Type").unwrap_or_default();
     let is_mp4 = ctype.contains("mp4");
@@ -608,7 +625,7 @@ pub(super) fn handle_attach_video(mut request: tiny_http::Request, blocked: bool
         .file_stem()
         .map(|s| s.to_string_lossy().to_string())
         .unwrap_or_else(|| "record".to_string());
-    let temp_video = dir.join(format!(".{stem}.video_in.{video_ext}"));
+    let temp_video = request_temp_path(&dir, &stem, "video_in", video_ext);
 
     let mut out = match std::fs::File::create(&temp_video) {
         Ok(f) => f,
@@ -680,13 +697,25 @@ pub(super) fn handle_attach_video(mut request: tiny_http::Request, blocked: bool
         crate::logging::file_token(&audio_path)
     );
 
-    let final_video = crate::recording::unique_media_path(&dir, &format!("{stem}.{video_ext}"));
     let ffmpeg_available = mr_audio::tools::ffmpeg_available();
 
     if !ffmpeg_available {
-        let companion =
-            crate::recording::unique_media_path(&dir, &format!("{stem}.video.{video_ext}"));
-        let _ = std::fs::rename(&temp_video, &companion);
+        let companion = match publish_unique(
+            &dir,
+            &format!("{stem}.video.{video_ext}"),
+            &temp_video,
+        ) {
+            Ok(path) => path,
+            Err(error) => {
+                let _ = std::fs::remove_file(&temp_video);
+                json_response(
+                    request,
+                    json!({"ok": false, "error": format!("Не удалось сохранить видео: {error}")}),
+                    500,
+                );
+                return;
+            }
+        };
         crate::media_registry::mark_owned(&companion);
         crate::recording::maybe_autotranscribe(&audio_path.to_string_lossy());
         json_response(
@@ -704,6 +733,7 @@ pub(super) fn handle_attach_video(mut request: tiny_http::Request, blocked: bool
         return;
     }
 
+    let mux_video = request_temp_path(&dir, &stem, "video_out", video_ext);
     let run_ffmpeg = |extra_args: &[&str]| -> std::io::Result<std::process::Output> {
         let mut cmd = mr_audio::tools::external_command(mr_audio::tools::ffmpeg_path());
         cmd.arg("-y")
@@ -716,7 +746,7 @@ pub(super) fn handle_attach_video(mut request: tiny_http::Request, blocked: bool
             .arg("-map")
             .arg("1:a:0");
         cmd.args(extra_args);
-        cmd.arg(&final_video);
+        cmd.arg(&mux_video);
         cmd.output()
     };
 
@@ -730,7 +760,7 @@ pub(super) fn handle_attach_video(mut request: tiny_http::Request, blocked: bool
     let mut last_err = String::new();
 
     match run_ffmpeg(&copy_args) {
-        Ok(o) if o.status.success() && final_video.exists() => {
+        Ok(o) if o.status.success() && mux_video.exists() => {
             success = true;
         }
         Ok(o) => {
@@ -750,7 +780,7 @@ pub(super) fn handle_attach_video(mut request: tiny_http::Request, blocked: bool
     }
 
     if !success {
-        let _ = std::fs::remove_file(&final_video);
+        let _ = std::fs::remove_file(&mux_video);
         let transcode_args = if is_mp4 {
             vec![
                 "-c:v",
@@ -777,7 +807,7 @@ pub(super) fn handle_attach_video(mut request: tiny_http::Request, blocked: bool
             ]
         };
         match run_ffmpeg(&transcode_args) {
-            Ok(o) if o.status.success() && final_video.exists() => {
+            Ok(o) if o.status.success() && mux_video.exists() => {
                 success = true;
             }
             Ok(o) => {
@@ -799,6 +829,18 @@ pub(super) fn handle_attach_video(mut request: tiny_http::Request, blocked: bool
     let _ = std::fs::remove_file(&temp_video);
 
     if success {
+        let final_video = match publish_unique(&dir, &format!("{stem}.{video_ext}"), &mux_video) {
+            Ok(path) => path,
+            Err(error) => {
+                let _ = std::fs::remove_file(&mux_video);
+                json_response(
+                    request,
+                    json!({"ok": false, "error": format!("Не удалось сохранить видео: {error}")}),
+                    500,
+                );
+                return;
+            }
+        };
         crate::note!(
             "[ATTACH_VIDEO] Склейка успешна -> {}",
             crate::logging::file_token(&final_video)
@@ -818,7 +860,7 @@ pub(super) fn handle_attach_video(mut request: tiny_http::Request, blocked: bool
             200,
         );
     } else {
-        let _ = std::fs::remove_file(&final_video);
+        let _ = std::fs::remove_file(&mux_video);
         crate::note!(
             "[ATTACH_VIDEO] Ошибка склейки ffmpeg: {}",
             crate::privacy::redact_text(&last_err)
@@ -838,6 +880,39 @@ pub(super) fn handle_attach_video(mut request: tiny_http::Request, blocked: bool
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn request_temp_paths_are_unique_per_request() {
+        let dir = Path::new("/tmp/rec");
+        let a = request_temp_path(dir, "meeting", "video_in", "mp4");
+        let b = request_temp_path(dir, "meeting", "video_in", "mp4");
+        assert_ne!(
+            a, b,
+            "параллельные загрузки не должны делить временный файл"
+        );
+    }
+
+    #[test]
+    fn publish_unique_never_overwrites_existing() {
+        let dir = std::env::temp_dir().join(format!("mr-publish-unique-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let existing = dir.join("clip.mp4");
+        std::fs::write(&existing, b"old").unwrap();
+        let temp = dir.join(".clip.video_out.1.mp4");
+        std::fs::write(&temp, b"new").unwrap();
+
+        let published = publish_unique(&dir, "clip.mp4", &temp).unwrap();
+
+        assert_eq!(published, dir.join("clip (2).mp4"));
+        assert_eq!(std::fs::read(&existing).unwrap(), b"old");
+        assert_eq!(std::fs::read(&published).unwrap(), b"new");
+        assert!(
+            !temp.exists(),
+            "временный файл опубликован, а не скопирован"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn rename_no_replace_keeps_both_files_on_collision() {

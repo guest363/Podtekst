@@ -20,65 +20,12 @@ pub(super) fn is_video_ext(ext: &str) -> bool {
     VIDEO_EXTS.contains(&ext)
 }
 
-/// Верхняя граница кэшей листинга: без неё удалённые записи оставались в памяти навсегда.
-const CACHE_LIMIT: usize = 4096;
-
-type FileCache = std::collections::HashMap<String, (u64, u64, f64)>;
-
-fn cached_value(
-    cache: &Mutex<FileCache>,
-    key: String,
-    len: u64,
-    mtime: u64,
-    compute: impl FnOnce() -> f64,
-) -> f64 {
-    if let Ok(guard) = cache.lock() {
-        if let Some((l, m, d)) = guard.get(&key) {
-            if *l == len && *m == mtime {
-                return *d;
-            }
-        }
-    }
-    let d = compute();
-    if let Ok(mut guard) = cache.lock() {
-        if guard.len() >= CACHE_LIMIT {
-            guard.clear(); // простое вытеснение: локальная библиотека записей мала
-        }
-        guard.insert(key, (len, mtime, d));
-    }
-    d
-}
-
-/// Длительность файла с кэшем по (путь, размер, mtime): `ffprobe` — внешний процесс,
-/// а список записей запрашивается при каждом обновлении UI.
-fn media_duration_cached(path: &Path, len: u64, mtime: u64) -> f64 {
-    let cache = DURATION_CACHE.get_or_init(|| Mutex::new(std::collections::HashMap::new()));
-    cached_value(
-        cache,
-        path.to_string_lossy().to_string(),
-        len,
-        mtime,
-        || mr_audio::decode::media_duration_sec(path).unwrap_or(0.0),
-    )
-}
-
-/// Сброс после установки ffprobe: старые длительности прочитаны прежней версией.
-pub(crate) fn invalidate_durations() {
-    if let Some(cache) = DURATION_CACHE.get() {
-        if let Ok(mut guard) = cache.lock() {
-            guard.clear();
-        }
-    }
-}
-
-static DURATION_CACHE: OnceLock<Mutex<FileCache>> = OnceLock::new();
-
 /// Число спикеров из .transcript.json с кэшем: без него каждый листинг
 /// парсил мегабайтные JSON всех записей.
 fn speakers_count_cached(path: &Path, len: u64, mtime: u64) -> u64 {
-    static CACHE: OnceLock<Mutex<FileCache>> = OnceLock::new();
+    static CACHE: OnceLock<Mutex<crate::media_registry::FileCache>> = OnceLock::new();
     let cache = CACHE.get_or_init(|| Mutex::new(std::collections::HashMap::new()));
-    cached_value(
+    crate::media_registry::cached_value(
         cache,
         path.to_string_lossy().to_string(),
         len,
@@ -137,7 +84,9 @@ pub(super) fn recordings_list() -> Vec<serde_json::Value> {
             .map(|m| stamp_from_meta(&m))
             .unwrap_or((0, 0));
         let size_mb = ((file_len as f64 / 1048576.0) * 100.0).round() / 100.0;
-        let duration_sec = (media_duration_cached(&p, file_len, mtime) * 10.0).round() / 10.0;
+        let duration_sec =
+            (crate::media_registry::media_duration_cached(&p, file_len, mtime) * 10.0).round()
+                / 10.0;
         let stem = p
             .file_stem()
             .map(|s| s.to_string_lossy().to_string())
@@ -964,11 +913,10 @@ pub(super) fn serve_media_snippet(request: tiny_http::Request, query: &str) {
         .unwrap_or(0.0);
     let channel = super::query_param(query, "channel").and_then(|v| v.parse::<usize>().ok());
     let safe = safe_file_name(&f);
-    let path = save_dir().join(&safe);
-    if !crate::config::inside_save_dir(&path) || !path.is_file() {
+    let Some(path) = crate::config::resolve_in_save_dir(&safe).filter(|p| p.is_file()) else {
         bad(request, "Audio file not found", 404);
         return;
-    }
+    };
     match build_wav_snippet(&path, start, end, channel) {
         Some(body) => {
             // macOS AVFoundation требует 206 на Range, иначе роняет <audio>.
@@ -1047,17 +995,6 @@ fn mono_channel_snippet(info: &WavInfo, pcm: &[u8], channel: usize) -> Option<Ve
     let mut body = wav_header_bytes(&mono, out_pcm.len() as u32);
     body.extend_from_slice(&out_pcm);
     Some(body)
-}
-
-/// Путь медиафайла: абсолютный — как есть, относительный — от папки записей.
-/// Резолвить до проверок: иначе голое имя файла читается из CWD процесса.
-pub(crate) fn resolve_media_path(raw: &str) -> std::path::PathBuf {
-    let path = std::path::PathBuf::from(raw);
-    if path.is_absolute() {
-        path
-    } else {
-        save_dir().join(path)
-    }
 }
 
 #[cfg(test)]

@@ -153,7 +153,7 @@ const syncDismissed = (): void => {
     update.latest === update.dismissedVersion || update.latest === update.skippedVersion
 }
 
-export const loadUpdateState = async (): Promise<void> => {
+const loadUpdateState = async (): Promise<void> => {
   try {
     const d = await readJsonSafe<UpdateStateResponse>(await fetch('/api/update/state'))
     if (d.ok === false) return

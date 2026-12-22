@@ -1,7 +1,7 @@
-let active: HTMLAudioElement | null = null
+let active: HTMLMediaElement | null = null
 let activeStop: (() => void) | null = null
 
-export const claimAudio = (audio: HTMLAudioElement, onStop?: () => void): void => {
+export const claimAudio = (audio: HTMLMediaElement, onStop?: () => void): void => {
   if (active && active !== audio) {
     const prevStop = activeStop
     active.pause()
@@ -11,14 +11,15 @@ export const claimAudio = (audio: HTMLAudioElement, onStop?: () => void): void =
   activeStop = onStop ?? null
 }
 
-export const releaseAudio = (audio: HTMLAudioElement): void => {
+export const releaseAudio = (audio: HTMLMediaElement): void => {
   if (active === audio) {
     active = null
     activeStop = null
   }
 }
 
-export const pauseActiveAudio = (): void => {
+export const pauseActiveAudio = (except?: HTMLMediaElement): void => {
+  if (except && active === except) return
   const prevStop = activeStop
   active?.pause()
   active = null

@@ -164,10 +164,6 @@ impl EmbeddingExtractor {
         )
     }
 
-    pub fn provider(&self) -> ExecutionProviderKind {
-        self.session.provider()
-    }
-
     /// Короткие фрагменты (< 0.4 с) отклоняются из-за недостатка речевых данных.
     pub fn embed(&mut self, samples_16k: &[f32]) -> Result<Option<Vec<f64>>, String> {
         Ok(self.embed_batch(&[samples_16k])?.pop().flatten())

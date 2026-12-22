@@ -13,6 +13,8 @@ import tempfile
 from datetime import datetime
 from pathlib import Path
 
+from metrics import group_key, parse_number
+
 RATE_METRICS = ("WER", "CER", "DER", "SCA", "cpWER", "attribution")
 BOOTSTRAP_SAMPLES = 1000
 BOOTSTRAP_SEED = 20261109
@@ -39,30 +41,13 @@ def _read_rows(path: Path) -> list[dict]:
         return [dict(row) for row in csv.DictReader(handle)]
 
 
-def _value(row: dict, key: str) -> float | None:
-    raw = row.get(key)
-    if raw is None or str(raw).strip() == "":
-        return None
-    try:
-        value = float(raw)  # type: ignore[arg-type]
-    except (TypeError, ValueError):
-        return None
-    return value if math.isfinite(value) else None
-
-
 def _exit_code(row: dict) -> int | None:
-    value = _value(row, "exit_code")
+    value = parse_number(row.get("exit_code"))
     return None if value is None else int(value)
 
 
-def _group_key(row: dict) -> str:
-    dataset = str(row.get("dataset") or "unknown")
-    subset = str(row.get("subset") or "")
-    return f"{dataset}/{subset}" if subset else dataset
-
-
 def _mean(rows: list[dict], key: str) -> float:
-    values = [value for row in rows if (value := _value(row, key)) is not None]
+    values = [value for row in rows if (value := parse_number(row.get(key))) is not None]
     return sum(values) / len(values) if values else math.nan
 
 
@@ -70,8 +55,8 @@ def _ratio(rows: list[dict], numerator: str, denominator: str) -> float:
     total = 0.0
     base = 0.0
     for row in rows:
-        top = _value(row, numerator)
-        bottom = _value(row, denominator)
+        top = parse_number(row.get(numerator))
+        bottom = parse_number(row.get(denominator))
         if top is None or bottom is None or bottom <= 0:
             continue
         total += top
@@ -83,10 +68,10 @@ def _der_ratio(rows: list[dict]) -> float:
     total = 0.0
     base = 0.0
     for row in rows:
-        miss = _value(row, "der_miss_sec")
-        false_alarm = _value(row, "der_false_alarm_sec")
-        confusion = _value(row, "der_confusion_sec")
-        ref_sec = _value(row, "der_ref_sec")
+        miss = parse_number(row.get("der_miss_sec"))
+        false_alarm = parse_number(row.get("der_false_alarm_sec"))
+        confusion = parse_number(row.get("der_confusion_sec"))
+        ref_sec = parse_number(row.get("der_ref_sec"))
         if None in (miss, false_alarm, confusion, ref_sec) or ref_sec <= 0:
             continue
         total += miss + false_alarm + confusion
@@ -113,15 +98,15 @@ def _ci_pairs(rows: list[dict], metric: str) -> list[tuple[float, float]]:
     pairs: list[tuple[float, float]] = []
     for row in rows:
         if metric == "DER":
-            parts = [_value(row, key) for key in DER_PARTS]
+            parts = [parse_number(row.get(key)) for key in DER_PARTS]
             if any(part is None for part in parts):
                 continue
             numerator = sum(part for part in parts if part is not None)
-            denominator = _value(row, "der_ref_sec")
+            denominator = parse_number(row.get("der_ref_sec"))
         else:
             numerator_key, denominator_key = CI_METRICS[metric]
-            numerator = _value(row, numerator_key)
-            denominator = _value(row, denominator_key)
+            numerator = parse_number(row.get(numerator_key))
+            denominator = parse_number(row.get(denominator_key))
         if numerator is None or denominator is None or denominator <= 0:
             continue
         pairs.append((numerator, denominator))
@@ -159,18 +144,18 @@ def _fallback_ratio(rows: list[dict], numerator: str, denominator: str, key: str
 def aggregate(rows: list[dict]) -> dict:
     cpwer_versions = {
         row.get("cpwer_version") or "legacy-global-v1"
-        for row in rows if _value(row, "cpWER") is not None
+        for row in rows if parse_number(row.get("cpWER")) is not None
     }
     if len(cpwer_versions) > 1:
         raise ValueError("нельзя агрегировать разные версии cpWER")
-    durations = [value for row in rows if (value := _value(row, "duration")) is not None]
+    durations = [value for row in rows if (value := parse_number(row.get("duration"))) is not None]
     rtf_values = [
         value
         for row in rows
-        if _exit_code(row) == 0 and (value := _value(row, "rtf")) is not None
+        if _exit_code(row) == 0 and (value := parse_number(row.get("rtf"))) is not None
     ]
     rss_values = [
-        value for row in rows if (value := _value(row, "peak_rss_kb")) is not None
+        value for row in rows if (value := parse_number(row.get("peak_rss_kb"))) is not None
     ]
     attribution = _fallback_ratio(
         rows, "attribution_correct", "attribution_matched", "attribution"
@@ -198,7 +183,7 @@ def aggregate(rows: list[dict]) -> dict:
 def aggregate_groups(rows: list[dict]) -> dict[str, dict]:
     groups: dict[str, list[dict]] = {}
     for row in rows:
-        groups.setdefault(_group_key(row), []).append(row)
+        groups.setdefault(group_key(row), []).append(row)
     return {key: aggregate(items) for key, items in sorted(groups.items())}
 
 
@@ -221,11 +206,11 @@ def _baseline_value(item: dict, metric: str) -> float | None:
     lower = {str(key).lower(): value for key, value in item.items()}
     for alias in BASELINE_ALIASES[metric]:
         if alias in item:
-            value = _value({"x": item[alias]}, "x")
+            value = parse_number(item[alias])
             if value is not None:
                 return value
         if alias.lower() in lower:
-            value = _value({"x": lower[alias.lower()]}, "x")
+            value = parse_number(lower[alias.lower()])
             if value is not None:
                 return value
     return None
@@ -416,7 +401,7 @@ def render(
 
     group_rows: dict[str, list[dict]] = {}
     for row in rows:
-        group_rows.setdefault(_group_key(row), []).append(row)
+        group_rows.setdefault(group_key(row), []).append(row)
     ci_rows = []
     for key, item, items in [
         ("ВСЕГО", overall, rows),
@@ -504,7 +489,7 @@ def render(
     if errors:
         error_rows = [
             [
-                _group_key(row),
+                group_key(row),
                 str(row.get("file_id") or ""),
                 str(row.get("error") or ""),
             ]

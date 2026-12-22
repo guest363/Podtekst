@@ -7,8 +7,12 @@ import argparse
 import csv
 import json
 import math
+import os
 import sys
+import tempfile
 from pathlib import Path
+
+from metrics import parse_number
 
 FIELDS = ("speakers_ref", "speakers_hyp", "WER", "CER", "DER", "SCA", "cpWER", "attribution")
 EXACT = {"speakers_ref", "speakers_hyp"}
@@ -16,13 +20,6 @@ LOWER = {"WER", "CER", "DER", "cpWER"}
 HIGHER = {"SCA", "attribution"}
 KEEP = ("language", "dataset", "subset", *FIELDS)
 TOLERANCE = 1e-9
-
-
-def _number(value: object) -> float | None:
-    text = str(value).strip() if value is not None else ""
-    if not text or text.lower() == "nan":
-        return None
-    return float(text)
 
 
 def _load_rows(paths: list[Path]) -> dict[str, dict]:
@@ -47,9 +44,10 @@ def _record(row: dict) -> dict:
     for key in KEEP:
         value = row.get(key, "")
         if key in EXACT:
-            record[key] = int(value) if str(value).strip() else None
+            parsed = parse_number(value)
+            record[key] = int(parsed) if parsed is not None else None
         elif key in LOWER | HIGHER:
-            record[key] = _number(value)
+            record[key] = parse_number(value)
         else:
             record[key] = value
     return record
@@ -72,11 +70,12 @@ def _compare(
         for field in FIELDS:
             if field not in base:
                 continue
-            left = _number(base[field])
-            right = _number(row.get(field))
-            if left is None and right is None:
+            left = parse_number(base[field])
+            right = parse_number(row.get(field))
+            if left is None:
+                # В baseline записан null: сравнивать не с чем.
                 continue
-            if left is None or right is None:
+            if right is None:
                 errors.append(f"{file_id}: {field} отсутствует")
                 continue
             if field in EXACT:
@@ -107,22 +106,38 @@ def _json_safe(value):
     return value
 
 
+def _write_json_atomic(path: Path, payload: dict) -> None:
+    text = json.dumps(payload, indent=2, ensure_ascii=False, allow_nan=False) + "\n"
+    with tempfile.NamedTemporaryFile(
+        "w",
+        dir=path.parent,
+        prefix=f"{path.name}.",
+        suffix=".tmp",
+        encoding="utf-8",
+        delete=False,
+    ) as handle:
+        handle.write(text)
+        temporary = Path(handle.name)
+    try:
+        os.replace(temporary, path)
+    except OSError:
+        temporary.unlink(missing_ok=True)
+        raise
+
+
 def _update(path: Path, suite: str, actual: dict[str, dict], baseline: dict) -> None:
     records = {file_id: _record(row) for file_id, row in actual.items()}
     baseline.setdefault("suites", {})[suite] = {"files": len(records), "records": records}
     if suite == "small":
         baseline["metrics"] = {
-            file_id: {"DER": float(record["DER"]), "speakers_hyp": int(record["speakers_hyp"])}
+            file_id: {"DER": record["DER"], "speakers_hyp": record["speakers_hyp"]}
             for file_id, record in records.items()
         }
     else:
         from report import aggregate_groups
 
         baseline["groups"] = aggregate_groups(list(actual.values()))
-    path.write_text(
-        json.dumps(_json_safe(baseline), indent=2, ensure_ascii=False, allow_nan=False) + "\n",
-        encoding="utf-8",
-    )
+    _write_json_atomic(path, _json_safe(baseline))
 
 
 def main() -> int:

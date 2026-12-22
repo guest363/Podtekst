@@ -1,5 +1,7 @@
 <script lang="ts">
 import { pluralRecords } from '../lib/api'
+import { consumeEscape, pushEscapeLayer } from '../lib/escape-stack.ts'
+import { focusDialog } from '../lib/focus-dialog.ts'
 import { copyMethod, support } from '../lib/support.svelte.ts'
 import { ui } from '../lib/ui.svelte.ts'
 
@@ -12,10 +14,15 @@ const savedLabel = (minutes: number): string => {
 }
 
 const onWindowKey = (e: KeyboardEvent): void => {
-  if (ui.donateOpen && e.key === 'Escape') {
-    ui.donateOpen = false
-  }
+  if (ui.donateOpen) consumeEscape(e)
 }
+
+$effect(() => {
+  if (!ui.donateOpen) return
+  return pushEscapeLayer(() => {
+    ui.donateOpen = false
+  })
+})
 </script>
 
 <svelte:window onkeydown={onWindowKey} />
@@ -23,6 +30,7 @@ const onWindowKey = (e: KeyboardEvent): void => {
 {#if ui.donateOpen}
   <div
     class="modal-overlay open"
+    {@attach focusDialog}
     role="dialog" tabindex="-1"
     aria-modal="true"
     aria-label="Поддержка проекта"

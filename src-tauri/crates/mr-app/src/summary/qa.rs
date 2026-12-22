@@ -17,6 +17,7 @@ use super::pipeline::build_pair_scorer;
 use super::runner::open_backend;
 use super::sidecar;
 use super::store;
+use super::stream;
 use super::{runtime_ready, ApiError};
 
 static QA_RUNNING: AtomicBool = AtomicBool::new(false);
@@ -437,81 +438,22 @@ pub fn stream(prepared: PreparedQa, emit: impl FnMut(QaEvent) -> bool) {
         grammar: None,
     };
 
-    let cancel_prefill = prepared.cancel.clone();
-    let mut last_pct: u8 = 0;
-    let mut on_prefill = |processed: u64, total: u64| {
-        if cancel_prefill.is_cancelled() {
-            return;
-        }
-        let pct = ((processed.saturating_mul(100)) / total.max(1)).min(99) as u8;
-        if pct > last_pct {
-            last_pct = pct;
-            if !send(QaEvent::Stage {
-                phase: "prefill",
-                pct: Some(pct),
-                label: format!("Читаю контекст… {pct}%"),
-            }) {
-                cancel_prefill.cancel();
-            }
-        }
+    let mut on_event = |ev: stream::StreamEvent| match ev {
+        stream::StreamEvent::Stage { pct, label } => send(QaEvent::Stage {
+            phase: "prefill",
+            pct: Some(pct),
+            label,
+        }),
+        stream::StreamEvent::Delta(text) => send(QaEvent::Delta(text)),
+        stream::StreamEvent::Error { code, error } => send(QaEvent::Error { code, error }),
     };
-
-    let cancel = prepared.cancel.clone();
-    let mut in_think = false;
-    let mut think_buf = String::new();
-    let mut on_delta = |chunk: &str| {
-        if cancel.is_cancelled() {
-            return;
-        }
-        // Страховка на случай, если модель начнёт вывод с <think>...</think>.
-        if !in_think && think_buf.is_empty() && chunk.contains("<think>") {
-            in_think = true;
-        }
-        if in_think {
-            think_buf.push_str(chunk);
-            if let Some((_, rest)) = think_buf.split_once("</think>") {
-                let tail = rest.trim_start().to_string();
-                in_think = false;
-                think_buf.clear();
-                if !tail.is_empty() && !send(QaEvent::Delta(tail)) {
-                    cancel.cancel();
-                }
-            }
-            return;
-        }
-        if !send(QaEvent::Delta(chunk.to_string())) {
-            cancel.cancel();
-        }
-    };
-
-    match backend.generate_streaming(&req, &prepared.cancel, &mut on_prefill, &mut on_delta) {
-        Ok(text) => {
-            let citations = extract_citations(&text, prepared.transcript.utterances.len());
-            let clean = strip_citation_markers(&text);
-            let _ = send(QaEvent::Done {
-                text: clean,
-                citations,
-            });
-        }
-        Err(BackendError::Cancelled) => {
-            sidecar::kill_current();
-            let _ = send(QaEvent::Error {
-                code: "cancelled",
-                error: "Генерация остановлена.".to_string(),
-            });
-        }
-        Err(BackendError::Oom) => {
-            let _ = send(QaEvent::Error {
-                code: "low_memory",
-                error: "Не хватило памяти для ответа модели.".to_string(),
-            });
-        }
-        Err(err) => {
-            let _ = send(QaEvent::Error {
-                code: "model_error",
-                error: format!("Не удалось получить ответ модели ({err:?})."),
-            });
-        }
+    if let Some(text) = stream::generate(&mut backend, &req, &prepared.cancel, &mut on_event) {
+        let citations = extract_citations(&text, prepared.transcript.utterances.len());
+        let clean = strip_citation_markers(&text);
+        let _ = send(QaEvent::Done {
+            text: clean,
+            citations,
+        });
     }
     backend.shutdown();
 }

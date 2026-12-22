@@ -652,8 +652,17 @@ def rescore(cases: list[dict], runs: list[Path]) -> list[dict[str, dict]]:
             rows = {}
             for case in cases:
                 path = recordings / f"{case['id']}.summary.json"
-                if path.is_file():
-                    rows[case["id"]] = assess(case, json.loads(path.read_text(encoding="utf-8")), None)
+                if not path.is_file():
+                    continue
+                artifact = json.loads(path.read_text(encoding="utf-8"))
+                preset = (artifact.get("preset") or {}).get("id")
+                if preset != case["preset"]:
+                    print(
+                        f"{case['id']}: пропущен, preset {preset!r} != {case['preset']!r}",
+                        file=sys.stderr,
+                    )
+                    continue
+                rows[case["id"]] = assess(case, artifact, None)
             if rows:
                 passes.append(rows)
     return passes

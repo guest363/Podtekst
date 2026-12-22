@@ -23,9 +23,3 @@ export const toggleScreenCapture = (): boolean => {
   }
   return screenRecorder.enabled
 }
-
-export const cancelScreenSelection = (): void => {
-  screenRecorder.enabled = false
-  screenRecorder.active = false
-  toast('Запись экрана выключена')
-}

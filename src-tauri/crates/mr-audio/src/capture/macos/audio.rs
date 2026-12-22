@@ -206,10 +206,31 @@ impl CoreAudioCapture {
         )?;
 
         let (tx, rx) = sync_channel(32);
+        // Колбэк получает до maximum_frames_per_slice кадров за раз: фиксированные
+        // 8192 молча теряли бы кадры на устройстве с более крупным слайсом.
+        let mut max_frames: u32 = 0;
+        let mut max_frames_size = std::mem::size_of::<u32>() as u32;
+        // SAFETY: читаем свойство созданного юнита в подготовленный u32.
+        let status = unsafe {
+            AudioUnitGetProperty(
+                unit,
+                UNIT_PROPERTY_MAXIMUM_FRAMES_PER_SLICE,
+                UNIT_SCOPE_GLOBAL,
+                0,
+                &mut max_frames as *mut u32 as *mut c_void,
+                &mut max_frames_size,
+            )
+        };
+        let buffer_frames = if status == 0 && max_frames > 0 {
+            // Не меньше прежних 8192: свойство до инициализации может быть меньше реального слайса.
+            (max_frames as usize).max(8192)
+        } else {
+            8192
+        };
         let ctx = Box::new(CallbackContext {
             unit,
             tx,
-            buffer: UnsafeCell::new(vec![0.0f32; 8192]),
+            buffer: UnsafeCell::new(vec![0.0f32; buffer_frames]),
             failed: AtomicBool::new(false),
         });
         let callback = RenderCallbackStruct {

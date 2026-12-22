@@ -1,6 +1,7 @@
 use std::path::Path;
 
 use hound::WavReader;
+use mr_audio::decode::{int_sample_to_f32, sanitize_sample};
 use mr_audio::echo::fft::RealFft;
 
 use super::{db_of, merge_spans, percentile, Grade, Quality, Turn, PROSODY_BAND_HZ};
@@ -161,14 +162,6 @@ fn wav_err(error: hound::Error) -> mr_audio::AudioError {
     mr_audio::AudioError::Other(format!("wav: {error}"))
 }
 
-fn sanitize_sample(sample: f32) -> f32 {
-    if sample.is_finite() {
-        sample.clamp(-1.0, 1.0)
-    } else {
-        0.0
-    }
-}
-
 fn read_wav_chunk<R: std::io::Read>(
     reader: &mut WavReader<R>,
     spec: hound::WavSpec,
@@ -189,13 +182,11 @@ fn read_wav_chunk<R: std::io::Read>(
             }
         }
         hound::SampleFormat::Int => {
-            let bits = spec.bits_per_sample.clamp(1, 32);
-            let scale = 1.0 / (1i64 << (bits - 1)) as f32;
             for (index, sample) in reader.samples::<i32>().take(need).enumerate() {
                 let sample = sample.map_err(wav_err)?;
                 let channel = index % channels;
                 if channel < usable {
-                    out[channel].push((sample as f32 * scale).clamp(-1.0, 1.0));
+                    out[channel].push(int_sample_to_f32(sample, spec.bits_per_sample));
                 }
             }
         }

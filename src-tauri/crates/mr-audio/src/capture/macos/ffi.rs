@@ -156,6 +156,7 @@ pub(super) const OUTPUT_UNIT_PROPERTY_CURRENT_DEVICE: u32 = 2000;
 pub(super) const OUTPUT_UNIT_PROPERTY_ENABLE_IO: u32 = 2003;
 pub(super) const OUTPUT_UNIT_PROPERTY_SET_INPUT_CALLBACK: u32 = 2005;
 pub(super) const UNIT_PROPERTY_STREAM_FORMAT: u32 = 8;
+pub(super) const UNIT_PROPERTY_MAXIMUM_FRAMES_PER_SLICE: u32 = 14;
 
 pub(super) const FORMAT_LINEAR_PCM: u32 = fourcc(b"lpcm");
 pub(super) const FORMAT_FLAG_IS_FLOAT: u32 = 1 << 0;

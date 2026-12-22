@@ -265,7 +265,9 @@ onMount(() => {
     if (stopped) return
     await pollLevels()
     if (stopped) return
-    statusTimer = setTimeout(() => void tick(), document.hidden ? 2000 : 400)
+    // Частый опрос нужен только живым уровням записи; в простое хватает редкого
+    // обновления статуса движка и устройств.
+    statusTimer = setTimeout(() => void tick(), document.hidden || !isRecording ? 2000 : 400)
   }
   void tick()
   return () => {

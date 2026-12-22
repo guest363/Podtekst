@@ -713,19 +713,13 @@ async def main():
             await asyncio.sleep(0.8)
 
             with tempfile.TemporaryDirectory() as tmpdir:
-                print("[1/7] Скриншоты главного экрана (recording.webp и main-console.png)…")
+                print("[1/7] Скриншот главного экрана (recording.webp)…")
                 await client.set_viewport(1080, 600, 2.0)
                 await asyncio.sleep(0.25)
                 rec_png = os.path.join(tmpdir, "recording_2x.png")
                 await client.capture_screenshot(rec_png)
                 png_to_webp(
                     rec_png, os.path.join(SITE_SCREENSHOTS_DIR, "recording.webp"), 2160
-                )
-
-                await client.set_viewport(1240, 820, 1.0)
-                await asyncio.sleep(0.25)
-                await client.capture_screenshot(
-                    os.path.join(SCREENSHOTS_DIR, "main-console.png")
                 )
 
                 print("[2/7] Скриншоты раздела «Словарь» (dictionary-view.png и dictionary.webp)…")
@@ -958,35 +952,12 @@ async def main():
                     tmpdir, wt_concat, os.path.join(SCREENSHOTS_DIR, "demo-walkthrough.gif")
                 )
 
-                print("[7/7] Обновление queue-hub.png, screen-recording-demo.gif и og-image.png…")
+                print("[7/7] Обновление queue-hub.png и og-image.png…")
                 await client.navigate(f"{HTML_URL}#queue")
                 await client.set_viewport(1240, 820, 1.0)
                 await asyncio.sleep(0.3)
                 await client.capture_screenshot(
                     os.path.join(SCREENSHOTS_DIR, "queue-hub.png")
-                )
-
-                sc_durations = [1.52, 1.48, 2.52]
-                sc_files = []
-                await client.set_viewport(880, 520, 1.0)
-                for i, name in enumerate(["sc-1", "sc-2", "sc-3"]):
-                    await client.evaluate(
-                        f"window.location.hash = '{name}'; updateRoute();"
-                    )
-                    await asyncio.sleep(0.1)
-                    fp = os.path.join(tmpdir, f"sc_{i}.png")
-                    await client.capture_screenshot(fp)
-                    sc_files.append(fp)
-                sc_concat = os.path.join(tmpdir, "sc_concat.txt")
-                with open(sc_concat, "w") as cf:
-                    for fp, dur in zip(sc_files, sc_durations):
-                        cf.write(f"file '{os.path.basename(fp)}'\n")
-                        cf.write(f"duration {dur:.3f}\n")
-                    cf.write(f"file '{os.path.basename(sc_files[-1])}'\n")
-                render_gif(
-                    tmpdir,
-                    sc_concat,
-                    os.path.join(SCREENSHOTS_DIR, "screen-recording-demo.gif"),
                 )
 
                 og_html = f"file://{DOCS_DIR}/og-template.html"
@@ -995,24 +966,6 @@ async def main():
                 await asyncio.sleep(0.3)
                 og_site_path = os.path.join(ROOT_DIR, "site/assets/og-image.png")
                 await client.capture_screenshot(og_site_path)
-                subprocess.run(
-                    [
-                        "ffmpeg",
-                        "-y",
-                        "-i",
-                        og_site_path,
-                        "-vf",
-                        "pad=1280:640:40:5:#f7f7f4",
-                        os.path.join(DOCS_DIR, "og-image.png"),
-                    ],
-                    check=True,
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                )
-                shutil.copyfile(
-                    os.path.join(DOCS_DIR, "og-image.png"),
-                    os.path.join(SCREENSHOTS_DIR, "og-image.png"),
-                )
         finally:
             await client.close()
     finally:

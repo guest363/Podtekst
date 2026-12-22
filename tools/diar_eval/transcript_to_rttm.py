@@ -5,12 +5,16 @@ from __future__ import annotations
 
 import argparse
 import json
-import math
 import re
 import sys
 import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
+
+try:
+    from .metrics import parse_number
+except ImportError:
+    from metrics import parse_number
 
 
 @dataclass
@@ -55,14 +59,6 @@ def _read_utterances(path: Path) -> list[dict]:
     return [item for item in utterances if isinstance(item, dict)]
 
 
-def _number(value: object) -> float | None:
-    try:
-        parsed = float(value)  # type: ignore[arg-type]
-    except (TypeError, ValueError):
-        return None
-    return parsed if math.isfinite(parsed) else None
-
-
 def _speaker_labels(rows: list[tuple[float, float, str]]) -> dict[str, str]:
     totals: dict[str, float] = {}
     first_start: dict[str, float] = {}
@@ -89,8 +85,8 @@ def convert_transcript(doc: object, file_id: str) -> RttmConversion:
         if not isinstance(item, dict):
             skipped += 1
             continue
-        start = _number(item.get("start"))
-        end = _number(item.get("end"))
+        start = parse_number(item.get("start"))
+        end = parse_number(item.get("end"))
         if start is None or end is None:
             skipped += 1
             continue
@@ -114,25 +110,6 @@ def convert_transcript(doc: object, file_id: str) -> RttmConversion:
 def write_rttm(path: Path, lines: list[str]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text("\n".join(lines) + ("\n" if lines else ""), encoding="utf-8")
-
-
-def speaker_labels(utterances: list[dict]) -> dict[str, str]:
-    rows: list[tuple[float, float, str]] = []
-    for item in utterances:
-        if not isinstance(item, dict):
-            continue
-        start = _number(item.get("start"))
-        end = _number(item.get("end"))
-        if start is None or end is None:
-            continue
-        start = max(0.0, start)
-        if end > start:
-            rows.append((start, end, str(item.get("speaker", ""))))
-    return _speaker_labels(rows)
-
-
-def to_rttm(utterances: list[dict], file_id: str) -> list[str]:
-    return convert_transcript(utterances, file_id).lines
 
 
 def _self_test() -> int:

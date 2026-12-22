@@ -5,7 +5,7 @@ use serde::Deserialize;
 use tokenizers::pipeline::Model;
 use tokenizers::Tokenizer;
 
-use super::unigram::{encode_text_ids, model_kind, parse_tokenizer, UnigramTokenizer};
+use super::unigram::{encode_text_ids, model_kind, parse_tokenizer, token_id, UnigramTokenizer};
 
 #[derive(Deserialize)]
 struct TokenizerHeader {
@@ -212,10 +212,6 @@ impl BpeTokenizer {
         }
         ids
     }
-}
-
-fn token_id(tokenizer: &Tokenizer, token: &str) -> Option<i64> {
-    tokenizer.token_to_id(token).map(i64::from)
 }
 
 #[cfg(test)]

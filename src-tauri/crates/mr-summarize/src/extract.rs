@@ -409,45 +409,63 @@ fn task_score(kind: TaskKind, task: &TaskMeta) -> u8 {
 }
 
 fn dedupe_tasks(items: Vec<(Candidate, u8)>) -> Vec<Candidate> {
-    let mut deduped: Vec<(Candidate, u8)> = Vec::new();
+    // Отпечатки считаются один раз на кандидата: раньше stems/object_key
+    // пересчитывались на каждую пару, и дедупликация была O(n²) с работой на пару.
+    let mut deduped: Vec<(Candidate, u8, TaskFingerprint)> = Vec::new();
     for (candidate, score) in items {
-        if let Some(position) = deduped.iter().position(|(existing, _)| {
-            task_overlap(&existing.item, &candidate.item)
-                || same_object_key(&existing.item, &candidate.item)
-        }) {
+        let fingerprint = TaskFingerprint::of(&candidate.item);
+        if let Some(position) = deduped
+            .iter()
+            .position(|(_, _, existing)| existing.matches(&fingerprint))
+        {
             if score > deduped[position].1 {
-                deduped[position] = (candidate, score);
+                deduped[position] = (candidate, score, fingerprint);
             }
         } else {
-            deduped.push((candidate, score));
+            deduped.push((candidate, score, fingerprint));
         }
     }
     deduped
         .into_iter()
-        .map(|(candidate, _)| candidate)
+        .map(|(candidate, _, _)| candidate)
         .collect()
 }
 
-fn same_object_key(a: &SummaryItem, b: &SummaryItem) -> bool {
-    let a = task_object_key(&a.text);
-    let b = task_object_key(&b.text);
-    a.is_some() && a == b
+struct TaskFingerprint {
+    stems: HashSet<String>,
+    object_key: Option<String>,
 }
 
-fn task_overlap(a: &SummaryItem, b: &SummaryItem) -> bool {
-    let a = text::stem_set(&a.text);
-    let b = text::stem_set(&b.text);
-    if a.is_empty() || b.is_empty() {
-        return false;
+impl TaskFingerprint {
+    fn of(item: &SummaryItem) -> Self {
+        Self {
+            stems: text::stem_set(&item.text),
+            object_key: task_object_key(&item.text),
+        }
     }
-    let intersection = a.intersection(&b).count();
-    if intersection < 2 {
-        return false;
+
+    fn matches(&self, other: &Self) -> bool {
+        self.same_object(other) || self.overlap(other)
     }
-    let union = a.union(&b).count();
-    let jaccard = intersection as f64 / union.max(1) as f64;
-    let containment = intersection as f64 / a.len().min(b.len()).max(1) as f64;
-    jaccard >= 0.3 || containment >= 0.5
+
+    fn same_object(&self, other: &Self) -> bool {
+        self.object_key.is_some() && self.object_key == other.object_key
+    }
+
+    fn overlap(&self, other: &Self) -> bool {
+        if self.stems.is_empty() || other.stems.is_empty() {
+            return false;
+        }
+        let intersection = self.stems.intersection(&other.stems).count();
+        if intersection < 2 {
+            return false;
+        }
+        let union = self.stems.union(&other.stems).count();
+        let jaccard = intersection as f64 / union.max(1) as f64;
+        let containment =
+            intersection as f64 / self.stems.len().min(other.stems.len()).max(1) as f64;
+        jaccard >= 0.3 || containment >= 0.5
+    }
 }
 
 pub(crate) fn is_placeholder_name(name: &str) -> bool {

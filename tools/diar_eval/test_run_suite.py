@@ -1,8 +1,32 @@
+import csv
 import json
+import tempfile
 import unittest
 from pathlib import Path
 
+from run_suite import _combine_run
+
 SUITES = Path(__file__).with_name("suites")
+
+
+class CombineRunTest(unittest.TestCase):
+    def _write(self, out: Path, name: str, file_id: str) -> None:
+        path = out / name
+        path.mkdir(parents=True)
+        (path / "metrics.csv").write_text(f"file_id,error\n{file_id},\n", encoding="utf-8")
+
+    def test_only_successful_runs_are_combined(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp)
+            self._write(out, "one", "a")
+            self._write(out, "two", "b")
+            suite = {"manifests": [{"name": "one"}, {"name": "two"}]}
+            target = _combine_run(out, suite, [0, 1])
+            with target.open(encoding="utf-8") as handle:
+                rows = list(csv.DictReader(handle))
+            self.assertEqual([row["file_id"] for row in rows], ["a"])
+            with self.assertRaises(ValueError):
+                _combine_run(out, suite, [1, 2])
 
 
 class SuiteTest(unittest.TestCase):

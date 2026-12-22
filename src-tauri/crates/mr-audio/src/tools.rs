@@ -128,11 +128,6 @@ pub fn ffmpeg_available() -> bool {
     ffmpeg_version().is_some()
 }
 
-/// Контракт: опрос в обход кэша после установки или удаления бинарника.
-pub fn ffmpeg_available_now() -> bool {
-    probe_tool("ffmpeg").is_some()
-}
-
 /// `-version` конкретного файла с пределом 5 с: битый бинарник зависает.
 pub fn probe_at(path: &Path) -> Option<ToolProbe> {
     let raw = run_version(path)?;
@@ -164,23 +159,35 @@ static CACHE: Mutex<Cache> = Mutex::new(Cache {
     ffprobe: None,
 });
 
-fn probe_cached(tool: &str) -> Option<ToolProbe> {
-    let mut cache = match CACHE.lock() {
-        Ok(g) => g,
-        Err(_) => return probe_tool(tool),
-    };
+fn cached_probe(cache: &Cache, tool: &str) -> Option<Option<ToolProbe>> {
     let slot = if tool == "ffmpeg" {
-        &mut cache.ffmpeg
+        &cache.ffmpeg
     } else {
-        &mut cache.ffprobe
+        &cache.ffprobe
     };
-    if let Some((at, probe)) = slot.as_ref() {
-        if at.elapsed() < PROBE_TTL {
-            return probe.clone();
+    match slot {
+        Some((at, probe)) if at.elapsed() < PROBE_TTL => Some(probe.clone()),
+        _ => None,
+    }
+}
+
+fn probe_cached(tool: &str) -> Option<ToolProbe> {
+    if let Ok(cache) = CACHE.lock() {
+        if let Some(probe) = cached_probe(&cache, tool) {
+            return probe;
         }
     }
+    // Замок отпущен: запуск ffmpeg занимает до 5 с и не должен блокировать
+    // опрос второго инструмента или `/api/status`.
     let probe = probe_tool(tool);
-    *slot = Some((Instant::now(), probe.clone()));
+    if let Ok(mut cache) = CACHE.lock() {
+        let slot = if tool == "ffmpeg" {
+            &mut cache.ffmpeg
+        } else {
+            &mut cache.ffprobe
+        };
+        *slot = Some((Instant::now(), probe.clone()));
+    }
     probe
 }
 

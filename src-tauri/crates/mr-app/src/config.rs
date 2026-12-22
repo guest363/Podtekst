@@ -229,6 +229,18 @@ pub(crate) fn inside_save_dir(p: &std::path::Path) -> bool {
     }
 }
 
+/// Путь внутри папки записей: относительное имя резолвится от неё,
+/// наружу (в том числе симлинком) не выпускаем.
+pub(crate) fn resolve_in_save_dir(raw: &str) -> Option<PathBuf> {
+    let path = PathBuf::from(raw);
+    let path = if path.is_absolute() {
+        path
+    } else {
+        save_dir().join(path)
+    };
+    (path.file_name().is_some() && inside_save_dir(&path)).then_some(path)
+}
+
 pub(crate) fn save_dir() -> PathBuf {
     if let Some(s) = load_config().get("save_dir").and_then(|x| x.as_str()) {
         let p = PathBuf::from(shellexpand(s));
@@ -405,6 +417,37 @@ mod tests {
         );
         assert_eq!(default_save_dir(None), Path::new("./Recordings"));
         assert_eq!(default_save_dir(Some("")), Path::new("./Recordings"));
+    }
+
+    #[test]
+    fn resolve_in_save_dir_bounds_paths_to_save_dir() {
+        let (env, save) = crate::TempDataDir::new("config-resolve").with_save_dir("Recordings");
+        let inside = save.join("meeting.wav");
+        std::fs::write(&inside, b"x").unwrap();
+        assert_eq!(resolve_in_save_dir("meeting.wav"), Some(inside.clone()));
+        assert_eq!(
+            resolve_in_save_dir(&inside.to_string_lossy()),
+            Some(inside.clone())
+        );
+        assert!(
+            resolve_in_save_dir("missing.wav").is_some(),
+            "файл может ещё не существовать"
+        );
+        assert_eq!(resolve_in_save_dir("../outside.wav"), None);
+        let outside = env.path().join("outside.wav");
+        assert_eq!(resolve_in_save_dir(&outside.to_string_lossy()), None);
+
+        #[cfg(unix)]
+        {
+            let target = env.path().join("outside");
+            std::fs::create_dir_all(&target).unwrap();
+            std::os::unix::fs::symlink(&target, save.join("link")).unwrap();
+            assert_eq!(
+                resolve_in_save_dir("link/file.wav"),
+                None,
+                "симлинк наружу не проходит"
+            );
+        }
     }
 
     #[test]

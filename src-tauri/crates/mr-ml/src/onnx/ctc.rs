@@ -4,7 +4,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
-use super::accel::{ExecutionProviderKind, SessionProfile};
+use super::accel::SessionProfile;
 use super::features;
 use super::session::{outputs_are_finite, OrtSession};
 use crate::hotwords::{normalize_term, normalize_word, parse_hotwords};
@@ -155,7 +155,7 @@ fn tokenize_greedy(term: &str, vocab: &[String]) -> Option<Vec<i64>> {
                 if pos + blen > chars.len() {
                     continue;
                 }
-                if chars[pos..pos + blen].iter().collect::<String>() == *bare
+                if chars[pos..pos + blen].iter().copied().eq(bare.chars())
                     && best.map(|(l, _)| blen > l).unwrap_or(true)
                 {
                     best = Some((blen, id as i64));
@@ -511,52 +511,94 @@ impl HotwordTrie {
         }
         Self { nodes }
     }
+}
 
-    fn score(
-        &self,
+/// Активное состояние trie для одного beam-префикса: живые начала совпадений и
+/// уже засчитанные термины. Расширение токеном стоит O(живых начал), а не O(префикса).
+#[derive(Clone)]
+struct TrieState {
+    /// (позиция начала совпадения, узел trie после префикса от этого начала)
+    active: Vec<(u32, u32)>,
+    /// Биты по terminal_id: каждый хотворд засчитывается один раз на префикс.
+    completed: Vec<u64>,
+    completed_count: u32,
+}
+
+impl TrieState {
+    fn new(hotwords: usize) -> Self {
+        Self {
+            active: Vec::new(),
+            completed: vec![0; hotwords.div_ceil(64)],
+            completed_count: 0,
+        }
+    }
+
+    fn mark(&mut self, terminal: usize) -> bool {
+        let word = &mut self.completed[terminal / 64];
+        let bit = 1u64 << (terminal % 64);
+        let seen = *word & bit != 0;
+        *word |= bit;
+        seen
+    }
+
+    fn seen(&self, terminal: usize) -> bool {
+        self.completed[terminal / 64] & (1u64 << (terminal % 64)) != 0
+    }
+
+    fn advance(
+        &mut self,
+        trie: &HotwordTrie,
         prefix: &[i64],
+        token: i64,
         boundaries: &[bool],
         char_mode: bool,
-        bonus: f32,
-        seen_epoch: &mut [u32],
-        epoch: u32,
-    ) -> f32 {
-        let mut completed = 0usize;
-        let mut best_lookahead = 0.0f32;
-        for start in 0..prefix.len() {
-            if char_mode && start > 0 && !is_word_boundary_fast(prefix[start - 1], boundaries) {
-                continue;
-            }
-            let mut cur = 0usize;
-            let mut step = 0usize;
-            for &tok in &prefix[start..] {
-                let Ok(pos) = self.nodes[cur]
-                    .children
-                    .binary_search_by_key(&tok, |(k, _)| *k)
-                else {
-                    break;
-                };
-                cur = self.nodes[cur].children[pos].1;
-                step += 1;
-                let end_pos = start + step;
-                if let Some(tid) = self.nodes[cur].terminal_id {
-                    if end_pos < prefix.len() {
-                        if is_word_boundary_fast(prefix[end_pos], boundaries)
-                            && seen_epoch[tid] != epoch
-                        {
-                            seen_epoch[tid] = epoch;
-                            completed += 1;
-                        }
-                    } else if seen_epoch[tid] != epoch {
-                        best_lookahead = best_lookahead.max(bonus);
-                    }
-                } else if end_pos == prefix.len() {
-                    let frac = step as f32 / self.nodes[cur].min_end_depth.max(1) as f32;
-                    best_lookahead = best_lookahead.max(bonus * frac);
+    ) {
+        let pos = prefix.len();
+        let boundary_after = is_word_boundary_fast(token, boundaries);
+        let mut next = Vec::with_capacity(self.active.len() + 1);
+        for index in 0..self.active.len() {
+            let (start, node) = self.active[index];
+            let trie_node = &trie.nodes[node as usize];
+            if let Some(tid) = trie_node.terminal_id {
+                if boundary_after && !self.mark(tid) {
+                    self.completed_count += 1;
                 }
             }
+            if let Ok(child) = trie_node
+                .children
+                .binary_search_by_key(&token, |(key, _)| *key)
+            {
+                next.push((start, trie_node.children[child].1 as u32));
+            }
         }
-        completed as f32 * bonus + best_lookahead
+        let can_start =
+            !char_mode || pos == 0 || is_word_boundary_fast(prefix[pos - 1], boundaries);
+        if can_start {
+            if let Ok(child) = trie.nodes[0]
+                .children
+                .binary_search_by_key(&token, |(key, _)| *key)
+            {
+                next.push((pos as u32, trie.nodes[0].children[child].1 as u32));
+            }
+        }
+        self.active = next;
+    }
+
+    fn bonus(&self, trie: &HotwordTrie, len: usize, bonus: f32) -> f32 {
+        let mut best_lookahead = 0.0f32;
+        for &(start, node) in &self.active {
+            let trie_node = &trie.nodes[node as usize];
+            if let Some(tid) = trie_node.terminal_id {
+                if !self.seen(tid) {
+                    best_lookahead = best_lookahead.max(bonus);
+                }
+            } else {
+                let step = len - start as usize;
+                let frac = step as f32 / trie_node.min_end_depth.max(1) as f32;
+                best_lookahead = best_lookahead.max(bonus * frac);
+            }
+        }
+        self.completed_count as f32 * bonus + best_lookahead
     }
 }
 
@@ -597,10 +639,11 @@ pub fn decode_ctc_beam_timed(
 }
 
 fn add_beam_prob(
-    next: &mut HashMap<Vec<i64>, (f32, f32)>,
+    next: &mut HashMap<Vec<i64>, (f32, f32, TrieState)>,
     prefix: &[i64],
     delta_pb: f32,
     delta_pnb: f32,
+    state: TrieState,
 ) {
     if let Some(e) = next.get_mut(prefix) {
         if delta_pb != f32::NEG_INFINITY {
@@ -610,7 +653,7 @@ fn add_beam_prob(
             e.1 = log_add(e.1, delta_pnb);
         }
     } else {
-        next.insert(prefix.to_vec(), (delta_pb, delta_pnb));
+        next.insert(prefix.to_vec(), (delta_pb, delta_pnb, state));
     }
 }
 
@@ -627,17 +670,16 @@ fn decode_ctc_beam_with_trie(
     trie: Option<&HotwordTrie>,
 ) -> (CtcHypothesis, Vec<FrameSpan>) {
     let bw = beam_width.max(1);
-    let mut seen_epoch = if trie.is_some() {
-        vec![0u32; hotword_ids.len()]
-    } else {
-        Vec::new()
-    };
-    let mut epoch = 0u32;
-    let mut beams: Vec<(Vec<i64>, f32, f32)> = vec![(Vec::new(), 0.0, f32::NEG_INFINITY)];
+    let mut beams: Vec<(Vec<i64>, f32, f32, TrieState)> = vec![(
+        Vec::new(),
+        0.0,
+        f32::NEG_INFINITY,
+        TrieState::new(hotword_ids.len()),
+    )];
     let mut order: Vec<usize> = Vec::new();
-    let mut next: HashMap<Vec<i64>, (f32, f32)> = HashMap::new();
+    let mut next: HashMap<Vec<i64>, (f32, f32, TrieState)> = HashMap::new();
     let mut cand: Vec<i64> = Vec::new();
-    let mut scored: Vec<(f32, Vec<i64>, f32, f32)> = Vec::new();
+    let mut scored: Vec<(f32, Vec<i64>, f32, f32, TrieState)> = Vec::new();
     for lp in log_rows {
         order.clear();
         order.extend(0..lp.len());
@@ -648,16 +690,28 @@ fn decode_ctc_beam_with_trie(
         if !order.contains(&blank) {
             order.push(blank);
         }
-        for (prefix, pb, pnb) in &beams {
+        for (prefix, pb, pnb, state) in &beams {
             let total = log_add(*pb, *pnb);
-            add_beam_prob(&mut next, prefix, total + lp[blank], f32::NEG_INFINITY);
+            add_beam_prob(
+                &mut next,
+                prefix,
+                total + lp[blank],
+                f32::NEG_INFINITY,
+                state.clone(),
+            );
             let last = prefix.last().copied();
             for &c in &order {
                 if c == blank {
                     continue;
                 }
                 let pnb_add = if Some(c as i64) == last {
-                    add_beam_prob(&mut next, prefix, f32::NEG_INFINITY, *pnb + lp[c]);
+                    add_beam_prob(
+                        &mut next,
+                        prefix,
+                        f32::NEG_INFINITY,
+                        *pnb + lp[c],
+                        state.clone(),
+                    );
                     *pb + lp[c]
                 } else {
                     total + lp[c]
@@ -665,34 +719,35 @@ fn decode_ctc_beam_with_trie(
                 cand.clear();
                 cand.extend_from_slice(prefix);
                 cand.push(c as i64);
-                add_beam_prob(&mut next, &cand, f32::NEG_INFINITY, pnb_add);
+                let mut next_state = state.clone();
+                if let Some(trie) = trie {
+                    next_state.advance(trie, prefix, c as i64, boundaries, char_mode);
+                }
+                add_beam_prob(&mut next, &cand, f32::NEG_INFINITY, pnb_add, next_state);
             }
         }
         // ЗАЧЕМ: при узком beam многотокеновые термины выбиваются до конца слова,
         // поэтому учитываем префиксный trie в ранжировании pruning без искажения pb/pnb.
         scored.clear();
         if let Some(trie) = trie {
-            scored.extend(next.drain().map(|(p, (a, b))| {
-                epoch = epoch.wrapping_add(1);
-                if epoch == 0 {
-                    seen_epoch.fill(0);
-                    epoch = 1;
-                }
-                let score = log_add(a, b)
-                    + trie.score(&p, boundaries, char_mode, bonus, &mut seen_epoch, epoch);
-                (score, p, a, b)
+            scored.extend(next.drain().map(|(p, (a, b, state))| {
+                let score = log_add(a, b) + state.bonus(trie, p.len(), bonus);
+                (score, p, a, b, state)
             }));
         } else {
-            scored.extend(next.drain().map(|(p, (a, b))| (log_add(a, b), p, a, b)));
+            scored.extend(
+                next.drain()
+                    .map(|(p, (a, b, state))| (log_add(a, b), p, a, b, state)),
+            );
         }
         scored.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
         scored.truncate(bw);
         beams.clear();
-        beams.extend(scored.drain(..).map(|(_, p, a, b)| (p, a, b)));
+        beams.extend(scored.drain(..).map(|(_, p, a, b, state)| (p, a, b, state)));
     }
     let mut best_prefix: Vec<i64> = Vec::new();
     let mut best_score = f32::NEG_INFINITY;
-    for (prefix, pb, pnb) in &beams {
+    for (prefix, pb, pnb, _) in &beams {
         let mut s = log_add(*pb, *pnb);
         for hw in hotword_ids {
             if contains_seq(prefix, hw, boundaries, char_mode) {
@@ -1197,10 +1252,6 @@ impl GigaCTC {
         })
     }
 
-    pub fn provider(&self) -> ExecutionProviderKind {
-        self.sess.provider()
-    }
-
     pub fn is_v4(&self) -> bool {
         self.char_mode
     }
@@ -1668,6 +1719,94 @@ mod tests {
         ];
         let hw = tokenize_term("ит", &v);
         assert_eq!(decode_ctc_beam(&frames, &v, 5, 4, &hw, 3.0).text, "итог");
+    }
+
+    #[test]
+    fn incremental_trie_state_matches_full_prefix_scan() {
+        // Эталон — прежний расчёт: полный обход префикса от каждого начала с
+        // множеством засчитанных терминов на вызов (в бою epoch был свой на кандидата).
+        fn reference_score(
+            trie: &HotwordTrie,
+            prefix: &[i64],
+            boundaries: &[bool],
+            char_mode: bool,
+            bonus: f32,
+        ) -> f32 {
+            let hotwords = trie
+                .nodes
+                .iter()
+                .filter_map(|node| node.terminal_id)
+                .max()
+                .map_or(0, |max| max + 1);
+            let mut seen = vec![false; hotwords];
+            let mut completed = 0usize;
+            let mut best_lookahead = 0.0f32;
+            for start in 0..prefix.len() {
+                if char_mode && start > 0 && !is_word_boundary_fast(prefix[start - 1], boundaries) {
+                    continue;
+                }
+                let mut cur = 0usize;
+                let mut step = 0usize;
+                for &token in &prefix[start..] {
+                    let Ok(pos) = trie.nodes[cur]
+                        .children
+                        .binary_search_by_key(&token, |(key, _)| *key)
+                    else {
+                        break;
+                    };
+                    cur = trie.nodes[cur].children[pos].1;
+                    step += 1;
+                    let end_pos = start + step;
+                    if let Some(tid) = trie.nodes[cur].terminal_id {
+                        if end_pos < prefix.len() {
+                            if is_word_boundary_fast(prefix[end_pos], boundaries) && !seen[tid] {
+                                seen[tid] = true;
+                                completed += 1;
+                            }
+                        } else if !seen[tid] {
+                            best_lookahead = best_lookahead.max(bonus);
+                        }
+                    } else if end_pos == prefix.len() {
+                        let frac = step as f32 / trie.nodes[cur].min_end_depth.max(1) as f32;
+                        best_lookahead = best_lookahead.max(bonus * frac);
+                    }
+                }
+            }
+            completed as f32 * bonus + best_lookahead
+        }
+
+        let hotwords = vec![
+            vec![2, 3],
+            vec![2, 3, 4],
+            vec![3, 4, 5],
+            vec![6],
+            vec![2, 3],
+        ];
+        let trie = HotwordTrie::build(&hotwords);
+        let boundaries: Vec<bool> = [true, true, false, false, false, true, true, true]
+            .into_iter()
+            .collect();
+        let tokens = [2i64, 3, 4, 5, 2, 3, 6, 3, 4, 5, 2, 2, 3, 4];
+        for char_mode in [false, true] {
+            for bonus in [1.5f32, 3.0] {
+                let mut state = TrieState::new(hotwords.len());
+                let mut prefix = Vec::new();
+                let check = |state: &TrieState, prefix: &[i64]| {
+                    let expected = reference_score(&trie, prefix, &boundaries, char_mode, bonus);
+                    let actual = state.bonus(&trie, prefix.len(), bonus);
+                    assert!(
+                        (actual - expected).abs() < 1e-6,
+                        "char_mode={char_mode} bonus={bonus} prefix={prefix:?}: {actual} != {expected}"
+                    );
+                };
+                check(&state, &prefix);
+                for &token in &tokens {
+                    state.advance(&trie, &prefix, token, &boundaries, char_mode);
+                    prefix.push(token);
+                    check(&state, &prefix);
+                }
+            }
+        }
     }
 
     #[test]

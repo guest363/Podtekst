@@ -133,7 +133,7 @@ impl UnigramTokenizer {
     }
 }
 
-fn token_id(tokenizer: &Tokenizer, token: &str) -> Option<i64> {
+pub(crate) fn token_id(tokenizer: &Tokenizer, token: &str) -> Option<i64> {
     tokenizer.token_to_id(token).map(i64::from)
 }
 

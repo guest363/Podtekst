@@ -1,9 +1,7 @@
 use serde_json::json;
 
-use super::media::resolve_media_path;
 use super::{json_response, query_param};
-use crate::config::inside_save_dir;
-use crate::config::{app_data_dir, save_dir};
+use crate::config::{app_data_dir, resolve_in_save_dir, save_dir};
 
 pub(super) fn serve_transcript(request: tiny_http::Request, query: &str) {
     let Some(f) = query_param(query, "file") else {
@@ -12,11 +10,10 @@ pub(super) fn serve_transcript(request: tiny_http::Request, query: &str) {
     };
     // Относительное имя резолвим от папки записей ДО проверок и чтения:
     // иначе голое имя файла читалось бы из CWD процесса.
-    let p = resolve_media_path(&f);
-    if p.file_name().is_none() || !inside_save_dir(&p) {
+    let Some(p) = resolve_in_save_dir(&f) else {
         json_response(request, json!({"error": "Файл вне папки записей"}), 404);
         return;
-    }
+    };
     let stem = p
         .file_stem()
         .map(|s| s.to_string_lossy().to_string())
@@ -248,15 +245,15 @@ pub(super) fn handle_transcribe_start(request: tiny_http::Request, body: serde_j
         .to_string();
     // Резолвим путь ДО проверок: иначе `exists()` смотрел бы в CWD процесса,
     // а конвейер писал бы артефакты рядом с файлом вне папки записей.
-    let audio = resolve_media_path(&audio_file);
-    if audio_file.is_empty() || !inside_save_dir(&audio) {
+    let audio = resolve_in_save_dir(&audio_file).filter(|_| !audio_file.is_empty());
+    let Some(audio) = audio else {
         json_response(
             request,
             json!({"ok": false, "error": "Файл вне папки записей"}),
             400,
         );
         return;
-    }
+    };
     if !audio.is_file() {
         json_response(
             request,

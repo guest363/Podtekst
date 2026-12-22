@@ -13,12 +13,16 @@ export type Toast = {
 
 let nextId = 1
 export const toasts: Toast[] = $state([])
+const timers = new Map<number, ReturnType<typeof setTimeout>>()
 
 export const toast = (msg: string, kind: '' | 'error' = '', sticky = false): number => {
   const id = nextId++
   toasts.push({ id, msg, kind, sticky, actions: [] })
   if (!sticky) {
-    setTimeout(() => dismissToast(id), 4200)
+    timers.set(
+      id,
+      setTimeout(() => dismissToast(id), 4200),
+    )
   }
   return id
 }
@@ -44,6 +48,11 @@ export const toastConfirm = (msg: string, okLabel: string, onOk: () => void): vo
 }
 
 export const dismissToast = (id: number): void => {
+  const timer = timers.get(id)
+  if (timer) {
+    clearTimeout(timer)
+    timers.delete(id)
+  }
   const i = toasts.findIndex((t) => t.id === id)
   if (i >= 0) toasts.splice(i, 1)
 }

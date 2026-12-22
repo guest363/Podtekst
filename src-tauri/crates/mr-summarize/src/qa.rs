@@ -119,7 +119,7 @@ pub fn build_qa_plan(
             false,
         );
         if body.chars().count() > max_chars {
-            body = body.chars().take(max_chars).collect();
+            body = fit_whole_lines(body, max_chars);
         }
         (QaContextMode::Retrieved, body, turns_considered)
     };
@@ -147,6 +147,26 @@ pub fn build_qa_plan(
         turns_considered,
         nonce,
     }
+}
+
+/// Режет контекст только по границам реплик: половина строки выглядит для модели
+/// как существующее продолжение мысли.
+fn fit_whole_lines(body: String, max_chars: usize) -> String {
+    if body.chars().count() <= max_chars {
+        return body;
+    }
+    let mut lines: Vec<&str> = body.lines().collect();
+    let mut len: usize = lines.iter().map(|line| line.chars().count()).sum::<usize>()
+        + lines.len().saturating_sub(1);
+    while len > max_chars {
+        let Some(last) = lines.pop() else { break };
+        len -= last.chars().count() + usize::from(!lines.is_empty());
+    }
+    if lines.is_empty() {
+        // Ни одна реплика целиком не влезла: пустой контекст хуже части первой.
+        return body.chars().take(max_chars).collect();
+    }
+    lines.join("\n")
 }
 
 fn build_system_prompt(language: Language) -> String {
@@ -687,6 +707,41 @@ mod tests {
         assert_eq!(fallback.mode, QaContextMode::Retrieved);
         assert!(fallback.prompt.contains("[#0 | "));
         assert!(fallback.prompt.contains("[#59 | "));
+    }
+
+    fn data_body(prompt: &str) -> &str {
+        let begin = prompt.find("_BEGIN>>>\n").unwrap() + "_BEGIN>>>\n".len();
+        let end = begin + prompt[begin..].find("\n<<<DATA_").unwrap();
+        &prompt[begin..end]
+    }
+
+    #[test]
+    fn retrieved_context_cuts_only_whole_turns() {
+        let long = sample_transcript(60);
+        let mut reranker = NoReranker;
+        let plan = build_qa_plan(&long, "лимит кэша миграция", &[], 120, &mut reranker);
+        assert_eq!(plan.mode, QaContextMode::Retrieved);
+        let body = data_body(&plan.prompt);
+        assert!(!body.is_empty());
+        assert!(body.chars().count() <= 120);
+        for line in body.lines() {
+            assert!(
+                line.starts_with("[#") && line.ends_with('.'),
+                "обрезанная реплика: {line}"
+            );
+        }
+    }
+
+    #[test]
+    fn oversized_single_turn_still_yields_context() {
+        let mut short = sample_transcript(1);
+        short.utterances[0].text = "Слово ".repeat(200);
+        let mut reranker = NoReranker;
+        let plan = build_qa_plan(&short, "что-то", &[], 100, &mut reranker);
+        assert_eq!(plan.mode, QaContextMode::Retrieved);
+        let body = data_body(&plan.prompt);
+        assert!(!body.is_empty());
+        assert!(body.chars().count() <= 100);
     }
 
     #[test]

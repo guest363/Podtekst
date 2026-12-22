@@ -145,6 +145,12 @@ const disableFollow = (): void => {
   follow = false
 }
 
+const onWindowPointerDown = (e: PointerEvent): void => {
+  // Клик мимо текста, по самой области прокрутки, — это захват скроллбара:
+  // колесо и клавиши follow уже отключают, перетаскивание полосы ими не ловится.
+  if (e.target === doc) disableFollow()
+}
+
 const onWindowKeydown = (e: KeyboardEvent): void => {
   const target = e.target instanceof HTMLElement ? e.target : null
   if (
@@ -647,7 +653,7 @@ $effect(() => {
 })
 </script>
 
-<svelte:window onwheel={disableFollow} ontouchstart={disableFollow} onkeydown={onWindowKeydown} />
+<svelte:window onwheel={disableFollow} ontouchstart={disableFollow} onpointerdown={onWindowPointerDown} onkeydown={onWindowKeydown} />
 <svelte:document onselectionchange={onSelectionChange} />
 
 <div class="transcript-doc" bind:this={doc} {inert}>

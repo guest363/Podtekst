@@ -20,6 +20,17 @@ class RegressionTest(unittest.TestCase):
         rows.pop("synth-en-2spk-60s-ov0")
         self.assertEqual(len(check_metrics(rows, scenarios, baseline)), 2)
 
+    def test_baseline_gaps_are_reported_not_crashed(self):
+        scenarios = [("ru", 3, 5, 0)]
+        row = {"exit_code": "0", "error": "", "DER": "0.4", "speakers_hyp": "3"}
+        rows = {"synth-ru-3spk-60s-ov5": row}
+        self.assertEqual(check_metrics(rows, scenarios, {}), ["synth-ru-3spk-60s-ov5: нет записи в baseline"])
+        empty = {"synth-ru-3spk-60s-ov5": {"DER": None, "speakers_hyp": None}}
+        self.assertEqual(
+            check_metrics(rows, scenarios, empty),
+            ["synth-ru-3spk-60s-ov5: в baseline нет DER или speakers_hyp"],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

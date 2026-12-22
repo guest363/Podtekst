@@ -1,4 +1,4 @@
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use serde_json::json;
 
@@ -6,10 +6,9 @@ use super::super::lists::{ensure_person_in_pack, resolve_target_pack};
 use super::super::transcript_names::{clear_matched_in_transcript, rename_speaker_in_files};
 use super::store::{delete_voiceprint_files, voiceprint_files};
 use super::{store_voiceprint, PrototypeSample};
-use crate::config::inside_save_dir;
+use crate::config::resolve_in_save_dir;
 use crate::config::save_dir;
 use crate::http::json_response;
-use crate::http::media::resolve_media_path;
 use crate::voiceprints::{l2_normalize, EMBEDDING_DIM};
 
 pub(crate) fn handle_voiceprint_save(request: tiny_http::Request, body: serde_json::Value) {
@@ -63,14 +62,8 @@ pub(crate) fn handle_voiceprint_save(request: tiny_http::Request, body: serde_js
             return;
         }
         if let (Some(start), Some(end)) = (sample_start, sample_end) {
-            let audio_p = Path::new(&audio_file);
-            let full_p = if audio_p.is_absolute() {
-                audio_p.to_path_buf()
-            } else {
-                save_dir().join(audio_p)
-            };
-            if inside_save_dir(&full_p)
-                && (need_embedding || !crate::transcribe::is_transcribe_running())
+            if let Some(full_p) = resolve_in_save_dir(&audio_file)
+                .filter(|_| need_embedding || !crate::transcribe::is_transcribe_running())
             {
                 let channel_i32 = sample_channel.map(|c| c as i32);
                 match crate::transcribe::extract_utterance_embedding(
@@ -150,8 +143,7 @@ pub(crate) fn handle_voiceprint_save(request: tiny_http::Request, body: serde_js
         // Правим расшифровки только внутри папки записей (запись в произвольную
         // директорию через чужое имя файла недопустима). Относительное имя
         // сначала разрешаем от `save_dir`, иначе файл не найдётся.
-        let audio_path = resolve_media_path(&audio_file);
-        if inside_save_dir(&audio_path) {
+        if let Some(audio_path) = resolve_in_save_dir(&audio_file) {
             state = rename_speaker_in_files(
                 &audio_path,
                 &name,
@@ -246,20 +238,14 @@ pub(crate) fn handle_voiceprint_learn_sample(request: tiny_http::Request, body: 
         );
         return;
     }
-    let raw = PathBuf::from(&file);
-    let audio = if raw.is_absolute() {
-        raw
-    } else {
-        save_dir().join(raw)
-    };
-    if audio.file_name().is_none() || !inside_save_dir(&audio) {
+    let Some(audio) = resolve_in_save_dir(&file) else {
         json_response(
             request,
             json!({"ok": false, "error": "Файл вне папки записей"}),
             404,
         );
         return;
-    }
+    };
     let stem = audio
         .file_stem()
         .map(|s| s.to_string_lossy().to_string())

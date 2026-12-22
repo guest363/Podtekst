@@ -34,7 +34,7 @@ DEFAULT_SEED = 20261109
 class Clip:
     path: Path
     text: str
-    frames: int
+    frames: int  # после ресемплинга в SAMPLE_RATE
 
     @property
     def duration(self) -> float:
@@ -57,11 +57,18 @@ class Turn:
         return self.end / SAMPLE_RATE
 
 
+def _resampled_frames(frames: int, rate: int) -> int:
+    """Число кадров после приведения к SAMPLE_RATE (та же формула, что в _read_samples)."""
+    if rate == SAMPLE_RATE or frames <= 0:
+        return frames
+    return int(round(frames * SAMPLE_RATE / rate))
+
+
 def _read_samples(path: Path) -> np.ndarray:
     data, rate = sf.read(str(path), dtype="float32", always_2d=True)
     mono = data.mean(axis=1)
     if rate != SAMPLE_RATE and mono.size:
-        count = int(round(mono.size * SAMPLE_RATE / rate))
+        count = _resampled_frames(mono.size, rate)
         mono = np.interp(
             np.arange(count) * (rate / SAMPLE_RATE), np.arange(mono.size), mono
         ).astype(np.float32)
@@ -90,15 +97,15 @@ def _ref_text(path: Path, tsv: dict[str, str]) -> str:
 
 
 def _read_tsv(clips_dir: Path) -> dict[str, str]:
-    for candidate in (clips_dir / "fleurs.tsv", clips_dir.parent / "fleurs.tsv"):
+    """Текст реплик из FLEURS test.tsv (без заголовка: id, файл, текст, ...) по stem wav."""
+    for candidate in (clips_dir / "test.tsv", clips_dir.parent / "test.tsv"):
         if not candidate.is_file():
             continue
         rows: dict[str, str] = {}
-        lines = candidate.read_text(encoding="utf-8").splitlines()
-        for line in lines[1:]:
+        for line in candidate.read_text(encoding="utf-8").splitlines():
             fields = line.split("\t")
-            if len(fields) >= 2 and fields[1].strip():
-                rows[Path(fields[0]).stem] = " ".join(fields[1].split())
+            if len(fields) >= 3 and fields[1].strip() and fields[2].strip():
+                rows[Path(fields[1]).stem] = " ".join(fields[2].split())
         return rows
     return {}
 
@@ -114,7 +121,9 @@ def discover_clips(clips_dir: Path) -> list[Clip]:
             continue
         text = _ref_text(path, tsv)
         if text:
-            clips.append(Clip(path=path, text=text, frames=info.frames))
+            clips.append(
+                Clip(path=path, text=text, frames=_resampled_frames(info.frames, info.samplerate))
+            )
     if len(clips) < 2:
         raise ValueError(f"{clips_dir}: нужно минимум 2 клипа с текстом, найдено {len(clips)}")
     return clips
@@ -421,6 +430,46 @@ class _SelfTest(unittest.TestCase):
                 b = quiet[turn.start:turn.end] / quiet_info["headroom_gain"]
                 ratio = np.linalg.norm(b) / np.linalg.norm(a)
                 self.assertAlmostEqual(float(ratio), 10 ** (-18 / 20) if turn.speaker == 1 else 1.0, places=5)
+
+    def test_clip_frames_follow_resampling(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for index, rate in enumerate((8_000, 32_000, 44_100)):
+                frames = int(1.5 * rate)
+                time = np.arange(frames) / rate
+                tone = 0.1 * np.sin(2 * math.pi * (220 + 40 * index) * time)
+                sf.write(
+                    root / f"rate{index}.wav", tone.astype(np.float32), rate, subtype="PCM_16"
+                )
+                (root / f"rate{index}.json").write_text(
+                    json.dumps([{"speaker": "_", "start": 0.0, "end": 1.5, "text": "альфа"}]),
+                    encoding="utf-8",
+                )
+            clips = discover_clips(root)
+            for clip in clips:
+                samples = _read_samples(clip.path)
+                self.assertEqual(clip.frames, samples.size, clip.path.name)
+                self.assertAlmostEqual(clip.duration, samples.size / SAMPLE_RATE)
+            track, turns, _ = build_meeting(clips, 2, 10, 0, DEFAULT_SEED)
+            self.assertGreater(track.size, 0)
+            self.assertTrue(turns)
+
+    def test_tsv_fallback_reads_test_tsv_by_file_stem(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self._write_clips(root)
+            for path in root.glob("clip*.json"):
+                path.unlink()
+            (root / "test.tsv").write_text(
+                "1\tclip0.wav\tальфа бета\tx\tx\tx\tMALE\n"
+                "2\tclip1.wav\tгамма дельта\tx\tx\tx\tFEMALE\n"
+                "3\tclip2.wav\tэпсилон дзета\tx\tx\tx\tMALE\n",
+                encoding="utf-8",
+            )
+            clips = discover_clips(root)
+            self.assertEqual(
+                [clip.text for clip in clips], ["альфа бета", "гамма дельта", "эпсилон дзета"]
+            )
 
     def test_meeting_is_consistent(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

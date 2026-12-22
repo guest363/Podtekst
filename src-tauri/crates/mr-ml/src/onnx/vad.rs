@@ -1,6 +1,6 @@
 use ort::value::TensorRef;
 
-use super::accel::{ExecutionProviderKind, SessionProfile};
+use super::accel::SessionProfile;
 use super::session::OrtSession;
 
 pub const VAD_WINDOW: usize = 512;
@@ -55,10 +55,6 @@ impl SileroVad {
             input: vec![0.0; VAD_CONTEXT + VAD_WINDOW],
             sample_rate: 16000,
         })
-    }
-
-    pub fn provider(&self) -> ExecutionProviderKind {
-        self.session.provider()
     }
 
     pub fn reset(&mut self) {
@@ -268,6 +264,21 @@ pub fn vad_segments_from_probs(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn silence_action_boundaries() {
+        let action = |n| match silence_action(n) {
+            SilenceAction::Process => "process",
+            SilenceAction::Skip => "skip",
+            SilenceAction::Reset => "reset",
+        };
+        assert_eq!(action(0), "process");
+        assert_eq!(action(16), "process");
+        assert_eq!(action(17), "skip");
+        assert_eq!(action(31), "skip");
+        assert_eq!(action(32), "reset");
+        assert_eq!(action(33), "skip");
+    }
 
     #[test]
     fn segments_hysteresis() {

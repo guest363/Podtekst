@@ -15,7 +15,8 @@
 use std::collections::HashMap;
 use std::path::Path;
 
-use super::accel::{ExecutionProviderKind, SessionProfile};
+use super::accel::SessionProfile;
+use super::argmax;
 use super::features;
 use super::session::{outputs_are_finite, NamedTensors, OrtSession, ShapeDataI64};
 
@@ -151,10 +152,6 @@ impl GigaAM {
 
     pub fn last_stats(&self) -> DecodeStats {
         self.last_stats
-    }
-
-    pub fn provider(&self) -> ExecutionProviderKind {
-        self.enc.provider()
     }
 
     fn joint_logits(&mut self, enc_frame: &[f32], dec_vec: &[f32]) -> Result<Vec<f32>, String> {
@@ -326,16 +323,6 @@ impl GigaAM {
         };
         Ok(decode_pieces(&ids, &self.vocab))
     }
-}
-
-fn argmax(v: &[f32]) -> usize {
-    let mut best = 0;
-    for (i, &x) in v.iter().enumerate().skip(1) {
-        if x > v[best] {
-            best = i;
-        }
-    }
-    best
 }
 
 fn decode_pieces(ids: &[i64], vocab: &[String]) -> String {

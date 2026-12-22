@@ -372,25 +372,32 @@ fn transcribe_file_inner(
     let json_path = out_dir.join(format!("{stem}.transcript.json"));
     // JSON — источник истины: пишем его первым, иначе при сбое на нём
     // остаются новые .md/.txt поверх старого JSON и трио расходится.
-    write_transcript_doc(&json_path, &doc)?;
-    if cfg!(debug_assertions) {
-        let input_stats = AudioStats::combine(channel_stats.iter().copied());
-        write_run_manifest(
-            audio_path,
-            opts,
-            duration_sec,
-            channel_stats.len(),
-            input_stats,
-            &engine_name,
-        );
-    }
-    crate::fsutil::write_atomic(
-        &md_path,
-        report::build_markdown(&meta_value, &doc.utterances).as_bytes(),
-    )
-    .map_err(|e| e.to_string())?;
-    crate::fsutil::write_atomic(&txt_path, report::build_text(&doc.utterances).as_bytes())
+    // Мьютекс общий с HTTP-правками: правка из UI во время расшифровки
+    // иначе затирается финальной записью воркера.
+    {
+        let _write = crate::fsutil::TRANSCRIPT_WRITE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        write_transcript_doc(&json_path, &doc)?;
+        if cfg!(debug_assertions) {
+            let input_stats = AudioStats::combine(channel_stats.iter().copied());
+            write_run_manifest(
+                audio_path,
+                opts,
+                duration_sec,
+                channel_stats.len(),
+                input_stats,
+                &engine_name,
+            );
+        }
+        crate::fsutil::write_atomic(
+            &md_path,
+            report::build_markdown(&meta_value, &doc.utterances).as_bytes(),
+        )
         .map_err(|e| e.to_string())?;
+        crate::fsutil::write_atomic(&txt_path, report::build_text(&doc.utterances).as_bytes())
+            .map_err(|e| e.to_string())?;
+    }
     report::record_stats(duration_sec);
     perf::set_results(
         doc.utterances.len(),

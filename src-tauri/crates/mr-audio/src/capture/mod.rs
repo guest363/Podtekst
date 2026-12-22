@@ -30,7 +30,7 @@ pub use detect::{
     active_audio_clients, detection_capability, ActiveAudioClient, CaptureState,
     DetectionCapability,
 };
-pub use stream::{read_raw_f32, resample_to};
+pub use stream::read_raw_f32;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeviceInfo {

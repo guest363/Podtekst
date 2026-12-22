@@ -16,12 +16,19 @@ const MAX_RATE: u32 = 384_000;
 pub const MAX_CHANNELS: usize = 8;
 
 /// Контракт формата: моно-дорожки 16 кГц `[-1, 1]`. В стерео: [0] = микрофон, [1] = система.
-fn sanitize_sample(sample: f32) -> f32 {
+pub fn sanitize_sample(sample: f32) -> f32 {
     if sample.is_finite() {
         sample.clamp(-1.0, 1.0)
     } else {
         0.0
     }
+}
+
+/// Целочисленный PCM в `[-1, 1]`: масштаб по битности из заголовка WAV.
+pub fn int_sample_to_f32(sample: i32, bits_per_sample: u16) -> f32 {
+    let bits = bits_per_sample.clamp(1, 32);
+    let scale = 1.0 / (1i64 << (bits - 1)) as f32;
+    (sample as f32 * scale).clamp(-1.0, 1.0)
 }
 
 const SEEK_PREROLL_SEC: f64 = 0.25;
@@ -381,12 +388,10 @@ pub fn decode_wav_range_16k(
             }
         }
         hound::SampleFormat::Int => {
-            let bits = spec.bits_per_sample.clamp(1, 32);
-            let scale = 1.0 / (1i64 << (bits - 1)) as f32;
             for (index, sample) in reader.samples::<i32>().take(need).enumerate() {
                 let sample = sample.map_err(|e| AudioError::Other(format!("wav: {e}")))?;
                 if index % channels == target {
-                    out.push((sample as f32 * scale).clamp(-1.0, 1.0));
+                    out.push(int_sample_to_f32(sample, spec.bits_per_sample));
                 }
             }
         }

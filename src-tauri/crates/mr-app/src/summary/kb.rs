@@ -13,11 +13,12 @@ use rusqlite::{params, Connection};
 use serde::Serialize;
 use serde_json::{json, Value};
 
-use super::backend::{BackendError, CancelToken, GenerateRequest};
+use super::backend::{CancelToken, GenerateRequest};
 use super::config;
 use super::pipeline::build_pair_scorer;
 use super::qa::{acquire_qa_slot, resolve_qa_model, QaBackend, QaSlotGuard};
 use super::sidecar;
+use super::stream;
 use super::ApiError;
 
 static KB_SYNC_LOCK: Mutex<()> = Mutex::new(());
@@ -1803,83 +1804,25 @@ pub fn stream_ask(prepared: PreparedKbAsk, emit: impl FnMut(KbEvent) -> bool) {
         grammar: None,
     };
 
-    let cancel_prefill = prepared.cancel.clone();
-    let mut last_pct: u8 = 0;
-    let mut on_prefill = |processed: u64, total: u64| {
-        if cancel_prefill.is_cancelled() {
-            return;
-        }
-        let pct = ((processed.saturating_mul(100)) / total.max(1)).min(99) as u8;
-        if pct > last_pct {
-            last_pct = pct;
-            if !send(KbEvent::Stage {
-                phase: "prefill",
-                pct: Some(pct),
-                label: format!("Читаю контекст… {pct}%"),
-            }) {
-                cancel_prefill.cancel();
-            }
-        }
+    let mut on_event = |ev: stream::StreamEvent| match ev {
+        stream::StreamEvent::Stage { pct, label } => send(KbEvent::Stage {
+            phase: "prefill",
+            pct: Some(pct),
+            label,
+        }),
+        stream::StreamEvent::Delta(text) => send(KbEvent::Delta(text)),
+        stream::StreamEvent::Error { code, error } => send(KbEvent::Error { code, error }),
     };
-
-    let cancel = prepared.cancel.clone();
-    let mut in_think = false;
-    let mut think_buf = String::new();
-    let mut on_delta = |chunk: &str| {
-        if cancel.is_cancelled() {
-            return;
-        }
-        if !in_think && think_buf.is_empty() && chunk.contains("<think>") {
-            in_think = true;
-        }
-        if in_think {
-            think_buf.push_str(chunk);
-            if let Some((_, rest)) = think_buf.split_once("</think>") {
-                let tail = rest.trim_start().to_string();
-                in_think = false;
-                think_buf.clear();
-                if !tail.is_empty() && !send(KbEvent::Delta(tail)) {
-                    cancel.cancel();
-                }
-            }
-            return;
-        }
-        if !send(KbEvent::Delta(chunk.to_string())) {
-            cancel.cancel();
-        }
-    };
-
-    match backend.generate_streaming(&req, &prepared.cancel, &mut on_prefill, &mut on_delta) {
-        Ok(text) => {
-            let cited_chunks: Vec<usize> = extract_citations(&text, used_results.len() + 1)
-                .into_iter()
-                .filter(|&i| i >= 1)
-                .collect();
-            let clean = strip_citation_markers(&text);
-            let _ = send(KbEvent::Done {
-                text: clean,
-                cited_chunks,
-            });
-        }
-        Err(BackendError::Cancelled) => {
-            sidecar::kill_current();
-            let _ = send(KbEvent::Error {
-                code: "cancelled",
-                error: "Генерация остановлена.".to_string(),
-            });
-        }
-        Err(BackendError::Oom) => {
-            let _ = send(KbEvent::Error {
-                code: "low_memory",
-                error: "Не хватило памяти для ответа модели.".to_string(),
-            });
-        }
-        Err(err) => {
-            let _ = send(KbEvent::Error {
-                code: "model_error",
-                error: format!("Не удалось получить ответ модели ({err:?})."),
-            });
-        }
+    if let Some(text) = stream::generate(&mut backend, &req, &prepared.cancel, &mut on_event) {
+        let cited_chunks: Vec<usize> = extract_citations(&text, used_results.len() + 1)
+            .into_iter()
+            .filter(|&i| i >= 1)
+            .collect();
+        let clean = strip_citation_markers(&text);
+        let _ = send(KbEvent::Done {
+            text: clean,
+            cited_chunks,
+        });
     }
     backend.shutdown();
 }

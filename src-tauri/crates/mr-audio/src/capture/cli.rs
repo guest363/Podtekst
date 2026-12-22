@@ -148,6 +148,7 @@ pub fn start(device: &str, path: &Path, rate: u32) -> Result<CaptureStream> {
         // Дескриптор держим открытым: переоткрытие — это 10 системных вызовов в секунду.
         let mut tail: Option<(std::fs::File, u64)> = None;
         let mut samples = Vec::new();
+        let mut bytes = Vec::new();
         while !stop.load(Ordering::Relaxed) {
             if let Some(status) = died_early(&mut recorder) {
                 let reason = recorder_tail(&log_for_thread);
@@ -160,11 +161,25 @@ pub fn start(device: &str, path: &Path, rate: u32) -> Result<CaptureStream> {
                 eprintln!("Захват звука прекратился ({status}): {reason}");
                 break;
             }
-            read_new(&raw_for_thread, &mut tail, &mut writer, level, &mut samples);
+            read_new(
+                &raw_for_thread,
+                &mut tail,
+                &mut writer,
+                level,
+                &mut samples,
+                &mut bytes,
+            );
             std::thread::sleep(std::time::Duration::from_millis(100));
         }
         recorder.kill_and_wait();
-        read_new(&raw_for_thread, &mut tail, &mut writer, level, &mut samples);
+        read_new(
+            &raw_for_thread,
+            &mut tail,
+            &mut writer,
+            level,
+            &mut samples,
+            &mut bytes,
+        );
         let _ = writer.flush();
         let _ = std::fs::remove_file(&raw_for_thread);
         let _ = std::fs::remove_file(&log_for_thread);
@@ -202,6 +217,7 @@ fn read_new(
     writer: &mut RawWriter,
     level: &std::sync::Arc<LevelMeter>,
     samples: &mut Vec<f32>,
+    buf: &mut Vec<u8>,
 ) {
     use std::io::{Read, Seek, SeekFrom};
     if tail.is_none() {
@@ -216,8 +232,8 @@ fn read_new(
     if file.seek(SeekFrom::Start(*offset)).is_err() {
         return;
     }
-    let mut buf = Vec::new();
-    if file.read_to_end(&mut buf).is_err() {
+    buf.clear();
+    if file.read_to_end(buf).is_err() {
         return;
     }
     if buf.is_empty() {
@@ -306,7 +322,15 @@ mod tests {
         let level = LevelMeter::new();
         let mut tail = None;
         let mut samples = Vec::new();
-        read_new(&raw, &mut tail, &mut writer, &level, &mut samples);
+        let mut bytes = Vec::new();
+        read_new(
+            &raw,
+            &mut tail,
+            &mut writer,
+            &level,
+            &mut samples,
+            &mut bytes,
+        );
         writer.flush().unwrap();
 
         // Дописываем вторую половину: сэмпл должен собраться как 0x3020.
@@ -314,7 +338,14 @@ mod tests {
         let mut file = std::fs::OpenOptions::new().append(true).open(&raw).unwrap();
         file.write_all(&[0x30]).unwrap();
         drop(file);
-        read_new(&raw, &mut tail, &mut writer, &level, &mut samples);
+        read_new(
+            &raw,
+            &mut tail,
+            &mut writer,
+            &level,
+            &mut samples,
+            &mut bytes,
+        );
         writer.flush().unwrap();
 
         let samples = crate::capture::read_raw_f32(&out).unwrap();
