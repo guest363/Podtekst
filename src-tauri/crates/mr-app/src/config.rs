@@ -441,10 +441,11 @@ mod tests {
         let (env, save) = crate::TempDataDir::new("config-resolve").with_save_dir("Recordings");
         let inside = save.join("meeting.wav");
         std::fs::write(&inside, b"x").unwrap();
-        assert_eq!(resolve_in_save_dir("meeting.wav"), Some(inside.clone()));
+        let expected = std::fs::canonicalize(&inside).unwrap();
+        assert_eq!(resolve_in_save_dir("meeting.wav"), Some(expected.clone()));
         assert_eq!(
             resolve_in_save_dir(&inside.to_string_lossy()),
-            Some(inside.clone())
+            Some(expected)
         );
         assert!(
             resolve_in_save_dir("missing.wav").is_some(),
