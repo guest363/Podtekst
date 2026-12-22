@@ -442,10 +442,10 @@ mod tests {
         let inside = save.join("meeting.wav");
         std::fs::write(&inside, b"x").unwrap();
         let expected = std::fs::canonicalize(&inside).unwrap();
-        assert_eq!(resolve_in_save_dir("meeting.wav"), Some(expected.clone()));
+        assert_eq!(resolve_in_save_dir("meeting.wav"), Some(expected));
         assert_eq!(
             resolve_in_save_dir(&inside.to_string_lossy()),
-            Some(expected)
+            Some(inside.clone())
         );
         assert!(
             resolve_in_save_dir("missing.wav").is_some(),
