@@ -76,7 +76,7 @@ jobs:
           - os: ubuntu-24.04
             target_key: linux-x86_64
             args: "--features tauri-ui --bundles appimage --config tauri.summary.conf.json"
-          - os: macos-26
+          - os: macos-15
             # pyke не поставляет x86_64 ONNX Runtime, поэтому macOS — arm64.
             # app нужен для updater-архива .app.tar.gz: с одним dmg его не создают.
             target_key: macos-arm64
