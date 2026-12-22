@@ -520,7 +520,10 @@ if (!system.snapshot) void loadSystem()
 
     <details class="models-advanced" open={anyTechActive}>
       <summary class="models-advanced-summary">
-        <span>Технические компоненты, ffmpeg и GPU · установлено {installedCount} из {countedModels.length} ({diskUsedText})</span>
+        <span class="advanced-title">Технические компоненты, ffmpeg и GPU</span>
+        <span class="advanced-meta">
+          установлено {installedCount} из {countedModels.length} · {diskUsedText}
+        </span>
       </summary>
       <div class="models-advanced-body">
         <div class="summary-strip">
@@ -679,19 +682,50 @@ if (!system.snapshot) void loadSystem()
     border: 1px solid var(--border-card);
     border-radius: var(--radius-inner);
     background: var(--bg-inset);
-    padding: 10px 14px;
   }
   .models-advanced-summary {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 8px 12px;
+    list-style: none;
     cursor: pointer;
     font-size: 12.5px;
     font-weight: 600;
     color: var(--text-primary);
   }
+  .models-advanced-summary::-webkit-details-marker {
+    display: none;
+  }
+  .models-advanced-summary::before {
+    content: '';
+    flex: none;
+    width: 7px;
+    height: 7px;
+    border-right: 1.5px solid var(--text-muted);
+    border-bottom: 1.5px solid var(--text-muted);
+    transform: rotate(-45deg);
+    transition: transform 120ms ease;
+  }
+  .models-advanced[open] > .models-advanced-summary::before {
+    transform: rotate(45deg);
+  }
+  .advanced-title {
+    white-space: nowrap;
+  }
+  .advanced-meta {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-weight: 400;
+    color: var(--text-muted);
+  }
   .models-advanced-body {
     display: flex;
     flex-direction: column;
     gap: 14px;
-    margin-top: 12px;
+    padding: 0 12px 12px;
   }
   .models-head-copy {
     display: flex;
