@@ -1,3 +1,4 @@
+import { readEventStream } from './event-stream.ts'
 import { isRecord } from './guards.ts'
 
 const textOf = (value: unknown): string => (typeof value === 'string' ? value : '')
@@ -189,48 +190,61 @@ const parseStatus = (body: Record<string, unknown>): KbStatus => ({
   index_total: typeof body.index_total === 'number' ? body.index_total : 0,
 })
 
-let statusPollTimer: ReturnType<typeof setInterval> | null = null
+let statusPollTimer: ReturnType<typeof setTimeout> | null = null
+let statusPolling = false
 let statusWatch = 0
 
 const startStatusPoll = (): void => {
+  if (statusPolling) return
+  statusPolling = true
+  scheduleStatusPoll()
+}
+
+const scheduleStatusPoll = (): void => {
   if (statusPollTimer !== null) return
-  statusPollTimer = setInterval(() => {
+  statusPollTimer = setTimeout(() => {
+    statusPollTimer = null
     void pollKbStatus()
   }, 1500)
 }
 
 export const stopStatusPoll = (): void => {
   statusWatch += 1
+  statusPolling = false
   // Идущий запрос после смены watch сам флаг не сбросит.
   kbState.statusLoading = false
   clearStatusPoll()
 }
 
 const clearStatusPoll = (): void => {
+  statusPolling = false
   if (statusPollTimer !== null) {
-    clearInterval(statusPollTimer)
+    clearTimeout(statusPollTimer)
     statusPollTimer = null
   }
 }
 
-const fetchKbStatus = async (): Promise<void> => {
+const fetchKbStatus = async (watch: number): Promise<void> => {
   const res = await fetch('/api/kb/status')
   if (!res.ok) return
   const body: unknown = await res.json()
+  if (watch !== statusWatch) return
   const parsed = isRecord(body) ? parseStatus(body) : parseStatus({})
   kbState.status = parsed
 }
 
 const pollKbStatus = async (): Promise<void> => {
+  const watch = statusWatch
   try {
-    await fetchKbStatus()
-    if (kbState.status?.indexing) {
-      if (statusPollTimer === null) return
-    } else if (!kbState.reindexing) {
-      clearStatusPoll()
-    }
+    await fetchKbStatus(watch)
   } catch {
     // статус обновится при следующем запросе
+  }
+  if (watch !== statusWatch || !statusPolling) return
+  if (kbState.status?.indexing || kbState.reindexing) {
+    scheduleStatusPoll()
+  } else {
+    clearStatusPoll()
   }
 }
 
@@ -238,7 +252,7 @@ export const loadKbStatus = async (): Promise<void> => {
   const watch = ++statusWatch
   kbState.statusLoading = true
   try {
-    await fetchKbStatus()
+    await fetchKbStatus(watch)
     if (watch !== statusWatch) return
     if (kbState.status?.indexing) {
       startStatusPoll()
@@ -431,19 +445,15 @@ export const askKb = async (rawQuery = kbState.query): Promise<void> => {
       return
     }
 
-    const reader = res.body.getReader()
-    const decoder = new TextDecoder()
-    let buffer = ''
-    let eventName = 'message'
     let finished = false
 
-    const handleFrame = (name: string, rawData: string): void => {
-      if (!rawData) return
+    const handleFrame = (name: string, rawData: string): boolean => {
+      if (!rawData) return finished
       let parsedFrame: unknown
       try {
         parsedFrame = JSON.parse(rawData)
       } catch {
-        return
+        return finished
       }
       const data = isRecord(parsedFrame) ? parsedFrame : {}
       if (name === 'stage') {
@@ -482,27 +492,11 @@ export const askKb = async (rawQuery = kbState.query): Promise<void> => {
           kbState.asking = false
         }
       }
+      return finished
     }
 
-    while (!finished) {
-      const { value, done } = await reader.read()
-      if (done) break
-      buffer += decoder.decode(value, { stream: true })
-      const lines = buffer.split(/\r?\n/)
-      buffer = lines.pop() ?? ''
-      for (const line of lines) {
-        if (line.startsWith('event:')) {
-          eventName = line.slice(6).trim()
-        } else if (line.startsWith('data:')) {
-          handleFrame(eventName, line.slice(5).trim())
-        } else if (line === '') {
-          eventName = 'message'
-        }
-      }
-    }
-    if (finished) {
-      void reader.cancel().catch(() => {})
-    } else if (!entry.error && !entry.answer.trim()) {
+    await readEventStream(res, handleFrame)
+    if (!finished && !entry.error && !entry.answer.trim()) {
       entry.error = 'Соединение прервалось до завершения ответа.'
     }
   } catch (err) {

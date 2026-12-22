@@ -72,6 +72,23 @@ def _combine(out: Path, names: list[str]) -> Path:
     return target
 
 
+def _combine_run(out: Path, suite: dict, codes: list[int]) -> Path:
+    """Собрать metrics.csv только из прогонов с кодом 0.
+
+    run_batch.py возвращает 1 при ошибках на отдельных файлах (пишет частичный
+    metrics.csv) и 2 при фатальной ошибке; оба исключаем, чтобы в сводный отчёт
+    не попали неполные или устаревшие данные (контракт CLI и test_run_suite.py).
+    """
+    names = [
+        entry["name"]
+        for entry, code in zip(suite["manifests"], codes)
+        if code == 0
+    ]
+    if not names:
+        raise ValueError("ни один suite-манифест не завершился успешно")
+    return _combine(out, names)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--suite", choices=("small", "full", "perf"), required=True)
@@ -89,9 +106,24 @@ def main() -> int:
     codes = [_run(entry, args.root, args.app.resolve(), args.out.resolve(), args.timeout,
                   args.perf, args.overwrite, args.data_dir)
              for entry in suite["manifests"]]
-    combined = _combine(args.out, [entry["name"] for entry in suite["manifests"]])
+    try:
+        combined = _combine_run(args.out, suite, codes)
+    except (OSError, ValueError, KeyError) as exc:
+        print(f"ошибка: {exc}", file=sys.stderr)
+        return 2
     print(f"suite={args.suite} metrics={combined}")
-    return int(any(codes))
+    if any(codes):
+        failed = ", ".join(
+            f"{entry['name']}={code}"
+            for entry, code in zip(suite["manifests"], codes)
+            if code != 0
+        )
+        print(
+            f"ошибка: часть suite-манифестов упала ({failed}); metrics.csv собран из успешных",
+            file=sys.stderr,
+        )
+        return 1
+    return 0
 
 
 if __name__ == "__main__":

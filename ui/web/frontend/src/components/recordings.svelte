@@ -11,6 +11,8 @@ import {
   pluralSpeakers,
   readJsonSafe,
 } from '../lib/api'
+import { consumeEscape, pushEscapeLayer } from '../lib/escape-stack.ts'
+import { focusDialog } from '../lib/focus-dialog.ts'
 import { errText } from '../lib/guards.ts'
 import { askKb, kbState, searchKb } from '../lib/kb.svelte.ts'
 import {
@@ -156,13 +158,16 @@ const splitHighlight = (text: string, query: string): { text: string; hit: boole
   ]
 }
 
+let contentQuery = ''
 $effect(() => {
   const q = search.trim()
   void items
-  if (!q) {
+  // Старые совпадения не должны подсвечиваться под новый запрос до ответа сервера.
+  if (q !== contentQuery) {
+    contentQuery = q
     contentMatches = new Map()
-    return
   }
+  if (!q) return
   const controller = new AbortController()
   const timer = setTimeout(async () => {
     try {
@@ -339,14 +344,22 @@ onMount(() => {
 
 const onWindowKey = (e: KeyboardEvent): void => {
   if (e.key !== 'Escape') return
-  if (deleteTarget) {
-    deleteTarget = null
-    return
-  }
-  if (mainPickerOpen) {
-    mainPickerOpen = false
-  }
+  consumeEscape(e)
 }
+
+$effect(() => {
+  if (!deleteTarget) return
+  return pushEscapeLayer(() => {
+    if (!deleting) deleteTarget = null
+  })
+})
+
+$effect(() => {
+  if (!mainPickerOpen) return
+  return pushEscapeLayer(() => {
+    mainPickerOpen = false
+  })
+})
 
 const confirmDelete = async (): Promise<void> => {
   if (!deleteTarget || deleting) return
@@ -803,7 +816,7 @@ const saveRename = async (rec: RecordingItem): Promise<void> => {
             {/if}
         </div>
         <div class="header-actions">
-            {#if items.length > 2}
+            {#if items.length >= 2}
                 <input
                     type="search"
                     class="input-field card-search"
@@ -859,9 +872,9 @@ const saveRename = async (rec: RecordingItem): Promise<void> => {
             </div>
             {#if queueExpanded}
                 <div class="queue-strip-list">
-                    {#each queueState.items as task, idx (task.file)}
+                    {#each queueState.items as task (task.file)}
                         <div class="queue-strip-row">
-                            <span class="queue-strip-pos">#{idx + 2}</span>
+                            <span class="queue-strip-pos">#{task.position}</span>
                             <span class="queue-strip-name" title={task.file}>
                                 {task.name || baseName(task.file)}
                             </span>
@@ -956,6 +969,7 @@ const saveRename = async (rec: RecordingItem): Promise<void> => {
 {#if deleteTarget}
     <div
         class="modal-overlay open"
+        {@attach focusDialog}
         role="dialog"
         tabindex="-1"
         aria-modal="true"

@@ -1,15 +1,15 @@
 #![cfg(target_os = "linux")]
 
 use std::collections::HashSet;
-use std::ffi::{c_char, c_int, c_void, CStr, CString};
-use std::time::{Duration, Instant};
+use std::ffi::{c_char, c_int, c_void, CStr};
+use std::time::Duration;
 
 use super::detect::{
     has_matching_render, merge_clients, ActiveAudioClient, CaptureState, DetectionCapability,
 };
 use super::pulse::{
-    self, cstr_to_string, PaCVolume, PaChannelMap, PaSampleSpec, PaSourceInfo, PulseLib,
-    PA_CONTEXT_FAILED, PA_CONTEXT_NOAUTOSPAWN, PA_CONTEXT_READY, PA_CONTEXT_TERMINATED,
+    self, cstr_to_string, with_context, PaCVolume, PaChannelMap, PaSampleSpec, PaSourceInfo,
+    PulseLib, PA_CONTEXT_FAILED, PA_CONTEXT_READY, PA_CONTEXT_TERMINATED,
 };
 
 #[repr(C)]
@@ -88,7 +88,6 @@ struct RawRender {
 }
 
 struct DetectState {
-    ctx: *mut c_void,
     mainloop: *mut c_void,
     requested: bool,
     monitor_sources: HashSet<u32>,
@@ -105,6 +104,9 @@ fn all_done(state: &DetectState) -> bool {
 }
 
 fn quit_mainloop(state: &mut DetectState) {
+    if state.mainloop.is_null() {
+        return;
+    }
     if let Ok(lib) = pulse::lib() {
         // SAFETY: mainloop жив до конца active_audio_clients; колбэки вызываются из того же потока.
         unsafe { (lib.mainloop_quit)(state.mainloop, 0) };
@@ -259,39 +261,35 @@ unsafe extern "C" fn on_sink_input(
     });
 }
 
-unsafe extern "C" fn on_state(_ctx: *mut c_void, userdata: *mut c_void) {
+unsafe extern "C" fn on_state(ctx: *mut c_void, userdata: *mut c_void) {
     if userdata.is_null() {
         return;
     }
     // SAFETY: userdata — указатель на DetectState на стеке активного вызова.
     let state = unsafe { &mut *(userdata as *mut DetectState) };
     let Ok(lib) = pulse::lib() else { return };
-    // SAFETY: ctx валиден, пока mainloop активен.
-    let st = unsafe { (lib.context_get_state)(state.ctx) };
+    // ctx приходит от libpulse: во время connect поле состояния ещё не заполнено.
+    let st = unsafe { (lib.context_get_state)(ctx) };
     if st == PA_CONTEXT_READY && !state.requested {
         state.requested = true;
         // SAFETY: три параллельных запроса к готовому контексту; операции сразу unref.
         unsafe {
-            let op = (lib.context_get_source_info_list)(state.ctx, Some(on_source), userdata);
+            let op = (lib.context_get_source_info_list)(ctx, Some(on_source), userdata);
             if !op.is_null() {
                 (lib.operation_unref)(op);
             } else {
                 state.sources_done = true;
                 state.failed = true;
             }
-            let op = (lib.context_get_source_output_info_list)(
-                state.ctx,
-                Some(on_source_output),
-                userdata,
-            );
+            let op =
+                (lib.context_get_source_output_info_list)(ctx, Some(on_source_output), userdata);
             if !op.is_null() {
                 (lib.operation_unref)(op);
             } else {
                 state.outputs_done = true;
                 state.failed = true;
             }
-            let op =
-                (lib.context_get_sink_input_info_list)(state.ctx, Some(on_sink_input), userdata);
+            let op = (lib.context_get_sink_input_info_list)(ctx, Some(on_sink_input), userdata);
             if !op.is_null() {
                 (lib.operation_unref)(op);
             } else {
@@ -303,8 +301,11 @@ unsafe extern "C" fn on_state(_ctx: *mut c_void, userdata: *mut c_void) {
             quit_mainloop(state);
         }
     } else if st == PA_CONTEXT_FAILED || st == PA_CONTEXT_TERMINATED {
+        state.failed = true;
         // SAFETY: mainloop валиден до выхода из active_audio_clients.
-        unsafe { (lib.mainloop_quit)(state.mainloop, 1) };
+        if !state.mainloop.is_null() {
+            unsafe { (lib.mainloop_quit)(state.mainloop, 1) };
+        }
     }
 }
 
@@ -386,7 +387,6 @@ pub(super) fn active_audio_clients() -> Vec<ActiveAudioClient> {
 
 fn query_pulse(lib: &PulseLib) -> DetectState {
     let mut state = DetectState {
-        ctx: std::ptr::null_mut(),
         mainloop: std::ptr::null_mut(),
         requested: false,
         monitor_sources: HashSet::new(),
@@ -397,55 +397,27 @@ fn query_pulse(lib: &PulseLib) -> DetectState {
         inputs_done: false,
         failed: false,
     };
-    // SAFETY: однопоточный жизненный цикл mainloop и контекста в пределах одного вызова.
-    unsafe {
-        let mainloop = (lib.mainloop_new)();
-        if mainloop.is_null() {
-            return state;
-        }
-        let api = (lib.mainloop_get_api)(mainloop);
-        let name = CString::new("podtekst-detect").expect("имя клиента без нуля");
-        let ctx = (lib.context_new)(api, name.as_ptr());
-        if ctx.is_null() {
-            (lib.mainloop_free)(mainloop);
-            return state;
-        }
-        state.ctx = ctx;
-        state.mainloop = mainloop;
-        (lib.context_set_state_callback)(
-            ctx,
-            Some(on_state),
-            &mut state as *mut DetectState as *mut c_void,
-        );
-        let rc = (lib.context_connect)(
-            ctx,
-            std::ptr::null(),
-            PA_CONTEXT_NOAUTOSPAWN,
-            std::ptr::null(),
-        );
-        if rc >= 0 {
-            let deadline = Instant::now() + Duration::from_secs(1);
+    let _ = with_context(
+        lib,
+        "podtekst-detect",
+        Duration::from_secs(1),
+        on_state,
+        &mut state,
+        |state, _ctx, mainloop| {
+            unsafe { (*state).mainloop = mainloop };
             loop {
-                let mut quit = false;
-                loop {
-                    let iter = (lib.mainloop_iterate)(mainloop, 0, std::ptr::null_mut());
-                    if iter < 0 {
-                        quit = true;
-                        break;
-                    }
-                    if iter == 0 {
-                        break;
-                    }
+                // SAFETY: mainloop жив до конца with_context.
+                let iter = unsafe { (lib.mainloop_iterate)(mainloop, 0, std::ptr::null_mut()) };
+                if iter < 0 {
+                    return true;
                 }
-                if quit || all_done(&state) || Instant::now() >= deadline {
+                if iter == 0 {
                     break;
                 }
-                std::thread::sleep(Duration::from_millis(5));
             }
-            (lib.context_disconnect)(ctx);
-        }
-        (lib.context_unref)(ctx);
-        (lib.mainloop_free)(mainloop);
-    }
+            let state = unsafe { &*state };
+            state.failed || all_done(state)
+        },
+    );
     state
 }

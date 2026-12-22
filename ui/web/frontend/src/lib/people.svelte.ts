@@ -37,10 +37,14 @@ export const peopleState: PeopleState = $state({
   error: '',
 })
 
+let peopleSeq = 0
+
 export const loadPeople = async (): Promise<void> => {
+  const seq = ++peopleSeq
   try {
     const r = await fetch('/api/people')
     const d = await readJsonSafe<PeopleResponse>(r)
+    if (seq !== peopleSeq) return
     peopleState.list = d.people || []
     peopleState.voiceprints = (d.voiceprints || []).map((v) => String(v).toLowerCase().trim())
     if (Array.isArray(d.packs)) {
@@ -48,12 +52,14 @@ export const loadPeople = async (): Promise<void> => {
     }
     peopleState.error = ''
   } catch (e) {
+    if (seq !== peopleSeq) return
     peopleState.error = errText(e)
   }
   // Сколько эмбеддингов у каждого: тот же /api/voiceprints, без нового контракта.
   try {
     const r = await fetch('/api/voiceprints')
     const d = await readJsonSafe<VoiceprintsResponse>(r)
+    if (seq !== peopleSeq) return
     const counts: Record<string, number> = {}
     const durations: Record<string, number> = {}
     for (const v of d.voiceprints || []) {

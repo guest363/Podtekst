@@ -12,6 +12,8 @@ import { on } from './ui.svelte.ts'
 let loadSeq = 0
 let abort: AbortController | null = null
 let ticker: ReturnType<typeof setInterval> | null = null
+/// Сколько загрузок состояния ещё не завершилось: тикер не должен абортить их.
+let inFlightLoads = 0
 
 const stopTicker = (): void => {
   if (ticker) clearInterval(ticker)
@@ -29,7 +31,7 @@ export const startTicker = (): void => {
     summaryState.elapsedSec += 1
     // Терминальное SSE-событие могло потеряться при переподключении:
     // раз в 3 секунды сверяемся с сохранённым состоянием.
-    if (summaryState.elapsedSec % 3 === 0 && summaryState.file) {
+    if (summaryState.elapsedSec % 3 === 0 && summaryState.file && inFlightLoads === 0) {
       void loadSummary(summaryState.file, { silent: true })
     }
   }, 1000)
@@ -159,6 +161,7 @@ export const loadSummary = async (
   const id = ++loadSeq
   abort?.abort()
   abort = new AbortController()
+  inFlightLoads += 1
   const freshFile = summaryState.file !== file
   summaryState.file = file
   if (freshFile) resetForFile()
@@ -198,6 +201,8 @@ export const loadSummary = async (
       ),
       scope: 'load',
     }
+  } finally {
+    inFlightLoads = Math.max(0, inFlightLoads - 1)
   }
 }
 

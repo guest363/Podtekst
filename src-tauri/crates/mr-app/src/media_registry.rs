@@ -3,6 +3,7 @@
 //! удалении из UI только скрывается: исходный файл на диске остаётся.
 
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 
 use serde_json::{json, Value};
 
@@ -201,6 +202,63 @@ pub(crate) fn path_renamed(old: &Path, new: &Path) {
     });
 }
 
+/// Верхняя граница кэшей листинга: без неё удалённые записи оставались в памяти навсегда.
+const CACHE_LIMIT: usize = 4096;
+
+pub(crate) type FileCache = std::collections::HashMap<String, (u64, u64, f64)>;
+
+pub(crate) fn cached_value(
+    cache: &Mutex<FileCache>,
+    key: String,
+    len: u64,
+    mtime: u64,
+    compute: impl FnOnce() -> f64,
+) -> f64 {
+    if let Ok(guard) = cache.lock() {
+        if let Some((l, m, d)) = guard.get(&key) {
+            if *l == len && *m == mtime {
+                return *d;
+            }
+        }
+    }
+    let d = compute();
+    if let Ok(mut guard) = cache.lock() {
+        if guard.len() >= CACHE_LIMIT && !guard.contains_key(&key) {
+            // Одна запись вместо clear(): полный сброс заставлял архив
+            // зондировать все файлы заново на каждом обновлении списка.
+            if let Some(victim) = guard.keys().next().cloned() {
+                guard.remove(&victim);
+            }
+        }
+        guard.insert(key, (len, mtime, d));
+    }
+    d
+}
+
+static DURATION_CACHE: OnceLock<Mutex<FileCache>> = OnceLock::new();
+
+/// Длительность файла с кэшем по (путь, размер, mtime): `ffprobe` — внешний процесс,
+/// а список записей запрашивается при каждом обновлении UI.
+pub(crate) fn media_duration_cached(path: &Path, len: u64, mtime: u64) -> f64 {
+    let cache = DURATION_CACHE.get_or_init(|| Mutex::new(FileCache::new()));
+    cached_value(
+        cache,
+        path.to_string_lossy().to_string(),
+        len,
+        mtime,
+        || mr_audio::decode::media_duration_sec(path).unwrap_or(0.0),
+    )
+}
+
+/// Сброс после установки ffprobe: старые длительности прочитаны прежней версией.
+pub(crate) fn invalidate_durations() {
+    if let Some(cache) = DURATION_CACHE.get() {
+        if let Ok(mut guard) = cache.lock() {
+            guard.clear();
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -236,5 +294,32 @@ mod tests {
         assert_eq!(strip_copy_suffix("запись (2)"), "запись");
         assert_eq!(strip_copy_suffix("запись (важно)"), "запись (важно)");
         assert_eq!(strip_copy_suffix("запись"), "запись");
+    }
+
+    #[test]
+    fn cache_evicts_single_entry_instead_of_clearing() {
+        let cache = Mutex::new(FileCache::new());
+        for i in 0..CACHE_LIMIT {
+            cached_value(&cache, format!("k{i}"), 0, 0, || i as f64);
+        }
+        cached_value(&cache, "extra".to_string(), 0, 0, || 1.0);
+        let guard = cache.lock().unwrap();
+        assert_eq!(guard.len(), CACHE_LIMIT);
+        assert!(guard.contains_key("extra"));
+        let missing = (0..CACHE_LIMIT)
+            .filter(|i| !guard.contains_key(&format!("k{i}")))
+            .count();
+        assert_eq!(missing, 1, "вытеснена ровно одна запись");
+    }
+
+    #[test]
+    fn cached_value_reuses_matching_stamp_and_recomputes_on_change() {
+        let cache = Mutex::new(FileCache::new());
+        let first = cached_value(&cache, "k".to_string(), 1, 1, || 2.0);
+        let second = cached_value(&cache, "k".to_string(), 1, 1, || {
+            panic!("совпавший штамп не должен пересчитываться")
+        });
+        let third = cached_value(&cache, "k".to_string(), 2, 1, || 3.0);
+        assert_eq!((first, second, third), (2.0, 2.0, 3.0));
     }
 }

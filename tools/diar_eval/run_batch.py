@@ -29,6 +29,7 @@ if __package__:
         cer_details,
         cpwer,
         load_segments,
+        parse_number,
         segments_text,
         speaker_count,
         wer_details,
@@ -49,6 +50,7 @@ else:
         cer_details,
         cpwer,
         load_segments,
+        parse_number,
         segments_text,
         speaker_count,
         wer_details,
@@ -75,7 +77,67 @@ def _sha256(path: Path) -> str:
     return hasher.hexdigest()
 
 
-def _save_dev_run(directory: Path, before: set[Path], audio: Path, destination: Path) -> Path:
+_RUN_ID_PATTERNS = (
+    re.compile(r"(?:^|\s)run=(\S+)"),
+    re.compile(r'"run"\s*:\s*"([^"]+)"'),
+)
+
+
+def _run_ids(contents: str) -> set[str]:
+    return {match for pattern in _RUN_ID_PATTERNS for match in pattern.findall(contents)}
+
+
+class _DevLogIndex:
+    """Индекс run-id -> dev-логи: каждый лог читается один раз на батч (или после роста)."""
+
+    def __init__(self, directory: Path) -> None:
+        self.logs_dir = directory.parent / "dev"
+        self._stamps: dict[Path, tuple[int, int]] = {}
+        self._by_run: dict[str, list[Path]] = {}
+
+    def matching(self, run_id: str) -> list[Path]:
+        self._refresh()
+        return list(self._by_run.get(run_id, []))
+
+    def _refresh(self) -> None:
+        current = sorted(self.logs_dir.glob("dev-*.log"))
+        seen = set(current)
+        stale = set(self._stamps) - seen
+        if stale:
+            for log in stale:
+                self._stamps.pop(log, None)
+            for run_id, logs in list(self._by_run.items()):
+                kept = [log for log in logs if log in seen]
+                if kept:
+                    self._by_run[run_id] = kept
+                else:
+                    del self._by_run[run_id]
+        for log in current:
+            try:
+                stat = log.stat()
+            except OSError:
+                continue
+            stamp = (stat.st_size, stat.st_mtime_ns)
+            if self._stamps.get(log) == stamp:
+                continue
+            try:
+                contents = log.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                continue
+            self._stamps[log] = stamp
+            for run_id in _run_ids(contents):
+                logs = self._by_run.setdefault(run_id, [])
+                if log not in logs:
+                    logs.append(log)
+
+
+def _save_dev_run(
+    directory: Path,
+    before: set[Path],
+    audio: Path,
+    destination: Path,
+    log_index: _DevLogIndex | None = None,
+) -> Path:
     candidates = []
     audio_hash = _sha256(audio)
     for manifest in set(directory.glob("*/manifest.json")) - before:
@@ -96,13 +158,9 @@ def _save_dev_run(directory: Path, before: set[Path], audio: Path, destination: 
     target.parent.mkdir(parents=True, exist_ok=True)
     shutil.copytree(candidates[0], target, dirs_exist_ok=True)
     run_id = candidates[0].name
-    matching_logs = []
-    for log in (directory.parent / "dev").glob("dev-*.log"):
-        contents = log.read_text(encoding="utf-8", errors="replace")
-        if f"run={run_id}" in contents or re.search(r'"run"\s*:\s*"' + re.escape(run_id) + '"', contents):
-            matching_logs.append(log)
-    for index, log in enumerate(sorted(matching_logs)):
-        shutil.copy2(log, target / f"events-{index}.log")
+    index = log_index if log_index is not None else _DevLogIndex(directory)
+    for position, log in enumerate(sorted(index.matching(run_id))):
+        shutil.copy2(log, target / f"events-{position}.log")
     return target.resolve()
 
 COLUMNS = [
@@ -226,16 +284,6 @@ def _int_or_none(value: object) -> int | None:
         return None
 
 
-def _float_or_none(value: object) -> float | None:
-    if value is None or value == "":
-        return None
-    try:
-        parsed = float(value)  # type: ignore[arg-type]
-    except (TypeError, ValueError):
-        return None
-    return parsed if math.isfinite(parsed) else None
-
-
 def _parse_events(stdout: str) -> tuple[dict | None, dict | None]:
     events: list[dict] = []
     for line in stdout.splitlines():
@@ -302,47 +350,57 @@ def _run_process(
 ) -> dict:
     time_file: Path | None = None
     wrapped = list(command)
-    if time_bin:
-        handle = tempfile.NamedTemporaryFile(prefix="podtekst-time-", suffix=".txt", delete=False)
-        handle.close()
-        time_file = Path(handle.name)
-        wrapped = [time_bin, "-v", "-o", str(time_file), *command]
-
-    kwargs: dict = {
-        "stdout": subprocess.PIPE,
-        "stderr": subprocess.PIPE,
-        "text": True,
-        "encoding": "utf-8",
-        "errors": "replace",
-    }
-    if time_bin or extra_env:
-        environment = os.environ.copy()
-        # GNU time локализует подписи; фиксируем C, иначе peak RSS не разобрать.
-        environment["LC_ALL"] = "C"
-        if extra_env:
-            environment.update(extra_env)
-        kwargs["env"] = environment
-    if os.name != "nt":
-        kwargs["start_new_session"] = True
-
-    started = time.perf_counter()
-    process = subprocess.Popen(wrapped, **kwargs)
-    timed_out = False
-    try:
-        stdout, stderr = process.communicate(timeout=timeout)
-    except subprocess.TimeoutExpired:
-        timed_out = True
-        _terminate(process)
-        stdout, stderr = process.communicate()
-    wall_sec = time.perf_counter() - started
-
     time_text = ""
-    if time_file is not None:
+    try:
+        if time_bin:
+            with tempfile.NamedTemporaryFile(
+                prefix="podtekst-time-", suffix=".txt", delete=False
+            ) as handle:
+                time_file = Path(handle.name)
+            wrapped = [time_bin, "-v", "-o", str(time_file), *command]
+
+        kwargs: dict = {
+            "stdout": subprocess.PIPE,
+            "stderr": subprocess.PIPE,
+            "text": True,
+            "encoding": "utf-8",
+            "errors": "replace",
+        }
+        if time_bin or extra_env:
+            environment = os.environ.copy()
+            # GNU time локализует подписи; фиксируем C, иначе peak RSS не разобрать.
+            environment["LC_ALL"] = "C"
+            if extra_env:
+                environment.update(extra_env)
+            kwargs["env"] = environment
+        if os.name != "nt":
+            kwargs["start_new_session"] = True
+
+        started = time.perf_counter()
+        process = subprocess.Popen(wrapped, **kwargs)
+        timed_out = False
         try:
-            time_text = time_file.read_text(encoding="utf-8", errors="replace")
-        except OSError:
-            time_text = ""
+            try:
+                stdout, stderr = process.communicate(timeout=timeout)
+            except subprocess.TimeoutExpired:
+                timed_out = True
+                _terminate(process)
+                stdout, stderr = process.communicate()
         finally:
+            # Дочерний процесс в отдельной сессии не получает SIGINT терминала:
+            # после Ctrl-C его нужно погасить, иначе транскрибация продолжится.
+            if process.poll() is None:
+                _terminate(process)
+                process.communicate()
+        wall_sec = time.perf_counter() - started
+
+        if time_file is not None:
+            try:
+                time_text = time_file.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                time_text = ""
+    finally:
+        if time_file is not None:
             time_file.unlink(missing_ok=True)
 
     return {
@@ -458,6 +516,7 @@ def _run_record(
     out: Path,
     app: Path,
     time_bin: str | None,
+    log_index: _DevLogIndex | None = None,
 ) -> dict:
     file_id = record_id(record)
     requested_id = requested_id_for(record, getattr(options, "ids", None))
@@ -528,7 +587,7 @@ def _run_record(
         print(f"[{index}/{total}] {file_id}: ошибка (аудио)", file=sys.stderr, flush=True)
         return row
 
-    initial_duration = _float_or_none(record.get("duration"))
+    initial_duration = parse_number(record.get("duration"))
     if initial_duration is None or initial_duration <= 0:
         initial_duration = _probe_duration(audio)
     row["duration"] = initial_duration if initial_duration and initial_duration > 0 else math.nan
@@ -601,7 +660,7 @@ def _run_record(
         (logs / f"{safe}.stdout.log").write_text(run["stdout"], encoding="utf-8")
         (logs / f"{safe}.stderr.log").write_text(run["stderr"], encoding="utf-8")
         try:
-            row["dev_run"] = str(_save_dev_run(Path(dev_directory), before, audio, out / "dev-runs" / safe))
+            row["dev_run"] = str(_save_dev_run(Path(dev_directory), before, audio, out / "dev-runs" / safe, log_index))
         except (OSError, ValueError, TypeError) as exc:
             row["dev_run_warning"] = _error_text([str(exc)])
             print(f"[{index}/{total}] {file_id}: dev-артефакты не сохранены: {exc}", file=sys.stderr, flush=True)
@@ -669,7 +728,7 @@ def _run_record(
     if isinstance(done, dict) and _int_or_none(done.get("words")) is not None:
         row["words_hyp"] = _int_or_none(done.get("words"))
 
-    duration = _float_or_none(done.get("duration_sec") if done else None)
+    duration = parse_number(done.get("duration_sec") if done else None)
     if duration is None or duration <= 0:
         duration = row["duration"] if math.isfinite(row["duration"]) else math.nan
     if duration is None or duration <= 0:
@@ -761,9 +820,9 @@ def _run_record(
 
     if math.isfinite(row["duration"]) and row["duration"] > 0:
         row["rtf"] = run["wall_sec"] / row["duration"]
-        perf_ms = _float_or_none(row.get("perf_ms"))
-        calib_ms = _float_or_none(row.get("calib_ms"))
-        audio_sec = _float_or_none(row.get("audio_sec"))
+        perf_ms = parse_number(row.get("perf_ms"))
+        calib_ms = parse_number(row.get("calib_ms"))
+        audio_sec = parse_number(row.get("audio_sec"))
         rtf_duration = audio_sec if audio_sec and audio_sec > 0 else row["duration"]
         if perf_ms is not None:
             row["rtf_perf"] = perf_ms / 1000.0 / rtf_duration
@@ -880,6 +939,7 @@ def run_batch(options: argparse.Namespace) -> dict:
         options.engine,
     )
     time_bin = _gnu_time_available()
+    log_index = _DevLogIndex(Path(dev_runs_dir)) if dev_runs_dir else None
     failed = 0
     with metrics_path.open("w", encoding="utf-8", newline="") as handle:
         writer = csv.DictWriter(handle, fieldnames=COLUMNS)
@@ -894,6 +954,7 @@ def run_batch(options: argparse.Namespace) -> dict:
                 out,
                 app,
                 time_bin,
+                log_index,
             )
             writer.writerow({column: _cell(row.get(column)) for column in COLUMNS})
             handle.flush()

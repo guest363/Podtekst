@@ -211,6 +211,51 @@ pub(crate) fn save_hotwords_cfg(
     });
 }
 
+/// Путь обязан лежать внутри папки записей: иначе 404.
+/// Файл может ещё не существовать (транскрипта нет) — тогда проверяем родителя.
+pub(crate) fn inside_save_dir(p: &std::path::Path) -> bool {
+    let dir = save_dir().canonicalize().unwrap_or_else(|_| save_dir());
+    let abs = if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        dir.join(p)
+    };
+    if let Ok(real) = abs.canonicalize() {
+        return real != dir && real.starts_with(&dir);
+    }
+    // Висячий симлинк может вести наружу, но canonicalize вернёт NotFound.
+    if abs
+        .symlink_metadata()
+        .is_ok_and(|m| m.file_type().is_symlink())
+    {
+        return false;
+    }
+    match abs.parent().and_then(|par| par.canonicalize().ok()) {
+        Some(rp) => rp == dir || rp.starts_with(&dir),
+        None => false,
+    }
+}
+
+/// Путь внутри папки записей: относительное имя резолвится от неё,
+/// наружу (в том числе симлинком) не выпускаем.
+pub(crate) fn resolve_in_save_dir(raw: &str) -> Option<PathBuf> {
+    let path = PathBuf::from(raw);
+    let path = if path.is_absolute() {
+        path
+    } else {
+        // База абсолютная: иначе «..» внутри относительного save_dir уводит наружу
+        // и inside_save_dir склеивает каталог второй раз.
+        let dir = save_dir();
+        let dir = dir.canonicalize().unwrap_or_else(|_| {
+            std::env::current_dir()
+                .map(|cwd| cwd.join(&dir))
+                .unwrap_or(dir)
+        });
+        dir.join(path)
+    };
+    (path.file_name().is_some() && inside_save_dir(&path)).then_some(path)
+}
+
 pub(crate) fn save_dir() -> PathBuf {
     if let Some(s) = load_config().get("save_dir").and_then(|x| x.as_str()) {
         let p = PathBuf::from(shellexpand(s));
@@ -297,7 +342,9 @@ pub(crate) fn cleanup_stale_files() {
             let is_tmp = (name.starts_with('.')
                 && (name.ends_with(".part")
                     || name.ends_with(".tmp.wav")
-                    || name.ends_with(".recover.wav")))
+                    || name.ends_with(".recover.wav")
+                    || ((name.contains(".video_in.") || name.contains(".video_out."))
+                        && (name.ends_with(".mp4") || name.ends_with(".webm")))))
                 || name.ends_with(".tmp.wav");
             if is_tmp && is_stale(&e, max_age) {
                 let _ = std::fs::remove_file(e.path());
@@ -390,6 +437,70 @@ mod tests {
     }
 
     #[test]
+    fn resolve_in_save_dir_bounds_paths_to_save_dir() {
+        let (env, save) = crate::TempDataDir::new("config-resolve").with_save_dir("Recordings");
+        let inside = save.join("meeting.wav");
+        std::fs::write(&inside, b"x").unwrap();
+        assert_eq!(resolve_in_save_dir("meeting.wav"), Some(inside.clone()));
+        assert_eq!(
+            resolve_in_save_dir(&inside.to_string_lossy()),
+            Some(inside.clone())
+        );
+        assert!(
+            resolve_in_save_dir("missing.wav").is_some(),
+            "файл может ещё не существовать"
+        );
+        assert_eq!(resolve_in_save_dir("../outside.wav"), None);
+        assert!(
+            !inside_save_dir(&save),
+            "сама папка записей не является файлом внутри неё"
+        );
+        let outside = env.path().join("outside.wav");
+        assert_eq!(resolve_in_save_dir(&outside.to_string_lossy()), None);
+
+        #[cfg(unix)]
+        {
+            let target = env.path().join("outside");
+            std::fs::create_dir_all(&target).unwrap();
+            std::os::unix::fs::symlink(&target, save.join("link")).unwrap();
+            assert_eq!(
+                resolve_in_save_dir("link/file.wav"),
+                None,
+                "симлинк наружу не проходит"
+            );
+            std::os::unix::fs::symlink(
+                env.path().join("missing_outside.wav"),
+                save.join("dangling_out.wav"),
+            )
+            .unwrap();
+            assert_eq!(
+                resolve_in_save_dir("dangling_out.wav"),
+                None,
+                "висячий симлинк наружу не проходит"
+            );
+
+            let cwd = std::env::current_dir().unwrap();
+            let mut rel_save = PathBuf::new();
+            for _ in 0..cwd.components().count() {
+                rel_save.push("..");
+            }
+            for c in save.components() {
+                if !matches!(c, std::path::Component::RootDir) {
+                    rel_save.push(c);
+                }
+            }
+            std::fs::write(
+                env.path().join("config.json"),
+                serde_json::to_vec(&json!({"save_dir": rel_save})).unwrap(),
+            )
+            .unwrap();
+            assert!(!inside_save_dir(&save));
+            assert_eq!(resolve_in_save_dir("meeting.wav"), Some(inside.clone()));
+            assert_eq!(resolve_in_save_dir("../outside.wav"), None);
+        }
+    }
+
+    #[test]
     fn cleanup_stale_files_removes_old_temp_files_and_pack_staging() {
         let (env, save) = crate::TempDataDir::new("config-stale").with_save_dir("Recordings");
 
@@ -399,11 +510,16 @@ mod tests {
             save.join(".take.tmp.wav"),
             save.join(".take.recover.wav"),
             save.join("legacy.tmp.wav"),
+            save.join(".take.video_in.1.0.mp4"),
+            save.join(".take.video_out.1.0.webm"),
         ];
         for p in &stale_files {
             std::fs::write(p, b"stale").unwrap();
             age_file(p, old_age);
         }
+        let non_dot_video = save.join("take.video_in.1.0.mp4");
+        std::fs::write(&non_dot_video, b"keep").unwrap();
+        age_file(&non_dot_video, old_age);
         let active_take = save.join(".active_take.mic.f32");
         std::fs::write(&active_take, b"active").unwrap();
         let fresh_tmp = save.join(".fresh.tmp.wav");
@@ -443,6 +559,10 @@ mod tests {
         assert!(active_take.exists(), "активный файл не должен удаляться");
         assert!(fresh_tmp.exists(), "свежий tmp удалён раньше срока");
         assert!(foreign_part.exists(), "чужой .part не должен удаляться");
+        assert!(
+            non_dot_video.exists(),
+            "файл без ведущей точки не должен удаляться"
+        );
         assert!(!stale_import.exists(), "устаревший .import остался");
         assert!(fresh_import.exists(), "свежий .import удалён");
         assert!(fresh_staging.exists(), "свежий .staging удалён");

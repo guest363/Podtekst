@@ -6,6 +6,8 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import os
+import stat
 import sys
 import tempfile
 import unicodedata
@@ -67,50 +69,71 @@ def speaker_count(segments: list[dict]) -> int:
     return len({str(segment.get("speaker", "")) for segment in segments})
 
 
-def speaker_count_accuracy(
-    reference_counts: list[int | None], hypothesis_counts: list[int | None]
-) -> float:
-    pairs = [
-        (int(ref), int(hyp))
-        for ref, hyp in zip(reference_counts, hypothesis_counts)
-        if ref is not None and hyp is not None
-    ]
-    if not pairs:
-        return math.nan
-    return sum(1 for ref, hyp in pairs if ref == hyp) / len(pairs)
+def parse_number(value: object) -> float | None:
+    """Число из CSV/JSON-поля: пустое, мусор, bool и nan/inf дают None."""
+    if isinstance(value, bool):
+        return None
+    try:
+        parsed = float(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return None
+    return parsed if math.isfinite(parsed) else None
 
 
-def speaker_count_mae(
-    reference_counts: list[int | None], hypothesis_counts: list[int | None]
-) -> float:
-    values = [
-        abs(int(ref) - int(hyp))
-        for ref, hyp in zip(reference_counts, hypothesis_counts)
-        if ref is not None and hyp is not None
-    ]
-    if not values:
-        return math.nan
-    return sum(values) / len(values)
+def write_json_atomic(path: Path, payload: object) -> None:
+    """Атомарная запись JSON через временный файл в том же каталоге."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    text = json.dumps(payload, indent=2, ensure_ascii=False, allow_nan=False) + "\n"
+    temporary: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            "w",
+            dir=path.parent,
+            prefix=f"{path.name}.",
+            suffix=".tmp",
+            encoding="utf-8",
+            delete=False,
+        ) as handle:
+            temporary = Path(handle.name)
+            handle.write(text)
+        try:
+            mode = stat.S_IMODE(path.stat().st_mode)
+        except FileNotFoundError:
+            mode = None
+        if mode is not None:
+            os.chmod(temporary, mode)
+        os.replace(temporary, path)
+    except BaseException:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
+        raise
+
+
+def group_key(row: dict) -> str:
+    """Ключ набора в отчётах: dataset/subset, без пустого subset."""
+    dataset = str(row.get("dataset") or "unknown")
+    subset = str(row.get("subset") or "")
+    return f"{dataset}/{subset}" if subset else dataset
 
 
 def _counts(reference: str, hypothesis: str, characters: bool) -> dict:
     jiwer = _jiwer()
     if characters:
         output = jiwer.process_characters([reference], [hypothesis])
+        value = output.cer
         ref_units = len(reference)
-        return {
-            "value": output.cer,
-            "errors": int(output.substitutions + output.deletions + output.insertions),
-            "ref_units": ref_units,
-            "substitutions": int(output.substitutions),
-            "deletions": int(output.deletions),
-            "insertions": int(output.insertions),
-        }
-    output = jiwer.process_words([reference], [hypothesis])
+    else:
+        output = jiwer.process_words([reference], [hypothesis])
+        value = output.wer
+        ref_units = len(reference.split())
+    errors = int(output.substitutions + output.deletions + output.insertions)
+    if ref_units == 0:
+        # jiwer делит на пустой эталон: без этого WER/CER растёт от длины гипотезы.
+        value = 0.0 if errors == 0 else math.nan
     return {
-        "value": output.wer,
-        "errors": int(output.substitutions + output.deletions + output.insertions),
-        "ref_units": len(reference.split()),
+        "value": value,
+        "errors": errors,
+        "ref_units": ref_units,
         "substitutions": int(output.substitutions),
         "deletions": int(output.deletions),
         "insertions": int(output.insertions),
@@ -340,11 +363,8 @@ def attribution_accuracy(
 
 
 def _number(value: object, default: float) -> float:
-    try:
-        parsed = float(value)  # type: ignore[arg-type]
-    except (TypeError, ValueError):
-        return default
-    return parsed if math.isfinite(parsed) else default
+    parsed = parse_number(value)
+    return default if parsed is None else parsed
 
 
 def _normalize_segments(obj: object, source: Path) -> list[dict]:
@@ -513,12 +533,27 @@ class _SelfTest(unittest.TestCase):
         self.assertEqual(cer["ref_chars"], 5)
         self.assertEqual(cer["errors"], 1)
 
-    def test_speaker_counts(self) -> None:
-        ref = [2, 3, 3, 2]
-        hyp = [2, 3, 2, 2]
-        self.assertAlmostEqual(speaker_count_accuracy(ref, hyp), 0.75)
-        self.assertAlmostEqual(speaker_count_mae(ref, hyp), 0.25)
-        self.assertTrue(math.isnan(speaker_count_accuracy([], [])))
+    def test_empty_reference_does_not_inflate_error_rate(self) -> None:
+        empty = wer_details("", "")
+        self.assertEqual(empty["wer"], 0.0)
+        self.assertEqual(empty["ref_words"], 0)
+        inserted = wer_details("", "альфа бета")
+        self.assertTrue(math.isnan(inserted["wer"]))
+        self.assertEqual(inserted["errors"], 2)
+        self.assertEqual(inserted["ref_words"], 0)
+        self.assertTrue(math.isnan(cer_details("", "аб").get("cer")))
+
+    def test_number_and_group_key(self) -> None:
+        self.assertEqual(parse_number(" 0.5 "), 0.5)
+        self.assertIsNone(parse_number(""))
+        self.assertIsNone(parse_number("nan"))
+        self.assertIsNone(parse_number("inf"))
+        self.assertIsNone(parse_number(None))
+        self.assertIsNone(parse_number(True))
+        self.assertIsNone(parse_number(False))
+        self.assertEqual(group_key({"dataset": "ds", "subset": "test"}), "ds/test")
+        self.assertEqual(group_key({"dataset": "ds"}), "ds")
+        self.assertEqual(group_key({}), "unknown")
 
     def test_cpwer_permutation(self) -> None:
         ref = [
@@ -657,10 +692,12 @@ def _emit(summary: dict, as_json: bool) -> None:
         }
         print(json.dumps(payload, ensure_ascii=False, indent=2))
         return
+    wer = f"{summary['WER'] * 100:.2f}%" if math.isfinite(summary["WER"]) else "—"
+    cer = f"{summary['CER'] * 100:.2f}%" if math.isfinite(summary["CER"]) else "—"
     print(
-        f"WER={summary['WER'] * 100:.2f}% "
+        f"WER={wer} "
         f"({summary['wer_errors']}/{summary['ref_words']}) "
-        f"CER={summary['CER'] * 100:.2f}% "
+        f"CER={cer} "
         f"({summary['cer_errors']}/{summary['ref_chars']})"
     )
     if math.isfinite(summary["cpWER"]):

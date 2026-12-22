@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::path::Path;
 
 use super::accel::SessionProfile;
+use super::resolve_name;
 use super::session::{OrtSession, ShapeDataI64};
 use super::unigram::UnigramTokenizer;
 
@@ -121,8 +122,4 @@ impl BgeReranker {
 
         Ok(scores)
     }
-}
-
-fn resolve_name(names: &[String], expected: &str) -> Option<String> {
-    names.iter().find(|name| name.as_str() == expected).cloned()
 }

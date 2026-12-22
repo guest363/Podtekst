@@ -196,7 +196,7 @@ pub(crate) fn download_with_resume(
                     .map(|l| l.saturating_add(if append { already } else { 0 }))
             })
         })
-        .unwrap_or(already);
+        .unwrap_or(if expected > 0 { expected } else { already });
     let mut out = fs::OpenOptions::new()
         .create(true)
         .write(true)
@@ -422,6 +422,29 @@ mod tests {
                 assert!(!has_range_header(&reqs[1], None), "{tag}");
             }
         }
+    }
+
+    #[test]
+    fn progress_uses_manifest_size_when_server_hides_length() {
+        let tmp = testdir::new("progress-expected");
+        let part = tmp.join("a.bin.part");
+        let (url, server) = serve_sequence(vec![(
+            "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n".to_string(),
+            b"0123456789".to_vec(),
+        )]);
+        let events = std::sync::Mutex::new(Vec::new());
+        download_with_resume(&url, &part, 10, &|| false, &|event| {
+            events.lock().unwrap().push(event)
+        })
+        .unwrap();
+        server.join().unwrap();
+        let events = events.into_inner().unwrap();
+        assert!(!events.is_empty());
+        assert!(
+            events.iter().all(|event| event.total_bytes == 10),
+            "{events:?}"
+        );
+        assert_eq!(events.last().unwrap().pct, 100);
     }
 
     #[test]

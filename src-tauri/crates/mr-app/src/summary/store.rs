@@ -91,15 +91,9 @@ pub fn resolve(file: &str) -> Result<Paths, StoreError> {
     if file.is_empty() {
         return Err(StoreError::NoFile);
     }
-    let raw = PathBuf::from(file);
-    let audio = if raw.is_absolute() {
-        raw
-    } else {
-        save_dir().join(&raw)
-    };
-    if audio.file_name().is_none() || !crate::http::media::inside_save_dir(&audio) {
+    let Some(audio) = crate::config::resolve_in_save_dir(file) else {
         return Err(StoreError::Outside);
-    }
+    };
     let stem = audio
         .file_stem()
         .map(|s| s.to_string_lossy().to_string())
@@ -108,7 +102,7 @@ pub fn resolve(file: &str) -> Result<Paths, StoreError> {
         return Err(StoreError::NoFile);
     }
     let parent = audio.parent().unwrap_or_else(|| Path::new("."));
-    let base = save_dir();
+    let base = save_dir().canonicalize().unwrap_or_else(|_| save_dir());
     let relative = audio
         .strip_prefix(&base)
         .map(|p| p.to_string_lossy().to_string())
@@ -330,5 +324,25 @@ mod tests {
         let count = std::fs::read_dir(&dir).unwrap().flatten().count();
         assert!(count <= 3, "бэкапов больше трёх: {count}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_preserves_subdir_when_save_dir_is_symlink() {
+        let env = crate::TempDataDir::new("store-symlink");
+        let real = env.path().join("real");
+        let sub = real.join("nested");
+        std::fs::create_dir_all(&sub).unwrap();
+        let link = env.path().join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        std::fs::write(
+            env.path().join("config.json"),
+            serde_json::to_vec(&serde_json::json!({ "save_dir": link })).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(sub.join("rec.transcript.json"), "{}").unwrap();
+
+        let resolved = resolve("nested/rec.wav").expect("resolve through symlinked save_dir");
+        assert_eq!(resolved.relative, "nested/rec.wav");
     }
 }

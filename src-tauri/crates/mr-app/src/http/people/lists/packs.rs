@@ -10,7 +10,7 @@ use super::super::voiceprints::{
 use super::super::{lock_people, lock_voiceprints};
 use super::external::{load_external_people, read_people_list, same_name, save_external_people};
 use crate::config::app_data_dir;
-use crate::fsutil::write_atomic;
+use crate::fsutil::write_atomic_private;
 use crate::http::json_response;
 use crate::voiceprints::{EMBEDDING_DIM, EMBEDDING_SPACE};
 
@@ -73,8 +73,11 @@ pub(crate) fn migrate_voiceprints_v3() {
         if kept.len() == n_before {
             continue;
         }
-        let _ = std::fs::copy(&file, file.with_extension("v2.bak"));
-        let _ = write_atomic(
+        let backup = file.with_extension("v2.bak");
+        if let Ok(raw) = std::fs::read(&file) {
+            let _ = write_atomic_private(&backup, &raw);
+        }
+        let _ = write_atomic_private(
             &file,
             serde_json::to_string_pretty(&vp_v3(kept))
                 .unwrap_or_default()
@@ -104,7 +107,7 @@ pub(crate) fn remove_person(name: &str, pack_id: Option<&str>) -> bool {
             .collect();
         if kept.len() != before {
             found = true;
-            let _ = write_atomic(
+            let _ = write_atomic_private(
                 &file,
                 serde_json::to_string_pretty(&kept)
                     .unwrap_or_default()

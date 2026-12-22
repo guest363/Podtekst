@@ -757,7 +757,7 @@ impl ClaimVerifier for BackendClaimVerifier<'_> {
 #[cfg(feature = "onnx")]
 struct CachedReranker {
     dir: std::path::PathBuf,
-    reranker: mr_ml::onnx::BgeReranker,
+    reranker: std::sync::Arc<std::sync::Mutex<mr_ml::onnx::BgeReranker>>,
 }
 
 #[cfg(feature = "onnx")]
@@ -766,29 +766,15 @@ static RERANKER_CACHE: std::sync::OnceLock<std::sync::Mutex<Option<CachedReranke
 
 #[cfg(feature = "onnx")]
 struct OrtPairScorer {
-    dir: std::path::PathBuf,
-    reranker: Option<mr_ml::onnx::BgeReranker>,
-}
-
-#[cfg(feature = "onnx")]
-impl Drop for OrtPairScorer {
-    fn drop(&mut self) {
-        if let Some(reranker) = self.reranker.take() {
-            let cache = RERANKER_CACHE.get_or_init(|| std::sync::Mutex::new(None));
-            *cache.lock().unwrap_or_else(|e| e.into_inner()) = Some(CachedReranker {
-                dir: std::mem::take(&mut self.dir),
-                reranker,
-            });
-        }
-    }
+    reranker: std::sync::Arc<std::sync::Mutex<mr_ml::onnx::BgeReranker>>,
 }
 
 #[cfg(feature = "onnx")]
 impl PairScorer for OrtPairScorer {
     fn score_pairs(&mut self, pairs: &[(&str, &str)]) -> Result<Vec<f32>, String> {
         self.reranker
-            .as_mut()
-            .expect("reranker present until drop")
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
             .score_pairs(pairs)
     }
 }
@@ -830,7 +816,10 @@ fn spawn_reranker_warmup(runtime: &str) -> Option<std::thread::JoinHandle<()>> {
                     let cache = RERANKER_CACHE.get_or_init(|| std::sync::Mutex::new(None));
                     let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
                     if guard.is_none() {
-                        *guard = Some(CachedReranker { dir, reranker });
+                        *guard = Some(CachedReranker {
+                            dir,
+                            reranker: std::sync::Arc::new(std::sync::Mutex::new(reranker)),
+                        });
                     }
                 }
             })
@@ -849,12 +838,17 @@ pub(super) fn build_pair_scorer(runtime: &str) -> Box<dyn PairScorer> {
     #[cfg(feature = "onnx")]
     if let Some((dir, from_env)) = super::catalog::reranker_dir() {
         let cache = RERANKER_CACHE.get_or_init(|| std::sync::Mutex::new(None));
-        if let Some(cached) = cache.lock().unwrap_or_else(|e| e.into_inner()).take() {
-            if cached.dir == dir {
-                return Box::new(OrtPairScorer {
-                    dir: cached.dir,
-                    reranker: Some(cached.reranker),
-                });
+        {
+            let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+            match guard.as_ref() {
+                Some(cached) if cached.dir == dir => {
+                    return Box::new(OrtPairScorer {
+                        reranker: cached.reranker.clone(),
+                    });
+                }
+                // Чужой каталог: старый экземпляр доживает у своих пользователей.
+                Some(_) => *guard = None,
+                None => {}
             }
         }
         let min_free = config::reranker_required_free_mb();
@@ -864,10 +858,15 @@ pub(super) fn build_pair_scorer(runtime: &str) -> Box<dyn PairScorer> {
         if enough_ram {
             match mr_ml::onnx::BgeReranker::load(&dir) {
                 Ok(reranker) => {
-                    return Box::new(OrtPairScorer {
-                        dir,
-                        reranker: Some(reranker),
-                    });
+                    let shared = std::sync::Arc::new(std::sync::Mutex::new(reranker));
+                    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+                    if guard.is_none() {
+                        *guard = Some(CachedReranker {
+                            dir,
+                            reranker: shared.clone(),
+                        });
+                    }
+                    return Box::new(OrtPairScorer { reranker: shared });
                 }
                 Err(err) => {
                     log::warn!("Реранкер итогов недоступен: {err}");

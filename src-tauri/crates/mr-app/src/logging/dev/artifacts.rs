@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use super::filter::{env_u64, DEFAULT_MAX_MB};
@@ -35,7 +35,11 @@ pub(super) fn check_budget(bytes: usize, config_max: u64) -> bool {
     true
 }
 
-pub(crate) fn write_artifact(relative: &str, bytes: &[u8]) -> bool {
+fn store_artifact(
+    relative: &str,
+    bytes: &[u8],
+    write: fn(&Path, &[u8]) -> std::io::Result<()>,
+) -> bool {
     let Some(dir) = run_dir() else {
         return false;
     };
@@ -46,7 +50,7 @@ pub(crate) fn write_artifact(relative: &str, bytes: &[u8]) -> bool {
         return false;
     }
     let path = dir.join(relative);
-    if let Err(error) = write_private(&path, bytes) {
+    if let Err(error) = write(&path, bytes) {
         log::warn!(
             target: "diag",
             file = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default(),
@@ -58,27 +62,12 @@ pub(crate) fn write_artifact(relative: &str, bytes: &[u8]) -> bool {
     true
 }
 
+pub(crate) fn write_artifact(relative: &str, bytes: &[u8]) -> bool {
+    store_artifact(relative, bytes, write_private)
+}
+
 pub(crate) fn append_artifact(relative: &str, bytes: &[u8]) -> bool {
-    let Some(dir) = run_dir() else {
-        return false;
-    };
-    if !check_budget(
-        bytes.len(),
-        env_u64("MR_DIAG_MAX_MB", DEFAULT_MAX_MB) * 1024 * 1024,
-    ) {
-        return false;
-    }
-    let path = dir.join(relative);
-    if let Err(error) = append_private(&path, bytes) {
-        log::warn!(
-            target: "diag",
-            file = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default(),
-            error = error.to_string();
-            "ev=diag.artifact.error"
-        );
-        return false;
-    }
-    true
+    store_artifact(relative, bytes, append_private)
 }
 
 pub(crate) fn write_manifest(value: &serde_json::Value) -> bool {

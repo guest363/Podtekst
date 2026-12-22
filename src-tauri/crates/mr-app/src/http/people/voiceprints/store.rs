@@ -8,7 +8,7 @@ use super::super::lists::{ensure_person_in_pack, resolve_target_pack, same_name}
 use super::super::lock_voiceprints;
 use super::snippets::{remove_snippet, snippet_for_new_prototype};
 use crate::config::app_data_dir;
-use crate::fsutil::write_atomic;
+use crate::fsutil::write_atomic_private;
 use crate::voiceprints::{
     cosine_similarity, weighted_centroid, EMBEDDING_DIM, EMBEDDING_SPACE, MAX_PROTOTYPES,
 };
@@ -277,7 +277,7 @@ pub(crate) fn store_voiceprint(
             p["embedding"] = json!(centroid);
             p["samples_count"] = json!(count as u64);
         }
-        if let Some(f0) = mr_ml::median_f0_hz(
+        if let Some(f0) = crate::voiceprints::median_f0_hz(
             protos
                 .iter()
                 .map(|x| x.get("f0_median_hz").and_then(|v| v.as_f64())),
@@ -317,7 +317,7 @@ pub(crate) fn store_voiceprint(
     }
     let payload = serde_json::to_string_pretty(&vp_v3(profiles))
         .map_err(|e| format!("Не удалось сериализовать голосовые отпечатки: {e}"))?;
-    if let Err(error) = write_atomic(&vp_file, payload.as_bytes()) {
+    if let Err(error) = write_atomic_private(&vp_file, payload.as_bytes()) {
         drop(_guard);
         if let (Some(rel), Some(parent)) = (snippet_rel.as_deref(), vp_file.parent()) {
             remove_snippet(parent, rel);
@@ -393,7 +393,7 @@ pub(crate) fn delete_voiceprint_files(name: &str, files: Vec<std::path::PathBuf>
         if kept.len() != before {
             found = true;
             let space = v.get("embedding_space").and_then(|x| x.as_str());
-            let _ = write_atomic(
+            let _ = write_atomic_private(
                 &vp_file,
                 serde_json::to_string_pretty(&vp_v3_with_space(kept, space))
                     .unwrap_or_default()

@@ -14,6 +14,7 @@ import eval as stand
 
 def artifact(*sections):
     return {
+        "preset": {"id": "meeting"},
         "source": {"chars": 100, "utterances": 6},
         "detail": "long",
         "generator": {"prompt_version": "test"},
@@ -239,6 +240,16 @@ class MergeTest(unittest.TestCase):
                 (recordings / "t.summary.json").write_text(json.dumps(perfect()), encoding="utf-8")
             self.assertEqual([list(run) for run in stand.rescore([case()], [single, multi])], [["t"], ["t"]])
 
+    def test_rescore_skips_artifact_with_other_preset(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            run = Path(tmp) / "run"
+            recordings = run / "data" / "recordings"
+            recordings.mkdir(parents=True)
+            foreign = perfect()
+            foreign["preset"] = {"id": "lecture"}
+            (recordings / "t.summary.json").write_text(json.dumps(foreign), encoding="utf-8")
+            self.assertEqual(stand.rescore([case()], [run]), [])
+
 
 class CorpusTest(unittest.TestCase):
     @classmethod
@@ -291,6 +302,22 @@ class CorpusTest(unittest.TestCase):
             self.assertEqual(lf_digest, crlf_digest)
         self.assertEqual(stand.auto_parallel(1), 1)
         self.assertTrue(1 <= stand.auto_parallel(3) <= 3)
+
+    def test_update_baseline_rejected_for_subset_or_custom_corpus(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            run_dir = Path(tmp) / "run"
+            run_dir.mkdir()
+            other = Path(tmp) / "corpus"
+            other.mkdir()
+            with patch.object(stand, "write_baseline") as writer:
+                for argv in (
+                    ["eval.py", "--score", str(run_dir), "--update-baseline", "--only", "01"],
+                    ["eval.py", "--score", str(run_dir), "--update-baseline", "--corpus-dir", str(other)],
+                ):
+                    with self.subTest(argv=argv), patch.object(sys, "argv", argv), self.assertRaises(SystemExit) as ctx:
+                        stand.main()
+                    self.assertEqual(ctx.exception.code, 2)
+                writer.assert_not_called()
 
     def test_assess_computes_tail_recall(self):
         c = stand.prepare({

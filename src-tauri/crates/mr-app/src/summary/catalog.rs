@@ -448,11 +448,25 @@ pub fn update_settings(body: &Value) -> Result<Value, ApiError> {
             profile_changed = true;
         }
     }
+    // Слот держим до конца записи настроек: иначе Q&A или итоги стартуют между
+    // проверкой и kill_current и падают с backend_crashed.
+    let profile_slot = profile_changed.then(|| {
+        super::GENERATOR_SLOT
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    });
     if profile_changed && super::qa::is_active() {
         return Err(ApiError::new(
             409,
             "busy_qa",
             "Формируется ответ на вопрос. Дождитесь окончания.",
+        ));
+    }
+    if profile_changed && super::job::is_active() {
+        return Err(ApiError::new(
+            409,
+            "summary_busy",
+            "Собираются итоги. Дождитесь окончания.",
         ));
     }
     config::save(&settings).map_err(|_| {
@@ -466,6 +480,7 @@ pub fn update_settings(body: &Value) -> Result<Value, ApiError> {
         super::sidecar::kill_current();
         super::invalidate_model_cache();
     }
+    drop(profile_slot);
     Ok(json!({ "settings": config::load().public_json() }))
 }
 

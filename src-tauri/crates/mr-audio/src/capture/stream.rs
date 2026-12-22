@@ -158,6 +158,27 @@ fn gcd_u32(mut a: u32, mut b: u32) -> u32 {
     a.max(1)
 }
 
+/// Добивает разрыв PTS тишиной ровно один раз: метка конца сдвигается до
+/// `pts` сразу, даже если самих кадров не было. Результат — число сэмплов
+/// тишины для записи.
+pub fn pad_to_pts(last_end: &mut Option<f64>, pts: f64, rate: u32) -> usize {
+    let Some(last) = *last_end else {
+        return 0;
+    };
+    let gap = pts - last;
+    // Отрицательный скачок или разрыв больше 10 минут — новый клок
+    // после переподключения/сна, не паддим.
+    if !(0.0..=600.0).contains(&gap) {
+        *last_end = None;
+        return 0;
+    }
+    if gap <= 0.01 {
+        return 0;
+    }
+    *last_end = Some(pts);
+    (gap * f64::from(rate)) as usize
+}
+
 pub fn resample_to(samples: &[f32], from: u32, to: u32) -> Vec<f32> {
     if samples.is_empty() || from == to || from == 0 || to == 0 {
         return samples.to_vec();
@@ -190,7 +211,10 @@ pub fn resample_to(samples: &[f32], from: u32, to: u32) -> Vec<f32> {
     if end > data.len() {
         return samples.to_vec();
     }
-    data[start..end].to_vec()
+    let mut data = data;
+    data.truncate(end);
+    data.drain(..start);
+    data
 }
 
 fn process_chunk(
@@ -462,6 +486,21 @@ mod tests {
         assert_eq!(out.len(), 2);
         assert!((out[0] - 1.0).abs() < 1e-6);
         assert!((out[1] + 2.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn pts_gap_pads_silence_once() {
+        let mut last = Some(1.0);
+        assert_eq!(pad_to_pts(&mut last, 1.5, 16_000), 8_000);
+        // После пустого буфера метка уже на 1.5: тот же разрыв не добавляется повторно.
+        assert!(pad_to_pts(&mut last, 1.51, 16_000) < 200);
+        // Малый разрыв не трогает метку, большой (переподключение) её сбрасывает.
+        let mut small = Some(2.0);
+        assert_eq!(pad_to_pts(&mut small, 2.005, 16_000), 0);
+        assert_eq!(small, Some(2.0));
+        assert_eq!(pad_to_pts(&mut small, 700.0, 16_000), 0);
+        assert_eq!(small, None);
+        assert_eq!(pad_to_pts(&mut None, 5.0, 16_000), 0);
     }
 
     #[test]

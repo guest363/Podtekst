@@ -431,3 +431,23 @@ fn task_continuation_preserves_previously_parsed_assignee_and_deadline() {
     assert_eq!(task.deadline.as_deref(), Some("до пятницы"));
     assert!(tasks.items[0].text.contains("кварталам"));
 }
+
+#[test]
+fn non_task_label_lines_keep_substantive_and_skip_placeholders() {
+    let parsed = parse(
+        "## Кратко\n\
+         **Срок:** до пятницы\n\
+         Срок: не назван\n\
+         Кто: не назначен\n\
+         **Кто:** Анна\n\
+         - Обычный пункт.\n",
+        p("meeting"),
+    )
+    .unwrap();
+    let brief = parsed.sections.iter().find(|s| s.id == "brief").unwrap();
+    let texts: Vec<&str> = brief.items.iter().map(|i| i.text.as_str()).collect();
+    assert_eq!(
+        texts,
+        vec!["Срок: до пятницы", "Кто: Анна", "Обычный пункт."]
+    );
+}

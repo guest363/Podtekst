@@ -191,10 +191,6 @@ impl OrtSession {
         self.provider
     }
 
-    pub fn device_name(&self) -> Option<&str> {
-        self.device_name.as_deref()
-    }
-
     pub(crate) fn session_mut(&mut self) -> &mut ort::session::Session {
         &mut self.session
     }

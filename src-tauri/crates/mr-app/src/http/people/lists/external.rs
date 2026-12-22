@@ -7,7 +7,7 @@ use super::super::transcript_names::rename_voiceprint_names_scoped;
 use super::super::{lock_people, lock_voiceprints};
 use super::packs::{people_json_files, resolve_target_pack};
 use crate::config::app_data_dir;
-use crate::fsutil::write_atomic;
+use crate::fsutil::write_atomic_private;
 
 fn external_people_path() -> PathBuf {
     app_data_dir().join("external_people.json")
@@ -44,7 +44,7 @@ pub(crate) fn load_external_people() -> Vec<serde_json::Value> {
 }
 
 pub(crate) fn save_external_people(list: &[serde_json::Value]) {
-    let _ = write_atomic(
+    let _ = write_atomic_private(
         &external_people_path(),
         serde_json::to_string_pretty(&json!(list))
             .unwrap_or_default()
@@ -193,7 +193,7 @@ pub(crate) fn update_people(
             }
         }
         if changed {
-            let _ = write_atomic(
+            let _ = write_atomic_private(
                 &file,
                 serde_json::to_string_pretty(&list)
                     .unwrap_or_default()

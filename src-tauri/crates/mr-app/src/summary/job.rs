@@ -299,21 +299,26 @@ pub fn generate(input: &GenerateInput, recording: bool) -> Result<StartOutcome, 
         ));
     }
     let paths = store::resolve(&input.file).map_err(ApiError::store)?;
-    let reservation = reserve(paths.relative.clone())?;
-    if super::gpu::is_installing() {
-        return Err(ApiError::new(
-            409,
-            "gpu_installing",
-            "Устанавливается ускорение GPU. Дождитесь окончания.",
-        ));
-    }
-    if super::qa::is_active() {
-        return Err(ApiError::new(
-            409,
-            "busy_qa",
-            "Сейчас формируется ответ в диалоге. Дождитесь окончания.",
-        ));
-    }
+    let reservation = {
+        let _slot = super::GENERATOR_SLOT
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if super::qa::is_active() {
+            return Err(ApiError::new(
+                409,
+                "busy_qa",
+                "Сейчас формируется ответ в диалоге. Дождитесь окончания.",
+            ));
+        }
+        if super::gpu::is_installing() {
+            return Err(ApiError::new(
+                409,
+                "gpu_installing",
+                "Устанавливается ускорение GPU. Дождитесь окончания.",
+            ));
+        }
+        reserve(paths.relative.clone())?
+    };
     let source = super::cache::read(&paths).map_err(ApiError::store)?;
     if source.rev != input.source_rev {
         return Err(ApiError::new(

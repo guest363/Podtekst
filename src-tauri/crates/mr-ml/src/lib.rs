@@ -1,17 +1,5 @@
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug, thiserror::Error)]
-pub enum MlError {
-    #[error("пустой вектор")]
-    EmptyVector,
-    #[error("размерности не совпадают: {0} vs {1}")]
-    DimMismatch(usize, usize),
-    #[error("{0}")]
-    Other(String),
-}
-
-pub type Result<T> = std::result::Result<T, MlError>;
-
 pub mod cluster;
 pub mod dictionary;
 pub mod hotwords;

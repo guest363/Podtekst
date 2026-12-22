@@ -991,7 +991,9 @@ onMount(() => {
             </div>
 
             <details class="tpl-advanced">
-              <summary class="btn-link">Дополнительно: фильтр оргшума и пустые разделы ▾</summary>
+              <summary class="tpl-advanced-summary">
+                Дополнительно: фильтр оргшума и пустые разделы
+              </summary>
               <div class="tpl-advanced-body">
                 <label class="toggle-row" for="tpl-toggle-chatter">
                   <span class="toggle-label">Пропускать приветствия и оргвопросы</span>
@@ -1460,11 +1462,57 @@ onMount(() => {
   }
 
   .tpl-advanced {
-    padding-top: 6px;
-    border-top: 1px solid var(--border-soft);
+    overflow: hidden;
+    border: 1px solid var(--border-card);
+    border-radius: var(--radius-inner);
+    background: var(--bg-inset);
+  }
+  .tpl-advanced-summary {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 8px 12px;
+    list-style: none;
+    user-select: none;
+    cursor: pointer;
+    font-size: 12.5px;
+    font-weight: 600;
+    color: var(--text-muted);
+    transition: background 140ms ease, color 140ms ease;
+  }
+  .tpl-advanced-summary::-webkit-details-marker {
+    display: none;
+  }
+  .tpl-advanced-summary::marker {
+    content: '';
+  }
+  .tpl-advanced-summary::before {
+    content: '';
+    flex: none;
+    width: 6px;
+    height: 6px;
+    border-right: 1.5px solid var(--text-faint);
+    border-bottom: 1.5px solid var(--text-faint);
+    transform: rotate(-45deg);
+    transition: transform 140ms var(--ease-spring), border-color 140ms ease;
+  }
+  .tpl-advanced[open] > .tpl-advanced-summary::before {
+    transform: rotate(45deg);
+  }
+  .tpl-advanced-summary:hover {
+    background: var(--border-soft);
+    color: var(--text-primary);
+  }
+  .tpl-advanced-summary:hover::before {
+    border-color: var(--text-muted);
+  }
+  .tpl-advanced-summary:focus-visible {
+    outline: 2px solid var(--accent-blue);
+    outline-offset: -2px;
+    border-radius: inherit;
   }
   .tpl-advanced-body {
-    padding-top: 6px;
+    padding: 0 12px 10px;
   }
   .toggle-row {
     display: flex;

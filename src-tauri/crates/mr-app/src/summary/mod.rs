@@ -16,11 +16,12 @@ mod runner;
 pub(crate) mod runtime_locator;
 mod sidecar;
 mod store;
+mod stream;
 pub mod templates;
 mod view;
 
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 
 use serde_json::{json, Value};
 
@@ -117,6 +118,9 @@ impl SummaryJobError {
 
 static MODEL_GEN: AtomicU64 = AtomicU64::new(0);
 static INIT: OnceLock<()> = OnceLock::new();
+/// Один слот генератора на итоги и диалог: проверка занятости и захват
+/// должны быть атомарны, иначе оба стартуют одновременно и делят sidecar.
+pub(super) static GENERATOR_SLOT: Mutex<()> = Mutex::new(());
 
 pub fn init() {
     INIT.get_or_init(|| {

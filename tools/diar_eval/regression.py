@@ -12,6 +12,7 @@ import time
 from pathlib import Path
 
 from synth_meetings import DEFAULT_SEED, generate
+from metrics import parse_number
 from prepare_fleurs_speakers import digest, validate
 
 
@@ -34,19 +35,29 @@ def check_metrics(rows: dict, scenarios: list, baseline: dict | None = None) -> 
         try:
             der = float(row["DER"])
             count = int(row["speakers_hyp"])
-        except ValueError:
+        except (TypeError, ValueError):
             errors.append(f"{name}: отсутствуют метрики")
             continue
         if not math.isfinite(der):
             errors.append(f"{name}: DER не является числом")
         elif language == "en" and der > 0.15:
             errors.append(f"{name}: DER {der:.2%} > 15%")
-        elif speakers in (3, 4) and baseline and der > float(baseline[name]["DER"]) + 0.000001:
-            errors.append(f"{name}: DER {der:.2%} > baseline")
         if language == "ru" and speakers == 2 and count != 2:
             errors.append(f"{name}: обнаружено спикеров {count}, ожидалось 2")
-        if speakers in (3, 4) and baseline and abs(count - speakers) > abs(int(baseline[name]["speakers_hyp"]) - speakers):
-            errors.append(f"{name}: ошибка числа спикеров больше baseline")
+        if speakers in (3, 4) and baseline is not None:
+            base = baseline.get(name)
+            if base is None:
+                errors.append(f"{name}: нет записи в baseline")
+            else:
+                base_der = parse_number(base.get("DER"))
+                base_count = parse_number(base.get("speakers_hyp"))
+                if base_der is None or base_count is None:
+                    errors.append(f"{name}: в baseline нет DER или speakers_hyp")
+                else:
+                    if math.isfinite(der) and der > base_der + 0.000001:
+                        errors.append(f"{name}: DER {der:.2%} > baseline")
+                    if abs(count - speakers) > abs(int(base_count) - speakers):
+                        errors.append(f"{name}: ошибка числа спикеров больше baseline")
         print(f"{name}: DER={der:.2%}, speakers={count}")
     return errors
 

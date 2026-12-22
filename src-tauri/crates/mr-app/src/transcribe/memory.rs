@@ -13,13 +13,24 @@ const BASE_BYTES: u64 = 1280 * 1024 * 1024;
 const SHARE: f64 = 0.8;
 const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
 
-pub(crate) fn peak_bytes(duration_sec: f64, channels: usize) -> u64 {
+pub(crate) fn peak_bytes(duration_sec: f64, channels: usize, source_rate: u32) -> u64 {
     // Декодер держит все каналы файла (до `MAX_CHANNELS`), а диаризация —
     // ещё и AGC-копию каждого используемого канала (не больше двух).
-    let decoded = channels.clamp(1, mr_audio::decode::MAX_CHANNELS) as f64;
+    // 0 каналов = неизвестно: считаем стерео, предохранитель должен быть осторожным.
+    let decoded = if channels == 0 {
+        2.0
+    } else {
+        channels.clamp(1, mr_audio::decode::MAX_CHANNELS) as f64
+    };
     let copies = decoded + decoded.min(2.0);
     let samples = duration_sec.max(0.0) * 16_000.0 * 4.0 * copies;
-    BASE_BYTES.saturating_add(samples as u64)
+    // Пока идёт декодирование, каналы ещё в исходной частоте: это транзиент
+    // сверх уже посчитанных 16-кГц буферов.
+    let extra_rate = f64::from(source_rate.saturating_sub(16_000));
+    let decode_extra = duration_sec.max(0.0) * extra_rate * 4.0 * decoded;
+    BASE_BYTES
+        .saturating_add(samples as u64)
+        .saturating_add(decode_extra as u64)
 }
 
 pub(crate) fn fits(need: u64, available: u64) -> bool {
@@ -29,10 +40,10 @@ pub(crate) fn fits(need: u64, available: u64) -> bool {
 /// Защита от OOM до декодирования. При неизвестных метаданных пропускаем,
 /// опираясь на физический предел памяти. Возвращает метаданные, если они прочитаны.
 pub(crate) fn check(path: &Path) -> Result<Option<(f64, usize)>, String> {
-    let Some((duration, channels)) = mr_audio::decode::media_info(path) else {
+    let Some((duration, channels, rate)) = mr_audio::decode::media_info(path) else {
         return Ok(None);
     };
-    let need = peak_bytes(duration, channels);
+    let need = peak_bytes(duration, channels, rate);
     let available = available_bytes();
     log::debug!(
         target: "run",
@@ -79,22 +90,33 @@ mod tests {
     #[test]
     fn peak_counts_every_decoded_channel_and_agc_copy() {
         let unit = 3600.0 * 16_000.0 * 4.0;
-        let mono = peak_bytes(3600.0, 1);
-        let stereo = peak_bytes(3600.0, 2);
+        let mono = peak_bytes(3600.0, 1, 16_000);
+        let stereo = peak_bytes(3600.0, 2, 16_000);
         assert_eq!((stereo - mono) as f64, 2.0 * unit);
-        let six = peak_bytes(3600.0, 6);
+        let six = peak_bytes(3600.0, 6, 16_000);
         assert_eq!((six - mono) as f64, 6.0 * unit);
-        assert_eq!(peak_bytes(3600.0, 8) - six, (2.0 * unit) as u64);
-        assert_eq!(peak_bytes(3600.0, 64), peak_bytes(3600.0, 8));
-        assert_eq!(peak_bytes(0.0, 2), BASE_BYTES);
+        assert_eq!(peak_bytes(3600.0, 8, 16_000) - six, (2.0 * unit) as u64);
+        assert_eq!(
+            peak_bytes(3600.0, 64, 16_000),
+            peak_bytes(3600.0, 8, 16_000)
+        );
+        assert_eq!(peak_bytes(0.0, 2, 16_000), BASE_BYTES);
+        // Импорт 48 кГц: транзиент декодера втрое больше 16-кГц буфера.
+        assert_eq!(
+            peak_bytes(3600.0, 2, 48_000) - stereo,
+            (3600.0 * 32_000.0 * 4.0 * 2.0) as u64
+        );
     }
 
     #[test]
     fn refuses_only_when_available_memory_is_short() {
         assert!(fits(79, 100));
         assert!(!fits(81, 100));
-        assert!(fits(peak_bytes(3600.0, 2), 6 * 1024 * 1024 * 1024));
-        assert!(!fits(peak_bytes(10.0 * 3600.0, 2), 6 * 1024 * 1024 * 1024));
+        assert!(fits(peak_bytes(3600.0, 2, 16_000), 6 * 1024 * 1024 * 1024));
+        assert!(!fits(
+            peak_bytes(10.0 * 3600.0, 2, 16_000),
+            6 * 1024 * 1024 * 1024
+        ));
     }
 
     #[test]

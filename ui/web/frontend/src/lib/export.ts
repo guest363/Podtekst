@@ -170,7 +170,14 @@ const saveBinary = async (
       // SAFETY: буферы создаются локально через new Uint8Array, SharedArrayBuffer не используется.
       body: bytes.buffer as ArrayBuffer,
     })
-    if (res.ok) {
+    if (!res.ok) {
+      // HTTP 413 (>16 МБ) должен уйти в showSaveFilePicker / Blob ниже.
+      if (res.status !== 413) {
+        const data = await readJsonSafe<OkResponse & { error?: string }>(res).catch(() => null)
+        toast(`Ошибка сохранения: ${data?.error || `HTTP ${res.status}`}`, 'error')
+        return
+      }
+    } else {
       const data = await readJsonSafe<
         OkResponse & {
           path?: string
@@ -191,7 +198,7 @@ const saveBinary = async (
       }
     }
   } catch {
-    // В случае сбоя сети fallback ниже
+    // Сеть недоступна: fallback ниже
   }
 
   const win: Window & {

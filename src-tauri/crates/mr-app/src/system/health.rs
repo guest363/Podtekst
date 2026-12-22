@@ -170,7 +170,7 @@ pub(super) fn check_updates(snapshot: &Value) -> Outcome {
         .pointer("/update/skipped_version")
         .and_then(Value::as_str)
         .unwrap_or("");
-    if latest.is_empty() || !crate::http::update::version_is_newer(latest, current) {
+    if latest.is_empty() || !crate::version::version_is_newer(latest, current) {
         return Outcome::ok(format!("Установлена версия {current}; обновление: {mode}"));
     }
     if skipped == latest {

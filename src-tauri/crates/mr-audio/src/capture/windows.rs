@@ -224,16 +224,21 @@ fn capture_loop(
         let mut written: u64 = 0;
         let started = Instant::now();
         let mut io_error: Option<std::io::Error> = None;
+        let mut capture_error: Option<String> = None;
         let mut interleaved = Vec::new();
         let mut mono = Vec::new();
         let mut resampled = Vec::new();
         let silence = vec![0.0f32; out_rate.max(1) as usize];
 
-        while !stop.load(Ordering::Relaxed) && io_error.is_none() {
+        while !stop.load(Ordering::Relaxed) && io_error.is_none() && capture_error.is_none() {
             // Все пакеты, накопившиеся за последние 10 мс.
             loop {
-                let Ok(pkt) = capture.GetNextPacketSize() else {
-                    break;
+                let pkt = match capture.GetNextPacketSize() {
+                    Ok(pkt) => pkt,
+                    Err(e) => {
+                        capture_error = Some(format!("WASAPI GetNextPacketSize: {e}"));
+                        break;
+                    }
                 };
                 if pkt == 0 {
                     break;
@@ -241,10 +246,8 @@ fn capture_loop(
                 let mut data: *mut u8 = std::ptr::null_mut();
                 let mut frames = 0u32;
                 let mut flags = 0u32;
-                if capture
-                    .GetBuffer(&mut data, &mut frames, &mut flags, None, None)
-                    .is_err()
-                {
+                if let Err(e) = capture.GetBuffer(&mut data, &mut frames, &mut flags, None, None) {
+                    capture_error = Some(format!("WASAPI GetBuffer: {e}"));
                     break;
                 }
                 let silent = flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32 != 0;
@@ -275,7 +278,7 @@ fn capture_loop(
                 }
             }
             // Loopback молчит без воспроизведения — добираем тишину до реального времени.
-            if kind == StreamKind::System {
+            if kind == StreamKind::System && io_error.is_none() && capture_error.is_none() {
                 let expected = (started.elapsed().as_secs_f64() * f64::from(out_rate)) as u64;
                 let deficit = expected.saturating_sub(written);
                 if deficit > u64::from(out_rate) / 20 {
@@ -289,7 +292,9 @@ fn capture_loop(
                     }
                 }
             }
-            std::thread::sleep(Duration::from_millis(10));
+            if io_error.is_none() && capture_error.is_none() {
+                std::thread::sleep(Duration::from_millis(10));
+            }
         }
 
         if let Some(r) = resampler.as_mut() {
@@ -305,6 +310,9 @@ fn capture_loop(
         let _ = writer.flush();
         if let Some(e) = io_error {
             return Err(AudioError::Other(format!("ошибка диска: {e}")));
+        }
+        if let Some(e) = capture_error {
+            return Err(AudioError::Record(e));
         }
     }
     Ok(())

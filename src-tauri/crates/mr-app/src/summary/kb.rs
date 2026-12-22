@@ -13,15 +13,19 @@ use rusqlite::{params, Connection};
 use serde::Serialize;
 use serde_json::{json, Value};
 
-use super::backend::{BackendError, CancelToken, GenerateRequest};
+use super::backend::{CancelToken, GenerateRequest};
 use super::config;
 use super::pipeline::build_pair_scorer;
 use super::qa::{acquire_qa_slot, resolve_qa_model, QaBackend, QaSlotGuard};
 use super::sidecar;
+use super::stream;
 use super::ApiError;
 
 static KB_SYNC_LOCK: Mutex<()> = Mutex::new(());
-static KB_INDEXING: AtomicBool = AtomicBool::new(false);
+static KB_EMBED_LOCK: Mutex<()> = Mutex::new(());
+static KB_INDEX_ACTIVE: AtomicUsize = AtomicUsize::new(0);
+/// Фоновая доиндексация векторов: поиск не должен ждать ONNX-модель.
+static EMBEDDING_SYNC: AtomicBool = AtomicBool::new(false);
 static KB_INDEX_DONE: AtomicUsize = AtomicUsize::new(0);
 static KB_INDEX_TOTAL: AtomicUsize = AtomicUsize::new(0);
 
@@ -37,11 +41,19 @@ const MEDIA_EXTS: &[&str] = &[
 
 struct IndexingGuard;
 
+impl IndexingGuard {
+    fn new() -> Self {
+        KB_INDEX_ACTIVE.fetch_add(1, Ordering::SeqCst);
+        Self
+    }
+}
+
 impl Drop for IndexingGuard {
     fn drop(&mut self) {
-        KB_INDEXING.store(false, Ordering::SeqCst);
-        KB_INDEX_DONE.store(0, Ordering::Relaxed);
-        KB_INDEX_TOTAL.store(0, Ordering::Relaxed);
+        if KB_INDEX_ACTIVE.fetch_sub(1, Ordering::SeqCst) == 1 {
+            KB_INDEX_DONE.store(0, Ordering::Relaxed);
+            KB_INDEX_TOTAL.store(0, Ordering::Relaxed);
+        }
     }
 }
 
@@ -320,7 +332,7 @@ fn walk_transcripts(
             continue;
         };
         if meta.is_dir() {
-            if crate::http::media::inside_save_dir(&path) {
+            if crate::config::inside_save_dir(&path) {
                 walk_transcripts(root, &path, depth + 1, registry, out);
             }
             continue;
@@ -331,7 +343,7 @@ fn walk_transcripts(
         let Some(stem) = name.strip_suffix(".transcript.json") else {
             continue;
         };
-        if !crate::http::media::inside_save_dir(&path) {
+        if !crate::config::inside_save_dir(&path) {
             continue;
         }
         let parent = path.parent().unwrap_or(root);
@@ -466,11 +478,34 @@ fn format_summary_chunk(
 }
 
 pub fn sync_index(force: bool) -> Result<(usize, usize), ApiError> {
-    let _lock = KB_SYNC_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    KB_INDEXING.store(true, Ordering::SeqCst);
-    let _guard = IndexingGuard;
-
     let mut conn = open_db()?;
+    let (meetings, chunks, _) = sync_index_with_conn(&mut conn, force, true, true)?;
+    Ok((meetings, chunks))
+}
+
+/// `embed = false` оставляет векторы фоновой задаче, чтобы поиск не ждал ONNX;
+/// `wait = false` не встаёт в очередь за уже идущей текстовой синхронизацией.
+fn sync_index_with_conn(
+    conn: &mut Connection,
+    force: bool,
+    embed: bool,
+    wait: bool,
+) -> Result<(usize, usize, bool), ApiError> {
+    let lock = if wait {
+        KB_SYNC_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    } else {
+        match KB_SYNC_LOCK.try_lock() {
+            Ok(guard) => guard,
+            // Отравленный лок значит лишь панику держателя: данные целы, работаем дальше.
+            Err(std::sync::TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                let (meetings, chunks) = index_counts_from(conn)?;
+                return Ok((meetings, chunks, false));
+            }
+        }
+    };
+    let _guard = IndexingGuard::new();
+
     let scanned = scan_transcripts();
     let scanned_map: HashMap<&str, &ScannedMeeting> =
         scanned.iter().map(|m| (m.file.as_str(), m)).collect();
@@ -503,6 +538,7 @@ pub fn sync_index(force: bool) -> Result<(usize, usize), ApiError> {
         .transaction()
         .map_err(|_| ApiError::new(500, "kb_db_error", "Ошибка транзакции индекса."))?;
     let db_err = |_| ApiError::new(500, "kb_db_error", "Ошибка записи в индекс базы знаний.");
+    let mut changed = false;
 
     for old_path in existing.keys() {
         if !scanned_map.contains_key(old_path.as_str()) {
@@ -510,6 +546,7 @@ pub fn sync_index(force: bool) -> Result<(usize, usize), ApiError> {
                 .map_err(db_err)?;
             tx.execute("DELETE FROM meetings WHERE path = ?1", [old_path])
                 .map_err(db_err)?;
+            changed = true;
         }
     }
 
@@ -530,6 +567,7 @@ pub fn sync_index(force: bool) -> Result<(usize, usize), ApiError> {
         let Ok(transcript) = Transcript::from_json(&raw) else {
             continue;
         };
+        changed = true;
         let chunks = chunk_transcript(&transcript);
         tx.execute("DELETE FROM chunks WHERE meeting_path = ?1", [&item.file])
             .map_err(db_err)?;
@@ -594,9 +632,19 @@ pub fn sync_index(force: bool) -> Result<(usize, usize), ApiError> {
 
     tx.commit()
         .map_err(|_| ApiError::new(500, "kb_db_error", "Не удалось сохранить индекс."))?;
+    // Отпускаем текстовый лок до ONNX-расчёта; порядок захвата всегда KB_EMBED_LOCK -> KB_SYNC_LOCK.
+    drop(lock);
 
-    backfill_embeddings(&mut conn)?;
+    if embed {
+        let _embed_lock = KB_EMBED_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        backfill_embeddings(conn)?;
+    }
 
+    let (meetings, chunks) = index_counts_from(conn)?;
+    Ok((meetings, chunks, changed))
+}
+
+fn index_counts_from(conn: &Connection) -> Result<(usize, usize), ApiError> {
     let indexed_meetings: i64 = conn
         .query_row("SELECT COUNT(*) FROM meetings", [], |r| r.get(0))
         .unwrap_or(0);
@@ -604,6 +652,84 @@ pub fn sync_index(force: bool) -> Result<(usize, usize), ApiError> {
         .query_row("SELECT COUNT(*) FROM chunks", [], |r| r.get(0))
         .unwrap_or(0);
     Ok((indexed_meetings as usize, total_chunks as usize))
+}
+
+fn needs_embedding_backfill(conn: &Connection) -> bool {
+    let Some(fp) = KbEmbedder::fingerprint() else {
+        return false;
+    };
+    let total_chunks: i64 = conn
+        .query_row("SELECT COUNT(*) FROM chunks", [], |r| r.get(0))
+        .unwrap_or(0);
+    if total_chunks == 0 {
+        return false;
+    }
+    if read_meta(conn, "embedder_fp").as_deref() != Some(fp.as_str()) {
+        return true;
+    }
+    let Some(dim) = read_meta(conn, "embedder_dim")
+        .and_then(|s| s.parse::<usize>().ok())
+        .filter(|&d| d > 0)
+    else {
+        return true;
+    };
+    conn.query_row(
+        "SELECT EXISTS(
+             SELECT 1 FROM chunks
+             WHERE embedding IS NULL
+                OR (
+                    CASE
+                        WHEN substr(embedding, 1, 4) = X'46313601' THEN
+                            CASE WHEN length(embedding) > 4 AND (length(embedding) - 4) % 2 = 0
+                                 THEN (length(embedding) - 4) / 2
+                                 ELSE 0 END
+                        ELSE
+                            CASE WHEN length(embedding) > 0 AND length(embedding) % 4 = 0
+                                 THEN length(embedding) / 4
+                                 ELSE 0 END
+                    END
+                ) != ?1
+         )",
+        params![dim as i64],
+        |r| r.get::<_, i64>(0),
+    )
+    .map(|v| v != 0)
+    .unwrap_or(true)
+}
+
+/// Доиндексация векторов в фоне: один прогон за раз, без блокировки текстовой синхронизации.
+fn schedule_embedding_backfill() {
+    if !KbEmbedder::is_available() {
+        return;
+    }
+    if EMBEDDING_SYNC.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    struct SyncGuard;
+    impl Drop for SyncGuard {
+        fn drop(&mut self) {
+            EMBEDDING_SYNC.store(false, Ordering::SeqCst);
+        }
+    }
+    let sync = SyncGuard;
+    let spawn = std::thread::Builder::new()
+        .name("kb-embed-backfill".into())
+        .spawn(move || {
+            let _sync = sync;
+            let result = (|| -> Result<(), ApiError> {
+                let _lock = KB_EMBED_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+                let _guard = IndexingGuard::new();
+                let mut conn = open_db()?;
+                backfill_embeddings(&mut conn)
+            })();
+            if let Err(error) = result {
+                log::warn!(target: "kb", code = error.code; "ev=kb.backfill_failed");
+            }
+        });
+    if let Err(error) = spawn {
+        // При ошибке spawn замыкание уже сброшено и SyncGuard вернул EMBEDDING_SYNC в false.
+        log::warn!(target: "kb", "ev=kb.backfill_spawn_failed error={error}");
+    }
 }
 
 pub(crate) fn encode_vec(v: &[f32]) -> Vec<u8> {
@@ -892,16 +1018,22 @@ fn backfill_embeddings(conn: &mut Connection) -> Result<(), ApiError> {
             return Ok(());
         };
         if cached_fp.as_deref() != Some(fp.as_str()) {
-            // Смена модели эмбеддера: старые векторы той же размерности
-            // нельзя смешивать с новыми — пересчитываем все фрагменты.
-            conn.execute("UPDATE chunks SET embedding = NULL", [])
-                .map_err(|_| {
-                    ApiError::new(500, "kb_db_error", "Ошибка сброса векторов индекса.")
-                })?;
-            write_embedder_meta(conn, &fp, active_dim)?;
+            {
+                let _sync_lock = KB_SYNC_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+                // Смена модели эмбеддера: старые векторы той же размерности
+                // нельзя смешивать с новыми — пересчитываем все фрагменты.
+                conn.execute("UPDATE chunks SET embedding = NULL", [])
+                    .map_err(|_| {
+                        ApiError::new(500, "kb_db_error", "Ошибка сброса векторов индекса.")
+                    })?;
+                write_embedder_meta(conn, &fp, active_dim)?;
+            }
             pending_chunks_for_dim(conn, None)?
         } else {
-            write_embedder_meta(conn, &fp, active_dim)?;
+            {
+                let _sync_lock = KB_SYNC_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+                write_embedder_meta(conn, &fp, active_dim)?;
+            }
             pending_chunks_for_dim(conn, Some(active_dim))?
         }
     };
@@ -929,6 +1061,8 @@ fn write_chunk_embeddings(
         let Ok(vecs) = embedder.embed_documents(&texts) else {
             break;
         };
+        // Лок берём только на короткую запись в SQLite, не на время расчёта ONNX-векторов.
+        let _sync_lock = KB_SYNC_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         if !meta_written {
             if let (Some(fp), Some(dim)) = (fp, vecs.first().map(Vec::len).filter(|&d| d > 0)) {
                 write_embedder_meta(conn, fp, dim)?;
@@ -936,11 +1070,11 @@ fn write_chunk_embeddings(
             }
         }
         let tx = conn.transaction().map_err(db_err)?;
-        for ((id, _), vec) in batch.iter().zip(vecs) {
+        for ((id, text), vec) in batch.iter().zip(vecs) {
             let blob = encode_vec(&vec);
             tx.execute(
-                "UPDATE chunks SET embedding = ?1 WHERE id = ?2",
-                params![blob, id],
+                "UPDATE chunks SET embedding = ?1 WHERE id = ?2 AND text = ?3",
+                params![blob, *id, text.as_str()],
             )
             .map_err(db_err)?;
         }
@@ -974,7 +1108,7 @@ pub fn status() -> Result<Value, ApiError> {
         "vectors_ready": vectors_count > 0 && embedder_ready,
         "embedder_ready": embedder_ready,
         "vector_chunks": vectors_count as usize,
-        "indexing": KB_INDEXING.load(Ordering::SeqCst),
+        "indexing": KB_INDEX_ACTIVE.load(Ordering::SeqCst) > 0,
         "index_done": KB_INDEX_DONE.load(Ordering::SeqCst),
         "index_total": KB_INDEX_TOTAL.load(Ordering::SeqCst),
     }))
@@ -1247,75 +1381,124 @@ fn query_vector(
     date_from: Option<&str>,
 ) -> Result<Vec<KbSearchResult>, ApiError> {
     let date_min = date_from.unwrap_or("");
-    let mut stmt = conn
-        .prepare(
-            "SELECT c.id, c.meeting_path, m.title, m.date,
-                    c.turn_start, c.turn_end, c.time_start, c.time_end,
-                    c.speakers_json, c.text, c.embedding
-             FROM chunks c
-             JOIN meetings m ON m.path = c.meeting_path
-             WHERE c.embedding IS NOT NULL AND (?1 = '' OR m.date >= ?1)",
-        )
-        .map_err(|_| ApiError::new(500, "kb_db_error", "Ошибка векторного поиска."))?;
+    let db_err = |_| ApiError::new(500, "kb_db_error", "Ошибка векторного поиска.");
+    // Одна отложенная транзакция удерживает общий снимок между двумя проходами.
+    let tx = conn.unchecked_transaction().map_err(db_err)?;
+    let mut scored: Vec<(f32, i64)> = Vec::new();
+    {
+        // Первый проход: только вектор и поля фильтра. Полные строки (текст,
+        // заголовки) читаются лишь для отобранной верхушки.
+        let mut stmt = tx
+            .prepare(
+                "SELECT c.id, c.speakers_json, c.embedding
+                 FROM chunks c
+                 JOIN meetings m ON m.path = c.meeting_path
+                 WHERE c.embedding IS NOT NULL AND (?1 = '' OR m.date >= ?1)",
+            )
+            .map_err(db_err)?;
 
-    let iter = stmt
-        .query_map(params![date_min], |row| {
-            let speakers_json: String = row.get(8)?;
-            let speakers: Vec<String> = serde_json::from_str(&speakers_json).unwrap_or_default();
-            let blob: Vec<u8> = row.get(10)?;
-            let turn_start = row.get::<_, i64>(4)?.max(0) as usize;
-            let time_start: f64 = row.get(6)?;
-            Ok((
-                KbSearchResult {
-                    id: row.get(0)?,
-                    file: row.get(1)?,
-                    title: row.get(2)?,
-                    date: row.get(3)?,
-                    turn_start,
-                    turn_end: row.get::<_, i64>(5)?.max(0) as usize,
-                    time_start,
-                    time_end: row.get(7)?,
-                    matched_turn: turn_start,
-                    matched_time: time_start,
-                    speakers,
-                    text: row.get(9)?,
-                    bm25_score: 0.0,
-                    vector_score: None,
-                    rerank_score: None,
-                    score: 0.0,
-                },
-                blob,
-            ))
-        })
-        .map_err(|_| ApiError::new(500, "kb_db_error", "Ошибка векторного поиска."))?;
+        let iter = stmt
+            .query_map(params![date_min], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, Vec<u8>>(2)?,
+                ))
+            })
+            .map_err(db_err)?;
 
-    let mut out = Vec::new();
-    for (mut item, blob) in iter.flatten() {
-        if let Some(spk) = speaker_filter {
-            if !item.speakers.iter().any(|s| s.trim().to_lowercase() == spk) {
+        for (id, speakers_json, blob) in iter.flatten() {
+            if let Some(spk) = speaker_filter {
+                let speakers: Vec<String> =
+                    serde_json::from_str(&speakers_json).unwrap_or_default();
+                if !speakers.iter().any(|s| s.trim().to_lowercase() == spk) {
+                    continue;
+                }
+            }
+            let Some(vec) = decode_vec(&blob) else {
+                continue;
+            };
+            if vec.len() != query_vec.len() {
                 continue;
             }
+            let sim = dot_product(query_vec, &vec).clamp(0.0, 1.0);
+            if sim <= 0.0 {
+                continue;
+            }
+            scored.push((sim, id));
         }
-        let Some(vec) = decode_vec(&blob) else {
-            continue;
-        };
-        if vec.len() != query_vec.len() {
-            continue;
-        }
-        let sim = dot_product(query_vec, &vec).clamp(0.0, 1.0);
-        if sim <= 0.0 {
-            continue;
-        }
-        item.vector_score = Some(sim);
-        item.score = sim;
-        out.push(item);
     }
-    out.sort_by(|a, b| b.score.total_cmp(&a.score));
-    out.truncate(64);
+    scored.sort_by(|a, b| b.0.total_cmp(&a.0));
+    scored.truncate(64);
+
+    let mut out = Vec::with_capacity(scored.len());
+    if !scored.is_empty() {
+        let mut stmt = tx
+            .prepare(
+                "SELECT c.id, c.meeting_path, m.title, m.date,
+                        c.turn_start, c.turn_end, c.time_start, c.time_end,
+                        c.speakers_json, c.text
+                 FROM chunks c
+                 JOIN meetings m ON m.path = c.meeting_path
+                 WHERE c.id = ?1",
+            )
+            .map_err(db_err)?;
+        for (sim, id) in scored {
+            let Some(mut item) = chunk_by_id(&mut stmt, id)? else {
+                continue;
+            };
+            item.vector_score = Some(sim);
+            item.score = sim;
+            out.push(item);
+        }
+    }
+    tx.commit().map_err(db_err)?;
     Ok(out)
 }
 
+fn chunk_by_id(
+    stmt: &mut rusqlite::Statement<'_>,
+    id: i64,
+) -> Result<Option<KbSearchResult>, ApiError> {
+    let db_err = |_| ApiError::new(500, "kb_db_error", "Ошибка векторного поиска.");
+    let mut rows = stmt
+        .query_map(params![id], |row| {
+            let speakers_json: String = row.get(8)?;
+            let speakers: Vec<String> = serde_json::from_str(&speakers_json).unwrap_or_default();
+            let turn_start = row.get::<_, i64>(4)?.max(0) as usize;
+            let time_start: f64 = row.get(6)?;
+            Ok(KbSearchResult {
+                id: row.get(0)?,
+                file: row.get(1)?,
+                title: row.get(2)?,
+                date: row.get(3)?,
+                turn_start,
+                turn_end: row.get::<_, i64>(5)?.max(0) as usize,
+                time_start,
+                time_end: row.get(7)?,
+                matched_turn: turn_start,
+                matched_time: time_start,
+                speakers,
+                text: row.get(9)?,
+                bm25_score: 0.0,
+                vector_score: None,
+                rerank_score: None,
+                score: 0.0,
+            })
+        })
+        .map_err(db_err)?;
+    let item = rows.next().transpose().map_err(db_err)?;
+    Ok(item)
+}
+
 pub fn search(input: &KbSearchInput) -> Result<KbSearchResponse, ApiError> {
+    search_inner(input, true)
+}
+
+fn search_inner(
+    input: &KbSearchInput,
+    schedule_backfill: bool,
+) -> Result<KbSearchResponse, ApiError> {
     if input.query.trim().is_empty() {
         let conn = open_db().ok();
         let total_chunks: i64 = conn
@@ -1348,8 +1531,14 @@ pub fn search(input: &KbSearchInput) -> Result<KbSearchResponse, ApiError> {
             results: Vec::new(),
         });
     }
-    let (_, total_chunks) = sync_index(false)?;
-    let conn = open_db()?;
+    let mut conn = open_db()?;
+    let (_, total_chunks, changed) = sync_index_with_conn(&mut conn, false, false, false)?;
+    if schedule_backfill
+        && KbEmbedder::is_available()
+        && (changed || needs_embedding_backfill(&conn))
+    {
+        schedule_embedding_backfill();
+    }
     let vectors_count: i64 = conn
         .query_row(
             "SELECT COUNT(*) FROM chunks WHERE embedding IS NOT NULL",
@@ -1574,10 +1763,7 @@ fn fmt_clock(sec: f64) -> String {
     }
 }
 
-pub fn stream_ask(prepared: PreparedKbAsk, emit: impl FnMut(KbEvent) -> bool) {
-    let emit_cell = std::cell::RefCell::new(emit);
-    let send = |ev: KbEvent| (emit_cell.borrow_mut())(ev);
-
+pub fn stream_ask(prepared: PreparedKbAsk, mut send: impl FnMut(KbEvent) -> bool) {
     if !send(KbEvent::Stage {
         phase: "retrieve",
         pct: None,
@@ -1587,13 +1773,17 @@ pub fn stream_ask(prepared: PreparedKbAsk, emit: impl FnMut(KbEvent) -> bool) {
         return;
     }
 
-    let search_res = match search(&KbSearchInput {
-        query: prepared.query.clone(),
-        strategy: prepared.strategy.clone(),
-        speaker: prepared.speaker.clone(),
-        date_from: prepared.date_from.clone(),
-        limit: prepared.limit,
-    }) {
+    // Не запускаем фоновую доиндексацию ONNX, пока слот генерации держит llama-server.
+    let search_res = match search_inner(
+        &KbSearchInput {
+            query: prepared.query.clone(),
+            strategy: prepared.strategy.clone(),
+            speaker: prepared.speaker.clone(),
+            date_from: prepared.date_from.clone(),
+            limit: prepared.limit,
+        },
+        false,
+    ) {
         Ok(res) => res,
         Err(err) => {
             let _ = send(KbEvent::Error {
@@ -1720,83 +1910,25 @@ pub fn stream_ask(prepared: PreparedKbAsk, emit: impl FnMut(KbEvent) -> bool) {
         grammar: None,
     };
 
-    let cancel_prefill = prepared.cancel.clone();
-    let mut last_pct: u8 = 0;
-    let mut on_prefill = |processed: u64, total: u64| {
-        if cancel_prefill.is_cancelled() {
-            return;
-        }
-        let pct = ((processed.saturating_mul(100)) / total.max(1)).min(99) as u8;
-        if pct > last_pct {
-            last_pct = pct;
-            if !send(KbEvent::Stage {
-                phase: "prefill",
-                pct: Some(pct),
-                label: format!("Читаю контекст… {pct}%"),
-            }) {
-                cancel_prefill.cancel();
-            }
-        }
+    let mut on_event = |ev: stream::StreamEvent| match ev {
+        stream::StreamEvent::Stage { pct, label } => send(KbEvent::Stage {
+            phase: "prefill",
+            pct: Some(pct),
+            label,
+        }),
+        stream::StreamEvent::Delta(text) => send(KbEvent::Delta(text)),
+        stream::StreamEvent::Error { code, error } => send(KbEvent::Error { code, error }),
     };
-
-    let cancel = prepared.cancel.clone();
-    let mut in_think = false;
-    let mut think_buf = String::new();
-    let mut on_delta = |chunk: &str| {
-        if cancel.is_cancelled() {
-            return;
-        }
-        if !in_think && think_buf.is_empty() && chunk.contains("<think>") {
-            in_think = true;
-        }
-        if in_think {
-            think_buf.push_str(chunk);
-            if let Some((_, rest)) = think_buf.split_once("</think>") {
-                let tail = rest.trim_start().to_string();
-                in_think = false;
-                think_buf.clear();
-                if !tail.is_empty() && !send(KbEvent::Delta(tail)) {
-                    cancel.cancel();
-                }
-            }
-            return;
-        }
-        if !send(KbEvent::Delta(chunk.to_string())) {
-            cancel.cancel();
-        }
-    };
-
-    match backend.generate_streaming(&req, &prepared.cancel, &mut on_prefill, &mut on_delta) {
-        Ok(text) => {
-            let cited_chunks: Vec<usize> = extract_citations(&text, used_results.len() + 1)
-                .into_iter()
-                .filter(|&i| i >= 1)
-                .collect();
-            let clean = strip_citation_markers(&text);
-            let _ = send(KbEvent::Done {
-                text: clean,
-                cited_chunks,
-            });
-        }
-        Err(BackendError::Cancelled) => {
-            sidecar::kill_current();
-            let _ = send(KbEvent::Error {
-                code: "cancelled",
-                error: "Генерация остановлена.".to_string(),
-            });
-        }
-        Err(BackendError::Oom) => {
-            let _ = send(KbEvent::Error {
-                code: "low_memory",
-                error: "Не хватило памяти для ответа модели.".to_string(),
-            });
-        }
-        Err(err) => {
-            let _ = send(KbEvent::Error {
-                code: "model_error",
-                error: format!("Не удалось получить ответ модели ({err:?})."),
-            });
-        }
+    if let Some(text) = stream::generate(&mut backend, &req, &prepared.cancel, &mut on_event) {
+        let cited_chunks: Vec<usize> = extract_citations(&text, used_results.len() + 1)
+            .into_iter()
+            .filter(|&i| i >= 1)
+            .collect();
+        let clean = strip_citation_markers(&text);
+        let _ = send(KbEvent::Done {
+            text: clean,
+            cited_chunks,
+        });
     }
     backend.shutdown();
 }
@@ -1933,13 +2065,16 @@ mod tests {
             .unwrap();
         assert_eq!(decode_vec(&fixed_blob).unwrap().len(), 16);
 
-        let hit = search(&KbSearchInput {
-            query: "квоту кластера".to_string(),
-            strategy: "hybrid".to_string(),
-            speaker: None,
-            date_from: None,
-            limit: 5,
-        })
+        let hit = search_inner(
+            &KbSearchInput {
+                query: "квоту кластера".to_string(),
+                strategy: "hybrid".to_string(),
+                speaker: None,
+                date_from: None,
+                limit: 5,
+            },
+            false,
+        )
         .unwrap();
         assert!(hit
             .results
@@ -1950,5 +2085,63 @@ mod tests {
         std::fs::remove_file(rec.join("sync-meeting.summary.json")).unwrap();
         let (_, chunks_after) = sync_index(false).expect("переиндексация после удаления summary");
         assert_eq!(chunks_after, 1);
+    }
+
+    #[test]
+    fn text_sync_skips_on_sync_lock_and_runs_during_embed_lock() {
+        let (mut env, rec) = crate::TempDataDir::new("kb-sync-locks").with_save_dir("rec");
+        env.set_var("MR_SUMMARY_FAKE_BACKEND", "1");
+
+        let tr1 = serde_json::json!({
+            "meta": {"speakers": ["Спикер 1"]},
+            "utterances": [
+                {"start": 0.0, "end": 2.0, "speaker": "Спикер 1", "text": "Первая встреча по бюджету."}
+            ]
+        });
+        std::fs::write(
+            rec.join("m1.transcript.json"),
+            serde_json::to_vec(&tr1).unwrap(),
+        )
+        .unwrap();
+
+        let mut conn = open_db().unwrap();
+        {
+            let _busy = KB_SYNC_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let (meetings, chunks, changed) =
+                sync_index_with_conn(&mut conn, false, false, false).unwrap();
+            assert_eq!((meetings, chunks, changed), (0, 0, false));
+        }
+
+        {
+            let _embed_busy = KB_EMBED_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let (meetings, chunks, changed) =
+                sync_index_with_conn(&mut conn, false, false, false).unwrap();
+            assert_eq!((meetings, chunks, changed), (1, 1, true));
+        }
+
+        assert!(needs_embedding_backfill(&conn));
+        assert!(!EMBEDDING_SYNC.load(Ordering::SeqCst));
+        let _ = search_inner(
+            &KbSearchInput {
+                query: "бюджету".to_string(),
+                strategy: "bm25".to_string(),
+                speaker: None,
+                date_from: None,
+                limit: 5,
+            },
+            false,
+        )
+        .unwrap();
+        assert!(!EMBEDDING_SYNC.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn schedule_embedding_backfill_is_single_flight() {
+        let mut env = crate::TempDataDir::new("kb-single-flight");
+        env.set_var("MR_SUMMARY_FAKE_BACKEND", "1");
+        let prev = EMBEDDING_SYNC.swap(true, Ordering::SeqCst);
+        schedule_embedding_backfill();
+        assert!(EMBEDDING_SYNC.load(Ordering::SeqCst));
+        EMBEDDING_SYNC.store(prev, Ordering::SeqCst);
     }
 }

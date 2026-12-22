@@ -77,13 +77,17 @@ struct ConfigGuard {
 
 impl ConfigGuard {
     fn apply(data_dir: &Path, hotwords: &[String], ctc_enabled: bool) -> Result<Self, String> {
-        for marker in ["people.json", "voiceprints.json"] {
-            if data_dir.join(marker).is_file() {
-                return Err(format!(
-                    "{}: это живой профиль приложения; укажите отдельный --data-dir",
-                    data_dir.display()
-                ));
-            }
+        if let Some(marker) = live_profile_marker(data_dir).map_err(|error| {
+            format!(
+                "{}: не удалось проверить профиль: {error}",
+                data_dir.display()
+            )
+        })? {
+            return Err(format!(
+                "{}: это живой профиль приложения (найден {}); укажите отдельный --data-dir",
+                data_dir.display(),
+                marker.file_name().unwrap_or_default().to_string_lossy()
+            ));
         }
         std::fs::create_dir_all(data_dir).map_err(|error| error.to_string())?;
         let path = data_dir.join("config.json");
@@ -123,10 +127,42 @@ impl Drop for ConfigGuard {
     }
 }
 
+fn live_profile_marker(data_dir: &Path) -> std::io::Result<Option<PathBuf>> {
+    for marker in ["people.json", "voiceprints.json"] {
+        let path = data_dir.join(marker);
+        if path.is_file() {
+            return Ok(Some(path));
+        }
+    }
+    let packs = data_dir.join("packs");
+    match std::fs::read_dir(packs) {
+        Ok(entries) => {
+            for entry in entries {
+                let entry = entry?;
+                for marker in ["people.json", "voiceprints.json"] {
+                    let path = entry.path().join(marker);
+                    if path.is_file() {
+                        return Ok(Some(path));
+                    }
+                }
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+    Ok(None)
+}
+
 fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
     let temporary = path.with_extension(format!("tmp-{}", std::process::id()));
-    std::fs::write(&temporary, bytes).map_err(|error| error.to_string())?;
-    std::fs::rename(&temporary, path).map_err(|error| error.to_string())
+    let written =
+        std::fs::write(&temporary, bytes).and_then(|()| std::fs::rename(&temporary, path));
+    if let Err(error) = written {
+        // Ошибка rename не должна оставлять в каталоге временный файл.
+        let _ = std::fs::remove_file(&temporary);
+        return Err(error.to_string());
+    }
+    Ok(())
 }
 
 pub fn default_app() -> PathBuf {
@@ -443,10 +479,41 @@ mod tests {
     }
 
     #[test]
+    fn write_atomic_cleans_up_tmp_on_failure() {
+        let directory = temp_dir("atomic");
+        std::fs::create_dir_all(&directory).unwrap();
+        let target = directory.join("config.json");
+        // Каталог на месте файла заставляет rename упасть.
+        std::fs::create_dir_all(&target).unwrap();
+        assert!(write_atomic(&target, b"[]").is_err());
+        let leftovers: Vec<_> = std::fs::read_dir(&directory)
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.file_name())
+            .collect();
+        assert_eq!(
+            leftovers,
+            vec![std::ffi::OsString::from("config.json")],
+            "ошибка rename не должна оставлять tmp"
+        );
+        let _ = std::fs::remove_dir_all(directory);
+    }
+
+    #[test]
     fn refuses_live_profile_data_dir() {
         let directory = temp_dir("live");
         std::fs::create_dir_all(&directory).unwrap();
         std::fs::write(directory.join("people.json"), b"{}").unwrap();
+        assert!(ConfigGuard::apply(&directory, &[], true).is_err());
+        let _ = std::fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn refuses_live_profile_in_pack_dir() {
+        let directory = temp_dir("live-pack");
+        let pack = directory.join("packs").join("default");
+        std::fs::create_dir_all(&pack).unwrap();
+        std::fs::write(pack.join("voiceprints.json"), b"{}").unwrap();
         assert!(ConfigGuard::apply(&directory, &[], true).is_err());
         let _ = std::fs::remove_dir_all(directory);
     }

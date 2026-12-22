@@ -12,6 +12,7 @@ use std::path::Path;
 use tokenizers::{DecodeOptions, Tokenizer};
 
 use super::accel::{detected_accel, ExecutionProviderKind, SessionProfile};
+use super::argmax;
 use super::features::whisper_mel;
 use super::onnx_patch::patch_matmul_u8_to_s8;
 use super::session::{outputs_are_finite, NamedTensors, OrtSession};
@@ -136,8 +137,15 @@ impl Whisper {
                     .unwrap_or_else(|_| Err("Whisper: загрузка декодера упала".to_string())),
             )
         });
-        let enc = enc?;
+        let mut enc = enc?;
         let dec = dec?;
+        // Кандидат на CUDA мог откатиться на CPU внутри load_with_probe: там патч
+        // MatMulInteger не применялся, поэтому перезагружаем энкодер из патченных байтов.
+        // Старую сессию отпускаем до загрузки новой: иначе на пике живут две.
+        if cuda_candidate && enc.provider() == ExecutionProviderKind::Cpu {
+            drop(enc);
+            enc = load_cpu_patched(&enc_path, enc_threads, patch_matmul_u8_to_s8)?;
+        }
         let enc_input = pick(
             &enc.input_names,
             &["input_features", "audio_features", "mel"],
@@ -217,10 +225,6 @@ impl Whisper {
 
     pub fn last_stats(&self) -> WhisperStats {
         self.last_stats
-    }
-
-    pub fn provider(&self) -> ExecutionProviderKind {
-        self.enc.provider()
     }
 
     pub fn transcribe_segment(
@@ -580,16 +584,6 @@ fn pick(names: &[String], cands: &[&str]) -> Result<String, String> {
         .map(|s| s.to_string())
         .or_else(|| names.first().cloned())
         .ok_or_else(|| "у модели нет входов".to_string())
-}
-
-fn argmax(v: &[f32]) -> usize {
-    let mut best = 0;
-    for (i, &x) in v.iter().enumerate().skip(1) {
-        if x > v[best] {
-            best = i;
-        }
-    }
-    best
 }
 
 /// GPT-2 byte-level BPE (как в Whisper): кодек `token ↔ id`, слияния и спецтокены `<|...|>`.

@@ -8,7 +8,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from run_batch import _run_record, _save_dev_run, run_batch
+from run_batch import _DevLogIndex, _run_process, _run_record, _save_dev_run, run_batch
 
 
 def _write_dev_run(runs: Path, name: str, audio: Path, audio_bytes: bytes = b"audio") -> tuple[Path, Path]:
@@ -166,6 +166,50 @@ class RunPreservationTest(unittest.TestCase):
             self.assertEqual(first, second)
             self.assertTrue((second / "manifest.json").is_file())
             self.assertTrue((second / "extra.json").is_file())
+
+    def test_dev_log_index_survives_new_logs(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            audio = root / "input.wav"
+            audio.write_bytes(b"audio")
+            runs = root / "runs"
+            _write_dev_run(runs, "run-a", audio)
+            dev = root / "dev"
+            dev.mkdir()
+            (dev / "dev-1.log").write_text("start run=run-a stage=run\n", encoding="utf-8")
+            index = _DevLogIndex(runs)
+            saved = _save_dev_run(runs, set(), audio, root / "saved", index)
+            self.assertTrue((saved / "events-0.log").is_file())
+            (dev / "dev-2.log").write_text('{"run": "run-a"}\n', encoding="utf-8")
+            saved = _save_dev_run(runs, set(), audio, root / "saved-2", index)
+            self.assertEqual(
+                sorted(path.name for path in saved.glob("events-*.log")),
+                ["events-0.log", "events-1.log"],
+            )
+
+    def test_interrupt_terminates_child_in_its_own_session(self):
+        class FakeProcess:
+            def __init__(self):
+                self.terminated = False
+                self.returncode = None
+
+            def communicate(self, timeout=None):
+                if not self.terminated:
+                    raise KeyboardInterrupt
+                self.returncode = -9
+                return "", ""
+
+            def poll(self):
+                return self.returncode
+
+        process = FakeProcess()
+        with patch("run_batch.subprocess.Popen", return_value=process), patch(
+            "run_batch._terminate",
+            lambda target: setattr(target, "terminated", True),
+        ):
+            with self.assertRaises(KeyboardInterrupt):
+                _run_process(["app"], 10.0, None)
+        self.assertTrue(process.terminated)
 
     def test_existing_metrics_are_rejected_before_any_output_is_replaced(self):
         with tempfile.TemporaryDirectory() as directory:

@@ -152,11 +152,12 @@ def resolve_turns(case: dict, tags: dict[str, list[int]], offset: int = 0) -> di
     return case
 
 
-def compose(case: dict) -> dict:
+def compose(case: dict, corpus: Path | None = None) -> dict:
+    corpus = corpus or CORPUS
     closing_tags = collect_tags(case, "closing")
     dialogue, speakers, expect, offset = [], [], {kind: [] for kind in (*KINDS, "traps")}, 0
     for part_id in case["compose"]:
-        part = load_case(CORPUS / f"{part_id}.json")
+        part = load_case(corpus / f"{part_id}.json", corpus)
         dialogue += list(part["dialogue"])
         speakers += [name for name in part["speakers"] if name not in speakers]
         for kind, entries in part["expect"].items():
@@ -171,11 +172,12 @@ def compose(case: dict) -> dict:
     return {**case, "dialogue": dialogue, "speakers": speakers, "expect": expect}
 
 
-def load_case(path: Path) -> dict:
+def load_case(path: Path, corpus: Path | None = None) -> dict:
+    corpus = corpus or CORPUS
     case = json.loads(path.read_text(encoding="utf-8"))
     case["id"] = path.stem
     if case.get("compose"):
-        return prepare(compose(case))
+        return prepare(compose(case, corpus))
     return prepare(resolve_turns(case, collect_tags(case, "dialogue")))
 
 
@@ -450,9 +452,10 @@ def compare(totals: dict, results: dict, baseline: dict, passes: int) -> tuple[l
     return lines, regressions
 
 
-def corpus_sha256() -> str:
+def corpus_sha256(corpus: Path | None = None) -> str:
+    corpus = corpus or CORPUS
     digest = hashlib.sha256()
-    for path in sorted(CORPUS.glob("*.json")):
+    for path in sorted(corpus.glob("*.json")):
         digest.update(path.name.encode("utf-8"))
         digest.update(path.read_bytes().replace(b"\r\n", b"\n"))
     return digest.hexdigest()
@@ -651,8 +654,17 @@ def rescore(cases: list[dict], runs: list[Path]) -> list[dict[str, dict]]:
             rows = {}
             for case in cases:
                 path = recordings / f"{case['id']}.summary.json"
-                if path.is_file():
-                    rows[case["id"]] = assess(case, json.loads(path.read_text(encoding="utf-8")), None)
+                if not path.is_file():
+                    continue
+                artifact = json.loads(path.read_text(encoding="utf-8"))
+                preset = (artifact.get("preset") or {}).get("id")
+                if preset != case["preset"]:
+                    print(
+                        f"{case['id']}: пропущен, preset {preset!r} != {case['preset']!r}",
+                        file=sys.stderr,
+                    )
+                    continue
+                rows[case["id"]] = assess(case, artifact, None)
             if rows:
                 passes.append(rows)
     return passes
@@ -745,10 +757,12 @@ def main() -> int:
     matrix = None if args.score else matrix_module()
     only = {name.strip() for name in args.only.split(",") if name.strip()}
     corpus_dir = args.corpus_dir.resolve()
+    if args.update_baseline and (only or corpus_dir != CORPUS.resolve()):
+        parser.error("--update-baseline недоступен с --only или другим --corpus-dir")
     paths = [path for path in sorted(corpus_dir.glob("*.json")) if not only or path.stem in only]
     if not paths:
         parser.error("нет кейсов для прогона")
-    cases = [load_case(path) for path in paths]
+    cases = [load_case(path, corpus_dir) for path in paths]
     errors = [error for case in cases for error in validate_case(case)]
     if errors:
         print("\n".join(errors), file=sys.stderr)
@@ -772,7 +786,7 @@ def main() -> int:
         sum(p["tail_found"] for p in row["passes"]) / len(row["passes"])
         for row in results.values()
     )
-    digest = corpus_sha256()
+    digest = corpus_sha256(corpus_dir)
     for case_id, row in results.items():
         describe(case_id, row)
         if args.score:
@@ -804,7 +818,7 @@ def main() -> int:
         write_baseline(results, totals, noise, digest, len(passes), reranker)
         print(f"baseline обновлён: {BASELINE}")
         return 0
-    if only or corpus_dir != CORPUS or not BASELINE.is_file():
+    if only or corpus_dir != CORPUS.resolve() or not BASELINE.is_file():
         return 0
     baseline = json.loads(BASELINE.read_text(encoding="utf-8"))
     detail = sorted({row["detail"] for row in results.values()})

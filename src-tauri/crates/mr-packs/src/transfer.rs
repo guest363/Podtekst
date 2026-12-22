@@ -22,14 +22,14 @@ enum CleanupKind {
     File,
 }
 
-struct TempGuard {
+pub(crate) struct TempGuard {
     path: PathBuf,
     kind: CleanupKind,
     armed: bool,
 }
 
 impl TempGuard {
-    fn dir(path: PathBuf) -> Self {
+    pub(crate) fn dir(path: PathBuf) -> Self {
         Self {
             path,
             kind: CleanupKind::Dir,
@@ -37,7 +37,7 @@ impl TempGuard {
         }
     }
 
-    fn file(path: PathBuf) -> Self {
+    pub(crate) fn file(path: PathBuf) -> Self {
         Self {
             path,
             kind: CleanupKind::File,
@@ -45,11 +45,11 @@ impl TempGuard {
         }
     }
 
-    fn path(&self) -> &Path {
+    pub(crate) fn path(&self) -> &Path {
         &self.path
     }
 
-    fn disarm(&mut self) {
+    pub(crate) fn disarm(&mut self) {
         self.armed = false;
     }
 }
@@ -293,6 +293,7 @@ fn import_zip(
     let mut people_val: Option<Value> = None;
     let mut vp_val: Option<Value> = None;
     let mut snippet_blobs: Vec<(String, Vec<u8>)> = Vec::new();
+    let mut snippet_names: HashSet<String> = HashSet::new();
     let mut consumed = 0u64;
     for i in 0..archive.len() {
         let mut f = archive
@@ -320,7 +321,17 @@ fn import_zip(
                     _ => {}
                 }
             }
-            EntryKind::Snippet => snippet_blobs.push((fname, buf)),
+            EntryKind::Snippet => {
+                // Одноимённые записи в архиве неразличимы по ссылке snippet_relpath:
+                // одна из них молча потерялась бы, поэтому архив считаем повреждённым.
+                // Регистр не различаем: на macOS/Windows это один и тот же файл.
+                if !snippet_names.insert(fname.to_lowercase()) {
+                    return Err(PacksError::Zip(format!(
+                        "сниппет {fname} встречается в архиве несколько раз"
+                    )));
+                }
+                snippet_blobs.push((fname, buf));
+            }
         }
     }
     let people_val = match people_val {
@@ -347,16 +358,30 @@ fn import_zip(
         let target = packs_root_dir(app_data).join("default");
         let snippets_dir = target.join("snippets");
         fs::create_dir_all(&snippets_dir)?;
-        let (blobs, remap) = plan_snippets(&snippets_dir, snippet_blobs);
         let merged_people = prepare_people(&target, &people_val)?;
         let mut incoming_vp = vp_val.clone();
+        let (blobs, remap) = plan_snippets(&snippets_dir, snippet_blobs);
         remap_snippet_paths(&mut incoming_vp, &remap);
-        let merged_vp = prepare_voiceprints(&target, &incoming_vp, embedding_space)?;
+        let (merged_vp, accepted) =
+            prepare_voiceprints_with_accepted(&target, &incoming_vp, embedding_space)?;
+        // Профиль, отброшенный слиянием по имени, не должен оставлять сниппет
+        // или заполнять отсутствующий файл у существующего профиля.
+        let referenced = referenced_snippets(&accepted);
+        let mut written = Vec::new();
         for (name, blob) in blobs {
-            fs::write(snippets_dir.join(name), blob)?;
+            if !referenced.contains(&format!("snippets/{name}")) {
+                continue;
+            }
+            let guard = TempGuard::file(snippets_dir.join(name));
+            fs::write(guard.path(), blob)?;
+            // JSON пишется после сниппетов; при его ошибке TempGuard удалит файлы.
+            written.push(guard);
         }
         write_json_atomic(&target.join("people.json"), &merged_people)?;
         write_json_atomic(&target.join("voiceprints.json"), &merged_vp)?;
+        for guard in &mut written {
+            guard.disarm();
+        }
         return pack_info_of(app_data, "default");
     }
 
@@ -455,22 +480,29 @@ fn import_json(
     let mut guard = TempGuard::dir(staging_dir_path(&root, &pid));
     let staging = guard.path().to_path_buf();
     fs::create_dir_all(staging.join("snippets"))?;
-    let mut m: PackManifest = match raw.get("manifest").filter(|v| !v.is_null()) {
-        Some(v) => serde_json::from_value(v.clone())?,
-        None => PackManifest {
-            id: String::new(),
-            name: String::new(),
-            version: 2,
-            enabled: true,
-            description: "Импортированный голосовой пакет".to_string(),
-            created_at: now_epoch_secs(),
-        },
-    };
+    let manifest_present = raw.get("manifest").is_some_and(|v| !v.is_null());
+    let mut manifest_value = raw
+        .get("manifest")
+        .filter(|v| !v.is_null())
+        .cloned()
+        .unwrap_or_else(|| json!({}));
+    let mut m: PackManifest = serde_json::from_value(manifest_value.clone())?;
+    if !manifest_present {
+        m.description = "Импортированный голосовой пакет".to_string();
+        m.created_at = now_epoch_secs();
+    }
     m.id = pid.clone();
     if m.name.trim().is_empty() {
         m.name = pid.clone();
     }
-    write_json_atomic(&staging.join("manifest.json"), &m)?;
+    // Манифест пишется как есть: неизвестные поля переживают импорт, как в zip.
+    manifest_value["id"] = json!(m.id);
+    manifest_value["name"] = json!(m.name);
+    manifest_value["version"] = json!(m.version);
+    manifest_value["enabled"] = json!(m.enabled);
+    manifest_value["description"] = json!(m.description);
+    manifest_value["created_at"] = json!(m.created_at);
+    write_json_atomic(&staging.join("manifest.json"), &manifest_value)?;
     write_json_atomic(&staging.join("people.json"), &people_val)?;
     write_json_atomic(&staging.join("voiceprints.json"), &vp_val)?;
     fs::rename(&staging, &target)?;
@@ -575,7 +607,11 @@ fn profile_key(profile: &Value) -> Option<String> {
 
 /// Существующий профиль важнее импортированного: импорт не должен затирать
 /// накопленную биометрию. Пространства не смешиваем: несовпадение — ошибка.
-fn prepare_voiceprints(target_dir: &Path, new_vp: &Value, embedding_space: &str) -> Result<Value> {
+fn prepare_voiceprints_with_accepted(
+    target_dir: &Path,
+    new_vp: &Value,
+    embedding_space: &str,
+) -> Result<(Value, Vec<Value>)> {
     let vp_file = target_dir.join("voiceprints.json");
     let existing = match fs::read_to_string(&vp_file) {
         Ok(text) => serde_json::from_str::<Value>(&text)?,
@@ -600,15 +636,21 @@ fn prepare_voiceprints(target_dir: &Path, new_vp: &Value, embedding_space: &str)
         embedding_space.to_string()
     };
     let mut seen: HashSet<String> = profiles.iter().filter_map(profile_key).collect();
+    let mut accepted = Vec::new();
     for profile in incoming {
         let Some(key) = profile_key(&profile) else {
             continue;
         };
         if seen.insert(key) {
+            accepted.push(profile.clone());
             profiles.push(profile);
         }
     }
-    Ok(super::voiceprints_v3(profiles, &space))
+    Ok((super::voiceprints_v3(profiles, &space), accepted))
+}
+
+fn prepare_voiceprints(target_dir: &Path, new_vp: &Value, embedding_space: &str) -> Result<Value> {
+    prepare_voiceprints_with_accepted(target_dir, new_vp, embedding_space).map(|(vp, _)| vp)
 }
 
 type SnippetBlob = (String, Vec<u8>);
@@ -616,14 +658,18 @@ type SnippetRename = (String, String);
 
 /// Сниппеты из импорта не затирают чужие файлы: при совпадении имени выдаём
 /// новое имя и перенаправляем ссылки импортированных профилей.
-fn plan_snippets(dir: &Path, blobs: Vec<SnippetBlob>) -> (Vec<SnippetBlob>, Vec<SnippetRename>) {
+pub(crate) fn plan_snippets(
+    dir: &Path,
+    blobs: Vec<SnippetBlob>,
+) -> (Vec<SnippetBlob>, Vec<SnippetRename>) {
     let mut planned: HashSet<String> = HashSet::new();
     let mut out = Vec::with_capacity(blobs.len());
     let mut remap = Vec::new();
     for (fname, blob) in blobs {
         let mut new_name = fname.clone();
         let mut idx = 2;
-        while dir.join(&new_name).exists() || planned.contains(&new_name) {
+        // Сравнение без регистра: на macOS/Windows разные имена могут быть одним файлом.
+        while dir.join(&new_name).exists() || planned.contains(&new_name.to_lowercase()) {
             let stem = fname.strip_suffix(".wav").unwrap_or(&fname);
             new_name = format!("{stem}-{idx}.wav");
             idx += 1;
@@ -631,10 +677,30 @@ fn plan_snippets(dir: &Path, blobs: Vec<SnippetBlob>) -> (Vec<SnippetBlob>, Vec<
         if new_name != fname {
             remap.push((format!("snippets/{fname}"), format!("snippets/{new_name}")));
         }
-        planned.insert(new_name.clone());
+        planned.insert(new_name.to_lowercase());
         out.push((new_name, blob));
     }
     (out, remap)
+}
+
+pub(crate) fn remap_profile_snippets(profile: &mut Value, remap: &[(String, String)]) {
+    if remap.is_empty() {
+        return;
+    }
+    let Some(protos) = profile.get_mut("prototypes").and_then(Value::as_array_mut) else {
+        return;
+    };
+    for proto in protos {
+        let current = proto
+            .get("snippet_relpath")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        if let Some(current) = current {
+            if let Some((_, new)) = remap.iter().find(|(old, _)| old == &current) {
+                proto["snippet_relpath"] = Value::String(new.clone());
+            }
+        }
+    }
 }
 
 fn remap_snippet_paths(vp: &mut Value, remap: &[(String, String)]) {
@@ -645,21 +711,18 @@ fn remap_snippet_paths(vp: &mut Value, remap: &[(String, String)]) {
         return;
     };
     for profile in profiles {
-        let Some(protos) = profile.get_mut("prototypes").and_then(Value::as_array_mut) else {
-            continue;
-        };
-        for proto in protos {
-            let current = proto
-                .get("snippet_relpath")
-                .and_then(Value::as_str)
-                .map(str::to_string);
-            if let Some(current) = current {
-                if let Some((_, new)) = remap.iter().find(|(old, _)| old == &current) {
-                    proto["snippet_relpath"] = Value::String(new.clone());
-                }
-            }
-        }
+        remap_profile_snippets(profile, remap);
     }
+}
+
+fn referenced_snippets(profiles: &[Value]) -> HashSet<String> {
+    profiles
+        .iter()
+        .filter_map(|profile| profile.get("prototypes").and_then(Value::as_array))
+        .flatten()
+        .filter_map(|proto| proto.get("snippet_relpath").and_then(Value::as_str))
+        .map(str::to_string)
+        .collect()
 }
 
 #[cfg(test)]
@@ -872,6 +935,59 @@ mod tests {
     }
 
     #[test]
+    fn merge_writes_snippets_only_for_surviving_profiles() {
+        let (_g, app) = tmp_app("merge-snippets");
+        crate::ensure_default_pack(&app).unwrap();
+        let target = crate::packs_root_dir(&app).join("default");
+        fs::create_dir_all(target.join("snippets")).unwrap();
+        fs::write(
+            target.join("voiceprints.json"),
+            r#"{"version": 3, "embedding_space": "s", "profiles": [{"name": "Анна"}]}"#,
+        )
+        .unwrap();
+        let src = app.join("in.voicepack.zip");
+        write_zip(
+            &src,
+            &[
+                (
+                    "voiceprints.json",
+                    r#"{"version": 3, "embedding_space": "s", "profiles": [
+                        {"name": "Анна", "prototypes": [{"snippet_relpath": "snippets/anna.wav"}]},
+                        {"name": "Борис", "prototypes": [{"snippet_relpath": "snippets/boris.wav"}]}
+                    ]}"#
+                    .as_bytes(),
+                ),
+                ("snippets/anna.wav", b"anna"),
+                ("snippets/boris.wav", b"boris"),
+            ],
+        );
+        import_pack(&app, &src, true).unwrap();
+        assert!(!target.join("snippets/anna.wav").exists());
+        assert!(target.join("snippets/boris.wav").is_file());
+        let vp: Value =
+            serde_json::from_str(&fs::read_to_string(target.join("voiceprints.json")).unwrap())
+                .unwrap();
+        assert_eq!(vp["profiles"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn duplicate_snippet_names_in_archive_are_rejected() {
+        let (_g, app) = tmp_app("dup-snippets");
+        let src = app.join("dup.voicepack.zip");
+        write_zip(
+            &src,
+            &[
+                ("people.json", r#"[{"name": "Спикер 1"}]"#.as_bytes()),
+                ("snippets/a.wav", b"one"),
+                ("snippets/./a.wav", b"two"),
+            ],
+        );
+        let error = import_pack(&app, &src, false).unwrap_err();
+        assert!(error.to_string().contains("несколько раз"), "{error}");
+        assert_eq!(crate::list_packs(&app).unwrap().len(), 1);
+    }
+
+    #[test]
     fn export_errors_on_corrupted_people_json() {
         let (_g, app) = tmp_app("export-corrupt");
         crate::ensure_default_pack(&app).unwrap();
@@ -1037,5 +1153,59 @@ mod tests {
             .filter_map(|e| e.ok())
             .any(|e| e.file_name().to_string_lossy().ends_with(".tmp"));
         assert!(!has_tmp, "после экспорта не должно оставаться .tmp");
+    }
+
+    #[test]
+    fn merge_dropped_duplicate_does_not_fill_missing_slot() {
+        let (_g, app) = tmp_app("merge-missing-slot");
+        crate::ensure_default_pack(&app).unwrap();
+        let target = crate::packs_root_dir(&app).join("default");
+        fs::create_dir_all(target.join("snippets")).unwrap();
+        fs::write(
+            target.join("voiceprints.json"),
+            r#"{"version": 3, "embedding_space": "s", "profiles": [{"name": "Спикер 1", "prototypes": [{"snippet_relpath": "snippets/s1.wav"}]}]}"#,
+        )
+        .unwrap();
+        let src = app.join("in.voicepack.zip");
+        write_zip(
+            &src,
+            &[
+                (
+                    "voiceprints.json",
+                    r#"{"version": 3, "embedding_space": "s", "profiles": [
+                        {"name": "Спикер 1", "prototypes": [{"snippet_relpath": "snippets/s1.wav"}]},
+                        {"name": "Спикер 2", "prototypes": [{"snippet_relpath": "snippets/s2.wav"}]}
+                    ]}"#
+                    .as_bytes(),
+                ),
+                ("snippets/s1.wav", b"foreign"),
+                ("snippets/s2.wav", b"accepted"),
+            ],
+        );
+        import_pack(&app, &src, true).unwrap();
+        assert!(!target.join("snippets/s1.wav").exists());
+        assert_eq!(
+            fs::read(target.join("snippets/s2.wav")).unwrap(),
+            b"accepted"
+        );
+    }
+
+    #[test]
+    fn temp_guard_removes_file_on_drop_and_keeps_on_disarm() {
+        let (_g, app) = tmp_app("temp-guard");
+        let drop_path = app.join("drop.wav");
+        {
+            let guard = TempGuard::file(drop_path.clone());
+            fs::write(guard.path(), b"tmp").unwrap();
+        }
+        assert!(!drop_path.exists());
+
+        let keep_path = app.join("keep.wav");
+        {
+            let mut guard = TempGuard::file(keep_path.clone());
+            fs::write(guard.path(), b"ok").unwrap();
+            guard.disarm();
+        }
+        assert!(keep_path.is_file());
     }
 }

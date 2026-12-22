@@ -1,3 +1,4 @@
+import { readEventStream } from './event-stream.ts'
 import { isRecord } from './guards.ts'
 
 export type QaChatItem = {
@@ -188,19 +189,15 @@ export const askQa = async (file: string, rawQuestion: string): Promise<void> =>
       return
     }
 
-    const reader = res.body.getReader()
-    const decoder = new TextDecoder()
-    let buffer = ''
-    let eventName = 'message'
     let finished = false
 
-    const handleFrame = (name: string, rawData: string): void => {
-      if (!rawData) return
+    const handleFrame = (name: string, rawData: string): boolean => {
+      if (!rawData) return finished
       let data: Record<string, unknown>
       try {
         data = JSON.parse(rawData) as Record<string, unknown>
       } catch {
-        return
+        return finished
       }
       if (name === 'stage') {
         if (typeof data.label === 'string') item.stageLabel = data.label
@@ -234,27 +231,11 @@ export const askQa = async (file: string, rawQuestion: string): Promise<void> =>
         finished = true
         persistIfCurrent()
       }
+      return finished
     }
 
-    while (!finished) {
-      const { value, done } = await reader.read()
-      if (done) break
-      buffer += decoder.decode(value, { stream: true })
-      const lines = buffer.split(/\r?\n/)
-      buffer = lines.pop() ?? ''
-      for (const line of lines) {
-        if (line.startsWith('event:')) {
-          eventName = line.slice(6).trim()
-        } else if (line.startsWith('data:')) {
-          handleFrame(eventName, line.slice(5).trim())
-        } else if (line === '') {
-          eventName = 'message'
-        }
-      }
-    }
-    if (finished) {
-      void reader.cancel().catch(() => {})
-    } else if (!item.error && !item.answer.trim()) {
+    await readEventStream(res, handleFrame)
+    if (!finished && !item.error && !item.answer.trim()) {
       item.error = 'Соединение прервалось до завершения ответа.'
     }
     item.streaming = false

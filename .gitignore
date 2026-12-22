@@ -45,6 +45,8 @@ packs/
 # Rust build artifacts
 src-tauri/target/
 src-tauri/target-*/
+# Схемы Tauri генерирует build.rs при сборке с фичей tauri-ui
+src-tauri/crates/mr-app/gen/schemas/
 
 # Pruned llama.cpp runtime ставится скриптом только для релизной сборки
 src-tauri/binaries/runtime/

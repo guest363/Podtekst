@@ -32,10 +32,6 @@ export const loadRecordings = async (): Promise<void> => {
   }
 }
 
-export const handleFileUpload = async (file: File, btn: HTMLButtonElement): Promise<void> => {
-  await handleFilesUpload([file], btn)
-}
-
 export const handleFilesUpload = async (
   files: FileList | File[],
   btn: HTMLButtonElement,

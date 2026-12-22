@@ -2,7 +2,8 @@
 import { tick } from 'svelte'
 import type { SummaryItem } from '../lib/api'
 import { baseName, fmtClock, fmtClockShort, pluralSpeakers, pluralUtterances } from '../lib/api'
-import { pauseActiveAudio } from '../lib/audio-bus.ts'
+import { claimAudio, pauseActiveAudio } from '../lib/audio-bus.ts'
+import { consumeEscape, pushEscapeLayer } from '../lib/escape-stack.ts'
 import { exportDocx, exportSubtitles, printTranscript } from '../lib/export.ts'
 import { peopleState } from '../lib/people.svelte.ts'
 import { isQueued } from '../lib/queue.svelte.ts'
@@ -285,9 +286,13 @@ $effect(() => {
 $effect(() => {
   const wrap = playerWrapEl
   if (!wrap) return
-  const onMainPlay = (): void => {
+  const onMainPlay = (e: Event): void => {
     snippetQueue.stop()
-    pauseActiveAudio()
+    if (e.target instanceof HTMLMediaElement) {
+      claimAudio(e.target)
+    } else {
+      pauseActiveAudio()
+    }
   }
   wrap.addEventListener('play', onMainPlay, true)
   return () => {
@@ -470,6 +475,25 @@ const goBack = (): void => {
   closeTranscript()
 }
 
+$effect(() => pushEscapeLayer(goBack))
+
+$effect(() => {
+  if (!exportOpen) return
+  return pushEscapeLayer(() => closeExport(true))
+})
+
+$effect(() => {
+  if (!drawerOpen) return
+  return pushEscapeLayer(closeSummaryPanel)
+})
+
+$effect(() => {
+  if (!(narrow && speakersOpen)) return
+  return pushEscapeLayer(() => {
+    speakersOpen = false
+  })
+})
+
 const onWindowKey = (e: KeyboardEvent): void => {
   if (!ui.transcriptOpen) return
   if (e.key === 'Tab' && panelDrawer) {
@@ -496,19 +520,7 @@ const onWindowKey = (e: KeyboardEvent): void => {
     }
   }
   if (e.key === 'Escape') {
-    if (exportOpen) {
-      closeExport(true)
-      e.preventDefault()
-      e.stopPropagation()
-    } else if (panelDrawer && summaryOpen) {
-      closeSummaryPanel()
-      e.stopPropagation()
-    } else if (narrow && speakersOpen) {
-      speakersOpen = false
-      e.stopPropagation()
-    } else {
-      goBack()
-    }
+    consumeEscape(e)
   }
 }
 </script>

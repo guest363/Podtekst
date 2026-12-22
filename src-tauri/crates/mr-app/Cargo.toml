@@ -1,6 +1,6 @@
 [package]
 name = "mr-app"
-version = "1.8.13"
+version = "1.8.14"
 edition = "2021"
 rust-version = "1.92"
 description = "Подтекст (Podtekst) — нативное ядро (CLI + HTTP REST + трей; Tauri WebView за фичей)"
@@ -90,9 +90,6 @@ tauri-build = { version = "2.1", optional = true , features = [] }
 [features]
 default = ["onnx"]
 onnx = ["mr-ml/onnx"]
-ort-cuda = ["onnx", "mr-ml/ort-cuda"]
-ort-directml = ["onnx", "mr-ml/ort-directml"]
-ort-coreml = ["onnx", "mr-ml/ort-coreml"]
 tauri-ui = [
   "dep:tauri",
   "dep:tauri-build",

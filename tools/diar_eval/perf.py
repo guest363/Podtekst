@@ -18,6 +18,11 @@ import subprocess
 import sys
 from pathlib import Path
 
+try:
+    from .metrics import parse_number, write_json_atomic
+except ImportError:
+    from metrics import parse_number, write_json_atomic
+
 HERE = Path(__file__).resolve().parent
 REPO_ROOT = HERE.parents[1]
 DEFAULT_BASELINE = HERE / "perf-baseline.json"
@@ -130,17 +135,6 @@ def filter_by_ids(records: list[dict], ids: str | None) -> list[dict]:
     return selected
 
 
-def _number(value: object) -> float | None:
-    text = str(value).strip() if value is not None else ""
-    if not text or text.lower() in {"nan", "inf", "-inf"}:
-        return None
-    try:
-        parsed = float(text)
-    except ValueError:
-        return None
-    return parsed if math.isfinite(parsed) else None
-
-
 def median(values) -> float | None:
     clean = [value for value in values if value is not None and math.isfinite(value)]
     return statistics.median(clean) if clean else None
@@ -177,8 +171,8 @@ def _bool_value(value: object) -> bool | None:
 
 def identity(row: dict) -> dict:
     """Сравнимая identity замера: движок, CTC и калибровка."""
-    version = _number(row.get("calib_version"))
-    dim = _number(row.get("calib_dim"))
+    version = parse_number(row.get("calib_version"))
+    dim = parse_number(row.get("calib_dim"))
     ctc = row.get("perf_ctc")
     if ctc is None or str(ctc).strip() == "":
         ctc = row.get("ctc")
@@ -215,12 +209,12 @@ def identity_issues(baseline: dict[str, dict], current: dict[str, dict]) -> list
 def summarize_rows(rows: list[dict]) -> dict:
     """Медианы по повторам; rtf_norm считается из медиан, а не из отношений."""
     summary = {
-        column: median([_number(row.get(column)) for row in rows])
+        column: median([parse_number(row.get(column)) for row in rows])
         for column in METRIC_COLUMNS
     }
-    duration = median([_number(row.get("audio_sec")) for row in rows])
+    duration = median([parse_number(row.get("audio_sec")) for row in rows])
     if duration is None:
-        duration = median([_number(row.get("duration")) for row in rows])
+        duration = median([parse_number(row.get("duration")) for row in rows])
     perf_ms = summary.get("perf_ms")
     calib_ms = summary.get("calib_ms")
     if duration and duration > 0 and perf_ms is not None:
@@ -269,7 +263,7 @@ def aggregate_records(records: dict[str, dict]) -> dict:
     result = {}
     for column in METRIC_COLUMNS:
         result[column] = median(
-            [_number(record.get(column)) for record in records.values()]
+            [parse_number(record.get(column)) for record in records.values()]
         )
     profiles = {
         str(record.get("calib_profile"))
@@ -393,8 +387,8 @@ def compare_perf(
         print(f"предупреждение: лишние файлы вне baseline: {', '.join(extra)}", file=sys.stderr)
 
     def check_total(label: str, base: dict, run: dict) -> None:
-        base_value = _number(base.get("rtf_norm"))
-        run_value = _number(run.get("rtf_norm"))
+        base_value = parse_number(base.get("rtf_norm"))
+        run_value = parse_number(run.get("rtf_norm"))
         change = _relative(run_value, base_value)
         if base_value is None or run_value is None or change is None:
             errors.append(f"{label}: нет rtf_norm для сравнения")
@@ -405,8 +399,8 @@ def compare_perf(
 
     def check_stages(label: str, base: dict, run: dict, enforce: bool) -> None:
         for column in STAGE_COLUMNS:
-            base_value = _number(base.get(column))
-            run_value = _number(run.get(column))
+            base_value = parse_number(base.get(column))
+            run_value = parse_number(run.get(column))
             if base_value is None or run_value is None:
                 continue
             change = _relative(run_value, base_value)
@@ -472,16 +466,6 @@ def _print_table(records: dict[str, dict]) -> None:
         print(f"{file_id:48} {cells[0]:>10} {cells[1]:>9} {cells[2]:>9} {cells[3]:>10}")
 
 
-def write_json_atomic(path: Path, data: dict) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    temp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
-    try:
-        temp.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-        os.replace(temp, path)
-    finally:
-        temp.unlink(missing_ok=True)
-
-
 def capture(args: argparse.Namespace) -> int:
     suite = json.loads((HERE / "suites" / f"{args.suite}.json").read_text(encoding="utf-8"))
     out = Path(args.out)
@@ -525,7 +509,7 @@ def capture(args: argparse.Namespace) -> int:
         for file_id, row in rows.items():
             if row.get("error"):
                 raise RuntimeError(f"{file_id}: {row['error']}")
-            if _number(row.get("perf_ms")) is None:
+            if parse_number(row.get("perf_ms")) is None:
                 raise RuntimeError(f"{file_id}: нет perf sidecar (MR_PERF)")
         reps.append(rows)
 
@@ -539,13 +523,13 @@ def capture(args: argparse.Namespace) -> int:
         for file_id in file_ids
     }
     for file_id, record in records.items():
-        if _number(record.get("rtf_norm")) is None:
+        if parse_number(record.get("rtf_norm")) is None:
             raise ValueError(f"{file_id}: нет rtf_norm для baseline")
-        if _number(record.get("calib_version")) is None or _number(record.get("calib_dim")) is None:
+        if parse_number(record.get("calib_version")) is None or parse_number(record.get("calib_dim")) is None:
             raise ValueError(f"{file_id}: нет calib_version/calib_dim для baseline")
     aggregate = aggregate_records(records)
-    version = _number(aggregate.get("calib_version"))
-    dim = _number(aggregate.get("calib_dim"))
+    version = parse_number(aggregate.get("calib_version"))
+    dim = parse_number(aggregate.get("calib_dim"))
     if version is None or dim is None:
         raise ValueError("нет calib_version/calib_dim для baseline")
     machine = {
@@ -578,12 +562,12 @@ def _calib_signature(records: dict[str, dict]) -> tuple[int | None, int | None, 
     versions = {
         int(value)
         for record in records.values()
-        if (value := _number(record.get("calib_version"))) is not None
+        if (value := parse_number(record.get("calib_version"))) is not None
     }
     dims = {
         int(value)
         for record in records.values()
-        if (value := _number(record.get("calib_dim"))) is not None
+        if (value := parse_number(record.get("calib_dim"))) is not None
     }
     profiles = {
         str(record.get("calib_profile"))

@@ -133,7 +133,7 @@ def manifest_index(records: list[dict]) -> dict[str, dict]:
     index: dict[str, dict] = {}
     ambiguous: set[str] = set()
     for record in records:
-        for key in _record_keys(record):
+        for key in dict.fromkeys(_record_keys(record)):
             if key in index:
                 ambiguous.add(key)
             index.setdefault(key, record)
@@ -221,8 +221,8 @@ def process(metrics_path: Path, manifest_path: Path, data_root: Path) -> list[di
             row["norm_method"] = f"error: {exc}"
             print(f"ошибка: {row.get('file_id')}: {exc}", file=sys.stderr)
             continue
-        row["WER_norm"] = f"{word['wer']:.6f}"
-        row["CER_norm"] = f"{char['cer']:.6f}"
+        row["WER_norm"] = "" if not math.isfinite(word["wer"]) else f"{word['wer']:.6f}"
+        row["CER_norm"] = "" if not math.isfinite(char["cer"]) else f"{char['cer']:.6f}"
         row["norm_method"] = NORM_METHOD
         # Счётчики для micro-агрегата: в CSV не пишутся (extrasaction="ignore").
         row["_norm_counts"] = {
@@ -234,26 +234,23 @@ def process(metrics_path: Path, manifest_path: Path, data_root: Path) -> list[di
     return rows
 
 
-def _number(value: object) -> float | None:
-    try:
-        parsed = float(value)  # type: ignore[arg-type]
-    except (TypeError, ValueError):
-        return None
-    return parsed if math.isfinite(parsed) else None
-
-
 def _micro(rows: list[dict], errors_key: str, units_key: str, norm: bool) -> float:
     errors = 0.0
     units = 0.0
     for row in rows:
         if norm:
-            if "_norm_counts" not in row:
+            counts = row.get("_norm_counts")
+            if counts is None:
                 continue
-            errors += row["_norm_counts"][errors_key]
-            units += row["_norm_counts"][units_key]
+            top = counts[errors_key]
+            bottom = counts[units_key]
+            if bottom <= 0:
+                continue
+            errors += top
+            units += bottom
             continue
-        top = _number(row.get(errors_key))
-        bottom = _number(row.get(units_key))
+        top = metrics.parse_number(row.get(errors_key))
+        bottom = metrics.parse_number(row.get(units_key))
         if top is None or bottom is None or bottom <= 0:
             continue
         errors += top
@@ -261,16 +258,10 @@ def _micro(rows: list[dict], errors_key: str, units_key: str, norm: bool) -> flo
     return errors / units if units > 0 else math.nan
 
 
-def _group_key(row: dict) -> str:
-    dataset = str(row.get("dataset") or "unknown")
-    subset = str(row.get("subset") or "")
-    return f"{dataset}/{subset}" if subset else dataset
-
-
 def summarize(rows: list[dict]) -> list[dict]:
     groups: dict[str, list[dict]] = {}
     for row in rows:
-        groups.setdefault(_group_key(row), []).append(row)
+        groups.setdefault(metrics.group_key(row), []).append(row)
     return [
         {
             "group": key,
@@ -337,6 +328,21 @@ class _SelfTest(unittest.TestCase):
         self.assertEqual(transliterate_latin("альфа бета гамма"), "альфа бета гамма")
         self.assertEqual(self._wer("альфа бета", "альфа бета"), 0.0)
         self.assertAlmostEqual(self._wer("альфа бета", "альфа гамма"), 0.5)
+
+    def test_micro_skips_empty_reference(self) -> None:
+        rows = [
+            {"_norm_counts": {"wer_errors": 5, "ref_words": 0}},
+            {"_norm_counts": {"wer_errors": 1, "ref_words": 10}},
+        ]
+        self.assertAlmostEqual(_micro(rows, "wer_errors", "ref_words", True), 0.1)
+        self.assertTrue(math.isnan(_micro(rows[:1], "wer_errors", "ref_words", True)))
+
+    def test_manifest_index_deduplicates_keys_within_record(self) -> None:
+        record = {"id": "same", "file_id": "same", "audio": "same.wav"}
+        index = manifest_index([record])
+        self.assertIs(index["same"], record)
+        self.assertIs(index["same"], manifest_index([record, {"id": "other"}])["same"])
+        self.assertNotIn("same", manifest_index([record, {"id": "same"}]))
 
     def test_cli_round_trip(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

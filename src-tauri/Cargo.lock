@@ -2838,7 +2838,7 @@ dependencies = [
 
 [[package]]
 name = "mr-app"
-version = "1.8.13"
+version = "1.8.14"
 dependencies = [
  "chrono",
  "clap",
@@ -2883,7 +2883,7 @@ dependencies = [
 
 [[package]]
 name = "mr-audio"
-version = "1.8.13"
+version = "1.8.14"
 dependencies = [
  "biquad",
  "hound",
@@ -2894,7 +2894,6 @@ dependencies = [
  "rubato",
  "screencapturekit",
  "serde",
- "serde_json",
  "symphonia",
  "thiserror 2.0.21",
  "windows 0.101.0",
@@ -2902,7 +2901,7 @@ dependencies = [
 
 [[package]]
 name = "mr-eval"
-version = "1.8.13"
+version = "1.8.14"
 dependencies = [
  "clap",
  "csv",
@@ -2913,7 +2912,7 @@ dependencies = [
 
 [[package]]
 name = "mr-metrics"
-version = "1.8.13"
+version = "1.8.14"
 dependencies = [
  "hound",
  "mr-audio",
@@ -2923,7 +2922,7 @@ dependencies = [
 
 [[package]]
 name = "mr-ml"
-version = "1.8.13"
+version = "1.8.14"
 dependencies = [
  "chrono",
  "libc",
@@ -2932,14 +2931,13 @@ dependencies = [
  "pathfinding",
  "serde",
  "serde_json",
- "thiserror 2.0.21",
  "tokenizers",
  "windows 0.101.0",
 ]
 
 [[package]]
 name = "mr-models"
-version = "1.8.13"
+version = "1.8.14"
 dependencies = [
  "fs2",
  "serde",
@@ -2951,7 +2949,7 @@ dependencies = [
 
 [[package]]
 name = "mr-packs"
-version = "1.8.13"
+version = "1.8.14"
 dependencies = [
  "serde",
  "serde_json",
@@ -2961,7 +2959,7 @@ dependencies = [
 
 [[package]]
 name = "mr-summarize"
-version = "1.8.13"
+version = "1.8.14"
 dependencies = [
  "chrono",
  "regex",

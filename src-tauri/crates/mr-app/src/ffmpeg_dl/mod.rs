@@ -211,7 +211,7 @@ fn download_and_install(force: bool) -> Option<String> {
     if installed {
         mr_audio::tools::invalidate();
         crate::screen::invalidate_encoders();
-        crate::http::media::invalidate_durations();
+        crate::media_registry::invalidate_durations();
         crate::note!("[FFMPEG] Готово: {}", crate::logging::file_token(&bin));
     }
     None

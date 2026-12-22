@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -207,57 +208,131 @@ pub fn move_person_pack(
         None => None,
     };
 
+    let same_vp_file = target_vp
+        .as_ref()
+        .zip(source.as_ref())
+        .is_some_and(|((file, _), source)| file == &source.file);
+
     // Сниппеты копируем, а не переносим: до успешной записи цели источник обязан
-    // оставаться целым. Оригиналы уберём последним шагом.
-    let mut copied_snippets = Vec::new();
-    if let Some(profile) = source.as_ref() {
+    // оставаться целым. Оригиналы уберём последним шагом, и только если на них
+    // не ссылается оставшийся профиль.
+    let mut snippet_remap: Vec<(String, String)> = Vec::new();
+    let mut copied_snippets: Vec<PathBuf> = Vec::new();
+    let mut written_snippets: Vec<crate::transfer::TempGuard> = Vec::new();
+    if let Some(profile) = source.as_ref().filter(|_| !same_vp_file) {
         if let (Some(protos), Some(source_dir)) = (
             profile.profile.get("prototypes").and_then(|x| x.as_array()),
             profile.file.parent(),
         ) {
             let root = source_dir.canonicalize().ok();
+            let kept_refs: HashSet<PathBuf> = profile
+                .kept
+                .iter()
+                .filter_map(|p| p.get("prototypes").and_then(|x| x.as_array()))
+                .flatten()
+                .filter_map(|proto| proto.get("snippet_relpath").and_then(|x| x.as_str()))
+                .filter_map(safe_snippet_rel)
+                .filter_map(|rel_path| source_dir.join(rel_path).canonicalize().ok())
+                .collect();
+            let mut seen: HashSet<PathBuf> = HashSet::new();
+            let mut aliases: Vec<(String, String)> = Vec::new();
+            let mut blobs = Vec::new();
             for proto in protos {
                 let Some(rel) = proto.get("snippet_relpath").and_then(|x| x.as_str()) else {
                     continue;
                 };
-                let Some(rel) = safe_snippet_rel(rel) else {
+                let Some(rel_path) = safe_snippet_rel(rel) else {
                     continue;
                 };
-                let Some(real) = source_dir.join(rel).canonicalize().ok() else {
+                let Some(real) = source_dir.join(rel_path).canonicalize().ok() else {
                     continue;
                 };
                 if !root.as_ref().is_some_and(|root| real.starts_with(root)) {
                     continue;
                 }
-                let to_wav = to_dir.join(rel);
-                if let Some(parent) = to_wav.parent() {
-                    let _ = fs::create_dir_all(parent);
+                let name = real
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_default();
+                let canon_rel = format!("snippets/{name}");
+                if rel != canon_rel && !aliases.iter().any(|(orig, _)| orig == rel) {
+                    aliases.push((rel.to_string(), canon_rel));
                 }
-                if fs::copy(&real, &to_wav).is_ok() {
+                if !seen.insert(real.clone()) {
+                    continue;
+                }
+                blobs.push((name, fs::read(&real)?));
+                if !kept_refs.contains(&real) {
                     copied_snippets.push(real);
+                }
+            }
+            if !blobs.is_empty() {
+                let snippets_dir = to_dir.join("snippets");
+                fs::create_dir_all(&snippets_dir)?;
+                let (planned, remap) = crate::transfer::plan_snippets(&snippets_dir, blobs);
+                for (name, blob) in planned {
+                    let guard = crate::transfer::TempGuard::file(snippets_dir.join(name));
+                    fs::write(guard.path(), blob)?;
+                    written_snippets.push(guard);
+                }
+                snippet_remap = remap;
+                for (orig, canon) in aliases {
+                    let target_rel = snippet_remap
+                        .iter()
+                        .find(|(old, _)| old == &canon)
+                        .map(|(_, new)| new.clone())
+                        .unwrap_or(canon);
+                    snippet_remap.push((orig, target_rel));
                 }
             }
         }
     }
 
     write_json_atomic(&to_people_file, &to_people)?;
-    if let Some((to_vp_file, value)) = target_vp {
+    if let Some((to_vp_file, mut value)) = target_vp {
+        apply_snippet_remap(&mut value, name, &snippet_remap);
         write_json_atomic(&to_vp_file, &value)?;
+    }
+    for guard in &mut written_snippets {
+        guard.disarm();
     }
 
     // Только теперь убираем из источника: сбой выше оставит дубликат, а не потерю.
     write_json_atomic(&from_people_file, &kept_people)?;
     if let Some(source) = &source {
-        write_json_atomic(
-            &source.file,
-            &voiceprints_v3(source.kept.clone(), &source.space),
-        )?;
+        // Один и тот же файл уже записан с перенесённым профилем выше.
+        if !same_vp_file {
+            write_json_atomic(
+                &source.file,
+                &voiceprints_v3(source.kept.clone(), &source.space),
+            )?;
+        }
     }
     for snippet in copied_snippets {
         let _ = fs::remove_file(snippet);
     }
 
     Ok(())
+}
+
+/// Переписывает ссылки на сниппеты только у перенесённого профиля: чужие
+/// профили в пакете-цели не должны сменить файл.
+fn apply_snippet_remap(vp: &mut Value, name: &str, remap: &[(String, String)]) {
+    if remap.is_empty() {
+        return;
+    }
+    let Some(profile) = vp
+        .get_mut("profiles")
+        .and_then(Value::as_array_mut)
+        .and_then(|profiles| {
+            profiles
+                .iter_mut()
+                .find(|p| same_name(p.get("name").and_then(|x| x.as_str()).unwrap_or(""), name))
+        })
+    else {
+        return;
+    };
+    crate::transfer::remap_profile_snippets(profile, remap);
 }
 
 #[cfg(test)]
@@ -462,5 +537,169 @@ mod tests {
         let src_people =
             fs::read_to_string(app.join("packs").join(&p1.id).join("people.json")).unwrap();
         assert!(src_people.contains("Спикер 1"));
+    }
+
+    #[test]
+    fn move_remaps_colliding_snippets_and_preserves_shared() {
+        let (_g, app) = tmp_app("move-snippet-collision");
+        let p1 = create_pack(&app, "Пакет 1", "").unwrap();
+        let p2 = create_pack(&app, "Пакет 2", "").unwrap();
+        let p1_snip = app.join("packs").join(&p1.id).join("snippets");
+        let p2_snip = app.join("packs").join(&p2.id).join("snippets");
+        fs::create_dir_all(&p1_snip).unwrap();
+        fs::create_dir_all(&p2_snip).unwrap();
+        fs::write(p1_snip.join("shared.wav"), b"shared").unwrap();
+        fs::write(p1_snip.join("own.wav"), b"moved-own").unwrap();
+        fs::write(p2_snip.join("own.wav"), b"target-own").unwrap();
+
+        add_person_to_pack(&app, &p1.id, json!({"name": "Спикер 1"})).unwrap();
+        add_person_to_pack(&app, &p1.id, json!({"name": "Спикер 2"})).unwrap();
+        fs::write(
+            app.join("packs").join(&p1.id).join("voiceprints.json"),
+            serde_json::to_string(&voiceprints_v3(
+                vec![
+                    json!({
+                        "name": "Спикер 1",
+                        "prototypes": [
+                            {"id": "a", "embedding": [], "snippet_relpath": "snippets/./shared.wav"},
+                            {"id": "b", "embedding": [], "snippet_relpath": "snippets/own.wav"},
+                            {"id": "c", "embedding": [], "snippet_relpath": "snippets/./own.wav"}
+                        ]
+                    }),
+                    json!({
+                        "name": "Спикер 2",
+                        "prototypes": [
+                            {"id": "d", "embedding": [], "snippet_relpath": "snippets/shared.wav"}
+                        ]
+                    }),
+                ],
+                "test-space-192d",
+            ))
+            .unwrap(),
+        )
+        .unwrap();
+        fs::write(
+            app.join("packs").join(&p2.id).join("voiceprints.json"),
+            serde_json::to_string(&voiceprints_v3(
+                vec![json!({
+                    "name": "Спикер 3",
+                    "prototypes": [
+                        {"id": "e", "embedding": [], "snippet_relpath": "snippets/own.wav"}
+                    ]
+                })],
+                "test-space-192d",
+            ))
+            .unwrap(),
+        )
+        .unwrap();
+
+        move_person_pack(&app, "Спикер 1", &p1.id, &p2.id).unwrap();
+
+        assert!(
+            p1_snip.join("shared.wav").is_file(),
+            "общий сниппет остался в источнике"
+        );
+        assert!(
+            !p1_snip.join("own.wav").exists(),
+            "личный сниппет убран из источника"
+        );
+        assert_eq!(fs::read(p2_snip.join("own.wav")).unwrap(), b"target-own");
+        assert_eq!(fs::read(p2_snip.join("own-2.wav")).unwrap(), b"moved-own");
+        assert!(
+            !p2_snip.join("own-3.wav").exists(),
+            "дубль с ./ не должен копироваться дважды"
+        );
+        assert_eq!(fs::read(p2_snip.join("shared.wav")).unwrap(), b"shared");
+
+        let target: Value = serde_json::from_str(
+            &fs::read_to_string(app.join("packs").join(&p2.id).join("voiceprints.json")).unwrap(),
+        )
+        .unwrap();
+        let moved = target["profiles"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["name"] == "Спикер 1")
+            .unwrap();
+        let protos = moved["prototypes"].as_array().unwrap();
+        assert_eq!(protos[0]["snippet_relpath"], "snippets/shared.wav");
+        assert_eq!(protos[1]["snippet_relpath"], "snippets/own-2.wav");
+        assert_eq!(protos[2]["snippet_relpath"], "snippets/own-2.wav");
+        let existing = target["profiles"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["name"] == "Спикер 3")
+            .unwrap();
+        assert_eq!(
+            existing["prototypes"][0]["snippet_relpath"],
+            "snippets/own.wav"
+        );
+    }
+
+    #[test]
+    fn move_custom_to_default_keeps_fallback_profile_and_snippets() {
+        let (_g, app) = tmp_app("move-same-vp");
+        crate::manifest::ensure_default_pack(&app).unwrap();
+        let custom = create_pack(&app, "Пакет 1", "").unwrap();
+        add_person_to_pack(&app, &custom.id, json!({"name": "Спикер 1"})).unwrap();
+        let def_dir = app.join("packs").join("default");
+        fs::create_dir_all(def_dir.join("snippets")).unwrap();
+        fs::write(def_dir.join("snippets/s1.wav"), b"keep").unwrap();
+        fs::write(
+            def_dir.join("voiceprints.json"),
+            serde_json::to_string(&voiceprints_v3(
+                vec![json!({
+                    "name": "Спикер 1",
+                    "prototypes": [{
+                        "id": "p1",
+                        "embedding": [1.0],
+                        "snippet_relpath": "snippets/s1.wav"
+                    }]
+                })],
+                "test-space-192d",
+            ))
+            .unwrap(),
+        )
+        .unwrap();
+
+        move_person_pack(&app, "Спикер 1", &custom.id, "default").unwrap();
+
+        assert!(def_dir.join("snippets/s1.wav").is_file());
+        let vp: Value =
+            serde_json::from_str(&fs::read_to_string(def_dir.join("voiceprints.json")).unwrap())
+                .unwrap();
+        assert_eq!(vp["profiles"].as_array().unwrap().len(), 1);
+        assert!(fs::read_to_string(def_dir.join("people.json"))
+            .unwrap()
+            .contains("Спикер 1"));
+        assert!(
+            !fs::read_to_string(app.join("packs").join(&custom.id).join("people.json"))
+                .unwrap()
+                .contains("Спикер 1")
+        );
+    }
+
+    #[test]
+    fn move_without_snippets_creates_no_snippets_dir() {
+        let (_g, app) = tmp_app("move-no-snips");
+        let p1 = create_pack(&app, "Пакет 1", "").unwrap();
+        let p2 = create_pack(&app, "Пакет 2", "").unwrap();
+        add_person_to_pack(&app, &p1.id, json!({"name": "Спикер 1"})).unwrap();
+        fs::write(
+            app.join("packs").join(&p1.id).join("voiceprints.json"),
+            serde_json::to_string(&voiceprints_v3(
+                vec![json!({"name": "Спикер 1", "prototypes": []})],
+                "test-space-192d",
+            ))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let p2_snippets = app.join("packs").join(&p2.id).join("snippets");
+        let _ = fs::remove_dir_all(&p2_snippets);
+        move_person_pack(&app, "Спикер 1", &p1.id, &p2.id).unwrap();
+
+        assert!(!p2_snippets.exists());
     }
 }

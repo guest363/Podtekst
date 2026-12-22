@@ -3,7 +3,7 @@
 
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use super::TranscribeOptions;
@@ -28,6 +28,9 @@ static RUNNING: OnceLock<Arc<Mutex<bool>>> = OnceLock::new();
 /// без учёта вытеснения reconnect по Last-Event-ID терял бы события.
 static DRAINED: AtomicUsize = AtomicUsize::new(0);
 static CURRENT_FILE: OnceLock<Arc<Mutex<String>>> = OnceLock::new();
+/// Поколение воркера: старый guard не должен сбрасывать флаги новой расшифровки,
+/// запущенной в паузу между `advance_queue` и `Drop`.
+static GENERATION: AtomicU64 = AtomicU64::new(0);
 /// Верхняя граница буфера SSE-событий: стрим живёт, пока открыт хоть один EventSource.
 const MAX_EVENTS: usize = 2000;
 
@@ -80,6 +83,16 @@ pub fn take_new_events(since: usize) -> (Vec<serde_json::Value>, usize, bool) {
 
 pub fn is_transcribe_running() -> bool {
     *running_flag().lock().unwrap_or_else(|e| e.into_inner())
+}
+
+#[cfg(test)]
+pub(crate) fn set_transcribing_for_test(running: bool, file: &str) {
+    let flag = running_flag();
+    let mut r = flag.lock().unwrap_or_else(|e| e.into_inner());
+    *r = running;
+    *current_file_cell()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = file.to_string();
 }
 
 /// Контрактный тест 409 `transcription_running` без реального ASR.
@@ -152,10 +165,19 @@ pub(crate) fn emit_stage(pct: u8, message: &str) {
 
 /// RAII-сброс флага: даже паника внутри `transcribe_file` не оставляет
 /// «расшифровка уже выполняется» навсегда.
-struct RunningGuard(Arc<Mutex<bool>>);
+struct RunningGuard {
+    flag: Arc<Mutex<bool>>,
+    generation: u64,
+}
 impl Drop for RunningGuard {
     fn drop(&mut self) {
-        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = false;
+        // Порядок важен: лок флага берём первым, как и enqueue, и только под ним
+        // сверяем поколение. Иначе новая задача успевает стартовать между проверкой и сбросом.
+        let mut flag = self.flag.lock().unwrap_or_else(|e| e.into_inner());
+        if GENERATION.load(Ordering::SeqCst) != self.generation {
+            return;
+        }
+        *flag = false;
         *current_file_cell()
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = String::new();
@@ -256,6 +278,10 @@ pub fn rename_in_queue(old: &Path, new: &Path) {
 /// Снимает текущий файл с очереди и заранее переводит флаги движка:
 /// терминальное событие должно уйти клиенту уже без «идёт расшифровка».
 fn advance_queue() -> Option<QueueTask> {
+    // Флаг держим через проверку очереди: иначе enqueue между pop и сбросом
+    // увидит running=true, положит задачу в очередь, а воркер уже уйдёт.
+    let flag = running_flag();
+    let mut running = flag.lock().unwrap_or_else(|e| e.into_inner());
     let next = {
         let q = queue_cell();
         let mut lock = q.lock().unwrap_or_else(|e| e.into_inner());
@@ -268,7 +294,7 @@ fn advance_queue() -> Option<QueueTask> {
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = task.audio_path.to_string_lossy().to_string();
     } else {
-        *running_flag().lock().unwrap_or_else(|e| e.into_inner()) = false;
+        *running = false;
         *current_file_cell()
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = String::new();
@@ -300,6 +326,7 @@ pub fn enqueue_transcription(audio_path: PathBuf, opts: TranscribeOptions) -> (b
     }
 
     *r = true;
+    let generation = GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
     *current_file_cell()
         .lock()
         .unwrap_or_else(|e| e.into_inner()) = cur_str.clone();
@@ -317,7 +344,7 @@ pub fn enqueue_transcription(audio_path: PathBuf, opts: TranscribeOptions) -> (b
         serde_json::json!({"type": "stage", "pct": 0, "message": "Подготовка к расшифровке…", "file": cur_str}),
     );
 
-    let guard = RunningGuard(flag);
+    let guard = RunningGuard { flag, generation };
     std::thread::spawn(move || {
         let _guard = guard;
         let mut path = audio_path;
@@ -512,5 +539,75 @@ mod tests {
         *current_file_cell()
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = String::new();
+    }
+
+    #[test]
+    fn stale_guard_does_not_reset_next_run() {
+        let _guard = crate::TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        clear_queue();
+        let flag = running_flag();
+        *flag.lock().unwrap_or_else(|e| e.into_inner()) = true;
+        *current_file_cell()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = "/tmp/first.wav".to_string();
+        let generation = GENERATION.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+        let old_guard = RunningGuard {
+            flag: flag.clone(),
+            generation,
+        };
+
+        // Новая задача стартовала до Drop старого воркера.
+        *flag.lock().unwrap_or_else(|e| e.into_inner()) = true;
+        *current_file_cell()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = "/tmp/second.wav".to_string();
+        GENERATION.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+
+        drop(old_guard);
+        assert!(is_transcribe_running());
+        assert_eq!(transcribing_file(), "/tmp/second.wav");
+
+        *flag.lock().unwrap_or_else(|e| e.into_inner()) = false;
+        *current_file_cell()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = String::new();
+    }
+
+    #[test]
+    fn running_guard_and_advance_queue_keep_current_file_consistent() {
+        let _guard = crate::TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        clear_queue();
+        let flag = running_flag();
+        let first_gen = GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
+        set_transcribing_for_test(true, "/tmp/active.wav");
+        let guard = RunningGuard {
+            flag: flag.clone(),
+            generation: first_gen,
+        };
+
+        assert!(advance_queue().is_none());
+        assert!(!is_transcribe_running());
+        assert!(transcribing_file().is_empty());
+
+        // Повторная задача могла стартовать до Drop; Drop старого поколения её не затирает.
+        set_transcribing_for_test(true, "/tmp/next.wav");
+        let next_gen = GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
+        drop(guard);
+        assert!(is_transcribe_running());
+        assert_eq!(transcribing_file(), "/tmp/next.wav");
+
+        let current_guard = RunningGuard {
+            flag,
+            generation: next_gen,
+        };
+        drop(current_guard);
+        assert!(!is_transcribe_running());
+        assert!(transcribing_file().is_empty());
+        events().lock().unwrap_or_else(|e| e.into_inner()).clear();
+        DRAINED.store(0, Ordering::Relaxed);
     }
 }

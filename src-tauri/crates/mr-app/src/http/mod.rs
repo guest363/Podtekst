@@ -87,6 +87,30 @@ fn same_file(current: &Path, candidate: &str) -> bool {
     canonical(current) == canonical(Path::new(candidate.trim()))
 }
 
+/// Файл сейчас расшифровывается: переименование/удаление осиротит sidecar-артефакты.
+fn transcribing_path(path: &str) -> bool {
+    #[cfg(feature = "onnx")]
+    {
+        crate::transcribe::is_transcribe_running()
+            && same_file(Path::new(&crate::transcribe::transcribing_file()), path)
+    }
+    #[cfg(not(feature = "onnx"))]
+    {
+        let _ = path;
+        false
+    }
+}
+
+fn recording_blocked(state: &Arc<Mutex<RecordingState>>, path: &str) -> Option<&'static str> {
+    if active_recording_path(state, path) {
+        Some("Сначала остановите запись")
+    } else if transcribing_path(path) {
+        Some("Сначала дождитесь окончания расшифровки")
+    } else {
+        None
+    }
+}
+
 fn canonical(path: &Path) -> std::path::PathBuf {
     path.canonicalize()
         .unwrap_or_else(|_| match (path.parent(), path.file_name()) {
@@ -600,13 +624,13 @@ pub(crate) fn run_http_server(state: Arc<Mutex<RecordingState>>, port: u16) -> b
                 (tiny_http::Method::Post, "/api/recordings/rename") => {
                     let body = read_body_to_json(&mut request);
                     let path = body.get("path").and_then(|x| x.as_str()).unwrap_or("");
-                    let blocked = active_recording_path(&state, path);
+                    let blocked = recording_blocked(&state, path);
                     handle_recording_rename(request, body, blocked);
                 }
                 (tiny_http::Method::Post, "/api/recordings/delete") => {
                     let body = read_body_to_json(&mut request);
                     let path = body.get("path").and_then(|x| x.as_str()).unwrap_or("");
-                    let blocked = active_recording_path(&state, path);
+                    let blocked = recording_blocked(&state, path);
                     handle_recording_delete(request, body, blocked);
                 }
                 (tiny_http::Method::Get, "/api/record/mode") => {

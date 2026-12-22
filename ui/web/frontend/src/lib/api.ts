@@ -387,13 +387,6 @@ export type SummarySettingsResponse = {
   quality_supported?: boolean
 }
 
-export type SummaryClassifyResponse = {
-  ok: boolean
-  classification: SummaryClassification | null
-  source_rev: string
-  cache_hit?: boolean
-}
-
 export type SummaryGenerateResponse = {
   ok: boolean
   job_id?: string

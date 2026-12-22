@@ -16,12 +16,19 @@ const MAX_RATE: u32 = 384_000;
 pub const MAX_CHANNELS: usize = 8;
 
 /// Контракт формата: моно-дорожки 16 кГц `[-1, 1]`. В стерео: [0] = микрофон, [1] = система.
-fn sanitize_sample(sample: f32) -> f32 {
+pub fn sanitize_sample(sample: f32) -> f32 {
     if sample.is_finite() {
         sample.clamp(-1.0, 1.0)
     } else {
         0.0
     }
+}
+
+/// Целочисленный PCM в `[-1, 1]`: масштаб по битности из заголовка WAV.
+pub fn int_sample_to_f32(sample: i32, bits_per_sample: u16) -> f32 {
+    let bits = bits_per_sample.clamp(1, 32);
+    let scale = 1.0 / (1i64 << (bits - 1)) as f32;
+    (sample as f32 * scale).clamp(-1.0, 1.0)
 }
 
 const SEEK_PREROLL_SEC: f64 = 0.25;
@@ -310,10 +317,11 @@ fn decode_symphonia_channels(
     let mut out = if src_rate == 16_000 {
         chans
     } else {
+        // На месте: держать все исходные каналы и все ресемплированные копии сразу нельзя.
+        for c in chans.iter_mut() {
+            *c = resample_to(c, src_rate, 16000);
+        }
         chans
-            .into_iter()
-            .map(|c| resample_to(&c, src_rate, 16000))
-            .collect()
     };
     if let Some((start_sec, end_sec)) = range {
         let buf_start = window_start_out_sec.unwrap_or(0.0);
@@ -380,12 +388,10 @@ pub fn decode_wav_range_16k(
             }
         }
         hound::SampleFormat::Int => {
-            let bits = spec.bits_per_sample.clamp(1, 32);
-            let scale = 1.0 / (1i64 << (bits - 1)) as f32;
             for (index, sample) in reader.samples::<i32>().take(need).enumerate() {
                 let sample = sample.map_err(|e| AudioError::Other(format!("wav: {e}")))?;
                 if index % channels == target {
-                    out.push((sample as f32 * scale).clamp(-1.0, 1.0));
+                    out.push(int_sample_to_f32(sample, spec.bits_per_sample));
                 }
             }
         }
@@ -417,7 +423,7 @@ pub fn is_video_path(path: &Path) -> bool {
     matches!(ext.as_str(), "mp4" | "mkv" | "mov" | "avi" | "webm" | "m4v")
 }
 
-fn symphonia_media_info(path: &Path, count_packets: bool) -> Option<(f64, usize)> {
+fn symphonia_media_info(path: &Path, count_packets: bool) -> Option<(f64, usize, u32)> {
     let file = std::fs::File::open(path).ok()?;
     let mss = symphonia::core::io::MediaSourceStream::new(Box::new(file), Default::default());
     let mut hint = symphonia::core::probe::Hint::new();
@@ -434,6 +440,7 @@ fn symphonia_media_info(path: &Path, count_packets: bool) -> Option<(f64, usize)
         .find(|t| t.codec_params.codec != symphonia::core::codecs::CODEC_TYPE_NULL)?;
     let track_id = track.id;
     let channels = track.codec_params.channels.map(|c| c.count()).unwrap_or(0);
+    let sample_rate = track.codec_params.sample_rate.unwrap_or(0);
     let time_base = track.codec_params.time_base.or_else(|| {
         track
             .codec_params
@@ -444,11 +451,12 @@ fn symphonia_media_info(path: &Path, count_packets: bool) -> Option<(f64, usize)
     if let Some(n_frames) = track.codec_params.n_frames.filter(|&n| n > 0) {
         let dur = ts_to_sec(time_base, 0, n_frames);
         if dur > 0.0 {
-            return Some((dur, channels));
+            return Some((dur, channels, sample_rate));
         }
     }
     if !count_packets {
-        return None;
+        // Длительность неизвестна, но каналы и частота уже прочитаны.
+        return Some((0.0, channels, sample_rate));
     }
     let mut total_dur: u64 = 0;
     while let Ok(pkt) = probed.format.next_packet() {
@@ -459,13 +467,43 @@ fn symphonia_media_info(path: &Path, count_packets: bool) -> Option<(f64, usize)
     if total_dur == 0 {
         return None;
     }
-    Some((ts_to_sec(time_base, 0, total_dur), channels))
+    Some((ts_to_sec(time_base, 0, total_dur), channels, sample_rate))
 }
 
-/// Длительность и число каналов без полного декодирования: WAV — из заголовка,
+fn ffprobe_media_info(path: &Path) -> Option<(Option<f64>, usize, u32)> {
+    let out = crate::tools::external_command(crate::tools::ffprobe_path())
+        .args([
+            "-v",
+            "error",
+            "-select_streams",
+            "a:0",
+            "-show_entries",
+            "format=duration:stream=channels,sample_rate",
+            "-of",
+            "default=nw=1",
+        ])
+        .arg(path)
+        .output()
+        .ok()
+        .filter(|o| o.status.success())?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    let (mut duration, mut channels, mut rate) = (None, 0usize, 0u32);
+    for line in text.lines() {
+        if let Some(v) = line.strip_prefix("duration=") {
+            duration = v.trim().parse::<f64>().ok().filter(|&d| d > 0.0);
+        } else if let Some(v) = line.strip_prefix("channels=") {
+            channels = v.trim().parse().unwrap_or(0);
+        } else if let Some(v) = line.strip_prefix("sample_rate=") {
+            rate = v.trim().parse().unwrap_or(0);
+        }
+    }
+    Some((duration, channels, rate))
+}
+
+/// Длительность, число каналов и частота без полного декодирования: WAV — из заголовка,
 /// форматы symphonia (MP3/M4A/OGG/FLAC) — нативно, остальное — `ffprobe` с
 /// пакетным fallback через symphonia для MP3 без Xing-заголовка.
-pub fn media_info(path: &Path) -> Option<(f64, usize)> {
+pub fn media_info(path: &Path) -> Option<(f64, usize, u32)> {
     let is_wav = path
         .extension()
         .map(|e| e.eq_ignore_ascii_case("wav"))
@@ -476,42 +514,41 @@ pub fn media_info(path: &Path) -> Option<(f64, usize)> {
             let rate = u64::from(spec.sample_rate).max(1);
             let ch = u64::from(spec.channels).max(1);
             let dur = reader.len() as f64 / ch as f64 / rate as f64;
-            return Some((dur, ch as usize));
+            return Some((dur, ch as usize, spec.sample_rate));
         }
     }
-    if let Some(info) = symphonia_media_info(path, false) {
-        return Some(info);
+    if let Some((dur, channels, rate)) = symphonia_media_info(path, false) {
+        if dur > 0.0 {
+            return Some((dur, channels, rate));
+        }
     }
-    if let Some(out) = crate::tools::external_command(crate::tools::ffprobe_path())
-        .args([
-            "-v",
-            "error",
-            "-select_streams",
-            "a:0",
-            "-show_entries",
-            "format=duration:stream=channels",
-            "-of",
-            "default=nw=1",
-        ])
-        .arg(path)
-        .output()
-        .ok()
-        .filter(|o| o.status.success())
-    {
-        let text = String::from_utf8_lossy(&out.stdout);
-        let (mut duration, mut channels) = (None, 0usize);
-        for line in text.lines() {
-            if let Some(v) = line.strip_prefix("duration=") {
-                duration = v.trim().parse::<f64>().ok().filter(|&d| d > 0.0);
-            } else if let Some(v) = line.strip_prefix("channels=") {
-                channels = v.trim().parse().unwrap_or(0);
-            }
-        }
-        if let Some(dur) = duration {
-            return Some((dur, channels));
-        }
+    if let Some((Some(dur), channels, rate)) = ffprobe_media_info(path) {
+        return Some((dur, channels, rate));
     }
     symphonia_media_info(path, true)
+}
+
+/// Только число каналов: не считает пакеты ради длительности.
+pub fn media_channels(path: &Path) -> Option<usize> {
+    let is_wav = path
+        .extension()
+        .map(|e| e.eq_ignore_ascii_case("wav"))
+        .unwrap_or(false);
+    if is_wav {
+        if let Ok(reader) = hound::WavReader::open(path) {
+            return Some(reader.spec().channels as usize);
+        }
+    }
+    if let Some((_, channels, _)) = symphonia_media_info(path, false) {
+        if channels > 0 {
+            return Some(channels);
+        }
+    }
+    // Некоторые контейнеры (MP4/AAC) не отдают каналы из заголовка трека:
+    // 0 здесь означал бы «каналов нет» и ломал извлечение образца.
+    ffprobe_media_info(path)
+        .map(|(_, channels, _)| channels)
+        .filter(|&channels| channels > 0)
 }
 
 pub fn has_audio_track(path: &Path) -> bool {
@@ -601,7 +638,7 @@ pub fn has_audio_track(path: &Path) -> bool {
 }
 
 pub fn media_duration_sec(path: &Path) -> Option<f64> {
-    media_info(path).map(|(d, _)| d)
+    media_info(path).map(|(d, _, _)| d)
 }
 
 /// Декодирование с fallback: сначала чистый Rust (symphonia), при неудаче —
@@ -818,7 +855,7 @@ mod tests {
         std::fs::write(&path, &wav).unwrap();
 
         assert!(has_audio_track(&path), "ADPCM WAV признан без аудио");
-        let (dur, ch) = media_info(&path).expect("длительность ADPCM WAV");
+        let (dur, ch, _) = media_info(&path).expect("длительность ADPCM WAV");
         assert!(
             dur > 0.1 && ch == 1,
             "ожидалась длительность >0.1 с и 1 канал, получено {dur}, {ch}"

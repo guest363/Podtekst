@@ -140,7 +140,7 @@ onMount(() => {
     }
   }
   const onKey = (e: KeyboardEvent): void => {
-    if (e.key === 'Escape') {
+    if (e.key === 'Escape' && !e.defaultPrevented) {
       e.stopPropagation()
       onClose()
     }

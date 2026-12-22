@@ -17,6 +17,10 @@ pub(crate) fn weighted_centroid(vecs: &[Vec<f64>], weights: &[f64]) -> Vec<f64> 
     mr_ml::weighted_centroid(vecs, weights)
 }
 
+pub(crate) fn median_f0_hz(values: impl IntoIterator<Item = Option<f64>>) -> Option<f64> {
+    mr_ml::median_f0_hz(values)
+}
+
 /// Явный выброс выбираем только когда есть устойчивое ядро из ≥2 образцов:
 /// иначе два равноправных прототипа нельзя рассудить без прослушивания.
 const PROFILE_CORE_SIM: f64 = 0.55;

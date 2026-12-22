@@ -208,6 +208,29 @@ fn object_key_deduplicates_hints_tasks() {
 }
 
 #[test]
+fn dedupe_tasks_prefers_higher_score_for_same_object() {
+    let candidate = |text: &str, turn: usize| Candidate {
+        section_id: "tasks".to_string(),
+        item: SummaryItem {
+            text: text.to_string(),
+            role: SectionRole::Task,
+            task: None,
+            source_turns: vec![turn],
+            confidence: None,
+            confidence_note: None,
+        },
+    };
+    let deduped = dedupe_tasks(vec![
+        (candidate("Обновить подсказки до четверга.", 0), 2),
+        (candidate("Нужно доработать три подсказки.", 1), 5),
+        (candidate("Проверить журнал ошибок.", 2), 1),
+    ]);
+    assert_eq!(deduped.len(), 2);
+    assert_eq!(deduped[0].item.source_turns, vec![1]);
+    assert_eq!(deduped[1].item.source_turns, vec![2]);
+}
+
+#[test]
 fn need_assignee_requires_label_or_adjacent_action() {
     let known = vec!["Вера".to_string(), "Борис".to_string()];
     for (text, expected) in [

@@ -8,9 +8,9 @@ use mr_packs as packs;
 use super::lists::{people_json_files, same_name};
 use super::lock_voiceprints;
 use super::voiceprints::{parse_profiles, vp_v3_with_space};
+use crate::config::inside_save_dir;
 use crate::config::{app_data_dir, save_dir};
-use crate::fsutil::write_atomic;
-use crate::http::media::inside_save_dir;
+use crate::fsutil::{write_atomic, write_atomic_private};
 
 /// Ограниченный набор пакетов: правка одного пакета не переименовывает
 /// одноимённого участника в другом пакете.
@@ -77,7 +77,7 @@ pub(super) fn rename_voiceprint_names_scoped(
                 }
                 if changed {
                     let space = v.get("embedding_space").and_then(|x| x.as_str());
-                    let _ = write_atomic(
+                    let _ = write_atomic_private(
                         &file,
                         serde_json::to_string_pretty(&vp_v3_with_space(profiles, space))
                             .unwrap_or_default()
@@ -94,6 +94,12 @@ pub(super) fn rename_voiceprint_names_scoped(
 /// transcript.json: снимаем matched-флаг, имя кластера оставляем для контекста.
 pub(super) fn clear_matched_in_transcript(audio: &Path, name: &str) {
     if !inside_save_dir(audio) {
+        return;
+    }
+    let _write = crate::fsutil::TRANSCRIPT_WRITE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if crate::http::transcribing_path(&audio.to_string_lossy()) {
         return;
     }
     let stem = audio
@@ -401,6 +407,12 @@ pub(super) fn rename_speaker_in_files(
     let txt_p = parent.join(format!("{stem}.txt"));
     // Без исходного имени не знаем, кого переименовывать: молча не трогаем файлы.
     let old = old_name?;
+    let _write = crate::fsutil::TRANSCRIPT_WRITE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if crate::http::transcribing_path(&audio.to_string_lossy()) {
+        return None;
+    }
     let source = std::fs::read_to_string(&json_p).ok()?;
     let mut data: serde_json::Value = serde_json::from_str(&source).ok()?;
 

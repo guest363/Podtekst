@@ -88,12 +88,20 @@ const quickPrompts = $derived.by(() => {
 
 let draft = $state('')
 let feedEl = $state<HTMLElement | null>(null)
+let stickToBottom = $state(true)
+
+const onFeedScroll = (): void => {
+  const feed = feedEl
+  if (!feed) return
+  stickToBottom = feed.scrollHeight - feed.scrollTop - feed.clientHeight < 40
+}
 let copiedId = $state<number | null>(null)
 let copiedTimer: ReturnType<typeof setTimeout> | null = null
 
 $effect(() => {
   if (file) {
     copiedId = null
+    stickToBottom = true
     loadQaForFile(file)
   }
   return () => {
@@ -106,12 +114,14 @@ $effect(() => {
 
 $effect(() => {
   const count = qaState.items.length
-  const lastLen = qaState.items[count - 1]?.answer.length ?? 0
-  if (count > 0 && lastLen >= 0) {
-    void tick().then(() => {
-      if (feedEl) feedEl.scrollTop = feedEl.scrollHeight
-    })
-  }
+  const last = qaState.items[count - 1]
+  // Зависимость от длины ответа и ошибки: прокручиваем на каждый токен и при ошибке.
+  void last?.answer.length
+  void last?.error
+  if (count === 0 || !stickToBottom) return
+  void tick().then(() => {
+    if (feedEl && stickToBottom) feedEl.scrollTop = feedEl.scrollHeight
+  })
 })
 
 const hardBlock = $derived(
@@ -150,9 +160,20 @@ const blockNotice = $derived.by(() => {
   return ''
 })
 
+const citationOnlyLine = (line: string): boolean => {
+  const m = line.match(/^(?:Опорные реплики|Источники|Реплики|References|Sources):(.*)$/i)
+  if (!m) return false
+  return (
+    m[1].replace(/[[(]#\d+(?:[\s,;–—-]*#?\d+)*[\])]/g, '').replace(/[\s.,;:!?()[\]–—-]+/g, '') ===
+    ''
+  )
+}
+
 const displayAnswer = (raw: string): string =>
   raw
-    .replace(/^(?:Опорные реплики|Источники|Реплики|References|Sources):.*$/gim, '')
+    .split('\n')
+    .filter((line) => !citationOnlyLine(line.trim()))
+    .join('\n')
     .replace(/\s*[[(]#\d+(?:[\s,;–—-]*#?\d+)*[\])]/g, '')
     .replace(/\s+([.,;:!?])/g, '$1')
     .trim()
@@ -192,6 +213,7 @@ const submit = (question = draft): void => {
   const q = question.trim()
   if (!q || disabled || qaState.streaming) return
   draft = ''
+  stickToBottom = true
   void askQa(file, q)
 }
 
@@ -208,7 +230,7 @@ const onKeydown = (e: KeyboardEvent): void => {
     <Notice tone="warn">{blockNotice}</Notice>
   {/if}
 
-  <div class="qa-feed" bind:this={feedEl}>
+  <div class="qa-feed" bind:this={feedEl} onscroll={onFeedScroll}>
     {#if qaState.items.length === 0}
       <div class="qa-empty">
         <p class="qa-empty-title">Спросите по этой встрече</p>

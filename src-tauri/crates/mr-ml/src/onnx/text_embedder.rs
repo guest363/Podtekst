@@ -3,6 +3,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use super::accel::SessionProfile;
+use super::resolve_name;
 use super::session::{OrtSession, ShapeDataI64};
 use super::tokenizer::TextTokenizer;
 
@@ -281,10 +282,6 @@ fn l2_normalize(v: &mut [f32]) -> Result<(), String> {
         }
     }
     Ok(())
-}
-
-fn resolve_name(names: &[String], expected: &str) -> Option<String> {
-    names.iter().find(|name| name.as_str() == expected).cloned()
 }
 
 #[cfg(test)]

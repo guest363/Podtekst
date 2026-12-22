@@ -535,10 +535,6 @@ fn normalize_peak_if_quiet(samples: &[f32]) -> Cow<'_, [f32]> {
     }
 }
 
-pub fn log_mel_frames(samples: &[f32], p: FrontendParams) -> Vec<Vec<f32>> {
-    log_mel_frames_gain(samples, p, 1.0)
-}
-
 fn log_mel_frames_gain(samples: &[f32], p: FrontendParams, gain: f32) -> Vec<Vec<f32>> {
     let sig: Cow<'_, [f32]> = if p.preemphasis > 0.0 && !p.kaldi_exact {
         let mut out = Vec::with_capacity(samples.len());
@@ -700,7 +696,7 @@ pub fn ensure_mel_width(mel: &[Vec<f32>], width: usize) -> Result<(), String> {
 
 fn peak_normalized_mel(samples: &[f32], params: FrontendParams) -> Vec<Vec<f32>> {
     let norm = normalize_peak_if_quiet(samples);
-    log_mel_frames(&norm, params)
+    log_mel_frames_gain(&norm, params, 1.0)
 }
 
 pub fn nemo_mel(samples: &[f32]) -> Vec<Vec<f32>> {

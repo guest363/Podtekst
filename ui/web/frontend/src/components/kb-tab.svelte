@@ -494,9 +494,12 @@ const entryMeta = (entry: KbHistoryEntry): string => {
                 {#if entry.results.length > 0}
                   <details class="kb-chunks-details" open={!visibleAnswer && !entry.loading}>
                     <summary class="kb-chunks-summary">
-                      Найденные фрагменты ({entry.results.length})
+                      <span class="kb-chunks-title">Найденные фрагменты</span>
+                      <span class="kb-chunks-count">{entry.results.length}</span>
                     </summary>
-                    {@render chunkList(entry)}
+                    <div class="kb-chunks-details-body">
+                      {@render chunkList(entry)}
+                    </div>
                   </details>
                 {/if}
               {:else}
@@ -1136,20 +1139,71 @@ const entryMeta = (entry: KbHistoryEntry): string => {
   }
 
   .kb-chunks-details {
-    display: flex;
-    flex-direction: column;
-    gap: 8px;
+    overflow: hidden;
+    border: 1px solid var(--border-card);
+    border-radius: var(--radius-inner);
+    background: var(--bg-inset);
   }
 
   .kb-chunks-summary {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 8px 12px;
+    list-style: none;
+    user-select: none;
     cursor: pointer;
     font-size: 12.5px;
     font-weight: 600;
     color: var(--text-muted);
+    transition: background 140ms ease, color 140ms ease;
+  }
+
+  .kb-chunks-summary::-webkit-details-marker {
+    display: none;
+  }
+
+  .kb-chunks-summary::marker {
+    content: '';
+  }
+
+  .kb-chunks-summary::before {
+    content: '';
+    flex: none;
+    width: 6px;
+    height: 6px;
+    border-right: 1.5px solid var(--text-faint);
+    border-bottom: 1.5px solid var(--text-faint);
+    transform: rotate(-45deg);
+    transition: transform 140ms var(--ease-spring), border-color 140ms ease;
+  }
+
+  .kb-chunks-details[open] > .kb-chunks-summary::before {
+    transform: rotate(45deg);
   }
 
   .kb-chunks-summary:hover {
+    background: var(--border-soft);
     color: var(--text-primary);
+  }
+
+  .kb-chunks-summary:hover::before {
+    border-color: var(--text-muted);
+  }
+
+  .kb-chunks-title {
+    flex: 1;
+    min-width: 0;
+  }
+
+  .kb-chunks-details-body {
+    padding: 0 10px 10px;
+  }
+
+  .kb-chunks-summary:focus-visible {
+    outline: 2px solid var(--accent-blue);
+    outline-offset: -2px;
+    border-radius: inherit;
   }
 
   .kb-btn-primary:focus-visible,

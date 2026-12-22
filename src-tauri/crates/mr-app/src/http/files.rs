@@ -1,9 +1,10 @@
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde_json::json;
 
 use super::json_response;
-use super::media::{header_value, inside_save_dir, is_media_ext, safe_file_name};
+use super::media::{header_value, is_media_ext, safe_file_name};
 use crate::config::save_dir;
 
 const SIDECAR_SUFFIXES: [&str; 6] = [
@@ -68,17 +69,34 @@ fn rename_no_replace(from: &Path, to: &Path) -> std::io::Result<()> {
     }
 }
 
+/// Уникальное имя временного файла запроса: параллельные загрузки одного
+/// аудио не должны писать в один и тот же `.video_in`.
+fn request_temp_path(dir: &Path, stem: &str, kind: &str, ext: &str) -> PathBuf {
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    dir.join(format!(".{stem}.{kind}.{}.{seq}.{ext}", std::process::id()))
+}
+
+/// Публикация без перезаписи: между подбором имени и rename его мог занять
+/// другой запрос, поэтому при коллизии подбираем следующее.
+fn publish_unique(dir: &Path, fname: &str, temp: &Path) -> std::io::Result<PathBuf> {
+    loop {
+        let candidate = crate::recording::unique_media_path(dir, fname);
+        match rename_no_replace(temp, &candidate) {
+            Ok(()) => return Ok(candidate),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        }
+    }
+}
+
 pub(super) fn handle_recording_rename(
     request: tiny_http::Request,
     body: serde_json::Value,
-    blocked: bool,
+    blocked: Option<&'static str>,
 ) {
-    if blocked {
-        json_response(
-            request,
-            json!({"ok": false, "error": "Сначала остановите запись"}),
-            409,
-        );
+    if let Some(error) = blocked {
+        json_response(request, json!({"ok": false, "error": error}), 409);
         return;
     }
     let old = body
@@ -95,15 +113,15 @@ pub(super) fn handle_recording_rename(
         );
         return;
     }
-    let old_path = PathBuf::from(&old);
-    if !old_path.is_file() || !inside_save_dir(&old_path) {
+    let Some(old_path) = crate::config::resolve_in_save_dir(&old).filter(|p| p.is_file()) else {
         json_response(
             request,
             json!({"ok": false, "error": "Файл не найден в папке записей"}),
             404,
         );
         return;
-    }
+    };
+    let old_resolved = old_path.to_string_lossy().to_string();
     let raw = body.get("name").and_then(|x| x.as_str()).unwrap_or("");
     let clean: String = raw
         .chars()
@@ -151,45 +169,53 @@ pub(super) fn handle_recording_rename(
         );
         return;
     }
-    if new_path.exists() {
-        json_response(
-            request,
-            json!({"ok": false, "error": "Файл с таким именем уже есть"}),
-            409,
-        );
-        return;
-    }
-    // Sidecar-файлы переименовываются без замены: чужую расшифровку не теряем.
-    for suffix in SIDECAR_SUFFIXES {
-        if dir.join(format!("{new_stem}{suffix}")).exists() {
-            json_response(
-                request,
-                json!({"ok": false, "error": "Файлы расшифровки с таким именем уже есть"}),
-                409,
-            );
-            return;
-        }
-    }
     let was_owned = crate::media_registry::load_registry().is_owned(&old_path);
-    match rename_no_replace(&old_path, &new_path) {
-        Ok(()) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-            // Имя заняли между проверкой и переименованием: чужой файл не трогаем.
-            json_response(
-                request,
-                json!({"ok": false, "error": "Файл с таким именем уже есть"}),
-                409,
-            );
-            return;
+    let rename_err = {
+        // Держим TRANSCRIPT_WRITE от проверки transcribing_path до переноса sidecar-файлов.
+        let _write = crate::fsutil::TRANSCRIPT_WRITE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if super::transcribing_path(&old_resolved) {
+            Some((409, "Сначала дождитесь окончания расшифровки"))
+        } else if new_path.exists() {
+            Some((409, "Файл с таким именем уже есть"))
+        } else if SIDECAR_SUFFIXES
+            .iter()
+            .any(|suffix| dir.join(format!("{new_stem}{suffix}")).exists())
+        {
+            // Sidecar-файлы переименовываются без замены: чужую расшифровку не теряем.
+            Some((409, "Файлы расшифровки с таким именем уже есть"))
+        } else {
+            match rename_no_replace(&old_path, &new_path) {
+                Ok(()) => {
+                    let old_stem = old_path
+                        .file_stem()
+                        .map(|s| s.to_string_lossy().to_string())
+                        .unwrap_or_default();
+                    if !other_media_with_stem(&dir, &old_stem, &old_path) {
+                        for suffix in SIDECAR_SUFFIXES {
+                            let from = dir.join(format!("{old_stem}{suffix}"));
+                            if from.exists() {
+                                let _ = rename_no_replace(
+                                    &from,
+                                    &dir.join(format!("{new_stem}{suffix}")),
+                                );
+                            }
+                        }
+                    }
+                    None
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    // Имя заняли между проверкой и переименованием: чужой файл не трогаем.
+                    Some((409, "Файл с таким именем уже есть"))
+                }
+                Err(_) => Some((500, "Не удалось переименовать файл")),
+            }
         }
-        Err(_) => {
-            json_response(
-                request,
-                json!({"ok": false, "error": "Не удалось переименовать файл"}),
-                500,
-            );
-            return;
-        }
+    };
+    if let Some((status, error)) = rename_err {
+        json_response(request, json!({"ok": false, "error": error}), status);
+        return;
     }
     crate::media_registry::path_renamed(&old_path, &new_path);
     #[cfg(feature = "onnx")]
@@ -198,18 +224,6 @@ pub(super) fn handle_recording_rename(
     // не совпадёт, поэтому фиксируем путь в реестре явно.
     if was_owned {
         crate::media_registry::mark_owned(&new_path);
-    }
-    let old_stem = old_path
-        .file_stem()
-        .map(|s| s.to_string_lossy().to_string())
-        .unwrap_or_default();
-    if !other_media_with_stem(&dir, &old_stem, &old_path) {
-        for suffix in SIDECAR_SUFFIXES {
-            let from = dir.join(format!("{old_stem}{suffix}"));
-            if from.exists() {
-                let _ = rename_no_replace(&from, &dir.join(format!("{new_stem}{suffix}")));
-            }
-        }
     }
     json_response(
         request,
@@ -221,14 +235,10 @@ pub(super) fn handle_recording_rename(
 pub(super) fn handle_recording_delete(
     request: tiny_http::Request,
     body: serde_json::Value,
-    blocked: bool,
+    blocked: Option<&'static str>,
 ) {
-    if blocked {
-        json_response(
-            request,
-            json!({"ok": false, "error": "Сначала остановите запись"}),
-            409,
-        );
+    if let Some(error) = blocked {
+        json_response(request, json!({"ok": false, "error": error}), 409);
         return;
     }
     let path = body
@@ -245,72 +255,101 @@ pub(super) fn handle_recording_delete(
         );
         return;
     }
-    let p = PathBuf::from(&path);
-    if !p.is_file() || !inside_save_dir(&p) {
+    let Some(p) = crate::config::resolve_in_save_dir(&path).filter(|p| p.is_file()) else {
         json_response(
             request,
             json!({"ok": false, "error": "Файл не найден в папке записей"}),
             404,
         );
         return;
+    };
+    let resolved = p.to_string_lossy().to_string();
+    let is_owned = crate::media_registry::load_registry().is_owned(&p);
+    enum DeleteOutcome {
+        Transcribing,
+        Hidden,
+        RemoveFailed(std::io::Error),
+        Deleted(Vec<String>),
     }
-    // Файл, который приложение не создавало (положили в папку вручную или
-    // принесли извне), не удаляем: убираем только запись из списка.
-    if !crate::media_registry::load_registry().is_owned(&p) {
-        crate::media_registry::hide(&p);
-        #[cfg(feature = "onnx")]
-        crate::transcribe::remove_from_queue(&path);
-        json_response(
-            request,
-            json!({
-                "ok": true,
-                "kept": true,
-                "deleted": [],
-                "name": p.file_name().map(|s| s.to_string_lossy()).unwrap_or_default(),
-            }),
-            200,
-        );
-        return;
-    }
-    let dir = p.parent().map(|d| d.to_path_buf()).unwrap_or_else(save_dir);
-    let stem = p
-        .file_stem()
-        .map(|s| s.to_string_lossy().to_string())
-        .unwrap_or_default();
-    let shared_sidecars = other_media_with_stem(&dir, &stem, &p);
-    let mut deleted = Vec::new();
-    match std::fs::remove_file(&p) {
-        Ok(()) => {}
-        Err(error) => {
+    let outcome = {
+        // Держим TRANSCRIPT_WRITE от проверки transcribing_path до удаления sidecar-файлов.
+        let _write = crate::fsutil::TRANSCRIPT_WRITE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if super::transcribing_path(&resolved) {
+            DeleteOutcome::Transcribing
+        } else if !is_owned {
+            DeleteOutcome::Hidden
+        } else {
+            let dir = p.parent().map(|d| d.to_path_buf()).unwrap_or_else(save_dir);
+            let stem = p
+                .file_stem()
+                .map(|s| s.to_string_lossy().to_string())
+                .unwrap_or_default();
+            let shared_sidecars = other_media_with_stem(&dir, &stem, &p);
+            match std::fs::remove_file(&p) {
+                Ok(()) => {
+                    let mut deleted = vec![p
+                        .file_name()
+                        .map(|s| s.to_string_lossy().to_string())
+                        .unwrap_or_default()];
+                    if !shared_sidecars {
+                        for suffix in SIDECAR_SUFFIXES {
+                            let side = dir.join(format!("{stem}{suffix}"));
+                            if side.exists() && std::fs::remove_file(&side).is_ok() {
+                                deleted.push(
+                                    side.file_name()
+                                        .map(|s| s.to_string_lossy().to_string())
+                                        .unwrap_or_default(),
+                                );
+                            }
+                        }
+                    }
+                    DeleteOutcome::Deleted(deleted)
+                }
+                Err(error) => DeleteOutcome::RemoveFailed(error),
+            }
+        }
+    };
+    match outcome {
+        DeleteOutcome::Transcribing => {
+            json_response(
+                request,
+                json!({"ok": false, "error": "Сначала дождитесь окончания расшифровки"}),
+                409,
+            );
+        }
+        DeleteOutcome::Hidden => {
+            // Файл, который приложение не создавало (положили в папку вручную или
+            // принесли извне), не удаляем: убираем только запись из списка.
+            crate::media_registry::hide(&p);
+            #[cfg(feature = "onnx")]
+            crate::transcribe::remove_from_queue(&resolved);
+            json_response(
+                request,
+                json!({
+                    "ok": true,
+                    "kept": true,
+                    "deleted": [],
+                    "name": p.file_name().map(|s| s.to_string_lossy()).unwrap_or_default(),
+                }),
+                200,
+            );
+        }
+        DeleteOutcome::RemoveFailed(error) => {
             json_response(
                 request,
                 json!({"ok": false, "error": format!("Не удалось удалить файл: {error}")}),
                 500,
             );
-            return;
+        }
+        DeleteOutcome::Deleted(deleted) => {
+            crate::media_registry::unmark_owned(&p);
+            #[cfg(feature = "onnx")]
+            crate::transcribe::remove_from_queue(&resolved);
+            json_response(request, json!({"ok": true, "deleted": deleted}), 200);
         }
     }
-    crate::media_registry::unmark_owned(&p);
-    #[cfg(feature = "onnx")]
-    crate::transcribe::remove_from_queue(&path);
-    deleted.push(
-        p.file_name()
-            .map(|s| s.to_string_lossy().to_string())
-            .unwrap_or_default(),
-    );
-    if !shared_sidecars {
-        for suffix in SIDECAR_SUFFIXES {
-            let side = dir.join(format!("{stem}{suffix}"));
-            if side.exists() && std::fs::remove_file(&side).is_ok() {
-                deleted.push(
-                    side.file_name()
-                        .map(|s| s.to_string_lossy().to_string())
-                        .unwrap_or_default(),
-                );
-            }
-        }
-    }
-    json_response(request, json!({"ok": true, "deleted": deleted}), 200);
 }
 
 /// Пишет потоком в `.part` с переименованием; лимит 4 ГБ против OOM.
@@ -410,31 +449,18 @@ pub(super) fn handle_upload(mut request: tiny_http::Request) {
         );
         return;
     }
-    // Имя мог занять параллельный запрос: перепроверяем и берём следующее.
-    let mut dest = dest;
-    let mut attempts = 0;
-    loop {
-        match rename_no_replace(&part, &dest) {
-            Ok(()) => break,
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && attempts < 5 => {
-                attempts += 1;
-                let name = dest
-                    .file_name()
-                    .map(|s| s.to_string_lossy().into_owned())
-                    .unwrap_or_default();
-                dest = crate::recording::unique_media_path(&dir, &name);
-            }
-            Err(e) => {
-                let _ = std::fs::remove_file(&part);
-                json_response(
-                    request,
-                    json!({"ok": false, "error": format!("Не удалось сохранить файл: {e}")}),
-                    500,
-                );
-                return;
-            }
+    let dest = match publish_unique(&dir, &fname, &part) {
+        Ok(path) => path,
+        Err(e) => {
+            let _ = std::fs::remove_file(&part);
+            json_response(
+                request,
+                json!({"ok": false, "error": format!("Не удалось сохранить файл: {e}")}),
+                500,
+            );
+            return;
         }
-    }
+    };
     crate::media_registry::mark_imported(&dest);
     json_response(
         request,
@@ -453,16 +479,15 @@ pub(super) fn handle_extract_audio(request: tiny_http::Request, body: serde_json
         .and_then(|v| v.as_str())
         .unwrap_or("mp3")
         .to_string();
-    let src = super::media::resolve_media_path(&media);
     // Защита от зондирования чужих путей по тексту ошибки.
-    if media.is_empty() || !inside_save_dir(&src) {
+    let Some(src) = crate::config::resolve_in_save_dir(&media).filter(|_| !media.is_empty()) else {
         json_response(
             request,
             json!({"ok": false, "error": "Файл вне папки записей"}),
             400,
         );
         return;
-    }
+    };
     if !src.is_file() {
         json_response(
             request,
@@ -570,20 +595,16 @@ pub(super) fn handle_attach_video(mut request: tiny_http::Request, blocked: bool
         );
         return;
     }
-    let audio_path = PathBuf::from(audio_path_raw.trim());
-    let audio_path = if audio_path.is_absolute() {
-        audio_path
-    } else {
-        save_dir().join(audio_path)
-    };
-    if !audio_path.is_file() || !inside_save_dir(&audio_path) {
+    let Some(audio_path) =
+        crate::config::resolve_in_save_dir(audio_path_raw.trim()).filter(|p| p.is_file())
+    else {
         json_response(
             request,
             json!({"ok": false, "error": "Аудиозапись не найдена в папке записей"}),
             404,
         );
         return;
-    }
+    };
 
     let ctype = header_value(&request, "Content-Type").unwrap_or_default();
     let is_mp4 = ctype.contains("mp4");
@@ -597,7 +618,7 @@ pub(super) fn handle_attach_video(mut request: tiny_http::Request, blocked: bool
         .file_stem()
         .map(|s| s.to_string_lossy().to_string())
         .unwrap_or_else(|| "record".to_string());
-    let temp_video = dir.join(format!(".{stem}.video_in.{video_ext}"));
+    let temp_video = request_temp_path(&dir, &stem, "video_in", video_ext);
 
     let mut out = match std::fs::File::create(&temp_video) {
         Ok(f) => f,
@@ -669,13 +690,25 @@ pub(super) fn handle_attach_video(mut request: tiny_http::Request, blocked: bool
         crate::logging::file_token(&audio_path)
     );
 
-    let final_video = crate::recording::unique_media_path(&dir, &format!("{stem}.{video_ext}"));
     let ffmpeg_available = mr_audio::tools::ffmpeg_available();
 
     if !ffmpeg_available {
-        let companion =
-            crate::recording::unique_media_path(&dir, &format!("{stem}.video.{video_ext}"));
-        let _ = std::fs::rename(&temp_video, &companion);
+        let companion = match publish_unique(
+            &dir,
+            &format!("{stem}.video.{video_ext}"),
+            &temp_video,
+        ) {
+            Ok(path) => path,
+            Err(error) => {
+                let _ = std::fs::remove_file(&temp_video);
+                json_response(
+                    request,
+                    json!({"ok": false, "error": format!("Не удалось сохранить видео: {error}")}),
+                    500,
+                );
+                return;
+            }
+        };
         crate::media_registry::mark_owned(&companion);
         crate::recording::maybe_autotranscribe(&audio_path.to_string_lossy());
         json_response(
@@ -693,6 +726,7 @@ pub(super) fn handle_attach_video(mut request: tiny_http::Request, blocked: bool
         return;
     }
 
+    let mux_video = request_temp_path(&dir, &stem, "video_out", video_ext);
     let run_ffmpeg = |extra_args: &[&str]| -> std::io::Result<std::process::Output> {
         let mut cmd = mr_audio::tools::external_command(mr_audio::tools::ffmpeg_path());
         cmd.arg("-y")
@@ -705,7 +739,7 @@ pub(super) fn handle_attach_video(mut request: tiny_http::Request, blocked: bool
             .arg("-map")
             .arg("1:a:0");
         cmd.args(extra_args);
-        cmd.arg(&final_video);
+        cmd.arg(&mux_video);
         cmd.output()
     };
 
@@ -719,7 +753,7 @@ pub(super) fn handle_attach_video(mut request: tiny_http::Request, blocked: bool
     let mut last_err = String::new();
 
     match run_ffmpeg(&copy_args) {
-        Ok(o) if o.status.success() && final_video.exists() => {
+        Ok(o) if o.status.success() && mux_video.exists() => {
             success = true;
         }
         Ok(o) => {
@@ -739,7 +773,7 @@ pub(super) fn handle_attach_video(mut request: tiny_http::Request, blocked: bool
     }
 
     if !success {
-        let _ = std::fs::remove_file(&final_video);
+        let _ = std::fs::remove_file(&mux_video);
         let transcode_args = if is_mp4 {
             vec![
                 "-c:v",
@@ -766,7 +800,7 @@ pub(super) fn handle_attach_video(mut request: tiny_http::Request, blocked: bool
             ]
         };
         match run_ffmpeg(&transcode_args) {
-            Ok(o) if o.status.success() && final_video.exists() => {
+            Ok(o) if o.status.success() && mux_video.exists() => {
                 success = true;
             }
             Ok(o) => {
@@ -788,6 +822,18 @@ pub(super) fn handle_attach_video(mut request: tiny_http::Request, blocked: bool
     let _ = std::fs::remove_file(&temp_video);
 
     if success {
+        let final_video = match publish_unique(&dir, &format!("{stem}.{video_ext}"), &mux_video) {
+            Ok(path) => path,
+            Err(error) => {
+                let _ = std::fs::remove_file(&mux_video);
+                json_response(
+                    request,
+                    json!({"ok": false, "error": format!("Не удалось сохранить видео: {error}")}),
+                    500,
+                );
+                return;
+            }
+        };
         crate::note!(
             "[ATTACH_VIDEO] Склейка успешна -> {}",
             crate::logging::file_token(&final_video)
@@ -807,7 +853,7 @@ pub(super) fn handle_attach_video(mut request: tiny_http::Request, blocked: bool
             200,
         );
     } else {
-        let _ = std::fs::remove_file(&final_video);
+        let _ = std::fs::remove_file(&mux_video);
         crate::note!(
             "[ATTACH_VIDEO] Ошибка склейки ffmpeg: {}",
             crate::privacy::redact_text(&last_err)
@@ -827,6 +873,39 @@ pub(super) fn handle_attach_video(mut request: tiny_http::Request, blocked: bool
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn request_temp_paths_are_unique_per_request() {
+        let dir = Path::new("/tmp/rec");
+        let a = request_temp_path(dir, "meeting", "video_in", "mp4");
+        let b = request_temp_path(dir, "meeting", "video_in", "mp4");
+        assert_ne!(
+            a, b,
+            "параллельные загрузки не должны делить временный файл"
+        );
+    }
+
+    #[test]
+    fn publish_unique_never_overwrites_existing() {
+        let dir = std::env::temp_dir().join(format!("mr-publish-unique-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let existing = dir.join("clip.mp4");
+        std::fs::write(&existing, b"old").unwrap();
+        let temp = dir.join(".clip.video_out.1.mp4");
+        std::fs::write(&temp, b"new").unwrap();
+
+        let published = publish_unique(&dir, "clip.mp4", &temp).unwrap();
+
+        assert_eq!(published, dir.join("clip (2).mp4"));
+        assert_eq!(std::fs::read(&existing).unwrap(), b"old");
+        assert_eq!(std::fs::read(&published).unwrap(), b"new");
+        assert!(
+            !temp.exists(),
+            "временный файл опубликован, а не скопирован"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn rename_no_replace_keeps_both_files_on_collision() {
@@ -860,9 +939,9 @@ mod tests {
         let outside_missing = outside_dir.join("missing.mp4");
         let inside_missing = save.join("missing.mp4");
 
-        assert!(inside_save_dir(&inside_missing));
-        assert!(!inside_save_dir(&outside_missing));
-        assert!(!inside_save_dir(&outside_existing));
+        assert!(crate::config::inside_save_dir(&inside_missing));
+        assert!(!crate::config::inside_save_dir(&outside_missing));
+        assert!(!crate::config::inside_save_dir(&outside_existing));
 
         let call = |file: &str| -> (u16, serde_json::Value) {
             let server = tiny_http::Server::http("127.0.0.1:0").unwrap();

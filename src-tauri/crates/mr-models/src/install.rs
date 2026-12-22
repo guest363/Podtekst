@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
@@ -61,16 +62,17 @@ fn begin_install(root: &Path) -> Result<(std::sync::MutexGuard<'static, ()>, Ins
     Ok((slot, lock))
 }
 
-/// Скачивать набор нужно с запасом на второй экземпляр: старый каталог живёт
-/// до успешной публикации нового.
-pub(crate) fn required_space(total_bytes: u64) -> u64 {
+/// Скачивать набор нужно с запасом на второй экземпляр только при обновлении:
+/// старый каталог живёт до успешной публикации нового.
+pub(crate) fn required_space(total_bytes: u64, replacing: bool) -> u64 {
+    let copies = if replacing { 2 } else { 1 };
     total_bytes
-        .saturating_mul(2)
+        .saturating_mul(copies)
         .saturating_add(SPACE_RESERVE_BYTES)
 }
 
-pub fn check_space(root: &Path, total_bytes: u64) -> Result<()> {
-    let need = required_space(total_bytes);
+pub fn check_space(root: &Path, total_bytes: u64, replacing: bool) -> Result<()> {
+    let need = required_space(total_bytes, replacing);
     let free = fs2::available_space(root).unwrap_or(u64::MAX);
     if free < need {
         return Err(ModelsError::NoSpace {
@@ -89,18 +91,30 @@ pub fn check_space(root: &Path, total_bytes: u64) -> Result<()> {
 /// после старта) и перед каждой установкой: посреди работающей установки
 /// восстановление уничтожило бы staging, поэтому его пропускают.
 pub(crate) fn recover_interrupted(root: &Path) -> Result<()> {
-    let Ok(entries) = fs::read_dir(root) else {
-        return Ok(());
+    let entries = match fs::read_dir(root) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error.into()),
     };
+    let mut first_err: Option<std::io::Error> = None;
     let mut olds: Vec<(SystemTime, PathBuf)> = Vec::new();
-    for entry in entries.flatten() {
+    for entry in entries {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(error) => {
+                first_err.get_or_insert(error);
+                continue;
+            }
+        };
         let name = entry.file_name().to_string_lossy().to_string();
         let path = entry.path();
         if !path.is_dir() {
             continue;
         }
         if name.ends_with(STAGING_SUFFIX) {
-            let _ = fs::remove_dir_all(&path);
+            if let Err(error) = fs::remove_dir_all(&path) {
+                first_err.get_or_insert(error);
+            }
         } else if name.contains(OLD_MARK) {
             let at = fs::metadata(&path)
                 .and_then(|m| m.modified())
@@ -121,11 +135,17 @@ pub(crate) fn recover_interrupted(root: &Path) -> Result<()> {
             continue;
         };
         let target = root.join(base);
-        if target.exists() {
-            let _ = fs::remove_dir_all(&old);
+        let res = if target.exists() {
+            fs::remove_dir_all(&old)
         } else {
-            let _ = fs::rename(&old, &target);
+            fs::rename(&old, &target)
+        };
+        if let Err(error) = res {
+            first_err.get_or_insert(error);
         }
+    }
+    if let Some(error) = first_err {
+        return Err(error.into());
     }
     Ok(())
 }
@@ -151,12 +171,18 @@ fn remove_stale_parts(model_dir: &Path) {
 }
 
 pub(crate) fn ensure_recovered(root: &Path) {
-    static DONE: OnceLock<()> = OnceLock::new();
-    if DONE.get().is_some() {
+    static RECOVERED: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
+    let recovered = RECOVERED.get_or_init(|| Mutex::new(HashSet::new()));
+    if recovered
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .contains(root)
+    {
         return;
     }
     // Чужой процесс ставит модель: восстановление уничтожило бы его staging.
-    // Флаг «выполнено» ставим только после реальной работы.
+    // Корень помечаем выполненным только после успешной работы, иначе ошибка
+    // ФС навсегда скрыла бы восстановление для этого каталога.
     let Some(_lock) = lock_install(root) else {
         return;
     };
@@ -165,8 +191,12 @@ pub(crate) fn ensure_recovered(root: &Path) {
         Err(std::sync::TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
         Err(std::sync::TryLockError::WouldBlock) => return,
     };
-    let _ = recover_interrupted(root);
-    let _ = DONE.set(());
+    if recover_interrupted(root).is_ok() {
+        recovered
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(root.to_path_buf());
+    }
 }
 
 const RENAMED_IDS: [(&str, &str); 2] = [
@@ -230,6 +260,17 @@ pub(crate) fn migrate_renamed(root: &Path, manifest: &ModelsManifest) {
     }
 }
 
+/// Определяет, есть ли в каталоге модели что-то кроме `.tmp` от прерванной загрузки.
+fn has_installed_files(dir: &Path) -> bool {
+    match fs::read_dir(dir) {
+        Ok(mut entries) => entries.any(|entry| match entry {
+            Ok(entry) => entry.file_name() != ".tmp",
+            Err(_) => true,
+        }),
+        Err(error) => error.kind() != std::io::ErrorKind::NotFound,
+    }
+}
+
 pub fn download_or_update_model(
     app_data: &Path,
     manifest: &ModelsManifest,
@@ -263,7 +304,7 @@ pub fn download_or_update_model_cancellable(
     let _install = begin_install(&root)?;
     recover_interrupted(&root)?;
     let total: u64 = spec.files.iter().map(|f| f.size_bytes).sum();
-    check_space(&root, total)?;
+    check_space(&root, total, has_installed_files(&root.join(&spec.id)))?;
     // `.tmp` живёт в рабочем каталоге модели, а не в staging: перезапуск
     // удаляет staging, но обязан сохранить `.part` и уже проверенные файлы.
     let tmp = tmp_dir(&root.join(&spec.id));
@@ -466,6 +507,31 @@ mod tests {
         assert!(
             model.join(".tmp/b.onnx.part").is_file(),
             "недокачанный .part переживает перезапуск"
+        );
+    }
+
+    #[test]
+    fn ensure_recovered_memoizes_each_root_separately() {
+        let _lock = INSTALL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let tmp1 = testdir::new("ensure-root1");
+        let root1 = models_dir(&tmp1);
+        let tmp2 = testdir::new("ensure-root2");
+        let root2 = models_dir(&tmp2);
+        fs::create_dir_all(root1.join("m.new")).unwrap();
+        fs::create_dir_all(root2.join("m.new")).unwrap();
+        ensure_recovered(&root1);
+        ensure_recovered(&root2);
+        assert!(!root1.join("m.new").exists(), "первый корень восстановлен");
+        assert!(
+            !root2.join("m.new").exists(),
+            "второй корень не должен прятаться за глобальным флагом"
+        );
+
+        fs::create_dir_all(root1.join("again.new")).unwrap();
+        ensure_recovered(&root1);
+        assert!(
+            root1.join("again.new").exists(),
+            "уже обработанный корень повторно не сканируется"
         );
     }
 
@@ -722,5 +788,26 @@ mod tests {
         assert!(!root.join("sum-test").exists());
         assert!(!load_state_in(&root).installed.contains_key("sum-test"));
         assert!(remove_model(&tmp, "../escape").is_err());
+    }
+
+    #[test]
+    fn recover_interrupted_errors_when_root_is_not_a_dir() {
+        let tmp = testdir::new("recover-err");
+        recover_interrupted(&tmp.join("missing")).unwrap();
+        let file = tmp.join("not-a-dir");
+        fs::write(&file, b"x").unwrap();
+        assert!(recover_interrupted(&file).is_err());
+    }
+
+    #[test]
+    fn has_installed_files_ignores_tmp_only_dir() {
+        let tmp = testdir::new("has-installed");
+        let model = tmp.join("m");
+        assert!(!has_installed_files(&model));
+        fs::create_dir_all(model.join(".tmp")).unwrap();
+        fs::write(model.join(".tmp/a.part"), b"part").unwrap();
+        assert!(!has_installed_files(&model));
+        fs::write(model.join("a.onnx"), b"weights").unwrap();
+        assert!(has_installed_files(&model));
     }
 }

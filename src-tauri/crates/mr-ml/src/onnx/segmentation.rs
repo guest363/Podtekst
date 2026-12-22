@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 
-use super::accel::{ExecutionProviderKind, SessionProfile};
+use super::accel::SessionProfile;
+use super::argmax;
 use super::session::{outputs_are_finite, OrtSession};
 
 pub const WINDOW_SAMPLES: usize = 160_000;
@@ -131,10 +132,6 @@ impl SegmentationModel {
             output_name,
             input_buf: Vec::new(),
         })
-    }
-
-    pub fn provider(&self) -> ExecutionProviderKind {
-        self.session.provider()
     }
 
     pub fn segment(&mut self, samples: &[f32]) -> Result<Segmentation, String> {
@@ -325,7 +322,7 @@ fn write_window(
     let (logits, _) = rows.as_chunks::<POWERSET_CLASSES>();
     for (frame, logits) in logits.iter().take(valid_frames).enumerate() {
         let probabilities = softmax(logits);
-        classes.push(argmax(&probabilities));
+        classes.push(argmax(&probabilities) as u8);
         let global = (start + frame * FRAME_SAMPLES + FRAME_SAMPLES / 2) / FRAME_SAMPLES;
         for class in 0..POWERSET_CLASSES {
             sums[global][class] += probabilities[class];
@@ -391,17 +388,7 @@ fn frame_class(scores: &[f32; POWERSET_CLASSES], overlap: f32, count: u32) -> u8
     if scores[0] >= speech {
         return 0;
     }
-    1 + argmax(&scores[1..4])
-}
-
-fn argmax(scores: &[f32]) -> u8 {
-    let mut best = 0usize;
-    for (index, &score) in scores.iter().enumerate().skip(1) {
-        if score > scores[best] {
-            best = index;
-        }
-    }
-    best as u8
+    1 + argmax(&scores[1..4]) as u8
 }
 
 #[cfg(test)]
