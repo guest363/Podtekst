@@ -938,11 +938,11 @@ onMount(() => {
               <label class="field-label" for={`sec-hint-${sec.id}`}>
                 Что выписывать сюда (можно уточнить сторону или правило)
               </label>
-              <input
+              <textarea
                 id={`sec-hint-${sec.id}`}
                 class="input-clean"
-                type="text"
-                maxlength="180"
+                rows="3"
+                maxlength="600"
                 disabled={!editable}
                 value={sec.hint}
                 oninput={(e) => {
@@ -953,7 +953,7 @@ onMount(() => {
                 onblur={() => {
                   if (editable && (dirty || saveTimer) && !hasValidationError) void flushSave()
                 }}
-              />
+              ></textarea>
               {#if editable}
                 <div class="quick-phrases">
                   {#each SECTION_HELPERS as phrase (phrase)}
@@ -1239,6 +1239,11 @@ onMount(() => {
     border-radius: var(--radius-inner);
     padding: 7px 10px;
     outline: none;
+  }
+  textarea.input-clean {
+    min-height: 72px;
+    line-height: 1.45;
+    resize: vertical;
   }
   .input-clean:focus {
     border-color: var(--accent-blue);

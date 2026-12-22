@@ -14,6 +14,7 @@ use super::ApiError;
 const STORE_VERSION: u32 = 1;
 const MAX_TEMPLATES: usize = 64;
 const MAX_SECTIONS: usize = 8;
+const MAX_HINT_CHARS: usize = 600;
 
 static TEMPLATES_LOCK: Mutex<()> = Mutex::new(());
 
@@ -312,7 +313,7 @@ fn parse_template(body: &Value) -> Result<CustomTemplate, ApiError> {
                 "Названия разделов внутри шаблона должны различаться.",
             ));
         }
-        let hint = clean_text(opt_str(s_obj, "hint")?, 180, "Ориентир", false)?;
+        let hint = clean_text(opt_str(s_obj, "hint")?, MAX_HINT_CHARS, "Ориентир", false)?;
         let s_role = parse_role(opt_str(s_obj, "role")?)?;
         sections.push(CustomSection {
             id: sid,
@@ -543,5 +544,28 @@ mod tests {
             ]
         }));
         assert_eq!(dup.unwrap_err().code, "invalid_template");
+    }
+
+    #[test]
+    fn parse_template_accepts_extended_hint_limit() {
+        let ok = parse_template(&json!({
+            "label": "Мой шаблон",
+            "sections": [{"title": "Главное", "hint": "я".repeat(MAX_HINT_CHARS)}]
+        }))
+        .expect("увеличенный лимит ориентира");
+        assert_eq!(ok.sections[0].hint.chars().count(), MAX_HINT_CHARS);
+
+        let multiline = parse_template(&json!({
+            "label": "Мой шаблон",
+            "sections": [{"title": "Главное", "hint": "строка один\nстрока два"}]
+        }))
+        .unwrap();
+        assert_eq!(multiline.sections[0].hint, "строка один строка два");
+
+        let long = parse_template(&json!({
+            "label": "Мой шаблон",
+            "sections": [{"title": "Главное", "hint": "я".repeat(MAX_HINT_CHARS + 1)}]
+        }));
+        assert_eq!(long.unwrap_err().code, "invalid_template");
     }
 }

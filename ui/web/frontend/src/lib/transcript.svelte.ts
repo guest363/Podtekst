@@ -544,6 +544,7 @@ const handleEngineEvent = (e: MessageEvent): void => {
     void loadQueue().then(() => {
       if (!queueState.running) {
         engine.running = false
+        emit('transcription-idle')
         closeStreamIfIdle()
       }
     })
@@ -563,6 +564,7 @@ const finishEngine = (donePath: string): void => {
         engine.msg = 'Расшифровка завершена'
         finishedAt = Date.now()
         closeStreamIfIdle()
+        emit('transcription-idle')
       }
     })
     .finally(() => {

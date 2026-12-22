@@ -334,6 +334,11 @@ const markStaleFromTranscript = (): void => {
 // а SSE-события и правки расшифровки обязаны доходить до одного состояния.
 on('summary-event', handleSummaryEvent)
 on('transcript-edited', markStaleFromTranscript)
+on('transcription-idle', () => {
+  if (summaryState.file && summaryState.blockReason === 'transcribing') {
+    void loadSummary(summaryState.file, { silent: true })
+  }
+})
 on('models-changed', () => {
   if (settings.summaryFeature === true) {
     void loadSummarySettings().catch(() => {})

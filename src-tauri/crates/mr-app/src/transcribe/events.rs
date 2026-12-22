@@ -253,6 +253,29 @@ pub fn rename_in_queue(old: &Path, new: &Path) {
     }
 }
 
+/// Снимает текущий файл с очереди и заранее переводит флаги движка:
+/// терминальное событие должно уйти клиенту уже без «идёт расшифровка».
+fn advance_queue() -> Option<QueueTask> {
+    let next = {
+        let q = queue_cell();
+        let mut lock = q.lock().unwrap_or_else(|e| e.into_inner());
+        let task = lock.pop_front();
+        emit_queue_event(&lock);
+        task
+    };
+    if let Some(task) = &next {
+        *current_file_cell()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = task.audio_path.to_string_lossy().to_string();
+    } else {
+        *running_flag().lock().unwrap_or_else(|e| e.into_inner()) = false;
+        *current_file_cell()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = String::new();
+    }
+    next
+}
+
 pub fn enqueue_transcription(audio_path: PathBuf, opts: TranscribeOptions) -> (bool, usize) {
     // Расшифровка выигрывает у итогов: отмена до выставления RUNNING, чтобы
     // UI не увидел одновременно «итоги идут» и «расшифровка идёт».
@@ -309,6 +332,7 @@ pub fn enqueue_transcription(audio_path: PathBuf, opts: TranscribeOptions) -> (b
                     serde_json::json!({"type": "stage", "stage": "asr", "pct": pct, "message": msg, "file": file_str}),
                 );
             });
+            let next = advance_queue();
             match result {
                 Ok(rep) => {
                     crate::journal::transcription_finish(&path, "ok", rep.duration_sec, None);
@@ -327,20 +351,9 @@ pub fn enqueue_transcription(audio_path: PathBuf, opts: TranscribeOptions) -> (b
                 }
             }
 
-            let next = {
-                let q = queue_cell();
-                let mut lock = q.lock().unwrap_or_else(|e| e.into_inner());
-                let task = lock.pop_front();
-                emit_queue_event(&lock);
-                task
-            };
-
             if let Some(next_task) = next {
                 path = next_task.audio_path;
                 current_opts = next_task.opts;
-                *current_file_cell()
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner()) = path.to_string_lossy().to_string();
             } else {
                 break;
             }
@@ -427,6 +440,37 @@ mod tests {
         assert_eq!(clear_queue(), 1);
         let status_empty = get_queue_status();
         assert_eq!(status_empty["queue"].as_array().unwrap().len(), 0);
+    }
+
+    #[test]
+    fn advance_queue_releases_running_before_terminal() {
+        let _guard = crate::TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        clear_queue();
+        let opts = TranscribeOptions::default();
+        *running_flag().lock().unwrap_or_else(|e| e.into_inner()) = true;
+        *current_file_cell()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = "/tmp/first.wav".to_string();
+        queue_cell()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push_back(QueueTask {
+                audio_path: PathBuf::from("/tmp/second.wav"),
+                opts,
+            });
+
+        let second = advance_queue().expect("следующий файл остаётся в работе");
+        assert_eq!(second.audio_path, PathBuf::from("/tmp/second.wav"));
+        assert!(is_transcribe_running());
+        assert_eq!(transcribing_file(), "/tmp/second.wav");
+
+        assert!(advance_queue().is_none());
+        assert!(!is_transcribe_running());
+        assert!(transcribing_file().is_empty());
+        events().lock().unwrap_or_else(|e| e.into_inner()).clear();
+        DRAINED.store(0, std::sync::atomic::Ordering::Relaxed);
     }
 
     #[test]

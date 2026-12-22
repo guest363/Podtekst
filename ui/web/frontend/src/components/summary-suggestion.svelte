@@ -77,7 +77,7 @@ const shortSource = $derived(
         type="button"
         class="summary-preset-chip"
         onclick={(e) => onopenpickerat(e)}
-        title="Нажмите, чтобы выбрать другой шаблон"
+        title={`${primaryPreset?.label || 'Шаблон'} — нажмите, чтобы выбрать другой шаблон`}
       >
         <span>{primaryPreset?.label || 'Шаблон'}</span>
         <span class="arrow">▾</span>
@@ -180,8 +180,8 @@ const shortSource = $derived(
   }
   .summary-subhead {
     display: flex;
-    align-items: center;
-    justify-content: space-between;
+    flex-direction: column;
+    align-items: stretch;
     gap: 8px;
     padding-bottom: 8px;
     border-bottom: 1px solid var(--border-soft);
@@ -191,12 +191,19 @@ const shortSource = $derived(
     align-items: center;
     gap: 6px;
     flex-wrap: wrap;
+    max-width: 100%;
     min-width: 0;
+  }
+  .summary-subhead > .summary-detail-mini {
+    align-self: flex-start;
   }
   .summary-preset-chip {
     display: inline-flex;
     align-items: center;
     gap: 5px;
+    min-width: 0;
+    max-width: 100%;
+    white-space: nowrap;
     background: var(--bg-inset);
     border: 1px solid var(--border-card);
     border-radius: var(--radius-pill);
@@ -209,6 +216,11 @@ const shortSource = $derived(
     transition: all 140ms ease;
     line-height: 1.35;
   }
+  .summary-preset-chip > span:first-child {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    min-width: 0;
+  }
   .summary-preset-chip:hover {
     background: #fff;
     border-color: #cbd5e1;
@@ -217,6 +229,7 @@ const shortSource = $derived(
   .summary-preset-chip .arrow {
     font-size: 10px;
     color: var(--text-muted);
+    flex-shrink: 0;
   }
   .summary-preset-chip:hover .arrow {
     color: var(--accent-blue);

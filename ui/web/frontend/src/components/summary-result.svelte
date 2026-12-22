@@ -79,7 +79,7 @@ const turnsByKey = $derived.by(() => {
         type="button"
         class="summary-preset-chip"
         onclick={(e) => onchange(e)}
-        title="Нажмите, чтобы сменить шаблон"
+        title={`${record.preset_label || 'Шаблон'} — нажмите, чтобы сменить шаблон`}
       >
         <span>{record.preset_label || 'Шаблон'}</span>
         <span class="arrow">▾</span>
@@ -262,8 +262,8 @@ const turnsByKey = $derived.by(() => {
   }
   .summary-subhead {
     display: flex;
-    align-items: center;
-    justify-content: space-between;
+    flex-direction: column;
+    align-items: stretch;
     gap: 8px;
     padding-bottom: 8px;
     border-bottom: 1px solid var(--border-soft);
@@ -273,14 +273,16 @@ const turnsByKey = $derived.by(() => {
     align-items: center;
     gap: 6px;
     flex-wrap: wrap;
+    max-width: 100%;
     min-width: 0;
   }
   .summary-subhead-right {
     display: inline-flex;
     align-items: center;
+    justify-content: space-between;
     gap: 6px;
     flex-wrap: wrap;
-    flex-shrink: 0;
+    width: 100%;
   }
   .summary-detail-mini .seg-item {
     flex: 0 0 auto;
@@ -291,6 +293,9 @@ const turnsByKey = $derived.by(() => {
     display: inline-flex;
     align-items: center;
     gap: 5px;
+    min-width: 0;
+    max-width: 100%;
+    white-space: nowrap;
     background: var(--bg-inset);
     border: 1px solid var(--border-card);
     border-radius: var(--radius-pill);
@@ -303,6 +308,11 @@ const turnsByKey = $derived.by(() => {
     transition: all 140ms ease;
     line-height: 1.35;
   }
+  .summary-preset-chip > span:first-child {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    min-width: 0;
+  }
   .summary-preset-chip:hover {
     background: #fff;
     border-color: #cbd5e1;
@@ -311,6 +321,7 @@ const turnsByKey = $derived.by(() => {
   .summary-preset-chip .arrow {
     font-size: 10px;
     color: var(--text-muted);
+    flex-shrink: 0;
   }
   .summary-preset-chip:hover .arrow {
     color: var(--accent-blue);
