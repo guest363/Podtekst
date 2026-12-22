@@ -105,10 +105,11 @@ pub fn mix_channels(
             } else if peak(&mic) < 1e-5 {
                 sys
             } else {
-                mic.iter()
-                    .zip(sys.iter())
-                    .map(|(a, b)| (a + b) * 0.5)
-                    .collect()
+                for (a, &b) in mic.iter_mut().zip(&sys) {
+                    *a = (*a + b) * 0.5;
+                }
+                drop(sys);
+                mic
             };
             (mono.clone(), mono)
         }

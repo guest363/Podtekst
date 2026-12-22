@@ -2,7 +2,7 @@
 import { tick } from 'svelte'
 import type { SummaryItem } from '../lib/api'
 import { baseName, fmtClock, fmtClockShort, pluralSpeakers, pluralUtterances } from '../lib/api'
-import { pauseActiveAudio } from '../lib/audio-bus.ts'
+import { claimAudio, pauseActiveAudio } from '../lib/audio-bus.ts'
 import { consumeEscape, pushEscapeLayer } from '../lib/escape-stack.ts'
 import { exportDocx, exportSubtitles, printTranscript } from '../lib/export.ts'
 import { peopleState } from '../lib/people.svelte.ts'
@@ -288,8 +288,11 @@ $effect(() => {
   if (!wrap) return
   const onMainPlay = (e: Event): void => {
     snippetQueue.stop()
-    // Сам SlimPlayer занимает шину при старте; не ставим его на паузу им же.
-    pauseActiveAudio(e.target instanceof HTMLMediaElement ? e.target : undefined)
+    if (e.target instanceof HTMLMediaElement) {
+      claimAudio(e.target)
+    } else {
+      pauseActiveAudio()
+    }
   }
   wrap.addEventListener('play', onMainPlay, true)
   return () => {
@@ -480,7 +483,7 @@ $effect(() => {
 })
 
 $effect(() => {
-  if (!(panelDrawer && summaryOpen)) return
+  if (!drawerOpen) return
   return pushEscapeLayer(closeSummaryPanel)
 })
 

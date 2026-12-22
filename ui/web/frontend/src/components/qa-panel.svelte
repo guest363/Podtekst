@@ -114,11 +114,13 @@ $effect(() => {
 
 $effect(() => {
   const count = qaState.items.length
-  // Зависимость от длины последнего ответа: эффект должен идти на каждый токен.
-  const lastLen = qaState.items[count - 1]?.answer.length ?? 0
-  if (count === 0 || lastLen === 0 || !stickToBottom) return
+  const last = qaState.items[count - 1]
+  // Зависимость от длины ответа и ошибки: прокручиваем на каждый токен и при ошибке.
+  void last?.answer.length
+  void last?.error
+  if (count === 0 || !stickToBottom) return
   void tick().then(() => {
-    if (feedEl) feedEl.scrollTop = feedEl.scrollHeight
+    if (feedEl && stickToBottom) feedEl.scrollTop = feedEl.scrollHeight
   })
 })
 
@@ -211,6 +213,7 @@ const submit = (question = draft): void => {
   const q = question.trim()
   if (!q || disabled || qaState.streaming) return
   draft = ''
+  stickToBottom = true
   void askQa(file, q)
 }
 

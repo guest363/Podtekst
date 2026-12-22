@@ -409,8 +409,7 @@ fn task_score(kind: TaskKind, task: &TaskMeta) -> u8 {
 }
 
 fn dedupe_tasks(items: Vec<(Candidate, u8)>) -> Vec<Candidate> {
-    // Отпечатки считаются один раз на кандидата: раньше stems/object_key
-    // пересчитывались на каждую пару, и дедупликация была O(n²) с работой на пару.
+    // Отпечатки вычисляются один раз за O(n), попарные сравнения остаются O(n²).
     let mut deduped: Vec<(Candidate, u8, TaskFingerprint)> = Vec::new();
     for (candidate, score) in items {
         let fingerprint = TaskFingerprint::of(&candidate.item);
@@ -460,7 +459,7 @@ impl TaskFingerprint {
         if intersection < 2 {
             return false;
         }
-        let union = self.stems.union(&other.stems).count();
+        let union = self.stems.len() + other.stems.len() - intersection;
         let jaccard = intersection as f64 / union.max(1) as f64;
         let containment =
             intersection as f64 / self.stems.len().min(other.stems.len()).max(1) as f64;

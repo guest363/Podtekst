@@ -137,7 +137,8 @@ fn live_profile_marker(data_dir: &Path) -> std::io::Result<Option<PathBuf>> {
     let packs = data_dir.join("packs");
     match std::fs::read_dir(packs) {
         Ok(entries) => {
-            for entry in entries.flatten() {
+            for entry in entries {
+                let entry = entry?;
                 for marker in ["people.json", "voiceprints.json"] {
                     let path = entry.path().join(marker);
                     if path.is_file() {
@@ -503,6 +504,16 @@ mod tests {
         let directory = temp_dir("live");
         std::fs::create_dir_all(&directory).unwrap();
         std::fs::write(directory.join("people.json"), b"{}").unwrap();
+        assert!(ConfigGuard::apply(&directory, &[], true).is_err());
+        let _ = std::fs::remove_dir_all(directory);
+    }
+
+    #[test]
+    fn refuses_live_profile_in_pack_dir() {
+        let directory = temp_dir("live-pack");
+        let pack = directory.join("packs").join("default");
+        std::fs::create_dir_all(&pack).unwrap();
+        std::fs::write(pack.join("voiceprints.json"), b"{}").unwrap();
         assert!(ConfigGuard::apply(&directory, &[], true).is_err());
         let _ = std::fs::remove_dir_all(directory);
     }

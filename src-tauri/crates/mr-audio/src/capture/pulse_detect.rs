@@ -301,6 +301,7 @@ unsafe extern "C" fn on_state(ctx: *mut c_void, userdata: *mut c_void) {
             quit_mainloop(state);
         }
     } else if st == PA_CONTEXT_FAILED || st == PA_CONTEXT_TERMINATED {
+        state.failed = true;
         // SAFETY: mainloop валиден до выхода из active_audio_clients.
         if !state.mainloop.is_null() {
             unsafe { (lib.mainloop_quit)(state.mainloop, 1) };
@@ -414,7 +415,8 @@ fn query_pulse(lib: &PulseLib) -> DetectState {
                     break;
                 }
             }
-            all_done(unsafe { &*state })
+            let state = unsafe { &*state };
+            state.failed || all_done(state)
         },
     );
     state

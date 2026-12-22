@@ -470,6 +470,36 @@ fn symphonia_media_info(path: &Path, count_packets: bool) -> Option<(f64, usize,
     Some((ts_to_sec(time_base, 0, total_dur), channels, sample_rate))
 }
 
+fn ffprobe_media_info(path: &Path) -> Option<(Option<f64>, usize, u32)> {
+    let out = crate::tools::external_command(crate::tools::ffprobe_path())
+        .args([
+            "-v",
+            "error",
+            "-select_streams",
+            "a:0",
+            "-show_entries",
+            "format=duration:stream=channels,sample_rate",
+            "-of",
+            "default=nw=1",
+        ])
+        .arg(path)
+        .output()
+        .ok()
+        .filter(|o| o.status.success())?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    let (mut duration, mut channels, mut rate) = (None, 0usize, 0u32);
+    for line in text.lines() {
+        if let Some(v) = line.strip_prefix("duration=") {
+            duration = v.trim().parse::<f64>().ok().filter(|&d| d > 0.0);
+        } else if let Some(v) = line.strip_prefix("channels=") {
+            channels = v.trim().parse().unwrap_or(0);
+        } else if let Some(v) = line.strip_prefix("sample_rate=") {
+            rate = v.trim().parse().unwrap_or(0);
+        }
+    }
+    Some((duration, channels, rate))
+}
+
 /// Длительность, число каналов и частота без полного декодирования: WAV — из заголовка,
 /// форматы symphonia (MP3/M4A/OGG/FLAC) — нативно, остальное — `ffprobe` с
 /// пакетным fallback через symphonia для MP3 без Xing-заголовка.
@@ -492,36 +522,8 @@ pub fn media_info(path: &Path) -> Option<(f64, usize, u32)> {
             return Some((dur, channels, rate));
         }
     }
-    if let Some(out) = crate::tools::external_command(crate::tools::ffprobe_path())
-        .args([
-            "-v",
-            "error",
-            "-select_streams",
-            "a:0",
-            "-show_entries",
-            "format=duration:stream=channels,sample_rate",
-            "-of",
-            "default=nw=1",
-        ])
-        .arg(path)
-        .output()
-        .ok()
-        .filter(|o| o.status.success())
-    {
-        let text = String::from_utf8_lossy(&out.stdout);
-        let (mut duration, mut channels, mut rate) = (None, 0usize, 0u32);
-        for line in text.lines() {
-            if let Some(v) = line.strip_prefix("duration=") {
-                duration = v.trim().parse::<f64>().ok().filter(|&d| d > 0.0);
-            } else if let Some(v) = line.strip_prefix("channels=") {
-                channels = v.trim().parse().unwrap_or(0);
-            } else if let Some(v) = line.strip_prefix("sample_rate=") {
-                rate = v.trim().parse().unwrap_or(0);
-            }
-        }
-        if let Some(dur) = duration {
-            return Some((dur, channels, rate));
-        }
+    if let Some((Some(dur), channels, rate)) = ffprobe_media_info(path) {
+        return Some((dur, channels, rate));
     }
     symphonia_media_info(path, true)
 }
@@ -544,7 +546,7 @@ pub fn media_channels(path: &Path) -> Option<usize> {
     }
     // Некоторые контейнеры (MP4/AAC) не отдают каналы из заголовка трека:
     // 0 здесь означал бы «каналов нет» и ломал извлечение образца.
-    media_info(path)
+    ffprobe_media_info(path)
         .map(|(_, channels, _)| channels)
         .filter(|&channels| channels > 0)
 }

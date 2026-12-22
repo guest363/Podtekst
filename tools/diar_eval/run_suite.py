@@ -73,7 +73,12 @@ def _combine(out: Path, names: list[str]) -> Path:
 
 
 def _combine_run(out: Path, suite: dict, codes: list[int]) -> Path:
-    """Собрать metrics.csv только из прогонов с кодом 0."""
+    """Собрать metrics.csv только из прогонов с кодом 0.
+
+    run_batch.py возвращает 1 при ошибках на отдельных файлах (пишет частичный
+    metrics.csv) и 2 при фатальной ошибке; оба исключаем, чтобы в сводный отчёт
+    не попали неполные или устаревшие данные (контракт CLI и test_run_suite.py).
+    """
     names = [
         entry["name"]
         for entry, code in zip(suite["manifests"], codes)
@@ -108,7 +113,15 @@ def main() -> int:
         return 2
     print(f"suite={args.suite} metrics={combined}")
     if any(codes):
-        print("ошибка: часть suite-манифестов упала; metrics.csv собран из успешных", file=sys.stderr)
+        failed = ", ".join(
+            f"{entry['name']}={code}"
+            for entry, code in zip(suite["manifests"], codes)
+            if code != 0
+        )
+        print(
+            f"ошибка: часть suite-манифестов упала ({failed}); metrics.csv собран из успешных",
+            file=sys.stderr,
+        )
         return 1
     return 0
 

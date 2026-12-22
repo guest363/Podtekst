@@ -221,8 +221,8 @@ def process(metrics_path: Path, manifest_path: Path, data_root: Path) -> list[di
             row["norm_method"] = f"error: {exc}"
             print(f"ошибка: {row.get('file_id')}: {exc}", file=sys.stderr)
             continue
-        row["WER_norm"] = f"{word['wer']:.6f}"
-        row["CER_norm"] = f"{char['cer']:.6f}"
+        row["WER_norm"] = "" if not math.isfinite(word["wer"]) else f"{word['wer']:.6f}"
+        row["CER_norm"] = "" if not math.isfinite(char["cer"]) else f"{char['cer']:.6f}"
         row["norm_method"] = NORM_METHOD
         # Счётчики для micro-агрегата: в CSV не пишутся (extrasaction="ignore").
         row["_norm_counts"] = {

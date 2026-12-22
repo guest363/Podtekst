@@ -1,4 +1,5 @@
 <script lang="ts">
+import { consumeEscape, pushEscapeLayer } from '../lib/escape-stack.ts'
 import { inline, renderMarkdown } from '../lib/markdown'
 import { fmtBytes, fmtDateTime, loadSystem, system } from '../lib/system.svelte.ts'
 import { copyText, toast } from '../lib/toast.svelte.ts'
@@ -223,8 +224,13 @@ const copyPullCommand = async (): Promise<void> => {
 }
 
 const onWindowKey = (e: KeyboardEvent): void => {
-  if (update.modalOpen && e.key === 'Escape') closeUpdateModal()
+  if (update.modalOpen) consumeEscape(e)
 }
+
+$effect(() => {
+  if (!update.modalOpen) return
+  return pushEscapeLayer(closeUpdateModal)
+})
 </script>
 
 <svelte:window onkeydown={onWindowKey} />

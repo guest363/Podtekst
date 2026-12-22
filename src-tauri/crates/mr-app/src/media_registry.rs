@@ -223,11 +223,11 @@ pub(crate) fn cached_value(
     }
     let d = compute();
     if let Ok(mut guard) = cache.lock() {
-        if guard.len() >= CACHE_LIMIT {
+        if guard.len() >= CACHE_LIMIT && !guard.contains_key(&key) {
             // Одна запись вместо clear(): полный сброс заставлял архив
             // зондировать все файлы заново на каждом обновлении списка.
-            if let Some(oldest) = guard.keys().next().cloned() {
-                guard.remove(&oldest);
+            if let Some(victim) = guard.keys().next().cloned() {
+                guard.remove(&victim);
             }
         }
         guard.insert(key, (len, mtime, d));

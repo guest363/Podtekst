@@ -1,5 +1,3 @@
-use std::path::Path;
-
 use serde_json::json;
 
 use super::super::lists::{ensure_person_in_pack, resolve_target_pack};
@@ -46,6 +44,18 @@ pub(crate) fn handle_voiceprint_save(request: tiny_http::Request, body: serde_js
         .get("sample_channel")
         .and_then(|v| v.as_u64())
         .map(|v| v as usize);
+
+    if !audio_file.is_empty()
+        && resolve_in_save_dir(&audio_file)
+            .is_some_and(|audio_path| crate::http::transcribing_path(&audio_path.to_string_lossy()))
+    {
+        json_response(
+            request,
+            json!({"ok": false, "error": "Дождитесь окончания расшифровки"}),
+            409,
+        );
+        return;
+    }
 
     let mut extracted_quality: Option<f64> = None;
     #[allow(unused_mut)]
@@ -388,16 +398,19 @@ pub(crate) fn delete_voiceprint_internal(name: &str, audio_file: Option<&str>) -
     let found = delete_voiceprint_files(name, voiceprint_files());
     if found {
         if let Some(af) = audio_file.filter(|s| !s.is_empty()) {
-            clear_matched_in_transcript(Path::new(af), name.trim());
+            if let Some(audio) = resolve_in_save_dir(af) {
+                clear_matched_in_transcript(&audio, name.trim());
+            }
         }
     }
     found
 }
 
-#[cfg(all(test, feature = "onnx"))]
+#[cfg(test)]
 mod tests {
     use super::*;
 
+    #[cfg(feature = "onnx")]
     #[test]
     fn extracted_metadata_is_kept_with_supplied_embedding() {
         let mut emb = vec![0.25, 0.75];
@@ -412,5 +425,98 @@ mod tests {
         assert_eq!(empty, vec![9.0, 9.0]);
         assert_eq!(quality, Some(0.7));
         assert_eq!(f0, None);
+    }
+
+    #[test]
+    fn delete_voiceprint_resolves_relative_audio_file() {
+        let (env, save) = crate::TempDataDir::new("vp-del-rel").with_save_dir("rec");
+        let vp_path = env.path().join("voiceprints.json");
+        let profile = json!({"name": "Speaker A", "embedding": vec![0.5; EMBEDDING_DIM]});
+        std::fs::write(
+            &vp_path,
+            serde_json::to_vec(&super::super::store::vp_v3(vec![profile])).unwrap(),
+        )
+        .unwrap();
+        let tr_path = save.join("take.transcript.json");
+        std::fs::write(
+            &tr_path,
+            serde_json::to_vec(&json!({
+                "meta": {
+                    "speakers_info": [{
+                        "name": "Speaker A",
+                        "matched": true,
+                        "matched_name": "Speaker A"
+                    }]
+                },
+                "utterances": []
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        assert!(delete_voiceprint_internal("Speaker A", Some("take.wav")));
+        let updated: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&tr_path).unwrap()).unwrap();
+        let spk = &updated["meta"]["speakers_info"][0];
+        assert_eq!(spk["matched"], json!(false));
+        assert!(spk["matched_name"].is_null());
+    }
+
+    #[cfg(feature = "onnx")]
+    #[test]
+    fn transcribing_path_blocks_voiceprint_save_and_transcript_name_updates() {
+        let (_env, save) = crate::TempDataDir::new("vp-transcribing").with_save_dir("rec");
+        let audio = save.join("busy.wav");
+        std::fs::write(&audio, b"wav").unwrap();
+        let tr_path = save.join("busy.transcript.json");
+        let original = json!({
+            "meta": {
+                "speakers": ["Speaker A"],
+                "speakers_info": [{
+                    "name": "Speaker A",
+                    "matched": true,
+                    "matched_name": "Speaker A"
+                }]
+            },
+            "utterances": [{"speaker": "Speaker A", "start": 0.0, "end": 1.0, "text": "test"}]
+        });
+        std::fs::write(&tr_path, serde_json::to_vec(&original).unwrap()).unwrap();
+
+        crate::transcribe::events::set_transcribing_for_test(true, &audio.to_string_lossy());
+        clear_matched_in_transcript(&audio, "Speaker A");
+        assert!(rename_speaker_in_files(&audio, "Speaker B", Some("Speaker A")).is_none());
+
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let port = server.server_addr().to_ip().unwrap().port();
+        let body = serde_json::to_vec(&json!({
+            "name": "Speaker B",
+            "old_name": "Speaker A",
+            "audio_file": "busy.wav",
+            "embedding": vec![0.5; EMBEDDING_DIM],
+        }))
+        .unwrap();
+        let client = std::thread::spawn(move || {
+            use std::io::{Read, Write};
+            let mut s = std::net::TcpStream::connect(format!("127.0.0.1:{port}")).unwrap();
+            let head = format!(
+                "POST /api/voiceprints/save HTTP/1.0\r\nHost: 127.0.0.1\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            );
+            s.write_all(head.as_bytes()).unwrap();
+            s.write_all(&body).unwrap();
+            let mut raw = Vec::new();
+            s.read_to_end(&mut raw).unwrap();
+            String::from_utf8_lossy(&raw).into_owned()
+        });
+        let mut req = server.recv().unwrap();
+        let parsed = crate::http::read_body_to_json(&mut req);
+        handle_voiceprint_save(req, parsed);
+        let resp = client.join().unwrap();
+        crate::transcribe::events::set_transcribing_for_test(false, "");
+
+        assert!(resp.starts_with("HTTP/1.0 409") || resp.starts_with("HTTP/1.1 409"));
+        let after: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&tr_path).unwrap()).unwrap();
+        assert_eq!(after, original);
     }
 }

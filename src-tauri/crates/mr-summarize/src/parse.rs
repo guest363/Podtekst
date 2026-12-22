@@ -157,11 +157,29 @@ pub fn parse(output: &str, preset: &Preset) -> Result<ParsedSummary, SummaryErro
                     }
                 }
                 _ => {
-                    // Вне task-секции метка (Срок/Кто/...) — обычный текст пункта:
-                    // терять содержимое из-за формата нельзя.
-                    let before = sections[current].items.len();
-                    push_item(&mut sections[current], clean_text(trimmed), role);
-                    last = (sections[current].items.len() > before).then_some((current, before));
+                    let is_placeholder = is_task_field_label(&label)
+                        && match label.as_str() {
+                            "срок" | "deadline" | "due" => is_no_deadline(&value),
+                            _ => is_no_assignee(&value),
+                        };
+                    if is_placeholder {
+                        last = None;
+                    } else {
+                        // Вне task-секции метка — обычный текст; берём заголовок без markdown-звёздочек.
+                        let label_display = trimmed
+                            .split_once(':')
+                            .map(|(head, _)| head.trim().trim_matches('*').trim())
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or(label.as_str());
+                        let before = sections[current].items.len();
+                        push_item(
+                            &mut sections[current],
+                            format!("{label_display}: {value}"),
+                            role,
+                        );
+                        last =
+                            (sections[current].items.len() > before).then_some((current, before));
+                    }
                 }
             }
             last_raw = trimmed.to_owned();

@@ -13,7 +13,13 @@ export const readEventStream = async (res: Response, onFrame: EventFrameHandler)
   try {
     for (;;) {
       const { value, done } = await reader.read()
-      if (done) return
+      if (done) {
+        buffer += decoder.decode()
+        if (buffer.startsWith('data:')) {
+          onFrame(eventName, buffer.slice(5).trim())
+        }
+        return
+      }
       buffer += decoder.decode(value, { stream: true })
       const lines = buffer.split(/\r?\n/)
       buffer = lines.pop() ?? ''

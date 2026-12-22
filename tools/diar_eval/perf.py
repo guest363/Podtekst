@@ -19,9 +19,9 @@ import sys
 from pathlib import Path
 
 try:
-    from .metrics import parse_number
+    from .metrics import parse_number, write_json_atomic
 except ImportError:
-    from metrics import parse_number
+    from metrics import parse_number, write_json_atomic
 
 HERE = Path(__file__).resolve().parent
 REPO_ROOT = HERE.parents[1]
@@ -464,16 +464,6 @@ def _print_table(records: dict[str, dict]) -> None:
         ]
         cells = ["—" if value is None else f"{value:.4f}" for value in values]
         print(f"{file_id:48} {cells[0]:>10} {cells[1]:>9} {cells[2]:>9} {cells[3]:>10}")
-
-
-def write_json_atomic(path: Path, data: dict) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    temp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
-    try:
-        temp.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-        os.replace(temp, path)
-    finally:
-        temp.unlink(missing_ok=True)
 
 
 def capture(args: argparse.Namespace) -> int:

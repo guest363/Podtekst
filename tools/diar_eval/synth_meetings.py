@@ -117,13 +117,12 @@ def discover_clips(clips_dir: Path) -> list[Clip]:
     clips: list[Clip] = []
     for path in sorted(clips_dir.glob("*.wav")):
         info = sf.info(str(path))
-        if info.frames <= 0:
+        frames = _resampled_frames(info.frames, info.samplerate)
+        if frames <= 0:
             continue
         text = _ref_text(path, tsv)
         if text:
-            clips.append(
-                Clip(path=path, text=text, frames=_resampled_frames(info.frames, info.samplerate))
-            )
+            clips.append(Clip(path=path, text=text, frames=frames))
     if len(clips) < 2:
         raise ValueError(f"{clips_dir}: нужно минимум 2 клипа с текстом, найдено {len(clips)}")
     return clips

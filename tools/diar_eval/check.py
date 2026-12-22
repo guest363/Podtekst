@@ -7,12 +7,10 @@ import argparse
 import csv
 import json
 import math
-import os
 import sys
-import tempfile
 from pathlib import Path
 
-from metrics import parse_number
+from metrics import parse_number, write_json_atomic
 
 FIELDS = ("speakers_ref", "speakers_hyp", "WER", "CER", "DER", "SCA", "cpWER", "attribution")
 EXACT = {"speakers_ref", "speakers_hyp"}
@@ -70,11 +68,15 @@ def _compare(
         for field in FIELDS:
             if field not in base:
                 continue
-            left = parse_number(base[field])
-            right = parse_number(row.get(field))
-            if left is None:
+            raw_base = base[field]
+            if raw_base is None or str(raw_base).strip() == "":
                 # В baseline записан null: сравнивать не с чем.
                 continue
+            left = parse_number(raw_base)
+            if left is None:
+                errors.append(f"{file_id}: некорректное значение {field} в baseline: {raw_base!r}")
+                continue
+            right = parse_number(row.get(field))
             if right is None:
                 errors.append(f"{file_id}: {field} отсутствует")
                 continue
@@ -106,25 +108,6 @@ def _json_safe(value):
     return value
 
 
-def _write_json_atomic(path: Path, payload: dict) -> None:
-    text = json.dumps(payload, indent=2, ensure_ascii=False, allow_nan=False) + "\n"
-    with tempfile.NamedTemporaryFile(
-        "w",
-        dir=path.parent,
-        prefix=f"{path.name}.",
-        suffix=".tmp",
-        encoding="utf-8",
-        delete=False,
-    ) as handle:
-        handle.write(text)
-        temporary = Path(handle.name)
-    try:
-        os.replace(temporary, path)
-    except OSError:
-        temporary.unlink(missing_ok=True)
-        raise
-
-
 def _update(path: Path, suite: str, actual: dict[str, dict], baseline: dict) -> None:
     records = {file_id: _record(row) for file_id, row in actual.items()}
     baseline.setdefault("suites", {})[suite] = {"files": len(records), "records": records}
@@ -137,7 +120,7 @@ def _update(path: Path, suite: str, actual: dict[str, dict], baseline: dict) -> 
         from report import aggregate_groups
 
         baseline["groups"] = aggregate_groups(list(actual.values()))
-    _write_json_atomic(path, _json_safe(baseline))
+    write_json_atomic(path, _json_safe(baseline))
 
 
 def main() -> int:

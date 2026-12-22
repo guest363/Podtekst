@@ -278,7 +278,7 @@ fn capture_loop(
                 }
             }
             // Loopback молчит без воспроизведения — добираем тишину до реального времени.
-            if kind == StreamKind::System {
+            if kind == StreamKind::System && io_error.is_none() && capture_error.is_none() {
                 let expected = (started.elapsed().as_secs_f64() * f64::from(out_rate)) as u64;
                 let deficit = expected.saturating_sub(written);
                 if deficit > u64::from(out_rate) / 20 {
@@ -292,7 +292,9 @@ fn capture_loop(
                     }
                 }
             }
-            std::thread::sleep(Duration::from_millis(10));
+            if io_error.is_none() && capture_error.is_none() {
+                std::thread::sleep(Duration::from_millis(10));
+            }
         }
 
         if let Some(r) = resampler.as_mut() {

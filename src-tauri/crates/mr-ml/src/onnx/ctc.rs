@@ -555,7 +555,7 @@ impl TrieState {
     ) {
         let pos = prefix.len();
         let boundary_after = is_word_boundary_fast(token, boundaries);
-        let mut next = Vec::with_capacity(self.active.len() + 1);
+        let mut next: Vec<(u32, u32)> = Vec::new();
         for index in 0..self.active.len() {
             let (start, node) = self.active[index];
             let trie_node = &trie.nodes[node as usize];
@@ -643,8 +643,9 @@ fn add_beam_prob(
     prefix: &[i64],
     delta_pb: f32,
     delta_pnb: f32,
-    state: TrieState,
+    make_state: impl FnOnce() -> TrieState,
 ) {
+    // get_mut избегает клонирования prefix и вычисления state на уже существующих путях.
     if let Some(e) = next.get_mut(prefix) {
         if delta_pb != f32::NEG_INFINITY {
             e.0 = log_add(e.0, delta_pb);
@@ -653,7 +654,7 @@ fn add_beam_prob(
             e.1 = log_add(e.1, delta_pnb);
         }
     } else {
-        next.insert(prefix.to_vec(), (delta_pb, delta_pnb, state));
+        next.insert(prefix.to_vec(), (delta_pb, delta_pnb, make_state()));
     }
 }
 
@@ -674,7 +675,7 @@ fn decode_ctc_beam_with_trie(
         Vec::new(),
         0.0,
         f32::NEG_INFINITY,
-        TrieState::new(hotword_ids.len()),
+        TrieState::new(if trie.is_some() { hotword_ids.len() } else { 0 }),
     )];
     let mut order: Vec<usize> = Vec::new();
     let mut next: HashMap<Vec<i64>, (f32, f32, TrieState)> = HashMap::new();
@@ -697,7 +698,7 @@ fn decode_ctc_beam_with_trie(
                 prefix,
                 total + lp[blank],
                 f32::NEG_INFINITY,
-                state.clone(),
+                || state.clone(),
             );
             let last = prefix.last().copied();
             for &c in &order {
@@ -705,13 +706,9 @@ fn decode_ctc_beam_with_trie(
                     continue;
                 }
                 let pnb_add = if Some(c as i64) == last {
-                    add_beam_prob(
-                        &mut next,
-                        prefix,
-                        f32::NEG_INFINITY,
-                        *pnb + lp[c],
-                        state.clone(),
-                    );
+                    add_beam_prob(&mut next, prefix, f32::NEG_INFINITY, *pnb + lp[c], || {
+                        state.clone()
+                    });
                     *pb + lp[c]
                 } else {
                     total + lp[c]
@@ -719,11 +716,13 @@ fn decode_ctc_beam_with_trie(
                 cand.clear();
                 cand.extend_from_slice(prefix);
                 cand.push(c as i64);
-                let mut next_state = state.clone();
-                if let Some(trie) = trie {
-                    next_state.advance(trie, prefix, c as i64, boundaries, char_mode);
-                }
-                add_beam_prob(&mut next, &cand, f32::NEG_INFINITY, pnb_add, next_state);
+                add_beam_prob(&mut next, &cand, f32::NEG_INFINITY, pnb_add, || {
+                    let mut next_state = state.clone();
+                    if let Some(trie) = trie {
+                        next_state.advance(trie, prefix, c as i64, boundaries, char_mode);
+                    }
+                    next_state
+                });
             }
         }
         // ЗАЧЕМ: при узком beam многотокеновые термины выбиваются до конца слова,

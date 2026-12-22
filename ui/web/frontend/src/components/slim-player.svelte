@@ -53,10 +53,14 @@ onDestroy(() => {
 $effect(() => {
   if (!media) return
   if (loadedMedia !== media) {
+    if (loadedMedia) releaseAudio(loadedMedia)
     loadedMedia = media
     loadedSrc = ''
+    playing = false
   }
   if (loadedSrc === src) return
+  releaseAudio(loadedMedia)
+  playing = false
   loadedSrc = src
   media.src = src
   media.load()
@@ -64,7 +68,6 @@ $effect(() => {
   mediaDur = 0
   ontime?.(0)
   if (autoplay) {
-    claimAudio(media)
     media.play().catch(() => {})
   }
 })
@@ -88,6 +91,11 @@ const syncTime = (): void => {
   ontime?.(cur)
 }
 
+const onMediaPlay = (): void => {
+  playing = true
+  if (media) claimAudio(media)
+}
+
 const stopPlayback = (): void => {
   playing = false
   if (media) releaseAudio(media)
@@ -96,7 +104,6 @@ const stopPlayback = (): void => {
 const toggle = (): void => {
   if (!media) return
   if (media.paused) {
-    claimAudio(media)
     media.play().catch(() => {})
   } else {
     media.pause()
@@ -140,9 +147,9 @@ const seekKey = (e: KeyboardEvent): void => {
 <div class="slim-player">
   {#if isVideo}
     <!-- svelte-ignore a11y_media_has_caption: субтитров нет, это запись встречи, а не медиатека -->
-    <video bind:this={media} {src} id={mediaId || undefined} preload="auto" hidden
+    <video bind:this={media} id={mediaId || undefined} preload="auto" hidden
       aria-label={`Слушать ${fileName}`}
-      onplay={() => (playing = true)} onpause={stopPlayback}
+      onplay={onMediaPlay} onpause={stopPlayback}
       onended={() => {
         stopPlayback()
         syncTime()
@@ -151,9 +158,9 @@ const seekKey = (e: KeyboardEvent): void => {
       ondurationchange={() => media && Number.isFinite(media.duration) && (mediaDur = media.duration || 0)}
       onloadedmetadata={() => media && Number.isFinite(media.duration) && (mediaDur = media.duration || 0)}></video>
   {:else}
-    <audio bind:this={media} {src} id={mediaId || undefined} preload="auto" hidden
+    <audio bind:this={media} id={mediaId || undefined} preload="auto" hidden
       aria-label={`Слушать ${fileName}`}
-      onplay={() => (playing = true)} onpause={stopPlayback}
+      onplay={onMediaPlay} onpause={stopPlayback}
       onended={() => {
         stopPlayback()
         syncTime()

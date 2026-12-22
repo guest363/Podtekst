@@ -224,21 +224,23 @@ const clearStatusPoll = (): void => {
   }
 }
 
-const fetchKbStatus = async (): Promise<void> => {
+const fetchKbStatus = async (watch: number): Promise<void> => {
   const res = await fetch('/api/kb/status')
   if (!res.ok) return
   const body: unknown = await res.json()
+  if (watch !== statusWatch) return
   const parsed = isRecord(body) ? parseStatus(body) : parseStatus({})
   kbState.status = parsed
 }
 
 const pollKbStatus = async (): Promise<void> => {
+  const watch = statusWatch
   try {
-    await fetchKbStatus()
+    await fetchKbStatus(watch)
   } catch {
     // статус обновится при следующем запросе
   }
-  if (!statusPolling) return
+  if (watch !== statusWatch || !statusPolling) return
   if (kbState.status?.indexing || kbState.reindexing) {
     scheduleStatusPoll()
   } else {
@@ -250,7 +252,7 @@ export const loadKbStatus = async (): Promise<void> => {
   const watch = ++statusWatch
   kbState.statusLoading = true
   try {
-    await fetchKbStatus()
+    await fetchKbStatus(watch)
     if (watch !== statusWatch) return
     if (kbState.status?.indexing) {
       startStatusPoll()

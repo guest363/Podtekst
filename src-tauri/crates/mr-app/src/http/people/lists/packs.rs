@@ -74,8 +74,9 @@ pub(crate) fn migrate_voiceprints_v3() {
             continue;
         }
         let backup = file.with_extension("v2.bak");
-        let _ = std::fs::copy(&file, &backup);
-        crate::fsutil::restrict_to_owner(&backup);
+        if let Ok(raw) = std::fs::read(&file) {
+            let _ = write_atomic_private(&backup, &raw);
+        }
         let _ = write_atomic_private(
             &file,
             serde_json::to_string_pretty(&vp_v3(kept))

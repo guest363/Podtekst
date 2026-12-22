@@ -670,10 +670,14 @@ pub(super) fn handle_models_update(request: tiny_http::Request, body: serde_json
     };
     let total: u64 = entry.files.iter().map(|f| f.size_bytes).sum();
     let models_root = mr_models::models_dir(&app_data_dir());
+    let model_dir = models_root.join(&model_id);
+    let replacing = std::fs::read_dir(&model_dir)
+        .map(|entries| entries.flatten().any(|e| e.file_name() != ".tmp"))
+        .unwrap_or(false);
     if let Err(mr_models::ModelsError::NoSpace {
         need_bytes,
         free_bytes,
-    }) = mr_models::check_space(&models_root, total, models_root.join(&model_id).exists())
+    }) = mr_models::check_space(&models_root, total, replacing)
     {
         json_response(
             request,

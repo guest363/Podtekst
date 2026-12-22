@@ -108,8 +108,8 @@ pub fn build_qa_plan(
     let (mode, data_body, turns_considered) = if full_body.chars().count() <= max_chars {
         (QaContextMode::Full, full_body, total_non_empty)
     } else {
-        let selected = retrieve_turns(transcript, question, history, scorer);
-        let turns_considered = selected.len();
+        let (selected, anchors) = retrieve_turns(transcript, question, history, scorer);
+        let mut turns_considered = selected.len();
         let mut body = format_transcript_turns(
             selected
                 .iter()
@@ -119,7 +119,9 @@ pub fn build_qa_plan(
             false,
         );
         if body.chars().count() > max_chars {
-            body = fit_whole_lines(body, max_chars);
+            let (fitted, kept) = fit_whole_lines(body, max_chars, &anchors);
+            body = fitted;
+            turns_considered = kept;
         }
         (QaContextMode::Retrieved, body, turns_considered)
     };
@@ -149,24 +151,79 @@ pub fn build_qa_plan(
     }
 }
 
-/// Режет контекст только по границам реплик: половина строки выглядит для модели
-/// как существующее продолжение мысли.
-fn fit_whole_lines(body: String, max_chars: usize) -> String {
-    if body.chars().count() <= max_chars {
-        return body;
+fn line_turn_ids(line: &str) -> Vec<usize> {
+    let mut ids = Vec::new();
+    let mut rest = line;
+    while let Some(pos) = rest.find("[#") {
+        rest = &rest[pos + 2..];
+        let digits_len = rest.bytes().take_while(|b| b.is_ascii_digit()).count();
+        if digits_len > 0 {
+            if let Ok(id) = rest[..digits_len].parse::<usize>() {
+                ids.push(id);
+            }
+            rest = &rest[digits_len..];
+        }
     }
-    let mut lines: Vec<&str> = body.lines().collect();
-    let mut len: usize = lines.iter().map(|line| line.chars().count()).sum::<usize>()
-        + lines.len().saturating_sub(1);
-    while len > max_chars {
-        let Some(last) = lines.pop() else { break };
-        len -= last.chars().count() + usize::from(!lines.is_empty());
+    ids
+}
+
+/// Режет контекст только по границам реплик: в первую очередь выбрасываются
+/// строки, наиболее далёкие от опорных реплик и менее релевантные якоря.
+fn fit_whole_lines(body: String, max_chars: usize, anchors: &[usize]) -> (String, usize) {
+    let lines: Vec<&str> = body.lines().collect();
+    let anchor_rank: std::collections::HashMap<usize, usize> = anchors
+        .iter()
+        .enumerate()
+        .map(|(rank, &idx)| (idx, rank))
+        .collect();
+    let mut scored: Vec<(usize, (u8, usize, usize), usize)> = lines
+        .iter()
+        .enumerate()
+        .map(|(pos, line)| {
+            let ids = line_turn_ids(line);
+            let priority = if let Some(rank) = ids
+                .iter()
+                .filter_map(|id| anchor_rank.get(id))
+                .copied()
+                .min()
+            {
+                (0u8, rank, pos)
+            } else {
+                let dist = ids
+                    .iter()
+                    .flat_map(|id| anchors.iter().map(move |&a| a.abs_diff(*id)))
+                    .min()
+                    .unwrap_or(usize::MAX);
+                (1u8, dist, pos)
+            };
+            (pos, priority, line.chars().count())
+        })
+        .collect();
+    scored.sort_by_key(|&(_, priority, _)| priority);
+
+    let mut kept: Vec<usize> = Vec::new();
+    let mut len = 0usize;
+    for &(pos, _, line_len) in &scored {
+        let extra = line_len + usize::from(!kept.is_empty());
+        if len + extra <= max_chars {
+            kept.push(pos);
+            len += extra;
+        }
     }
-    if lines.is_empty() {
-        // Ни одна реплика целиком не влезла: пустой контекст хуже части первой.
-        return body.chars().take(max_chars).collect();
+    if kept.is_empty() {
+        // Ни одна реплика целиком не влезла: пустой контекст хуже части самой важной.
+        let best_pos = scored.first().map(|&(pos, _, _)| pos).unwrap_or(0);
+        let best_line = lines.get(best_pos).copied().unwrap_or(body.as_str());
+        return (best_line.chars().take(max_chars).collect(), 1);
     }
-    lines.join("\n")
+    kept.sort_unstable();
+    let kept_count = kept.len();
+    let out = kept
+        .into_iter()
+        .map(|pos| lines[pos])
+        .collect::<Vec<_>>()
+        .join("\n");
+    (out, kept_count)
 }
 
 fn build_system_prompt(language: Language) -> String {
@@ -227,10 +284,10 @@ fn retrieve_turns(
     question: &str,
     history: &[QaMessage],
     scorer: &mut dyn PairScorer,
-) -> Vec<usize> {
+) -> (Vec<usize>, Vec<usize>) {
     let n = transcript.utterances.len();
     if n == 0 {
-        return Vec::new();
+        return (Vec::new(), Vec::new());
     }
     let stems: Vec<HashSet<String>> = transcript
         .utterances
@@ -322,7 +379,7 @@ fn retrieve_turns(
 
     // Расширяем каждый опорный индекс на ±1 соседнюю реплику для контекста диалога.
     let mut window = BTreeSet::new();
-    for idx in anchors {
+    for &idx in &anchors {
         let from = idx.saturating_sub(1);
         let to = (idx + 1).min(n - 1);
         for k in from..=to {
@@ -331,7 +388,7 @@ fn retrieve_turns(
             }
         }
     }
-    window.into_iter().collect()
+    (window.into_iter().collect(), anchors)
 }
 
 fn is_citation_group(inner: &str) -> bool {
@@ -435,7 +492,11 @@ pub fn strip_citation_markers(answer: &str) -> String {
             }
             let rest = strip_inline_refs(&trimmed[head_len..]);
             rest.trim()
-                .trim_matches(|c: char| c.is_ascii_punctuation() || c.is_whitespace())
+                .trim_matches(|c: char| {
+                    c.is_ascii_punctuation()
+                        || c.is_whitespace()
+                        || matches!(c, '—' | '–' | '…' | '•')
+                })
                 .is_empty()
         });
         if citation_only {
@@ -724,6 +785,11 @@ mod tests {
         let body = data_body(&plan.prompt);
         assert!(!body.is_empty());
         assert!(body.chars().count() <= 120);
+        assert!(
+            body.contains("[#30 | Спикер 1]:"),
+            "опорная реплика потеряна при обрезке: {body}"
+        );
+        assert_eq!(plan.turns_considered, body.lines().count());
         for line in body.lines() {
             assert!(
                 line.starts_with("[#") && line.ends_with('.'),
@@ -748,9 +814,12 @@ mod tests {
     fn strip_citation_markers_cleans_inline_and_trailing() {
         let input = "Решили [#12] , обновить [план] [#1, #2] .\n\
                      Детали (#4) и диапазон [#1–#3]  согласованы.\n\
+                     Источники: договор подписан в мае.\n\
+                     Опорные реплики: —\n\
                      Опорные реплики: [#1, #2, #12]\n\
                      Sources: [#4]";
-        let expected = "Решили, обновить [план].\nДетали и диапазон согласованы.";
+        let expected =
+            "Решили, обновить [план].\nДетали и диапазон согласованы.\nИсточники: договор подписан в мае.";
         assert_eq!(strip_citation_markers(input), expected);
     }
 

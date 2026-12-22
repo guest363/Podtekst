@@ -171,27 +171,31 @@ const saveBinary = async (
       body: bytes.buffer as ArrayBuffer,
     })
     if (!res.ok) {
-      const data = await readJsonSafe<OkResponse & { error?: string }>(res).catch(() => null)
-      toast(`Ошибка сохранения: ${data?.error || `HTTP ${res.status}`}`, 'error')
-      return
-    }
-    const data = await readJsonSafe<
-      OkResponse & {
-        path?: string
-        cancelled?: boolean
-        no_dialog?: boolean
+      // HTTP 413 (>16 МБ) должен уйти в showSaveFilePicker / Blob ниже.
+      if (res.status !== 413) {
+        const data = await readJsonSafe<OkResponse & { error?: string }>(res).catch(() => null)
+        toast(`Ошибка сохранения: ${data?.error || `HTTP ${res.status}`}`, 'error')
+        return
       }
-    >(res)
-    if (data.ok && data.path) {
-      toast(`Файл сохранён: ${data.path}`)
-      return
-    }
-    if (data.cancelled) {
-      return
-    }
-    if (data.error) {
-      toast(`Ошибка сохранения: ${data.error}`, 'error')
-      return
+    } else {
+      const data = await readJsonSafe<
+        OkResponse & {
+          path?: string
+          cancelled?: boolean
+          no_dialog?: boolean
+        }
+      >(res)
+      if (data.ok && data.path) {
+        toast(`Файл сохранён: ${data.path}`)
+        return
+      }
+      if (data.cancelled) {
+        return
+      }
+      if (data.error) {
+        toast(`Ошибка сохранения: ${data.error}`, 'error')
+        return
+      }
     }
   } catch {
     // Сеть недоступна: fallback ниже

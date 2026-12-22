@@ -349,10 +349,7 @@ fn fake_generate_streaming(
     Ok(out)
 }
 
-pub fn stream(prepared: PreparedQa, emit: impl FnMut(QaEvent) -> bool) {
-    let emit_cell = std::cell::RefCell::new(emit);
-    let send = |ev: QaEvent| (emit_cell.borrow_mut())(ev);
-
+pub fn stream(prepared: PreparedQa, mut send: impl FnMut(QaEvent) -> bool) {
     let mut backend = match QaBackend::open(prepared.model_sha.clone(), prepared.threads) {
         Ok(b) => b,
         Err(msg) => {
@@ -391,7 +388,7 @@ pub fn stream(prepared: PreparedQa, emit: impl FnMut(QaEvent) -> bool) {
         max_chars,
         scorer.as_mut(),
     );
-    // Освобождаем реранкер до инференса LLM (вернётся в кэш через Drop).
+    // Отпускаем ссылку на реранкер до инференса LLM (экземпляр остаётся в общем кэше).
     drop(scorer);
 
     if !send(QaEvent::Meta {

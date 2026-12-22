@@ -152,7 +152,8 @@ def resolve_turns(case: dict, tags: dict[str, list[int]], offset: int = 0) -> di
     return case
 
 
-def compose(case: dict, corpus: Path = CORPUS) -> dict:
+def compose(case: dict, corpus: Path | None = None) -> dict:
+    corpus = corpus or CORPUS
     closing_tags = collect_tags(case, "closing")
     dialogue, speakers, expect, offset = [], [], {kind: [] for kind in (*KINDS, "traps")}, 0
     for part_id in case["compose"]:
@@ -451,7 +452,8 @@ def compare(totals: dict, results: dict, baseline: dict, passes: int) -> tuple[l
     return lines, regressions
 
 
-def corpus_sha256(corpus: Path = CORPUS) -> str:
+def corpus_sha256(corpus: Path | None = None) -> str:
+    corpus = corpus or CORPUS
     digest = hashlib.sha256()
     for path in sorted(corpus.glob("*.json")):
         digest.update(path.name.encode("utf-8"))
@@ -755,6 +757,8 @@ def main() -> int:
     matrix = None if args.score else matrix_module()
     only = {name.strip() for name in args.only.split(",") if name.strip()}
     corpus_dir = args.corpus_dir.resolve()
+    if args.update_baseline and (only or corpus_dir != CORPUS.resolve()):
+        parser.error("--update-baseline недоступен с --only или другим --corpus-dir")
     paths = [path for path in sorted(corpus_dir.glob("*.json")) if not only or path.stem in only]
     if not paths:
         parser.error("нет кейсов для прогона")
@@ -814,7 +818,7 @@ def main() -> int:
         write_baseline(results, totals, noise, digest, len(passes), reranker)
         print(f"baseline обновлён: {BASELINE}")
         return 0
-    if only or corpus_dir != CORPUS or not BASELINE.is_file():
+    if only or corpus_dir != CORPUS.resolve() or not BASELINE.is_file():
         return 0
     baseline = json.loads(BASELINE.read_text(encoding="utf-8"))
     detail = sorted({row["detail"] for row in results.values()})

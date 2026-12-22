@@ -766,15 +766,13 @@ static RERANKER_CACHE: std::sync::OnceLock<std::sync::Mutex<Option<CachedReranke
 
 #[cfg(feature = "onnx")]
 struct OrtPairScorer {
-    reranker: Option<std::sync::Arc<std::sync::Mutex<mr_ml::onnx::BgeReranker>>>,
+    reranker: std::sync::Arc<std::sync::Mutex<mr_ml::onnx::BgeReranker>>,
 }
 
 #[cfg(feature = "onnx")]
 impl PairScorer for OrtPairScorer {
     fn score_pairs(&mut self, pairs: &[(&str, &str)]) -> Result<Vec<f32>, String> {
         self.reranker
-            .as_ref()
-            .expect("reranker present until drop")
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .score_pairs(pairs)
@@ -845,7 +843,7 @@ pub(super) fn build_pair_scorer(runtime: &str) -> Box<dyn PairScorer> {
             match guard.as_ref() {
                 Some(cached) if cached.dir == dir => {
                     return Box::new(OrtPairScorer {
-                        reranker: Some(cached.reranker.clone()),
+                        reranker: cached.reranker.clone(),
                     });
                 }
                 // Чужой каталог: старый экземпляр доживает у своих пользователей.
@@ -861,13 +859,14 @@ pub(super) fn build_pair_scorer(runtime: &str) -> Box<dyn PairScorer> {
             match mr_ml::onnx::BgeReranker::load(&dir) {
                 Ok(reranker) => {
                     let shared = std::sync::Arc::new(std::sync::Mutex::new(reranker));
-                    *cache.lock().unwrap_or_else(|e| e.into_inner()) = Some(CachedReranker {
-                        dir,
-                        reranker: shared.clone(),
-                    });
-                    return Box::new(OrtPairScorer {
-                        reranker: Some(shared),
-                    });
+                    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+                    if guard.is_none() {
+                        *guard = Some(CachedReranker {
+                            dir,
+                            reranker: shared.clone(),
+                        });
+                    }
+                    return Box::new(OrtPairScorer { reranker: shared });
                 }
                 Err(err) => {
                     log::warn!("Реранкер итогов недоступен: {err}");

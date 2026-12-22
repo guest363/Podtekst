@@ -725,10 +725,20 @@ export const downloadModel = async (m: ModelInfo): Promise<boolean> => {
         // стартует поверх живой загрузки.
         toast('Загрузка модели не отвечает: отменяю', 'error')
         // Отмена не должна сама подвесить загрузку: ждём её не дольше 3 с.
+        let timedOut = false
+        let timeoutId: ReturnType<typeof setTimeout> | undefined
         await Promise.race([
           cancelModelDownload(m.id),
-          new Promise<void>((resolve) => setTimeout(resolve, 3000)),
+          new Promise<void>((resolve) => {
+            timeoutId = setTimeout(() => {
+              timedOut = true
+              resolve()
+            }, 3000)
+          }),
         ])
+        if (timeoutId !== undefined) clearTimeout(timeoutId)
+        // По таймауту тоже помечаем отмену, чтобы очередь не шла поверх зависшей загрузки.
+        if (timedOut) cancelledDownloads.add(m.id)
         settle(false)
         return
       }

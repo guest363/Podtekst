@@ -103,7 +103,7 @@ pub(crate) fn create_private(path: &Path) -> std::io::Result<std::fs::File> {
         {
             use std::os::unix::fs::OpenOptionsExt;
             let mut o = std::fs::OpenOptions::new();
-            o.write(true).create(true).truncate(true);
+            o.write(true).create_new(true);
             o.mode(0o600);
             o.open(path)?
         }
@@ -111,8 +111,7 @@ pub(crate) fn create_private(path: &Path) -> std::io::Result<std::fs::File> {
         {
             std::fs::OpenOptions::new()
                 .write(true)
-                .create(true)
-                .truncate(true)
+                .create_new(true)
                 .open(path)?
         }
     };
@@ -228,6 +227,22 @@ mod tests {
             std::fs::metadata(&p).unwrap().permissions().mode() & 0o777,
             0o600
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn create_private_sets_owner_only_and_refuses_existing() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = temp_dir("create-priv");
+        let p = dir.join("stream.tmp");
+        let _file = create_private(&p).unwrap();
+        assert_eq!(
+            std::fs::metadata(&p).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        let err = create_private(&p).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

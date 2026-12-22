@@ -1416,6 +1416,16 @@ mod tests {
         std::fs::write(&fallback_a, b"").unwrap();
         let fallback_b = unique_media_path(dir, "clip.wav");
         assert!(fallback_b != fallback_a && !fallback_b.exists());
+
+        #[cfg(unix)]
+        {
+            let link = dir.join("dangling.wav");
+            std::os::unix::fs::symlink(dir.join("missing-target.wav"), &link).unwrap();
+            assert_eq!(
+                unique_media_path(dir, "dangling.wav"),
+                dir.join("dangling (2).wav")
+            );
+        }
     }
 
     #[test]

@@ -79,28 +79,77 @@ pub(super) fn generate(
     }
 }
 
-/// Страховка на случай, если модель начнёт вывод с блока рассуждений:
-/// он проглатывается целиком, хвост после закрывающего тега отдаётся дальше.
+/// Страховка на случай, если модель выведет блоки рассуждений: они
+/// проглатываются целиком (включая теги, разрезанные между чанками).
 #[derive(Default)]
 struct ThinkFilter {
     in_think: bool,
     buf: String,
+    trim_next_ws: bool,
+}
+
+fn suffix_prefix_len(text: &str, tag: &str) -> usize {
+    let max = text.len().min(tag.len().saturating_sub(1));
+    for len in (1..=max).rev() {
+        if text.is_char_boundary(text.len() - len)
+            && tag
+                .as_bytes()
+                .starts_with(&text.as_bytes()[text.len() - len..])
+        {
+            return len;
+        }
+    }
+    0
 }
 
 impl ThinkFilter {
     fn push(&mut self, chunk: &str) -> Option<String> {
-        if !self.in_think && self.buf.is_empty() && chunk.contains("<think>") {
-            self.in_think = true;
-        }
-        if !self.in_think {
-            return Some(chunk.to_string());
-        }
+        const OPEN: &str = "<think>";
+        const CLOSE: &str = "</think>";
+
         self.buf.push_str(chunk);
-        let (_, rest) = self.buf.split_once("</think>")?;
-        let tail = rest.trim_start().to_string();
-        self.in_think = false;
-        self.buf.clear();
-        (!tail.is_empty()).then_some(tail)
+        let mut out = String::new();
+        loop {
+            if self.in_think {
+                if let Some(pos) = self.buf.find(CLOSE) {
+                    self.buf.drain(..pos + CLOSE.len());
+                    self.in_think = false;
+                    self.trim_next_ws = true;
+                    continue;
+                }
+                // Держим только возможный префикс `</think>`, чтобы буфер не рос бесконечно.
+                let keep = suffix_prefix_len(&self.buf, CLOSE);
+                let drop_len = self.buf.len() - keep;
+                self.buf.drain(..drop_len);
+                break;
+            }
+            if self.trim_next_ws {
+                let trimmed = self.buf.trim_start();
+                if trimmed.is_empty() {
+                    self.buf.clear();
+                    break;
+                }
+                let drop_len = self.buf.len() - trimmed.len();
+                if drop_len > 0 {
+                    self.buf.drain(..drop_len);
+                }
+                self.trim_next_ws = false;
+            }
+            if let Some(pos) = self.buf.find(OPEN) {
+                out.push_str(&self.buf[..pos]);
+                self.buf.drain(..pos + OPEN.len());
+                self.in_think = true;
+                continue;
+            }
+            let keep = suffix_prefix_len(&self.buf, OPEN);
+            let emit_len = self.buf.len() - keep;
+            if emit_len > 0 {
+                out.push_str(&self.buf[..emit_len]);
+                self.buf.drain(..emit_len);
+            }
+            break;
+        }
+        (!out.is_empty()).then_some(out)
     }
 }
 
@@ -109,10 +158,21 @@ mod tests {
     use super::*;
 
     #[test]
-    fn think_filter_swallows_reasoning_and_keeps_tail() {
+    fn think_filter_passes_normal_text_and_false_tag_prefix() {
+        let mut filter = ThinkFilter::default();
+        assert_eq!(
+            filter.push("Обычный текст"),
+            Some("Обычный текст".to_string())
+        );
+        assert_eq!(filter.push(" <"), Some(" ".to_string()));
+        assert_eq!(filter.push("div>ok"), Some("<div>ok".to_string()));
+    }
+
+    #[test]
+    fn think_filter_swallows_reasoning_and_keeps_surrounding_text() {
         let mut filter = ThinkFilter::default();
         assert_eq!(filter.push("Ответ"), Some("Ответ".to_string()));
-        assert_eq!(filter.push(" до <think>рассуж"), None);
+        assert_eq!(filter.push(" до <think>рассуж"), Some(" до ".to_string()));
         assert_eq!(
             filter.push("даю </think>  финал"),
             Some("финал".to_string())
@@ -121,13 +181,33 @@ mod tests {
     }
 
     #[test]
-    fn think_filter_drops_empty_tail_and_restarts_on_next_block() {
+    fn think_filter_handles_split_tags_across_chunks() {
+        let mut filter = ThinkFilter::default();
+        assert_eq!(filter.push("<th"), None);
+        assert_eq!(filter.push("ink>мысли</th"), None);
+        assert_eq!(filter.push("ink>  ok"), Some("ok".to_string()));
+    }
+
+    #[test]
+    fn think_filter_handles_multiple_blocks_and_empty_tail() {
         let mut filter = ThinkFilter::default();
         assert_eq!(filter.push("<think>x</think>"), None);
         assert_eq!(
-            filter.push("<think>y</think> хвост"),
+            filter.push("<think>1</think> <think>2</think> хвост"),
             Some("хвост".to_string())
         );
+        assert_eq!(
+            filter.push("a<think>3</think> b <think>4</think> c"),
+            Some("ab c".to_string())
+        );
         assert_eq!(filter.push("после"), Some("после".to_string()));
+    }
+
+    #[test]
+    fn think_filter_holds_unclosed_block_bounded() {
+        let mut filter = ThinkFilter::default();
+        assert_eq!(filter.push("<think>незакрытый блок"), None);
+        assert_eq!(filter.push(" продолжение</th"), None);
+        assert!(filter.buf.len() < "</think>".len());
     }
 }

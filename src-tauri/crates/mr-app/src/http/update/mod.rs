@@ -35,7 +35,7 @@ use std::time::{Duration, Instant};
 use serde_json::{json, Value};
 
 use super::json_response;
-pub(crate) use crate::version::version_is_newer;
+use crate::version::version_is_newer;
 use source::fetch_latest;
 
 const CACHE_TTL: Duration = Duration::from_secs(3600);

@@ -100,7 +100,19 @@ class _DevLogIndex:
         return list(self._by_run.get(run_id, []))
 
     def _refresh(self) -> None:
-        for log in sorted(self.logs_dir.glob("dev-*.log")):
+        current = sorted(self.logs_dir.glob("dev-*.log"))
+        seen = set(current)
+        stale = set(self._stamps) - seen
+        if stale:
+            for log in stale:
+                self._stamps.pop(log, None)
+            for run_id, logs in list(self._by_run.items()):
+                kept = [log for log in logs if log in seen]
+                if kept:
+                    self._by_run[run_id] = kept
+                else:
+                    del self._by_run[run_id]
+        for log in current:
             try:
                 stat = log.stat()
             except OSError:
@@ -338,54 +350,57 @@ def _run_process(
 ) -> dict:
     time_file: Path | None = None
     wrapped = list(command)
-    if time_bin:
-        handle = tempfile.NamedTemporaryFile(prefix="podtekst-time-", suffix=".txt", delete=False)
-        handle.close()
-        time_file = Path(handle.name)
-        wrapped = [time_bin, "-v", "-o", str(time_file), *command]
-
-    kwargs: dict = {
-        "stdout": subprocess.PIPE,
-        "stderr": subprocess.PIPE,
-        "text": True,
-        "encoding": "utf-8",
-        "errors": "replace",
-    }
-    if time_bin or extra_env:
-        environment = os.environ.copy()
-        # GNU time локализует подписи; фиксируем C, иначе peak RSS не разобрать.
-        environment["LC_ALL"] = "C"
-        if extra_env:
-            environment.update(extra_env)
-        kwargs["env"] = environment
-    if os.name != "nt":
-        kwargs["start_new_session"] = True
-
-    started = time.perf_counter()
-    process = subprocess.Popen(wrapped, **kwargs)
-    timed_out = False
-    try:
-        try:
-            stdout, stderr = process.communicate(timeout=timeout)
-        except subprocess.TimeoutExpired:
-            timed_out = True
-            _terminate(process)
-            stdout, stderr = process.communicate()
-    finally:
-        # Дочерний процесс в отдельной сессии не получает SIGINT терминала:
-        # после Ctrl-C его нужно погасить, иначе транскрибация продолжится.
-        if process.poll() is None:
-            _terminate(process)
-            process.communicate()
-    wall_sec = time.perf_counter() - started
-
     time_text = ""
-    if time_file is not None:
+    try:
+        if time_bin:
+            with tempfile.NamedTemporaryFile(
+                prefix="podtekst-time-", suffix=".txt", delete=False
+            ) as handle:
+                time_file = Path(handle.name)
+            wrapped = [time_bin, "-v", "-o", str(time_file), *command]
+
+        kwargs: dict = {
+            "stdout": subprocess.PIPE,
+            "stderr": subprocess.PIPE,
+            "text": True,
+            "encoding": "utf-8",
+            "errors": "replace",
+        }
+        if time_bin or extra_env:
+            environment = os.environ.copy()
+            # GNU time локализует подписи; фиксируем C, иначе peak RSS не разобрать.
+            environment["LC_ALL"] = "C"
+            if extra_env:
+                environment.update(extra_env)
+            kwargs["env"] = environment
+        if os.name != "nt":
+            kwargs["start_new_session"] = True
+
+        started = time.perf_counter()
+        process = subprocess.Popen(wrapped, **kwargs)
+        timed_out = False
         try:
-            time_text = time_file.read_text(encoding="utf-8", errors="replace")
-        except OSError:
-            time_text = ""
+            try:
+                stdout, stderr = process.communicate(timeout=timeout)
+            except subprocess.TimeoutExpired:
+                timed_out = True
+                _terminate(process)
+                stdout, stderr = process.communicate()
         finally:
+            # Дочерний процесс в отдельной сессии не получает SIGINT терминала:
+            # после Ctrl-C его нужно погасить, иначе транскрибация продолжится.
+            if process.poll() is None:
+                _terminate(process)
+                process.communicate()
+        wall_sec = time.perf_counter() - started
+
+        if time_file is not None:
+            try:
+                time_text = time_file.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                time_text = ""
+    finally:
+        if time_file is not None:
             time_file.unlink(missing_ok=True)
 
     return {

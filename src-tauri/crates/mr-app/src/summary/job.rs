@@ -310,15 +310,15 @@ pub fn generate(input: &GenerateInput, recording: bool) -> Result<StartOutcome, 
                 "Сейчас формируется ответ в диалоге. Дождитесь окончания.",
             ));
         }
+        if super::gpu::is_installing() {
+            return Err(ApiError::new(
+                409,
+                "gpu_installing",
+                "Устанавливается ускорение GPU. Дождитесь окончания.",
+            ));
+        }
         reserve(paths.relative.clone())?
     };
-    if super::gpu::is_installing() {
-        return Err(ApiError::new(
-            409,
-            "gpu_installing",
-            "Устанавливается ускорение GPU. Дождитесь окончания.",
-        ));
-    }
     let source = super::cache::read(&paths).map_err(ApiError::store)?;
     if source.rev != input.source_rev {
         return Err(ApiError::new(

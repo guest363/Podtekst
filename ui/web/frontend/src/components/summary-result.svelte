@@ -220,8 +220,8 @@ const turnsByKey = $derived.by(() => {
   {#if warnings.length > 0}
     <details class="summary-warnings-details">
       <summary class="summary-warnings-summary">
-        <span>Замечания к расшифровке ({warnings.length})</span>
-        <span class="summary-warnings-hint">Развернуть ▾</span>
+        <span class="summary-warnings-title">Замечания к расшифровке</span>
+        <span class="summary-warnings-count">{warnings.length}</span>
       </summary>
       <ul class="summary-warnings-list">
         {#each warnings as warning}
@@ -341,42 +341,71 @@ const turnsByKey = $derived.by(() => {
     border-color: #d9b45c;
   }
   .summary-warnings-details {
+    overflow: hidden;
     border: 1px solid var(--border-soft);
     background: var(--bg-inset);
     border-radius: var(--radius-inner);
-    padding: 8px 12px;
     font-size: 12px;
     color: var(--text-muted);
     line-height: 1.45;
   }
   .summary-warnings-summary {
     display: flex;
-    justify-content: space-between;
     align-items: center;
+    gap: 8px;
+    padding: 8px 12px;
     cursor: pointer;
     font-weight: 600;
     color: var(--text-muted);
     list-style: none;
     user-select: none;
+    transition: background 140ms ease, color 140ms ease;
   }
   .summary-warnings-summary::-webkit-details-marker {
     display: none;
   }
+  .summary-warnings-summary::marker {
+    content: '';
+  }
+  .summary-warnings-summary::before {
+    content: '';
+    flex: none;
+    width: 6px;
+    height: 6px;
+    border-right: 1.5px solid var(--text-faint);
+    border-bottom: 1.5px solid var(--text-faint);
+    transform: rotate(-45deg);
+    transition: transform 140ms var(--ease-spring), border-color 140ms ease;
+  }
+  .summary-warnings-details[open] > .summary-warnings-summary::before {
+    transform: rotate(45deg);
+  }
   .summary-warnings-summary:hover {
+    background: var(--border-soft);
     color: var(--text-primary);
   }
-  .summary-warnings-hint {
-    font-size: 11px;
+  .summary-warnings-summary:hover::before {
+    border-color: var(--text-muted);
+  }
+  .summary-warnings-summary:focus-visible {
+    outline: 2px solid var(--accent-blue);
+    outline-offset: -2px;
+    border-radius: inherit;
+  }
+  .summary-warnings-title {
+    flex: 1;
+    min-width: 0;
+  }
+  .summary-warnings-count {
+    font-size: 11.5px;
     color: var(--text-faint);
     font-weight: 400;
-  }
-  .summary-warnings-details[open] .summary-warnings-hint {
-    display: none;
+    font-variant-numeric: tabular-nums;
   }
   .summary-warnings-list {
     list-style: none;
-    margin: 8px 0 0;
-    padding: 0;
+    margin: 0;
+    padding: 0 12px 10px;
     display: flex;
     flex-direction: column;
     gap: 4px;

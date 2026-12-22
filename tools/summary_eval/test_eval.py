@@ -303,6 +303,22 @@ class CorpusTest(unittest.TestCase):
         self.assertEqual(stand.auto_parallel(1), 1)
         self.assertTrue(1 <= stand.auto_parallel(3) <= 3)
 
+    def test_update_baseline_rejected_for_subset_or_custom_corpus(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            run_dir = Path(tmp) / "run"
+            run_dir.mkdir()
+            other = Path(tmp) / "corpus"
+            other.mkdir()
+            with patch.object(stand, "write_baseline") as writer:
+                for argv in (
+                    ["eval.py", "--score", str(run_dir), "--update-baseline", "--only", "01"],
+                    ["eval.py", "--score", str(run_dir), "--update-baseline", "--corpus-dir", str(other)],
+                ):
+                    with self.subTest(argv=argv), patch.object(sys, "argv", argv), self.assertRaises(SystemExit) as ctx:
+                        stand.main()
+                    self.assertEqual(ctx.exception.code, 2)
+                writer.assert_not_called()
+
     def test_assess_computes_tail_recall(self):
         c = stand.prepare({
             "id": "tail", "preset": "meeting", "title": "tail", "speakers": ["Анна"],

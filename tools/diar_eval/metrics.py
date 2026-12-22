@@ -6,6 +6,8 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import os
+import stat
 import sys
 import tempfile
 import unicodedata
@@ -68,12 +70,43 @@ def speaker_count(segments: list[dict]) -> int:
 
 
 def parse_number(value: object) -> float | None:
-    """Число из CSV/JSON-поля: пустое, мусор и nan/inf дают None."""
+    """Число из CSV/JSON-поля: пустое, мусор, bool и nan/inf дают None."""
+    if isinstance(value, bool):
+        return None
     try:
         parsed = float(value)  # type: ignore[arg-type]
     except (TypeError, ValueError):
         return None
     return parsed if math.isfinite(parsed) else None
+
+
+def write_json_atomic(path: Path, payload: object) -> None:
+    """Атомарная запись JSON через временный файл в том же каталоге."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    text = json.dumps(payload, indent=2, ensure_ascii=False, allow_nan=False) + "\n"
+    temporary: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            "w",
+            dir=path.parent,
+            prefix=f"{path.name}.",
+            suffix=".tmp",
+            encoding="utf-8",
+            delete=False,
+        ) as handle:
+            temporary = Path(handle.name)
+            handle.write(text)
+        try:
+            mode = stat.S_IMODE(path.stat().st_mode)
+        except FileNotFoundError:
+            mode = None
+        if mode is not None:
+            os.chmod(temporary, mode)
+        os.replace(temporary, path)
+    except BaseException:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
+        raise
 
 
 def group_key(row: dict) -> str:
@@ -516,6 +549,8 @@ class _SelfTest(unittest.TestCase):
         self.assertIsNone(parse_number("nan"))
         self.assertIsNone(parse_number("inf"))
         self.assertIsNone(parse_number(None))
+        self.assertIsNone(parse_number(True))
+        self.assertIsNone(parse_number(False))
         self.assertEqual(group_key({"dataset": "ds", "subset": "test"}), "ds/test")
         self.assertEqual(group_key({"dataset": "ds"}), "ds")
         self.assertEqual(group_key({}), "unknown")
@@ -657,10 +692,12 @@ def _emit(summary: dict, as_json: bool) -> None:
         }
         print(json.dumps(payload, ensure_ascii=False, indent=2))
         return
+    wer = f"{summary['WER'] * 100:.2f}%" if math.isfinite(summary["WER"]) else "—"
+    cer = f"{summary['CER'] * 100:.2f}%" if math.isfinite(summary["CER"]) else "—"
     print(
-        f"WER={summary['WER'] * 100:.2f}% "
+        f"WER={wer} "
         f"({summary['wer_errors']}/{summary['ref_words']}) "
-        f"CER={summary['CER'] * 100:.2f}% "
+        f"CER={cer} "
         f"({summary['cer_errors']}/{summary['ref_chars']})"
     )
     if math.isfinite(summary["cpWER"]):

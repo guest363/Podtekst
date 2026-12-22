@@ -85,6 +85,16 @@ pub fn is_transcribe_running() -> bool {
     *running_flag().lock().unwrap_or_else(|e| e.into_inner())
 }
 
+#[cfg(test)]
+pub(crate) fn set_transcribing_for_test(running: bool, file: &str) {
+    let flag = running_flag();
+    let mut r = flag.lock().unwrap_or_else(|e| e.into_inner());
+    *r = running;
+    *current_file_cell()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = file.to_string();
+}
+
 /// Контрактный тест 409 `transcription_running` без реального ASR.
 #[cfg(debug_assertions)]
 pub fn set_running_for_test(running: bool) {
@@ -168,7 +178,6 @@ impl Drop for RunningGuard {
             return;
         }
         *flag = false;
-        drop(flag);
         *current_file_cell()
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = String::new();
@@ -286,7 +295,6 @@ fn advance_queue() -> Option<QueueTask> {
             .unwrap_or_else(|e| e.into_inner()) = task.audio_path.to_string_lossy().to_string();
     } else {
         *running = false;
-        drop(running);
         *current_file_cell()
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = String::new();
@@ -565,5 +573,41 @@ mod tests {
         *current_file_cell()
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = String::new();
+    }
+
+    #[test]
+    fn running_guard_and_advance_queue_keep_current_file_consistent() {
+        let _guard = crate::TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        clear_queue();
+        let flag = running_flag();
+        let first_gen = GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
+        set_transcribing_for_test(true, "/tmp/active.wav");
+        let guard = RunningGuard {
+            flag: flag.clone(),
+            generation: first_gen,
+        };
+
+        assert!(advance_queue().is_none());
+        assert!(!is_transcribe_running());
+        assert!(transcribing_file().is_empty());
+
+        // Повторная задача могла стартовать до Drop; Drop старого поколения её не затирает.
+        set_transcribing_for_test(true, "/tmp/next.wav");
+        let next_gen = GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
+        drop(guard);
+        assert!(is_transcribe_running());
+        assert_eq!(transcribing_file(), "/tmp/next.wav");
+
+        let current_guard = RunningGuard {
+            flag,
+            generation: next_gen,
+        };
+        drop(current_guard);
+        assert!(!is_transcribe_running());
+        assert!(transcribing_file().is_empty());
+        events().lock().unwrap_or_else(|e| e.into_inner()).clear();
+        DRAINED.store(0, Ordering::Relaxed);
     }
 }
