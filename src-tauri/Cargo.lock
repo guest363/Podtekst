@@ -2838,7 +2838,7 @@ dependencies = [
 
 [[package]]
 name = "mr-app"
-version = "1.8.12"
+version = "1.8.13"
 dependencies = [
  "chrono",
  "clap",
@@ -2883,7 +2883,7 @@ dependencies = [
 
 [[package]]
 name = "mr-audio"
-version = "1.8.12"
+version = "1.8.13"
 dependencies = [
  "biquad",
  "hound",
@@ -2902,7 +2902,7 @@ dependencies = [
 
 [[package]]
 name = "mr-eval"
-version = "1.8.12"
+version = "1.8.13"
 dependencies = [
  "clap",
  "csv",
@@ -2913,7 +2913,7 @@ dependencies = [
 
 [[package]]
 name = "mr-metrics"
-version = "1.8.12"
+version = "1.8.13"
 dependencies = [
  "hound",
  "mr-audio",
@@ -2923,7 +2923,7 @@ dependencies = [
 
 [[package]]
 name = "mr-ml"
-version = "1.8.12"
+version = "1.8.13"
 dependencies = [
  "chrono",
  "libc",
@@ -2939,7 +2939,7 @@ dependencies = [
 
 [[package]]
 name = "mr-models"
-version = "1.8.12"
+version = "1.8.13"
 dependencies = [
  "fs2",
  "serde",
@@ -2951,7 +2951,7 @@ dependencies = [
 
 [[package]]
 name = "mr-packs"
-version = "1.8.12"
+version = "1.8.13"
 dependencies = [
  "serde",
  "serde_json",
@@ -2961,7 +2961,7 @@ dependencies = [
 
 [[package]]
 name = "mr-summarize"
-version = "1.8.12"
+version = "1.8.13"
 dependencies = [
  "chrono",
  "regex",
