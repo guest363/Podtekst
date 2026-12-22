@@ -61,16 +61,17 @@ fn begin_install(root: &Path) -> Result<(std::sync::MutexGuard<'static, ()>, Ins
     Ok((slot, lock))
 }
 
-/// Скачивать набор нужно с запасом на второй экземпляр: старый каталог живёт
-/// до успешной публикации нового.
-pub(crate) fn required_space(total_bytes: u64) -> u64 {
+/// Скачивать набор нужно с запасом на второй экземпляр только при обновлении:
+/// старый каталог живёт до успешной публикации нового.
+pub(crate) fn required_space(total_bytes: u64, replacing: bool) -> u64 {
+    let copies = if replacing { 2 } else { 1 };
     total_bytes
-        .saturating_mul(2)
+        .saturating_mul(copies)
         .saturating_add(SPACE_RESERVE_BYTES)
 }
 
-pub fn check_space(root: &Path, total_bytes: u64) -> Result<()> {
-    let need = required_space(total_bytes);
+pub fn check_space(root: &Path, total_bytes: u64, replacing: bool) -> Result<()> {
+    let need = required_space(total_bytes, replacing);
     let free = fs2::available_space(root).unwrap_or(u64::MAX);
     if free < need {
         return Err(ModelsError::NoSpace {
@@ -263,7 +264,7 @@ pub fn download_or_update_model_cancellable(
     let _install = begin_install(&root)?;
     recover_interrupted(&root)?;
     let total: u64 = spec.files.iter().map(|f| f.size_bytes).sum();
-    check_space(&root, total)?;
+    check_space(&root, total, root.join(&spec.id).exists())?;
     // `.tmp` живёт в рабочем каталоге модели, а не в staging: перезапуск
     // удаляет staging, но обязан сохранить `.part` и уже проверенные файлы.
     let tmp = tmp_dir(&root.join(&spec.id));

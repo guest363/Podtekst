@@ -118,6 +118,9 @@ pub(super) fn acquire_qa_slot(recording: bool) -> Result<(CancelToken, QaSlotGua
         ));
     }
     let guard = {
+        let _slot = super::GENERATOR_SLOT
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let job = job_cell();
         if job.is_some() {
             return Err(ApiError::new(

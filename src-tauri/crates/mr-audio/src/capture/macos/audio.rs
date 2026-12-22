@@ -15,6 +15,8 @@ struct CallbackContext {
     unit: AudioUnit,
     tx: SyncSender<Vec<f32>>,
     buffer: UnsafeCell<Vec<f32>>,
+    /// Колбэк не смог отдать кадры: рабочий поток должен завершиться, а не ждать.
+    failed: AtomicBool,
 }
 
 unsafe extern "C" fn input_callback(
@@ -30,6 +32,9 @@ unsafe extern "C" fn input_callback(
     // SAFETY: колбэк CoreAudio вызывает один поток за раз; Vec не перемещается.
     let buffer = &mut *ctx.buffer.get();
     if n == 0 || n > buffer.len() {
+        if n > buffer.len() {
+            ctx.failed.store(true, Ordering::Relaxed);
+        }
         return 0;
     }
     let mut list = AudioBufferList {
@@ -43,6 +48,7 @@ unsafe extern "C" fn input_callback(
     // SAFETY: забираем ровно n кадров из входной шины 1 в наш буфер.
     let status = AudioUnitRender(ctx.unit, action_flags, timestamp, 1, frames, &mut list);
     if status != 0 {
+        ctx.failed.store(true, Ordering::Relaxed);
         return status;
     }
     // Очередь переполнена — лучше потерять блок, чем блокировать аудиопоток.
@@ -204,6 +210,7 @@ impl CoreAudioCapture {
             unit,
             tx,
             buffer: UnsafeCell::new(vec![0.0f32; 8192]),
+            failed: AtomicBool::new(false),
         });
         let callback = RenderCallbackStruct {
             input_proc: Some(input_callback),
@@ -243,7 +250,7 @@ impl CoreAudioCapture {
         let mut resampler = StreamingResampler::new(self.source_rate, self.target_rate);
         let mut io_error: Option<std::io::Error> = None;
         let mut resampled = Vec::new();
-        while !stop.load(Ordering::Relaxed) {
+        while !stop.load(Ordering::Relaxed) && !self._ctx.failed.load(Ordering::Relaxed) {
             match self.rx.recv_timeout(Duration::from_millis(100)) {
                 Ok(samples) => {
                     if samples.is_empty() {
@@ -308,6 +315,9 @@ impl CoreAudioCapture {
             }
         }
         let _ = writer.flush();
+        if self._ctx.failed.load(Ordering::Relaxed) {
+            eprintln!("Захват CoreAudio прерван: ошибка аудиоколбэка");
+        }
         if let Some(e) = io_error {
             eprintln!("Ошибка диска при записи звука: {e}");
         }

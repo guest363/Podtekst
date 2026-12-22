@@ -211,6 +211,24 @@ pub(crate) fn save_hotwords_cfg(
     });
 }
 
+/// Путь обязан лежать внутри папки записей: иначе 404.
+/// Файл может ещё не существовать (транскрипта нет) — тогда проверяем родителя.
+pub(crate) fn inside_save_dir(p: &std::path::Path) -> bool {
+    let dir = save_dir().canonicalize().unwrap_or_else(|_| save_dir());
+    let abs = if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        dir.join(p)
+    };
+    if let Ok(real) = abs.canonicalize() {
+        return real == dir || real.starts_with(&dir);
+    }
+    match abs.parent().and_then(|par| par.canonicalize().ok()) {
+        Some(rp) => rp == dir || rp.starts_with(&dir),
+        None => false,
+    }
+}
+
 pub(crate) fn save_dir() -> PathBuf {
     if let Some(s) = load_config().get("save_dir").and_then(|x| x.as_str()) {
         let p = PathBuf::from(shellexpand(s));

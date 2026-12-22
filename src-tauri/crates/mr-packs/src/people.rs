@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -207,57 +208,138 @@ pub fn move_person_pack(
         None => None,
     };
 
+    let same_vp_file = target_vp
+        .as_ref()
+        .zip(source.as_ref())
+        .is_some_and(|((file, _), source)| file == &source.file);
+
     // Сниппеты копируем, а не переносим: до успешной записи цели источник обязан
-    // оставаться целым. Оригиналы уберём последним шагом.
-    let mut copied_snippets = Vec::new();
-    if let Some(profile) = source.as_ref() {
+    // оставаться целым. Оригиналы уберём последним шагом, и только если на них
+    // не ссылается оставшийся профиль.
+    let mut snippet_remap: Vec<(String, String)> = Vec::new();
+    let mut copied_snippets: Vec<PathBuf> = Vec::new();
+    let mut written_snippets: Vec<PathBuf> = Vec::new();
+    if let Some(profile) = source.as_ref().filter(|_| !same_vp_file) {
         if let (Some(protos), Some(source_dir)) = (
             profile.profile.get("prototypes").and_then(|x| x.as_array()),
             profile.file.parent(),
         ) {
             let root = source_dir.canonicalize().ok();
+            let kept_refs: HashSet<String> = profile
+                .kept
+                .iter()
+                .filter_map(|p| p.get("prototypes").and_then(|x| x.as_array()))
+                .flatten()
+                .filter_map(|proto| {
+                    proto
+                        .get("snippet_relpath")
+                        .and_then(|x| x.as_str())
+                        .map(str::to_string)
+                })
+                .collect();
+            let mut seen = HashSet::new();
+            let mut blobs = Vec::new();
             for proto in protos {
                 let Some(rel) = proto.get("snippet_relpath").and_then(|x| x.as_str()) else {
                     continue;
                 };
-                let Some(rel) = safe_snippet_rel(rel) else {
+                let Some(rel_path) = safe_snippet_rel(rel) else {
                     continue;
                 };
-                let Some(real) = source_dir.join(rel).canonicalize().ok() else {
+                if !seen.insert(rel.to_string()) {
+                    continue;
+                }
+                let Some(real) = source_dir.join(rel_path).canonicalize().ok() else {
                     continue;
                 };
                 if !root.as_ref().is_some_and(|root| real.starts_with(root)) {
                     continue;
                 }
-                let to_wav = to_dir.join(rel);
-                if let Some(parent) = to_wav.parent() {
-                    let _ = fs::create_dir_all(parent);
-                }
-                if fs::copy(&real, &to_wav).is_ok() {
+                let name = real
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_default();
+                blobs.push((name, fs::read(&real)?));
+                if !kept_refs.contains(rel) {
                     copied_snippets.push(real);
                 }
             }
+            let snippets_dir = to_dir.join("snippets");
+            fs::create_dir_all(&snippets_dir)?;
+            let (planned, remap) = crate::transfer::plan_snippets(&snippets_dir, blobs);
+            for (name, blob) in planned {
+                let path = snippets_dir.join(name);
+                fs::write(&path, blob)?;
+                written_snippets.push(path);
+            }
+            snippet_remap = remap;
         }
     }
 
-    write_json_atomic(&to_people_file, &to_people)?;
-    if let Some((to_vp_file, value)) = target_vp {
-        write_json_atomic(&to_vp_file, &value)?;
+    let saved = (|| -> Result<()> {
+        write_json_atomic(&to_people_file, &to_people)?;
+        if let Some((to_vp_file, mut value)) = target_vp {
+            apply_snippet_remap(&mut value, name, &snippet_remap);
+            write_json_atomic(&to_vp_file, &value)?;
+        }
+        Ok(())
+    })();
+    if let Err(error) = saved {
+        for path in &written_snippets {
+            let _ = fs::remove_file(path);
+        }
+        return Err(error);
     }
 
     // Только теперь убираем из источника: сбой выше оставит дубликат, а не потерю.
     write_json_atomic(&from_people_file, &kept_people)?;
     if let Some(source) = &source {
-        write_json_atomic(
-            &source.file,
-            &voiceprints_v3(source.kept.clone(), &source.space),
-        )?;
+        // Один и тот же файл уже записан с перенесённым профилем выше.
+        if !same_vp_file {
+            write_json_atomic(
+                &source.file,
+                &voiceprints_v3(source.kept.clone(), &source.space),
+            )?;
+        }
     }
     for snippet in copied_snippets {
         let _ = fs::remove_file(snippet);
     }
 
     Ok(())
+}
+
+/// Переписывает ссылки на сниппеты только у перенесённого профиля: чужие
+/// профили в пакете-цели не должны сменить файл.
+fn apply_snippet_remap(vp: &mut Value, name: &str, remap: &[(String, String)]) {
+    if remap.is_empty() {
+        return;
+    }
+    let Some(profile) = vp
+        .get_mut("profiles")
+        .and_then(Value::as_array_mut)
+        .and_then(|profiles| {
+            profiles
+                .iter_mut()
+                .find(|p| same_name(p.get("name").and_then(|x| x.as_str()).unwrap_or(""), name))
+        })
+    else {
+        return;
+    };
+    let Some(protos) = profile.get_mut("prototypes").and_then(Value::as_array_mut) else {
+        return;
+    };
+    for proto in protos {
+        let current = proto
+            .get("snippet_relpath")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        if let Some(current) = current {
+            if let Some((_, new)) = remap.iter().find(|(old, _)| old == &current) {
+                proto["snippet_relpath"] = Value::String(new.clone());
+            }
+        }
+    }
 }
 
 #[cfg(test)]

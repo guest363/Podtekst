@@ -617,6 +617,11 @@ where
         .and_then(|s| s.to_str())
         .unwrap_or("wav");
     let part = cache_dir.join(format!(".{key}.{}.{nanos}.part", std::process::id()));
+    // Кэш содержит декодированное аудио записи: файл создаётся только для владельца.
+    // WavWriter::create ниже усечёт его, сохранив права.
+    if crate::fsutil::create_private(&part).is_err() {
+        return src.to_path_buf();
+    }
     let spec = hound::WavSpec {
         channels: chans.len() as u16,
         sample_rate: 16_000,
@@ -960,7 +965,7 @@ pub(super) fn serve_media_snippet(request: tiny_http::Request, query: &str) {
     let channel = super::query_param(query, "channel").and_then(|v| v.parse::<usize>().ok());
     let safe = safe_file_name(&f);
     let path = save_dir().join(&safe);
-    if !inside_save_dir(&path) || !path.is_file() {
+    if !crate::config::inside_save_dir(&path) || !path.is_file() {
         bad(request, "Audio file not found", 404);
         return;
     }
@@ -1044,12 +1049,6 @@ fn mono_channel_snippet(info: &WavInfo, pcm: &[u8], channel: usize) -> Option<Ve
     Some(body)
 }
 
-fn save_dir_canon() -> PathBuf {
-    save_dir().canonicalize().unwrap_or_else(|_| save_dir())
-}
-
-/// Путь обязан лежать внутри папки записей: иначе 404.
-/// Файл может ещё не существовать (транскрипта нет) — тогда проверяем родителя.
 /// Путь медиафайла: абсолютный — как есть, относительный — от папки записей.
 /// Резолвить до проверок: иначе голое имя файла читается из CWD процесса.
 pub(crate) fn resolve_media_path(raw: &str) -> std::path::PathBuf {
@@ -1058,22 +1057,6 @@ pub(crate) fn resolve_media_path(raw: &str) -> std::path::PathBuf {
         path
     } else {
         save_dir().join(path)
-    }
-}
-
-pub(crate) fn inside_save_dir(p: &Path) -> bool {
-    let dir = save_dir_canon();
-    let abs = if p.is_absolute() {
-        p.to_path_buf()
-    } else {
-        dir.join(p)
-    };
-    if let Ok(real) = abs.canonicalize() {
-        return real == dir || real.starts_with(&dir);
-    }
-    match abs.parent().and_then(|par| par.canonicalize().ok()) {
-        Some(rp) => rp == dir || rp.starts_with(&dir),
-        None => false,
     }
 }
 

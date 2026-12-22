@@ -67,7 +67,13 @@ impl SileroVad {
     }
 
     pub fn process_window(&mut self, window: &[f32]) -> Result<f32, String> {
-        let n = window.len().min(VAD_WINDOW);
+        if window.len() > VAD_WINDOW {
+            return Err(format!(
+                "VAD: окно {} сэмплов больше {VAD_WINDOW}",
+                window.len()
+            ));
+        }
+        let n = window.len();
         self.input.fill(0.0);
         self.input[..VAD_CONTEXT].copy_from_slice(&self.context);
         self.input[VAD_CONTEXT..VAD_CONTEXT + n].copy_from_slice(&window[..n]);
@@ -100,20 +106,19 @@ impl SileroVad {
             .get("output")
             .and_then(|v| v.try_extract_tensor::<f32>().ok())
             .and_then(|(_, d)| d.first().copied())
-            .unwrap_or(0.0);
-        let state_ok = out
+            .ok_or_else(|| "VAD: модель не вернула output".to_string())?;
+        let next_state = out
             .get("stateN")
             .and_then(|v| v.try_extract_tensor::<f32>().ok())
-            .filter(|(_, s)| s.len() == self.state.len())
-            .map(|(_, s)| {
-                if s.iter().all(|x| x.is_finite()) {
-                    self.state.copy_from_slice(s);
-                    true
-                } else {
-                    false
-                }
-            })
-            .unwrap_or(true);
+            .map(|(_, s)| s)
+            .filter(|s| s.len() == self.state.len())
+            .ok_or_else(|| "VAD: модель не вернула stateN нужной длины".to_string())?;
+        let state_ok = if next_state.iter().all(|x| x.is_finite()) {
+            self.state.copy_from_slice(next_state);
+            true
+        } else {
+            false
+        };
         drop(out);
         // Нефинитное состояние отравляет LSTM до конца канала.
         if !prob.is_finite() || !state_ok {

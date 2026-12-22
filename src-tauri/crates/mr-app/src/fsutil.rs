@@ -1,8 +1,13 @@
 use std::io::Write;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Сериализует read-modify-write артефактов расшифровки из разных слоёв
+/// (HTTP-правки и запись готового результата конвейером).
+pub(crate) static TRANSCRIPT_WRITE: Mutex<()> = Mutex::new(());
 
 /// fsync до и после rename: иначе после сбоя питания можно получить пустой
 /// файл или потерять саму запись каталога.
@@ -88,6 +93,36 @@ fn private_options() -> std::fs::OpenOptions {
     let mut o = std::fs::OpenOptions::new();
     o.write(true).create_new(true);
     o
+}
+
+/// Файл «только владелец» для потоковой записи (кэш аудио): создаётся сразу
+/// с приватными правами, а не после записи.
+pub(crate) fn create_private(path: &Path) -> std::io::Result<std::fs::File> {
+    let file = {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            let mut o = std::fs::OpenOptions::new();
+            o.write(true).create(true).truncate(true);
+            o.mode(0o600);
+            o.open(path)?
+        }
+        #[cfg(not(unix))]
+        {
+            std::fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .open(path)?
+        }
+    };
+    if !apply_private_acl(path) {
+        crate::note!(
+            "acl_fallback file={} reason=icacls",
+            crate::logging::file_token(path)
+        );
+    }
+    Ok(file)
 }
 
 #[cfg(windows)]

@@ -3,8 +3,8 @@ use std::path::{Path, PathBuf};
 use serde_json::{json, Value};
 
 use super::json_response;
-use super::media::inside_save_dir;
 use super::people::{consolidate_speakers_info, same_name};
+use crate::config::inside_save_dir;
 use crate::config::save_dir;
 use crate::transcribe::{report, Utterance};
 
@@ -18,6 +18,9 @@ pub(super) fn handle_transcript_edit(request: tiny_http::Request, body: Value) {
 }
 
 fn edit_transcript(body: &Value) -> Result<Value, (u16, String)> {
+    let _write = crate::fsutil::TRANSCRIPT_WRITE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let (json_path, md_path, txt_path) = transcript_paths(body)?;
     let source = std::fs::read_to_string(&json_path).map_err(|error| {
         log::warn!(

@@ -721,8 +721,13 @@ export const downloadModel = async (m: ModelInfo): Promise<boolean> => {
         prevPct = lastPct()
         stall = 0
       } else if (++stall > 80) {
-        // ~2 минуты без движения: загрузку считаем потерянной и не запускаем
-        // следующую модель поверх живой.
+        // ~2 минуты без движения: отменяем на бэкенде, иначе следующая модель
+        // стартует поверх живой загрузки.
+        toast('Загрузка модели не отвечает: отменяю', 'error')
+        await Promise.race([
+          cancelModelDownload(m.id),
+          new Promise<void>((resolve) => setTimeout(resolve, 3000)),
+        ])
         settle(false)
         return
       }

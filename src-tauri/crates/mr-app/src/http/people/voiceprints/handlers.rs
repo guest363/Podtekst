@@ -6,9 +6,10 @@ use super::super::lists::{ensure_person_in_pack, resolve_target_pack};
 use super::super::transcript_names::{clear_matched_in_transcript, rename_speaker_in_files};
 use super::store::{delete_voiceprint_files, voiceprint_files};
 use super::{store_voiceprint, PrototypeSample};
+use crate::config::inside_save_dir;
 use crate::config::save_dir;
 use crate::http::json_response;
-use crate::http::media::{inside_save_dir, resolve_media_path};
+use crate::http::media::resolve_media_path;
 use crate::voiceprints::{l2_normalize, EMBEDDING_DIM};
 
 pub(crate) fn handle_voiceprint_save(request: tiny_http::Request, body: serde_json::Value) {

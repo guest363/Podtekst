@@ -77,13 +77,17 @@ struct ConfigGuard {
 
 impl ConfigGuard {
     fn apply(data_dir: &Path, hotwords: &[String], ctc_enabled: bool) -> Result<Self, String> {
-        for marker in ["people.json", "voiceprints.json"] {
-            if data_dir.join(marker).is_file() {
-                return Err(format!(
-                    "{}: это живой профиль приложения; укажите отдельный --data-dir",
-                    data_dir.display()
-                ));
-            }
+        if let Some(marker) = live_profile_marker(data_dir).map_err(|error| {
+            format!(
+                "{}: не удалось проверить профиль: {error}",
+                data_dir.display()
+            )
+        })? {
+            return Err(format!(
+                "{}: это живой профиль приложения (найден {}); укажите отдельный --data-dir",
+                data_dir.display(),
+                marker.file_name().unwrap_or_default().to_string_lossy()
+            ));
         }
         std::fs::create_dir_all(data_dir).map_err(|error| error.to_string())?;
         let path = data_dir.join("config.json");
@@ -121,6 +125,31 @@ impl Drop for ConfigGuard {
             );
         }
     }
+}
+
+fn live_profile_marker(data_dir: &Path) -> std::io::Result<Option<PathBuf>> {
+    for marker in ["people.json", "voiceprints.json"] {
+        let path = data_dir.join(marker);
+        if path.is_file() {
+            return Ok(Some(path));
+        }
+    }
+    let packs = data_dir.join("packs");
+    match std::fs::read_dir(packs) {
+        Ok(entries) => {
+            for entry in entries.flatten() {
+                for marker in ["people.json", "voiceprints.json"] {
+                    let path = entry.path().join(marker);
+                    if path.is_file() {
+                        return Ok(Some(path));
+                    }
+                }
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+    Ok(None)
 }
 
 fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {

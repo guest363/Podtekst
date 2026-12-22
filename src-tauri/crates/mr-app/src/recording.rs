@@ -836,14 +836,23 @@ pub(crate) fn stop_recording_inner(
         let mut sys_none: Option<bool> = None;
         let finalize_res =
             (|| -> std::result::Result<(f32, Vec<String>, bool, Option<f32>), String> {
-                let (mic_path, sys_path, session_peak) = {
+                let (mic_path, sys_path, session_peak, capture_lost) = {
                     let mut session = capture.lock().map_err(|_| "захват занят".to_string())?;
                     let mic = session.mic.as_ref().map(|s| s.path.clone());
                     let sys = session.system.as_ref().map(|s| s.path.clone());
                     let peak = session.mic_peak();
+                    let mut lost = Vec::new();
+                    for (stream, label) in
+                        [(&session.mic, "микрофон"), (&session.system, "система")]
+                    {
+                        if stream.as_ref().is_some_and(|s| s.has_finished()) {
+                            lost.push(format!("{label}: захват звука прервался"));
+                        }
+                    }
                     session.stop();
-                    (mic, sys, peak)
+                    (mic, sys, peak, lost)
                 };
+                st.warnings.extend(capture_lost);
                 sys_none = Some(sys_path.is_none());
                 finalize_tracks(
                     mic_path.as_deref(),
@@ -1007,10 +1016,11 @@ fn finalize_tracks(
     mic.resize(max_len, 0.0);
     sys.resize(max_len, 0.0);
     let sys_peak = sys_path.map(|_| sys.iter().fold(0.0f32, |acc, &s| acc.max(s.abs())));
+    let mic_peak = mic.iter().fold(0.0f32, |acc, &s| acc.max(s.abs()));
     let (l, r) = if mode == "mix" && sys_path.is_none() {
         (std::mem::take(&mut mic), Vec::new())
     } else {
-        mr_audio::mix_channels(&mic, &sys, ChannelMode::parse(mode))
+        mr_audio::mix_channels(mic, sys, ChannelMode::parse(mode))
     };
     // Финал пишем во временный файл рядом с целевым: сбой не обрезает
     // уже сохранённый WAV, а rename атомарно подменяет его целиком.
@@ -1037,10 +1047,7 @@ fn finalize_tracks(
         let _ = std::fs::remove_file(p);
     }
     let _ = std::fs::remove_file(parent.join(format!(".{stem}.mode")));
-    let true_peak = mic
-        .iter()
-        .chain(sys.iter())
-        .fold(session_peak, |acc, &s| acc.max(s.abs()));
+    let true_peak = mic_peak.max(sys_peak.unwrap_or(0.0)).max(session_peak);
     Ok((true_peak, warnings, mic_missing, sys_peak))
 }
 

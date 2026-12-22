@@ -1,7 +1,8 @@
 use serde_json::json;
 
-use super::media::{inside_save_dir, resolve_media_path};
+use super::media::resolve_media_path;
 use super::{json_response, query_param};
+use crate::config::inside_save_dir;
 use crate::config::{app_data_dir, save_dir};
 
 pub(super) fn serve_transcript(request: tiny_http::Request, query: &str) {
@@ -675,7 +676,7 @@ pub(super) fn handle_models_update(request: tiny_http::Request, body: serde_json
     if let Err(mr_models::ModelsError::NoSpace {
         need_bytes,
         free_bytes,
-    }) = mr_models::check_space(&models_root, total)
+    }) = mr_models::check_space(&models_root, total, models_root.join(&model_id).exists())
     {
         json_response(
             request,

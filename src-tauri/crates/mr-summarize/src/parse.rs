@@ -156,7 +156,13 @@ pub fn parse(output: &str, preset: &Preset) -> Result<ParsedSummary, SummaryErro
                         apply_task_field(item, &label, &value);
                     }
                 }
-                _ => {}
+                _ => {
+                    // Вне task-секции метка (Срок/Кто/...) — обычный текст пункта:
+                    // терять содержимое из-за формата нельзя.
+                    let before = sections[current].items.len();
+                    push_item(&mut sections[current], clean_text(trimmed), role);
+                    last = (sections[current].items.len() > before).then_some((current, before));
+                }
             }
             last_raw = trimmed.to_owned();
             continue;

@@ -8,8 +8,8 @@ use lru::LruCache;
 use mr_metrics::Metrics;
 use serde::Deserialize;
 
-use super::media::inside_save_dir;
 use super::{json_response, query_param};
+use crate::config::inside_save_dir;
 use crate::config::save_dir;
 
 #[derive(Debug, Default, Deserialize)]

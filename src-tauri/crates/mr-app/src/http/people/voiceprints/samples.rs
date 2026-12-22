@@ -9,7 +9,7 @@ use super::prototypes_centroid;
 use super::snippets::remove_snippet;
 use super::store::{pack_id_of, parse_profiles, voiceprint_files, vp_v3_with_space};
 use crate::config::app_data_dir;
-use crate::fsutil::write_atomic;
+use crate::fsutil::write_atomic_private;
 use crate::http::{json_response, query_param};
 
 pub(crate) fn serve_voiceprint_detail(request: tiny_http::Request, query: &str) {
@@ -272,7 +272,7 @@ pub(crate) fn handle_voiceprint_sample_delete(
         }
         if changed {
             let space = v.get("embedding_space").and_then(|x| x.as_str());
-            let _ = write_atomic(
+            let _ = write_atomic_private(
                 &vp_file,
                 serde_json::to_string_pretty(&vp_v3_with_space(profiles, space))
                     .unwrap_or_default()

@@ -152,11 +152,11 @@ def resolve_turns(case: dict, tags: dict[str, list[int]], offset: int = 0) -> di
     return case
 
 
-def compose(case: dict) -> dict:
+def compose(case: dict, corpus: Path = CORPUS) -> dict:
     closing_tags = collect_tags(case, "closing")
     dialogue, speakers, expect, offset = [], [], {kind: [] for kind in (*KINDS, "traps")}, 0
     for part_id in case["compose"]:
-        part = load_case(CORPUS / f"{part_id}.json")
+        part = load_case(corpus / f"{part_id}.json", corpus)
         dialogue += list(part["dialogue"])
         speakers += [name for name in part["speakers"] if name not in speakers]
         for kind, entries in part["expect"].items():
@@ -171,11 +171,12 @@ def compose(case: dict) -> dict:
     return {**case, "dialogue": dialogue, "speakers": speakers, "expect": expect}
 
 
-def load_case(path: Path) -> dict:
+def load_case(path: Path, corpus: Path | None = None) -> dict:
+    corpus = corpus or CORPUS
     case = json.loads(path.read_text(encoding="utf-8"))
     case["id"] = path.stem
     if case.get("compose"):
-        return prepare(compose(case))
+        return prepare(compose(case, corpus))
     return prepare(resolve_turns(case, collect_tags(case, "dialogue")))
 
 
@@ -450,9 +451,9 @@ def compare(totals: dict, results: dict, baseline: dict, passes: int) -> tuple[l
     return lines, regressions
 
 
-def corpus_sha256() -> str:
+def corpus_sha256(corpus: Path = CORPUS) -> str:
     digest = hashlib.sha256()
-    for path in sorted(CORPUS.glob("*.json")):
+    for path in sorted(corpus.glob("*.json")):
         digest.update(path.name.encode("utf-8"))
         digest.update(path.read_bytes().replace(b"\r\n", b"\n"))
     return digest.hexdigest()
@@ -748,7 +749,7 @@ def main() -> int:
     paths = [path for path in sorted(corpus_dir.glob("*.json")) if not only or path.stem in only]
     if not paths:
         parser.error("нет кейсов для прогона")
-    cases = [load_case(path) for path in paths]
+    cases = [load_case(path, corpus_dir) for path in paths]
     errors = [error for case in cases for error in validate_case(case)]
     if errors:
         print("\n".join(errors), file=sys.stderr)
@@ -772,7 +773,7 @@ def main() -> int:
         sum(p["tail_found"] for p in row["passes"]) / len(row["passes"])
         for row in results.values()
     )
-    digest = corpus_sha256()
+    digest = corpus_sha256(corpus_dir)
     for case_id, row in results.items():
         describe(case_id, row)
         if args.score:

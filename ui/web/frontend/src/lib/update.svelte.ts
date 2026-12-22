@@ -235,18 +235,26 @@ export const checkUpdate = async (force = false, notify = false): Promise<void> 
   }
 }
 
-let progressTimer: ReturnType<typeof setInterval> | undefined
+let progressTimer: ReturnType<typeof setTimeout> | undefined
 
 const stopProgress = (): void => {
   if (progressTimer) {
-    clearInterval(progressTimer)
+    clearTimeout(progressTimer)
     progressTimer = undefined
   }
 }
 
+const scheduleProgress = (): void => {
+  if (progressTimer) return
+  progressTimer = setTimeout(() => {
+    progressTimer = undefined
+    void pollProgress()
+  }, 1000)
+}
+
 const startProgress = (): void => {
   stopProgress()
-  progressTimer = setInterval(() => void pollProgress(), 1000)
+  scheduleProgress()
 }
 
 const failApply = (d: UpdateStateResponse): void => {
@@ -280,6 +288,8 @@ const pollProgress = async (): Promise<void> => {
       // Приложение перезапускается: сервер перестанет отвечать, опрос больше не нужен.
       stopProgress()
       update.applying = false
+    } else {
+      scheduleProgress()
     }
   } catch (e) {
     stopProgress()

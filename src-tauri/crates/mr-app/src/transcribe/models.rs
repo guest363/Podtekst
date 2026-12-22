@@ -209,7 +209,7 @@ pub(crate) fn extract_utterance_embedding(
     if !mr_audio::has_audio_track(audio) {
         return Err("Файл не содержит аудиодорожки".to_string());
     }
-    if let Some((_, channels)) = mr_audio::decode::media_info(audio) {
+    if let Some(channels) = mr_audio::decode::media_channels(audio) {
         source_channel(channel, channels)?;
     }
     let snippet = is_wav

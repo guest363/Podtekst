@@ -389,17 +389,36 @@ pub fn extract_citations(answer: &str, total_turns: usize) -> Vec<usize> {
 /// Убирает технические маркеры `[#12]`, `[#12, #15]` и хвостовую строку
 /// «Опорные реплики: [...]», чтобы в тексте ответа не дублировались чипы UI.
 pub fn strip_citation_markers(answer: &str) -> String {
+    const PREFIXES: [&str; 6] = [
+        "опорные реплики:",
+        "опорные фрагменты:",
+        "источники:",
+        "реплики:",
+        "references:",
+        "sources:",
+    ];
     let mut lines: Vec<String> = Vec::new();
     for raw_line in answer.lines() {
         let trimmed = raw_line.trim();
-        let lower = trimmed.to_lowercase();
-        if lower.starts_with("опорные реплики:")
-            || lower.starts_with("опорные фрагменты:")
-            || lower.starts_with("источники:")
-            || lower.starts_with("реплики:")
-            || lower.starts_with("references:")
-            || lower.starts_with("sources:")
-        {
+        // Строку с префиксом выкидываем только если после него одни ссылки:
+        // «Источники: договор подписан в мае» — содержательный ответ.
+        let citation_only = PREFIXES.iter().any(|prefix| {
+            let chars = prefix.chars().count();
+            let head_len = trimmed
+                .char_indices()
+                .nth(chars)
+                .map(|(i, _)| i)
+                .unwrap_or(trimmed.len());
+            let head = &trimmed[..head_len];
+            if head.to_lowercase() != *prefix {
+                return false;
+            }
+            let rest = strip_inline_refs(&trimmed[head_len..]);
+            rest.trim()
+                .trim_matches(|c: char| c.is_ascii_punctuation() || c.is_whitespace())
+                .is_empty()
+        });
+        if citation_only {
             continue;
         }
         let cleaned = strip_inline_refs(raw_line);

@@ -49,22 +49,13 @@ pub(super) fn runs_dir() -> PathBuf {
     logs_root().join("dev-runs")
 }
 
-fn fnv1a(text: &str) -> u64 {
-    let mut hash = 0xcbf2_9ce4_8422_2325u64;
-    for byte in text.as_bytes() {
-        hash ^= u64::from(*byte);
-        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    hash
-}
-
 fn new_run_id() -> String {
     let now = chrono::Local::now().format("%Y%m%d-%H%M%S");
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.subsec_nanos())
         .unwrap_or(0);
-    let hash = fnv1a(&format!("{}-{nanos}", std::process::id()));
+    let hash = crate::privacy::fnv1a(&format!("{}-{nanos}", std::process::id()));
     format!("{now}-{:04x}", hash as u16)
 }
 

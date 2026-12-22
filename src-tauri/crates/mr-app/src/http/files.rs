@@ -3,7 +3,8 @@ use std::path::{Path, PathBuf};
 use serde_json::json;
 
 use super::json_response;
-use super::media::{header_value, inside_save_dir, is_media_ext, safe_file_name};
+use super::media::{header_value, is_media_ext, safe_file_name};
+use crate::config::inside_save_dir;
 use crate::config::save_dir;
 
 const SIDECAR_SUFFIXES: [&str; 6] = [
@@ -71,14 +72,10 @@ fn rename_no_replace(from: &Path, to: &Path) -> std::io::Result<()> {
 pub(super) fn handle_recording_rename(
     request: tiny_http::Request,
     body: serde_json::Value,
-    blocked: bool,
+    blocked: Option<&'static str>,
 ) {
-    if blocked {
-        json_response(
-            request,
-            json!({"ok": false, "error": "Сначала остановите запись"}),
-            409,
-        );
+    if let Some(error) = blocked {
+        json_response(request, json!({"ok": false, "error": error}), 409);
         return;
     }
     let old = body
@@ -101,6 +98,15 @@ pub(super) fn handle_recording_rename(
             request,
             json!({"ok": false, "error": "Файл не найден в папке записей"}),
             404,
+        );
+        return;
+    }
+    // Повторно перед изменением: расшифровка могла стартовать после проверки маршрута.
+    if super::transcribing_path(&old) {
+        json_response(
+            request,
+            json!({"ok": false, "error": "Сначала дождитесь окончания расшифровки"}),
+            409,
         );
         return;
     }
@@ -221,14 +227,10 @@ pub(super) fn handle_recording_rename(
 pub(super) fn handle_recording_delete(
     request: tiny_http::Request,
     body: serde_json::Value,
-    blocked: bool,
+    blocked: Option<&'static str>,
 ) {
-    if blocked {
-        json_response(
-            request,
-            json!({"ok": false, "error": "Сначала остановите запись"}),
-            409,
-        );
+    if let Some(error) = blocked {
+        json_response(request, json!({"ok": false, "error": error}), 409);
         return;
     }
     let path = body
@@ -251,6 +253,15 @@ pub(super) fn handle_recording_delete(
             request,
             json!({"ok": false, "error": "Файл не найден в папке записей"}),
             404,
+        );
+        return;
+    }
+    // Повторно перед изменением: расшифровка могла стартовать после проверки маршрута.
+    if super::transcribing_path(&path) {
+        json_response(
+            request,
+            json!({"ok": false, "error": "Сначала дождитесь окончания расшифровки"}),
+            409,
         );
         return;
     }

@@ -190,7 +190,10 @@ pub fn resample_to(samples: &[f32], from: u32, to: u32) -> Vec<f32> {
     if end > data.len() {
         return samples.to_vec();
     }
-    data[start..end].to_vec()
+    let mut data = data;
+    data.truncate(end);
+    data.drain(..start);
+    data
 }
 
 fn process_chunk(

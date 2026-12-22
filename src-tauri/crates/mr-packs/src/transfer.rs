@@ -455,22 +455,29 @@ fn import_json(
     let mut guard = TempGuard::dir(staging_dir_path(&root, &pid));
     let staging = guard.path().to_path_buf();
     fs::create_dir_all(staging.join("snippets"))?;
-    let mut m: PackManifest = match raw.get("manifest").filter(|v| !v.is_null()) {
-        Some(v) => serde_json::from_value(v.clone())?,
-        None => PackManifest {
-            id: String::new(),
-            name: String::new(),
-            version: 2,
-            enabled: true,
-            description: "Импортированный голосовой пакет".to_string(),
-            created_at: now_epoch_secs(),
-        },
-    };
+    let manifest_present = raw.get("manifest").is_some_and(|v| !v.is_null());
+    let mut manifest_value = raw
+        .get("manifest")
+        .filter(|v| !v.is_null())
+        .cloned()
+        .unwrap_or_else(|| json!({}));
+    let mut m: PackManifest = serde_json::from_value(manifest_value.clone())?;
+    if !manifest_present {
+        m.description = "Импортированный голосовой пакет".to_string();
+        m.created_at = now_epoch_secs();
+    }
     m.id = pid.clone();
     if m.name.trim().is_empty() {
         m.name = pid.clone();
     }
-    write_json_atomic(&staging.join("manifest.json"), &m)?;
+    // Манифест пишется как есть: неизвестные поля переживают импорт, как в zip.
+    manifest_value["id"] = json!(m.id);
+    manifest_value["name"] = json!(m.name);
+    manifest_value["version"] = json!(m.version);
+    manifest_value["enabled"] = json!(m.enabled);
+    manifest_value["description"] = json!(m.description);
+    manifest_value["created_at"] = json!(m.created_at);
+    write_json_atomic(&staging.join("manifest.json"), &manifest_value)?;
     write_json_atomic(&staging.join("people.json"), &people_val)?;
     write_json_atomic(&staging.join("voiceprints.json"), &vp_val)?;
     fs::rename(&staging, &target)?;
@@ -616,7 +623,10 @@ type SnippetRename = (String, String);
 
 /// Сниппеты из импорта не затирают чужие файлы: при совпадении имени выдаём
 /// новое имя и перенаправляем ссылки импортированных профилей.
-fn plan_snippets(dir: &Path, blobs: Vec<SnippetBlob>) -> (Vec<SnippetBlob>, Vec<SnippetRename>) {
+pub(crate) fn plan_snippets(
+    dir: &Path,
+    blobs: Vec<SnippetBlob>,
+) -> (Vec<SnippetBlob>, Vec<SnippetRename>) {
     let mut planned: HashSet<String> = HashSet::new();
     let mut out = Vec::with_capacity(blobs.len());
     let mut remap = Vec::new();

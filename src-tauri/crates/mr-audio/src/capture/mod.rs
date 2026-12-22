@@ -69,8 +69,19 @@ pub struct CaptureStream {
     pub path: PathBuf,
     level: Arc<LevelMeter>,
     stop: Arc<AtomicBool>,
+    finished: Arc<AtomicBool>,
     done: Option<std::sync::mpsc::Receiver<()>>,
     worker: Option<JoinHandle<()>>,
+}
+
+/// Взводится при любом выходе воркера, включая панику: по нему приложение
+/// узнаёт, что дорожка оборвалась до остановки записи.
+struct FinishedGuard(Arc<AtomicBool>);
+
+impl Drop for FinishedGuard {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
 }
 
 impl CaptureStream {
@@ -87,13 +98,16 @@ impl CaptureStream {
     {
         let level = LevelMeter::new();
         let stop = Arc::new(AtomicBool::new(false));
+        let finished = Arc::new(AtomicBool::new(false));
         let level_c = level.clone();
         let stop_c = stop.clone();
+        let finished_c = finished.clone();
         let path_c = path.clone();
         let (tx, rx) = std::sync::mpsc::channel::<()>();
         let handle = std::thread::Builder::new()
             .name("mr-capture".into())
             .spawn(move || {
+                let _finished = FinishedGuard(finished_c);
                 worker(&path_c, &level_c, &stop_c);
                 let _ = tx.send(());
             })
@@ -102,9 +116,16 @@ impl CaptureStream {
             path,
             level,
             stop,
+            finished,
             done: Some(rx),
             worker: Some(handle),
         })
+    }
+
+    /// Рабочий поток уже завершился сам (ошибка устройства, отключение),
+    /// хотя остановка записи ещё не запрошена.
+    pub fn has_finished(&self) -> bool {
+        self.finished.load(Ordering::SeqCst)
     }
 
     pub fn level(&self) -> f32 {

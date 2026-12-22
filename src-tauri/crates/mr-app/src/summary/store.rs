@@ -97,7 +97,7 @@ pub fn resolve(file: &str) -> Result<Paths, StoreError> {
     } else {
         save_dir().join(&raw)
     };
-    if audio.file_name().is_none() || !crate::http::media::inside_save_dir(&audio) {
+    if audio.file_name().is_none() || !crate::config::inside_save_dir(&audio) {
         return Err(StoreError::Outside);
     }
     let stem = audio

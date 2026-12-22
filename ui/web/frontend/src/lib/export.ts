@@ -170,28 +170,31 @@ const saveBinary = async (
       // SAFETY: буферы создаются локально через new Uint8Array, SharedArrayBuffer не используется.
       body: bytes.buffer as ArrayBuffer,
     })
-    if (res.ok) {
-      const data = await readJsonSafe<
-        OkResponse & {
-          path?: string
-          cancelled?: boolean
-          no_dialog?: boolean
-        }
-      >(res)
-      if (data.ok && data.path) {
-        toast(`Файл сохранён: ${data.path}`)
-        return
+    if (!res.ok) {
+      const data = await readJsonSafe<OkResponse & { error?: string }>(res).catch(() => null)
+      toast(`Ошибка сохранения: ${data?.error || `HTTP ${res.status}`}`, 'error')
+      return
+    }
+    const data = await readJsonSafe<
+      OkResponse & {
+        path?: string
+        cancelled?: boolean
+        no_dialog?: boolean
       }
-      if (data.cancelled) {
-        return
-      }
-      if (data.error) {
-        toast(`Ошибка сохранения: ${data.error}`, 'error')
-        return
-      }
+    >(res)
+    if (data.ok && data.path) {
+      toast(`Файл сохранён: ${data.path}`)
+      return
+    }
+    if (data.cancelled) {
+      return
+    }
+    if (data.error) {
+      toast(`Ошибка сохранения: ${data.error}`, 'error')
+      return
     }
   } catch {
-    // В случае сбоя сети fallback ниже
+    // Сеть недоступна: fallback ниже
   }
 
   const win: Window & {

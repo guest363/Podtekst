@@ -189,26 +189,36 @@ const parseStatus = (body: Record<string, unknown>): KbStatus => ({
   index_total: typeof body.index_total === 'number' ? body.index_total : 0,
 })
 
-let statusPollTimer: ReturnType<typeof setInterval> | null = null
+let statusPollTimer: ReturnType<typeof setTimeout> | null = null
+let statusPolling = false
 let statusWatch = 0
 
 const startStatusPoll = (): void => {
+  if (statusPolling) return
+  statusPolling = true
+  scheduleStatusPoll()
+}
+
+const scheduleStatusPoll = (): void => {
   if (statusPollTimer !== null) return
-  statusPollTimer = setInterval(() => {
+  statusPollTimer = setTimeout(() => {
+    statusPollTimer = null
     void pollKbStatus()
   }, 1500)
 }
 
 export const stopStatusPoll = (): void => {
   statusWatch += 1
+  statusPolling = false
   // Идущий запрос после смены watch сам флаг не сбросит.
   kbState.statusLoading = false
   clearStatusPoll()
 }
 
 const clearStatusPoll = (): void => {
+  statusPolling = false
   if (statusPollTimer !== null) {
-    clearInterval(statusPollTimer)
+    clearTimeout(statusPollTimer)
     statusPollTimer = null
   }
 }
@@ -224,13 +234,14 @@ const fetchKbStatus = async (): Promise<void> => {
 const pollKbStatus = async (): Promise<void> => {
   try {
     await fetchKbStatus()
-    if (kbState.status?.indexing) {
-      if (statusPollTimer === null) return
-    } else if (!kbState.reindexing) {
-      clearStatusPoll()
-    }
   } catch {
     // статус обновится при следующем запросе
+  }
+  if (!statusPolling) return
+  if (kbState.status?.indexing || kbState.reindexing) {
+    scheduleStatusPoll()
+  } else {
+    clearStatusPoll()
   }
 }
 
