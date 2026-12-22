@@ -9,6 +9,7 @@ use std::ffi::{OsStr, OsString};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -117,6 +118,7 @@ pub fn ffprobe_version() -> Option<ToolProbe> {
 
 /// Контракт: сброс кэша после установки, замены или удаления бинарника.
 pub fn invalidate() {
+    PROBE_GENERATION.fetch_add(1, Ordering::SeqCst);
     if let Ok(mut cache) = CACHE.lock() {
         *cache = Cache::default();
     }
@@ -158,6 +160,9 @@ static CACHE: Mutex<Cache> = Mutex::new(Cache {
     ffmpeg: None,
     ffprobe: None,
 });
+/// Поколение кэша: опрос без замка не должен вернуть устаревший результат
+/// после invalidate().
+static PROBE_GENERATION: AtomicU64 = AtomicU64::new(0);
 
 fn cached_probe(cache: &Cache, tool: &str) -> Option<Option<ToolProbe>> {
     let slot = if tool == "ffmpeg" {
@@ -179,14 +184,18 @@ fn probe_cached(tool: &str) -> Option<ToolProbe> {
     }
     // Замок отпущен: запуск ffmpeg занимает до 5 с и не должен блокировать
     // опрос второго инструмента или `/api/status`.
+    let generation = PROBE_GENERATION.load(Ordering::SeqCst);
     let probe = probe_tool(tool);
     if let Ok(mut cache) = CACHE.lock() {
-        let slot = if tool == "ffmpeg" {
-            &mut cache.ffmpeg
-        } else {
-            &mut cache.ffprobe
-        };
-        *slot = Some((Instant::now(), probe.clone()));
+        // Пока шёл опрос, бинарник могли заменить: старый результат не кэшируем.
+        if PROBE_GENERATION.load(Ordering::SeqCst) == generation {
+            let slot = if tool == "ffmpeg" {
+                &mut cache.ffmpeg
+            } else {
+                &mut cache.ffprobe
+            };
+            *slot = Some((Instant::now(), probe.clone()));
+        }
     }
     probe
 }

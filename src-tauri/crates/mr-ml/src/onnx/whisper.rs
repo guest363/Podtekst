@@ -137,15 +137,15 @@ impl Whisper {
                     .unwrap_or_else(|_| Err("Whisper: загрузка декодера упала".to_string())),
             )
         });
-        let enc = enc?;
+        let mut enc = enc?;
         let dec = dec?;
         // Кандидат на CUDA мог откатиться на CPU внутри load_with_probe: там патч
         // MatMulInteger не применялся, поэтому перезагружаем энкодер из патченных байтов.
-        let enc = if cuda_candidate && enc.provider() == ExecutionProviderKind::Cpu {
-            load_cpu_patched(&enc_path, enc_threads, patch_matmul_u8_to_s8)?
-        } else {
-            enc
-        };
+        // Старую сессию отпускаем до загрузки новой: иначе на пике живут две.
+        if cuda_candidate && enc.provider() == ExecutionProviderKind::Cpu {
+            drop(enc);
+            enc = load_cpu_patched(&enc_path, enc_threads, patch_matmul_u8_to_s8)?;
+        }
         let enc_input = pick(
             &enc.input_names,
             &["input_features", "audio_features", "mel"],

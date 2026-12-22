@@ -146,7 +146,7 @@ def prepare_data(base: Path, fake: bool) -> tuple[Path, Path | None]:
         (recordings / f"{stem}.summary.md").write_text("# Будущий формат\n", encoding="utf-8")
 
     # Английский артефакт: task-фолбэки и метаданные должны приходить из API, а не собираться в UI.
-    golden = json.loads((ROOT / "ui/web/frontend/src/lib/fixtures/summary-artifact.golden.json").read_text(encoding="utf-8"))
+    golden = json.loads((ROOT / "src-tauri/crates/mr-summarize/tests/golden/summary-artifact.json").read_text(encoding="utf-8"))
     golden.update({
         "id": "11111111-2222-4333-8444-555555555555",
         "generated_at": "2026-11-08T10:00:00Z",

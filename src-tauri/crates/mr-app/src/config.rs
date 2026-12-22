@@ -236,7 +236,15 @@ pub(crate) fn resolve_in_save_dir(raw: &str) -> Option<PathBuf> {
     let path = if path.is_absolute() {
         path
     } else {
-        save_dir().join(path)
+        // База абсолютная: иначе «..» внутри относительного save_dir уводит наружу
+        // и inside_save_dir склеивает каталог второй раз.
+        let dir = save_dir();
+        let dir = dir.canonicalize().unwrap_or_else(|_| {
+            std::env::current_dir()
+                .map(|cwd| cwd.join(&dir))
+                .unwrap_or(dir)
+        });
+        dir.join(path)
     };
     (path.file_name().is_some() && inside_save_dir(&path)).then_some(path)
 }

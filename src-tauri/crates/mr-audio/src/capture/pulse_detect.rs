@@ -104,6 +104,9 @@ fn all_done(state: &DetectState) -> bool {
 }
 
 fn quit_mainloop(state: &mut DetectState) {
+    if state.mainloop.is_null() {
+        return;
+    }
     if let Ok(lib) = pulse::lib() {
         // SAFETY: mainloop жив до конца active_audio_clients; колбэки вызываются из того же потока.
         unsafe { (lib.mainloop_quit)(state.mainloop, 0) };
@@ -299,7 +302,9 @@ unsafe extern "C" fn on_state(ctx: *mut c_void, userdata: *mut c_void) {
         }
     } else if st == PA_CONTEXT_FAILED || st == PA_CONTEXT_TERMINATED {
         // SAFETY: mainloop валиден до выхода из active_audio_clients.
-        unsafe { (lib.mainloop_quit)(state.mainloop, 1) };
+        if !state.mainloop.is_null() {
+            unsafe { (lib.mainloop_quit)(state.mainloop, 1) };
+        }
     }
 }
 
@@ -398,7 +403,7 @@ fn query_pulse(lib: &PulseLib) -> DetectState {
         on_state,
         &mut state,
         |state, _ctx, mainloop| {
-            state.mainloop = mainloop;
+            unsafe { (*state).mainloop = mainloop };
             loop {
                 // SAFETY: mainloop жив до конца with_context.
                 let iter = unsafe { (lib.mainloop_iterate)(mainloop, 0, std::ptr::null_mut()) };
@@ -409,7 +414,7 @@ fn query_pulse(lib: &PulseLib) -> DetectState {
                     break;
                 }
             }
-            all_done(state)
+            all_done(unsafe { &*state })
         },
     );
     state

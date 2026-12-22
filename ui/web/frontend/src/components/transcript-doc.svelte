@@ -61,6 +61,7 @@ let {
 let search = $state('')
 let follow = $state(true)
 let doc: HTMLElement | null = $state(null)
+let docBody: HTMLElement | null = $state(null)
 let editingIndex = $state(-1)
 let draft = $state('')
 let editor: HTMLElement | null = $state(null)
@@ -148,7 +149,8 @@ const disableFollow = (): void => {
 const onWindowPointerDown = (e: PointerEvent): void => {
   // Клик мимо текста, по самой области прокрутки, — это захват скроллбара:
   // колесо и клавиши follow уже отключают, перетаскивание полосы ими не ловится.
-  if (e.target === doc) disableFollow()
+  // Скроллится .markdown-body, а не внешний контейнер.
+  if (e.target === docBody) disableFollow()
 }
 
 const onWindowKeydown = (e: KeyboardEvent): void => {
@@ -805,7 +807,7 @@ $effect(() => {
       </div>
     </div>
   {/if}
-  <div class="markdown-body">
+  <div class="markdown-body" bind:this={docBody}>
     {#if meta && utterances && utterances.length > 0}
       <div class="print-meta-header">
         <h1 class="print-meta-title">Расшифровка встречи: {meta.title}</h1>

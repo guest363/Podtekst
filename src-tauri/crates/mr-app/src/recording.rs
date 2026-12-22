@@ -566,8 +566,11 @@ pub(crate) fn recording_name(start: u64, end: Option<u64>) -> String {
 
 /// Свободный путь: не перезаписываем существующую запись при совпадении имени.
 pub(crate) fn unique_media_path(dir: &Path, fname: &str) -> PathBuf {
+    // symlink_metadata, а не exists: висячий симлинк exists() считает свободным,
+    // а rename_no_replace потом вечно получает AlreadyExists на том же имени.
+    let free = |path: &Path| path.symlink_metadata().is_err();
     let first = dir.join(fname);
-    if !first.exists() {
+    if free(&first) {
         return first;
     }
     let p = Path::new(fname);
@@ -581,7 +584,7 @@ pub(crate) fn unique_media_path(dir: &Path, fname: &str) -> PathBuf {
         .unwrap_or_default();
     for i in 2..1000 {
         let cand = dir.join(format!("{stem} ({i}){ext}"));
-        if !cand.exists() {
+        if free(&cand) {
             return cand;
         }
     }
@@ -593,7 +596,7 @@ pub(crate) fn unique_media_path(dir: &Path, fname: &str) -> PathBuf {
     loop {
         let seq = FALLBACK_SEQ.fetch_add(1, Ordering::Relaxed);
         let cand = dir.join(format!("{stem} ({nanos}-{seq}){ext}"));
-        if !cand.exists() {
+        if free(&cand) {
             return cand;
         }
     }

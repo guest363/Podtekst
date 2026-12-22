@@ -443,7 +443,7 @@ def write_fresh_summary(port: int, rec_dir: Path, stem: str) -> None:
     golden = json.loads(
         (
             Path(ROOT_DIR)
-            / "ui/web/frontend/src/lib/fixtures/summary-artifact.golden.json"
+            / "src-tauri/crates/mr-summarize/tests/golden/summary-artifact.json"
         ).read_text(encoding="utf-8")
     )
     golden["source"]["rev"] = source_rev

@@ -324,7 +324,8 @@ fn import_zip(
             EntryKind::Snippet => {
                 // Одноимённые записи в архиве неразличимы по ссылке snippet_relpath:
                 // одна из них молча потерялась бы, поэтому архив считаем повреждённым.
-                if !snippet_names.insert(fname.clone()) {
+                // Регистр не различаем: на macOS/Windows это один и тот же файл.
+                if !snippet_names.insert(fname.to_lowercase()) {
                     return Err(PacksError::Zip(format!(
                         "сниппет {fname} встречается в архиве несколько раз"
                     )));
@@ -656,7 +657,8 @@ pub(crate) fn plan_snippets(
     for (fname, blob) in blobs {
         let mut new_name = fname.clone();
         let mut idx = 2;
-        while dir.join(&new_name).exists() || planned.contains(&new_name) {
+        // Сравнение без регистра: на macOS/Windows разные имена могут быть одним файлом.
+        while dir.join(&new_name).exists() || planned.contains(&new_name.to_lowercase()) {
             let stem = fname.strip_suffix(".wav").unwrap_or(&fname);
             new_name = format!("{stem}-{idx}.wav");
             idx += 1;
@@ -664,7 +666,7 @@ pub(crate) fn plan_snippets(
         if new_name != fname {
             remap.push((format!("snippets/{fname}"), format!("snippets/{new_name}")));
         }
-        planned.insert(new_name.clone());
+        planned.insert(new_name.to_lowercase());
         out.push((new_name, blob));
     }
     (out, remap)

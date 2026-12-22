@@ -370,6 +370,19 @@ fn transcribe_file_inner(
     let md_path = out_dir.join(format!("{stem}.md"));
     let txt_path = out_dir.join(format!("{stem}.txt"));
     let json_path = out_dir.join(format!("{stem}.transcript.json"));
+    // Манифест dev-прогона считает sha256 по всему аудио: делаем это до замка,
+    // иначе глобальный замок правок держится секунды.
+    if cfg!(debug_assertions) {
+        let input_stats = AudioStats::combine(channel_stats.iter().copied());
+        write_run_manifest(
+            audio_path,
+            opts,
+            duration_sec,
+            channel_stats.len(),
+            input_stats,
+            &engine_name,
+        );
+    }
     // JSON — источник истины: пишем его первым, иначе при сбое на нём
     // остаются новые .md/.txt поверх старого JSON и трио расходится.
     // Мьютекс общий с HTTP-правками: правка из UI во время расшифровки
@@ -379,17 +392,6 @@ fn transcribe_file_inner(
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         write_transcript_doc(&json_path, &doc)?;
-        if cfg!(debug_assertions) {
-            let input_stats = AudioStats::combine(channel_stats.iter().copied());
-            write_run_manifest(
-                audio_path,
-                opts,
-                duration_sec,
-                channel_stats.len(),
-                input_stats,
-                &engine_name,
-            );
-        }
         crate::fsutil::write_atomic(
             &md_path,
             report::build_markdown(&meta_value, &doc.utterances).as_bytes(),

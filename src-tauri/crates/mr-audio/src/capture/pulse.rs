@@ -77,40 +77,10 @@ pub(super) struct PaSourceInfo {
     formats: *mut c_void,
 }
 
-#[repr(C)]
-#[derive(Clone, Copy)]
-struct PaSinkInfo {
-    name: *const c_char,
-    index: u32,
-    description: *const c_char,
-    sample_spec: PaSampleSpec,
-    channel_map: PaChannelMap,
-    owner_module: u32,
-    volume: PaCVolume,
-    mute: c_int,
-    monitor_source: u32,
-    monitor_source_name: *const c_char,
-    latency: u64,
-    driver: *const c_char,
-    flags: c_int,
-    proplist: *mut c_void,
-    configured_latency: u64,
-    base_volume: u32,
-    state: c_int,
-    n_volume_steps: u32,
-    card: u32,
-    n_ports: u32,
-    ports: *mut c_void,
-    active_port: *mut c_void,
-    n_formats: u32,
-    formats: *mut c_void,
-}
-
 // Контроль соответствия ABI: размеры сверены с системными заголовками pulse 17
 // (компиляция C-пробы sizeof/offsetof); при смене ABI pulse эти ассерты
 // остановят сборку вместо молчалирого segfault.
 const _: () = assert!(std::mem::size_of::<PaSourceInfo>() == 416);
-const _: () = assert!(std::mem::size_of::<PaSinkInfo>() == 416);
 const _: () = assert!(std::mem::size_of::<PaChannelMap>() == 132);
 const _: () = assert!(std::mem::size_of::<PaCVolume>() == 132);
 const _: () = assert!(std::mem::size_of::<PaSampleSpec>() == 12);
@@ -173,8 +143,6 @@ type PaContextUnref = unsafe extern "C" fn(*mut c_void);
 type PaOperationUnref = unsafe extern "C" fn(*mut c_void);
 type PaContextGetSourceInfoList =
     unsafe extern "C" fn(*mut c_void, Option<PaSourceInfoCb>, *mut c_void) -> *mut c_void;
-type PaContextGetSinkInfoList =
-    unsafe extern "C" fn(*mut c_void, Option<PaSinkInfoCb>, *mut c_void) -> *mut c_void;
 type PaContextGetServerInfo =
     unsafe extern "C" fn(*mut c_void, Option<PaServerInfoCb>, *mut c_void) -> *mut c_void;
 type PaContextGetSourceOutputInfoList = unsafe extern "C" fn(
@@ -191,7 +159,6 @@ type PaProplistGets = unsafe extern "C" fn(*const c_void, *const c_char) -> *con
 
 pub(super) type PaContextNotifyCb = unsafe extern "C" fn(*mut c_void, *mut c_void);
 type PaSourceInfoCb = unsafe extern "C" fn(*mut c_void, *const PaSourceInfo, c_int, *mut c_void);
-type PaSinkInfoCb = unsafe extern "C" fn(*mut c_void, *const PaSinkInfo, c_int, *mut c_void);
 type PaServerInfoCb = unsafe extern "C" fn(*mut c_void, *const PaServerInfo, *mut c_void);
 
 /// Закрывает библиотеку и при ошибке загрузки, и при Drop: иначе хендл утекает.
@@ -228,7 +195,6 @@ pub struct PulseLib {
     pub(super) context_unref: PaContextUnref,
     pub(super) operation_unref: PaOperationUnref,
     pub(super) context_get_source_info_list: PaContextGetSourceInfoList,
-    context_get_sink_info_list: PaContextGetSinkInfoList,
     context_get_server_info: PaContextGetServerInfo,
     pub(super) context_get_source_output_info_list: PaContextGetSourceOutputInfoList,
     pub(super) context_get_sink_input_info_list: PaContextGetSinkInputInfoList,
@@ -302,7 +268,6 @@ impl PulseLib {
         let context_unref = sym!(handle.0, "pa_context_unref");
         let operation_unref = sym!(handle.0, "pa_operation_unref");
         let context_get_source_info_list = sym!(handle.0, "pa_context_get_source_info_list");
-        let context_get_sink_info_list = sym!(handle.0, "pa_context_get_sink_info_list");
         let context_get_server_info = sym!(handle.0, "pa_context_get_server_info");
         let context_get_source_output_info_list =
             sym!(handle.0, "pa_context_get_source_output_info_list");
@@ -329,7 +294,6 @@ impl PulseLib {
             context_unref,
             operation_unref,
             context_get_source_info_list,
-            context_get_sink_info_list,
             context_get_server_info,
             context_get_source_output_info_list,
             context_get_sink_input_info_list,
@@ -364,7 +328,6 @@ pub struct PulseDevices {
 struct CollectState {
     sources: Vec<SourceEntry>,
     sources_done: bool,
-    sinks_done: bool,
 }
 
 struct ContextState {
@@ -378,7 +341,7 @@ struct ContextState {
 }
 
 fn all_done(state: &ContextState) -> bool {
-    state.collect.sources_done && state.collect.sinks_done && state.server_done
+    state.collect.sources_done && state.server_done
 }
 
 unsafe extern "C" fn on_source(
@@ -415,24 +378,6 @@ unsafe extern "C" fn on_source(
     });
 }
 
-unsafe extern "C" fn on_sink(
-    _ctx: *mut c_void,
-    _info: *const PaSinkInfo,
-    eol: c_int,
-    userdata: *mut c_void,
-) {
-    if userdata.is_null() {
-        return;
-    }
-    let state = unsafe { &mut *(userdata as *mut ContextState) };
-    if eol != 0 {
-        state.collect.sinks_done = true;
-        if all_done(state) {
-            quit_mainloop(state);
-        }
-    }
-}
-
 unsafe extern "C" fn on_server_info(
     _ctx: *mut c_void,
     info: *const PaServerInfo,
@@ -456,6 +401,9 @@ unsafe extern "C" fn on_server_info(
 }
 
 fn quit_mainloop(state: &mut ContextState) {
+    if state.mainloop.is_null() {
+        return;
+    }
     if let Ok(lib) = lib() {
         unsafe { (lib.mainloop_quit)(state.mainloop, 0) };
     }
@@ -479,12 +427,6 @@ unsafe extern "C" fn on_state(ctx: *mut c_void, userdata: *mut c_void) {
             } else {
                 (lib.operation_unref)(op);
             }
-            let op = (lib.context_get_sink_info_list)(ctx, Some(on_sink), userdata);
-            if op.is_null() {
-                null_op = true;
-            } else {
-                (lib.operation_unref)(op);
-            }
             let op = (lib.context_get_server_info)(ctx, Some(on_server_info), userdata);
             if op.is_null() {
                 null_op = true;
@@ -494,11 +436,15 @@ unsafe extern "C" fn on_state(ctx: *mut c_void, userdata: *mut c_void) {
         }
         if null_op {
             state.failed = true;
-            unsafe { (lib.mainloop_quit)(state.mainloop, 1) };
+            if !state.mainloop.is_null() {
+                unsafe { (lib.mainloop_quit)(state.mainloop, 1) };
+            }
         }
     } else if st == PA_CONTEXT_FAILED || st == PA_CONTEXT_TERMINATED {
         state.failed = true;
-        unsafe { (lib.mainloop_quit)(state.mainloop, 1) };
+        if !state.mainloop.is_null() {
+            unsafe { (lib.mainloop_quit)(state.mainloop, 1) };
+        }
     }
 }
 
@@ -520,7 +466,7 @@ pub(super) fn with_context<T>(
     timeout: std::time::Duration,
     state_cb: PaContextNotifyCb,
     state: &mut T,
-    mut tick: impl FnMut(&mut T, *mut c_void, *mut c_void) -> bool,
+    mut tick: impl FnMut(*mut T, *mut c_void, *mut c_void) -> bool,
 ) -> Result<(), PulseError> {
     // SAFETY: mainloop, контекст и колбэк живут в пределах одного вызова;
     // state не перемещается, пока mainloop крутится.
@@ -537,6 +483,7 @@ pub(super) fn with_context<T>(
             return Err(PulseError("не удалось создать контекст PulseAudio".into()));
         }
         let userdata = state as *mut T as *mut c_void;
+        let state_ptr = userdata as *mut T;
         (lib.context_set_state_callback)(ctx, Some(state_cb), userdata);
         let rc = (lib.context_connect)(
             ctx,
@@ -555,7 +502,7 @@ pub(super) fn with_context<T>(
         // иначе iterate(block=1) может повиснуть на замолчавшем сервере.
         let deadline = std::time::Instant::now() + timeout;
         loop {
-            if tick(state, ctx, mainloop) || std::time::Instant::now() >= deadline {
+            if tick(state_ptr, ctx, mainloop) || std::time::Instant::now() >= deadline {
                 break;
             }
             std::thread::sleep(std::time::Duration::from_millis(5));
@@ -593,9 +540,11 @@ impl PulseLib {
             on_state,
             &mut state,
             |state, _ctx, mainloop| {
-                state.mainloop = mainloop;
+                // SAFETY: состояние живёт до конца with_context; borrow не пересекает mainloop_iterate.
+                unsafe { (*state).mainloop = mainloop };
                 // SAFETY: mainloop жив до конца with_context.
                 let iter = unsafe { (self.mainloop_iterate)(mainloop, 0, std::ptr::null_mut()) };
+                let state = unsafe { &mut *state };
                 iter < 0 || state.failed || all_done(state)
             },
         )?;

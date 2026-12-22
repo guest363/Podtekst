@@ -1,4 +1,5 @@
 <script lang="ts">
+import { onDestroy } from 'svelte'
 import { fmtClock } from '../lib/api'
 import { claimAudio, releaseAudio } from '../lib/audio-bus.ts'
 import { toast } from '../lib/toast.svelte.ts'
@@ -41,6 +42,13 @@ const onMediaError = (): void => {
 
 let loadedSrc = ''
 let loadedMedia: HTMLMediaElement | null = null
+
+onDestroy(() => {
+  const el = loadedMedia
+  if (!el) return
+  el.pause()
+  releaseAudio(el)
+})
 
 $effect(() => {
   if (!media) return

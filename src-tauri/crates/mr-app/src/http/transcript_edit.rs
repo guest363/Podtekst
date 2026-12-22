@@ -180,6 +180,13 @@ fn transcript_paths(body: &Value) -> Result<(PathBuf, PathBuf, PathBuf), (u16, S
     let Some(audio) = crate::config::resolve_in_save_dir(file) else {
         return Err((404, "Файл вне папки записей".to_string()));
     };
+    // Пока идёт расшифровка этой записи, правка была бы затёрта финальной записью воркера.
+    if super::transcribing_path(&audio.to_string_lossy()) {
+        return Err((
+            409,
+            "Идёт расшифровка этой записи. Дождитесь окончания.".to_string(),
+        ));
+    }
     let stem = audio
         .file_stem()
         .map(|s| s.to_string_lossy().to_string())

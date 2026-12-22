@@ -99,6 +99,9 @@ pub(super) fn clear_matched_in_transcript(audio: &Path, name: &str) {
     let _write = crate::fsutil::TRANSCRIPT_WRITE
         .lock()
         .unwrap_or_else(|e| e.into_inner());
+    if crate::http::transcribing_path(&audio.to_string_lossy()) {
+        return;
+    }
     let stem = audio
         .file_stem()
         .map(|s| s.to_string_lossy().to_string())
@@ -407,6 +410,9 @@ pub(super) fn rename_speaker_in_files(
     let _write = crate::fsutil::TRANSCRIPT_WRITE
         .lock()
         .unwrap_or_else(|e| e.into_inner());
+    if crate::http::transcribing_path(&audio.to_string_lossy()) {
+        return None;
+    }
     let source = std::fs::read_to_string(&json_p).ok()?;
     let mut data: serde_json::Value = serde_json::from_str(&source).ok()?;
 
