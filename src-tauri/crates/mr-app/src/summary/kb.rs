@@ -479,7 +479,7 @@ fn sync_index_inner(force: bool, embed: bool, wait: bool) -> Result<(usize, usiz
     } else {
         match KB_SYNC_LOCK.try_lock() {
             Ok(guard) => guard,
-            // Отравленный лок восстанавливаемой синхронизации не означает «занято».
+            // Отравленный лок значит лишь панику держателя: данные целы, работаем дальше.
             Err(std::sync::TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
             Err(std::sync::TryLockError::WouldBlock) => return index_counts(),
         }

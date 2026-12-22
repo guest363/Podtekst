@@ -724,6 +724,7 @@ export const downloadModel = async (m: ModelInfo): Promise<boolean> => {
         // ~2 минуты без движения: отменяем на бэкенде, иначе следующая модель
         // стартует поверх живой загрузки.
         toast('Загрузка модели не отвечает: отменяю', 'error')
+        // Отмена не должна сама подвесить загрузку: ждём её не дольше 3 с.
         await Promise.race([
           cancelModelDownload(m.id),
           new Promise<void>((resolve) => setTimeout(resolve, 3000)),
