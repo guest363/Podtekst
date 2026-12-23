@@ -496,7 +496,10 @@ mod tests {
             )
             .unwrap();
             assert!(!inside_save_dir(&save));
-            assert_eq!(resolve_in_save_dir("meeting.wav"), Some(inside.clone()));
+            assert_eq!(
+                resolve_in_save_dir("meeting.wav"),
+                Some(std::fs::canonicalize(&inside).unwrap())
+            );
             assert_eq!(resolve_in_save_dir("../outside.wav"), None);
         }
     }
