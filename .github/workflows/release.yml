@@ -100,6 +100,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           toolchain: "1.99" # закреплён rust-toolchain.toml; MSRV по lock-файлу — 1.92 (ort)
+          components: clippy
       # Теги читают кэш main; сохранение только на main не забивает лимит 10 GiB.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
@@ -112,13 +113,20 @@ jobs:
       - name: Fetch and prune llama.cpp runtime
         shell: bash
         run: ../.github/scripts/fetch_summary_runtime.sh --target ${{ matrix.target_key }}
-      # Linux и macOS прогоняют workspace-тесты в ci.yml; Windows-джобы там нет.
+      # Linux-тесты и clippy идут в ci.yml; macOS — здесь, чтобы не просить второй
+      # arm64-раннер; Windows-джобы в CI нет.
       - name: Rust unit tests (host)
         if: matrix.target_key == 'windows-x86_64'
         run: cargo test --workspace --locked
       - name: Check Cargo.lock is up to date
         shell: bash
         run: cargo metadata --locked --format-version 1 > /dev/null
+      - name: Tests (macOS)
+        if: matrix.target_key == 'macos-arm64'
+        run: cargo test --workspace --locked
+      - name: Clippy (macOS, zero warnings)
+        if: matrix.target_key == 'macos-arm64'
+        run: cargo clippy -p mr-audio -p mr-app --all-targets --locked -- -D warnings
       # projectPath: нестандартная раскладка — tauri.conf.json лежит в
       # crates/mr-app, а не в <корень>/src-tauri.
       - name: Build Tauri bundle
