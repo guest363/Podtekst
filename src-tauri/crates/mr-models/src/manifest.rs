@@ -377,7 +377,7 @@ mod tests {
         let m = manifest(vec![emb]);
         validate(&m).expect("модель embedder должна проходить валидацию");
 
-        let tmp = crate::testdir::new("emb-status");
+        let tmp = crate::testdir::TempDir::new("emb-status");
         let statuses = crate::get_models_status(&tmp, &m);
         assert_eq!(statuses.len(), 1);
         assert_eq!(statuses[0].kind, "embedder");
@@ -388,6 +388,5 @@ mod tests {
         std::fs::write(dir.join("w.onnx"), b"abcd").unwrap();
         let statuses = crate::get_models_status(&tmp, &m);
         assert!(statuses[0].is_installed);
-        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

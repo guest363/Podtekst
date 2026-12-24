@@ -256,7 +256,7 @@ mod tests {
 
     #[test]
     fn asset_rejects_unsafe_filename() {
-        let tmp = testdir::new("asset-badname");
+        let tmp = testdir::TempDir::new("asset-badname");
         for name in ["../escape.bin", "sub/x.bin", "/tmp/x.bin", "x.bin.part"] {
             assert!(
                 download_asset(
@@ -283,7 +283,7 @@ mod tests {
 
     #[test]
     fn download_lock_is_exclusive_and_released() {
-        let tmp = testdir::new("lock");
+        let tmp = testdir::TempDir::new("lock");
         let first = DownloadLock::acquire(&tmp, "m.onnx").unwrap();
         assert!(DownloadLock::acquire(&tmp, "m.onnx").is_err());
         drop(first);
@@ -293,7 +293,7 @@ mod tests {
 
     #[test]
     fn verified_asset_is_reused_without_network() {
-        let tmp = testdir::new("asset");
+        let tmp = testdir::TempDir::new("asset");
         let path = tmp.join("pack.zip");
         fs::write(&path, b"verified").unwrap();
         let sha = sha256_of_file(&path).unwrap();
@@ -313,7 +313,7 @@ mod tests {
 
     #[test]
     fn asset_requires_full_sha() {
-        let tmp = testdir::new("badsha");
+        let tmp = testdir::TempDir::new("badsha");
         assert!(download_asset(
             &tmp,
             "x.bin",
@@ -406,7 +406,7 @@ mod tests {
         ];
         for (tag, prefix, responses) in cases {
             let expected_reqs = responses.len();
-            let tmp = testdir::new(tag);
+            let tmp = testdir::TempDir::new(tag);
             let part = tmp.join("a.bin.part");
             fs::write(&part, prefix).unwrap();
             let (url, server) = serve_sequence(responses);
@@ -426,7 +426,7 @@ mod tests {
 
     #[test]
     fn progress_uses_manifest_size_when_server_hides_length() {
-        let tmp = testdir::new("progress-expected");
+        let tmp = testdir::TempDir::new("progress-expected");
         let part = tmp.join("a.bin.part");
         let (url, server) = serve_sequence(vec![(
             "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n".to_string(),
@@ -449,7 +449,7 @@ mod tests {
 
     #[test]
     fn download_asset_removes_part_on_sha_mismatch() {
-        let tmp = testdir::new("asset-sha-mismatch");
+        let tmp = testdir::TempDir::new("asset-sha-mismatch");
         let (url, server) = serve_sequence(vec![(
             "HTTP/1.1 200 OK\r\nContent-Length: 7\r\nConnection: close\r\n\r\n".to_string(),
             b"payload".to_vec(),
@@ -472,7 +472,7 @@ mod tests {
 
     #[test]
     fn file_matches_rejects_empty_and_placeholder_sha() {
-        let tmp = testdir::new("placeholder-sha");
+        let tmp = testdir::TempDir::new("placeholder-sha");
         let path = tmp.join("a.bin");
         fs::write(&path, b"payload").unwrap();
         assert!(!file_matches(&path, 7, ""));

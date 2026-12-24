@@ -113,7 +113,7 @@ mod tests {
 
     #[test]
     fn state_save_is_atomic_roundtrip() {
-        let tmp = testdir::new("state");
+        let tmp = testdir::TempDir::new("state");
         let root = models_dir(&tmp);
         let mut st = ModelsState::default();
         st.installed.insert(
@@ -135,7 +135,7 @@ mod tests {
 
     #[test]
     fn save_state_cleans_up_tmp_on_failure() {
-        let tmp = testdir::new("state-fail");
+        let tmp = testdir::TempDir::new("state-fail");
         let root = models_dir(&tmp);
         fs::create_dir_all(root.join("state.json")).unwrap();
         assert!(save_state_in(&root, &ModelsState::default()).is_err());
@@ -148,7 +148,7 @@ mod tests {
 
     #[test]
     fn concurrent_updates_keep_both_records() {
-        let tmp = testdir::new("state-race");
+        let tmp = testdir::TempDir::new("state-race");
         let root = models_dir(&tmp);
         let threads: Vec<_> = ["a", "b"]
             .into_iter()
