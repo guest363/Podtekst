@@ -108,23 +108,21 @@ struct Run {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn run_diarize(
-    samples: &[f32],
-    utterances: Vec<Utterance>,
+fn run_diarize<'a>(
+    samples: &'a [f32],
+    utterances: &'a mut Vec<Utterance>,
     channel_idx: Option<i32>,
-    embedder: Option<&mut dyn VoiceEmbedder>,
-    segmentation: Option<&Segmentation>,
-    echo: Option<&EchoEvidence>,
-    profiles: &[SpeakerProfile],
+    embedder: Option<&'a mut dyn VoiceEmbedder>,
+    segmentation: Option<&'a Segmentation>,
+    echo: Option<&'a EchoEvidence>,
+    profiles: &'a [SpeakerProfile],
     min_speakers: usize,
     max_speakers: usize,
-) -> Run {
-    let mut diar_utts = utterances;
-    let events = std::cell::RefCell::new(Vec::new());
-    let on_event = |pct: u8, _msg: &str| events.borrow_mut().push(pct);
-    let (infos, voice_timeline) = diarize_channel(
+    on_event: &'a dyn Fn(u8, &str),
+) -> (Vec<SpeakerInfo>, Vec<Utterance>) {
+    diarize_channel(
         samples,
-        &mut diar_utts,
+        utterances,
         channel_idx,
         "Собеседник",
         "Собеседник",
@@ -135,14 +133,20 @@ fn run_diarize(
         profiles,
         min_speakers,
         max_speakers,
-        &on_event,
-    );
-    Run {
-        infos,
-        utterances: diar_utts,
-        voice_timeline,
-        events: events.into_inner(),
-    }
+        on_event,
+    )
+}
+
+type EventSink = (
+    Box<dyn Fn(u8, &str)>,
+    std::rc::Rc<std::cell::RefCell<Vec<u8>>>,
+);
+
+fn event_sink() -> EventSink {
+    let events = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let sink = events.clone();
+    let on_event = Box::new(move |pct: u8, _msg: &str| sink.borrow_mut().push(pct));
+    (on_event, events)
 }
 
 fn round3(value: f64) -> f64 {
@@ -206,9 +210,11 @@ fn two_voices() -> (Vec<f32>, Vec<Utterance>) {
 #[test]
 fn dva_golosa_mono_auto_poluchayut_raznye_imena_s_prefiksom() {
     let (samples, utterances) = two_voices();
-    let run = run_diarize(
+    let mut diar_utts = utterances;
+    let (on_event, events) = event_sink();
+    let (infos, voice_timeline) = run_diarize(
         &samples,
-        utterances,
+        &mut diar_utts,
         None,
         Some(&mut ToneEmbedder),
         None,
@@ -216,7 +222,14 @@ fn dva_golosa_mono_auto_poluchayut_raznye_imena_s_prefiksom() {
         &[],
         0,
         0,
+        &on_event,
     );
+    let run = Run {
+        infos,
+        utterances: diar_utts,
+        voice_timeline,
+        events: events.borrow().clone(),
+    };
     check_snapshot(
         &channel_snapshot(&run),
         include_str!("snapshots/s1-dva-golosa.json"),
@@ -230,9 +243,11 @@ fn dva_golosa_mono_auto_poluchayut_raznye_imena_s_prefiksom() {
 #[test]
 fn max_speakers_odin_svodit_golosa_v_odin_klaster() {
     let (samples, utterances) = two_voices();
-    let run = run_diarize(
+    let mut diar_utts = utterances;
+    let (on_event, events) = event_sink();
+    let (infos, voice_timeline) = run_diarize(
         &samples,
-        utterances,
+        &mut diar_utts,
         None,
         Some(&mut ToneEmbedder),
         None,
@@ -240,7 +255,14 @@ fn max_speakers_odin_svodit_golosa_v_odin_klaster() {
         &[],
         0,
         1,
+        &on_event,
     );
+    let run = Run {
+        infos,
+        utterances: diar_utts,
+        voice_timeline,
+        events: events.borrow().clone(),
+    };
     check_snapshot(
         &channel_snapshot(&run),
         include_str!("snapshots/s2-odin-klaster.json"),
@@ -260,9 +282,11 @@ fn profili_dayut_imena_i_priznak_matched() {
         voice_profile("голос 440", "pack-440", TONE_LOCAL),
         voice_profile("голос 880", "pack-880", TONE_REMOTE),
     ];
-    let run = run_diarize(
+    let mut diar_utts = utterances;
+    let (on_event, events) = event_sink();
+    let (infos, voice_timeline) = run_diarize(
         &samples,
-        utterances,
+        &mut diar_utts,
         None,
         Some(&mut ToneEmbedder),
         None,
@@ -270,7 +294,14 @@ fn profili_dayut_imena_i_priznak_matched() {
         &profiles,
         0,
         0,
+        &on_event,
     );
+    let run = Run {
+        infos,
+        utterances: diar_utts,
+        voice_timeline,
+        events: events.borrow().clone(),
+    };
     check_snapshot(
         &channel_snapshot(&run),
         include_str!("snapshots/s3-profili.json"),
@@ -292,9 +323,11 @@ fn dlinnyy_klaster_matchitsya_pervym_i_ne_konkuriruet_s_korotkim() {
         plain_utt(6.0, 7.2, "короткая реплика второго голоса"),
     ];
     let profiles = [voice_profile("голос 440", "pack-440", TONE_LOCAL)];
-    let run = run_diarize(
+    let mut diar_utts = utterances;
+    let (on_event, events) = event_sink();
+    let (infos, voice_timeline) = run_diarize(
         &samples,
-        utterances,
+        &mut diar_utts,
         None,
         Some(&mut ToneEmbedder),
         None,
@@ -302,7 +335,14 @@ fn dlinnyy_klaster_matchitsya_pervym_i_ne_konkuriruet_s_korotkim() {
         &profiles,
         0,
         0,
+        &on_event,
     );
+    let run = Run {
+        infos,
+        utterances: diar_utts,
+        voice_timeline,
+        events: events.borrow().clone(),
+    };
     check_snapshot(
         &channel_snapshot(&run),
         include_str!("snapshots/s4-dlinnyy-i-korotkiy.json"),
@@ -332,12 +372,14 @@ fn echo_gushaet_prolezanie_na_ch0_a_ch1_dorazbivaetsya() {
         ],
         31.0,
     );
-    let ch0_run = run_diarize(
+    let mut ch0_utts = vec![
+        plain_utt(0.0, 3.0, "локальная речь"),
+        plain_utt(3.5, 6.5, "пролезание системного звука"),
+    ];
+    let (ch0_on_event, ch0_events) = event_sink();
+    let (ch0_infos, ch0_timeline) = run_diarize(
         &ch0_samples,
-        vec![
-            plain_utt(0.0, 3.0, "локальная речь"),
-            plain_utt(3.5, 6.5, "пролезание системного звука"),
-        ],
+        &mut ch0_utts,
         Some(0),
         Some(&mut ToneEmbedder),
         None,
@@ -345,7 +387,14 @@ fn echo_gushaet_prolezanie_na_ch0_a_ch1_dorazbivaetsya() {
         &[],
         0,
         0,
+        &ch0_on_event,
     );
+    let ch0_run = Run {
+        infos: ch0_infos,
+        utterances: ch0_utts,
+        voice_timeline: ch0_timeline,
+        events: ch0_events.borrow().clone(),
+    };
 
     // Системный канал: реплика [6, 14] со сменой голоса в 7.2 с (доля первого
     // голоса в реплике ниже порога значимости — разбиение делает доразбиватель).
@@ -361,9 +410,11 @@ fn echo_gushaet_prolezanie_na_ch0_a_ch1_dorazbivaetsya() {
     let ch1_segmentation = classed_window(426, 830);
     let mut ch1_mixed = plain_utt(6.0, 14.0, "реплика со сменой голоса");
     ch1_mixed.words = words(&[("слово", 6.0, 7.0), ("другое", 7.3, 14.0)]);
-    let ch1_run = run_diarize(
+    let mut ch1_utts = vec![plain_utt(0.0, 4.0, "фрагмент первого голоса"), ch1_mixed];
+    let (ch1_on_event, ch1_events) = event_sink();
+    let (ch1_infos, ch1_timeline) = run_diarize(
         &ch1_samples,
-        vec![plain_utt(0.0, 4.0, "фрагмент первого голоса"), ch1_mixed],
+        &mut ch1_utts,
         Some(1),
         Some(&mut ToneEmbedder),
         Some(&ch1_segmentation),
@@ -371,7 +422,14 @@ fn echo_gushaet_prolezanie_na_ch0_a_ch1_dorazbivaetsya() {
         &[],
         0,
         0,
+        &ch1_on_event,
     );
+    let ch1_run = Run {
+        infos: ch1_infos,
+        utterances: ch1_utts,
+        voice_timeline: ch1_timeline,
+        events: ch1_events.borrow().clone(),
+    };
 
     let snapshot = serde_json::json!({
         "ch0": channel_snapshot(&ch0_run),
@@ -404,9 +462,11 @@ fn segmentatsiya_s_dvumya_klassami_delit_repliku() {
         plain_utt(3.0, 10.0, "реплика со сменой голоса"),
     ];
     let segmentation = classed_window(296, 593);
-    let run = run_diarize(
+    let mut diar_utts = utterances;
+    let (on_event, events) = event_sink();
+    let (infos, voice_timeline) = run_diarize(
         &samples,
-        utterances,
+        &mut diar_utts,
         None,
         Some(&mut ToneEmbedder),
         Some(&segmentation),
@@ -414,7 +474,14 @@ fn segmentatsiya_s_dvumya_klassami_delit_repliku() {
         &[],
         0,
         0,
+        &on_event,
     );
+    let run = Run {
+        infos,
+        utterances: diar_utts,
+        voice_timeline,
+        events: events.borrow().clone(),
+    };
     check_snapshot(
         &channel_snapshot(&run),
         include_str!("snapshots/s6-split-repliki.json"),
@@ -437,7 +504,26 @@ fn segmentatsiya_s_dvumya_klassami_delit_repliku() {
 #[test]
 fn bez_embeddera_vsem_replikam_imya_po_umolchaniyu() {
     let (samples, utterances) = two_voices();
-    let run = run_diarize(&samples, utterances, None, None, None, None, &[], 0, 0);
+    let mut diar_utts = utterances;
+    let (on_event, events) = event_sink();
+    let (infos, voice_timeline) = run_diarize(
+        &samples,
+        &mut diar_utts,
+        None,
+        None,
+        None,
+        None,
+        &[],
+        0,
+        0,
+        &on_event,
+    );
+    let run = Run {
+        infos,
+        utterances: diar_utts,
+        voice_timeline,
+        events: events.borrow().clone(),
+    };
     check_snapshot(
         &channel_snapshot(&run),
         include_str!("snapshots/s7-bez-embeddera.json"),
