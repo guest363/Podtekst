@@ -17,6 +17,10 @@ test = false
 name = "diar_local"
 required-features = ["onnx"]
 
+[[test]]
+name = "summary_api_contract"
+required-features = ["onnx"]
+
 [lib]
 name = "mr_app_lib"
 path = "src/lib.rs"

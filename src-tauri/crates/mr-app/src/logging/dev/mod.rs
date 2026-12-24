@@ -1,3 +1,18 @@
+use std::collections::VecDeque;
+use std::path::PathBuf;
+use std::sync::mpsc::{sync_channel, SyncSender};
+use std::sync::{Arc, Mutex, Once, OnceLock};
+use std::time::Duration;
+#[cfg(feature = "onnx")]
+use std::time::{SystemTime, UNIX_EPOCH};
+
+#[cfg(feature = "onnx")]
+use filter::env_usize;
+use filter::{DevConfig, Filter};
+use sink::{writer_loop, DevLogger, Msg};
+
+// Артефакты пишутся только из конвейера расшифровки (onnx); модуль нужен и тестам бюджета.
+#[cfg(any(feature = "onnx", test))]
 mod artifacts;
 mod filter;
 mod format;
@@ -6,15 +21,7 @@ mod sink;
 #[cfg(test)]
 mod tests;
 
-use std::collections::VecDeque;
-use std::path::PathBuf;
-use std::sync::mpsc::{sync_channel, SyncSender};
-use std::sync::{Arc, Mutex, Once, OnceLock};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
-
-use filter::{env_usize, DevConfig, Filter};
-use sink::{writer_loop, DevLogger, Msg};
-
+#[cfg(feature = "onnx")]
 pub(crate) use artifacts::{append_artifact, append_error, write_artifact, write_manifest};
 
 pub(crate) const MARKER: &str = "PODTEKST_DEV_LOGS_V1";
@@ -45,10 +52,12 @@ fn dev_logs_dir() -> PathBuf {
     logs_root().join("dev")
 }
 
+#[cfg(feature = "onnx")]
 pub(super) fn runs_dir() -> PathBuf {
     logs_root().join("dev-runs")
 }
 
+#[cfg(feature = "onnx")]
 fn new_run_id() -> String {
     let now = chrono::Local::now().format("%Y%m%d-%H%M%S");
     let nanos = SystemTime::now()
@@ -124,6 +133,7 @@ pub(crate) fn init_if_enabled() {
     });
 }
 
+#[cfg(feature = "onnx")]
 pub(crate) fn begin_run() -> String {
     let id = new_run_id();
     enter_run(&id);
@@ -150,14 +160,17 @@ pub(crate) fn begin_run() -> String {
     id
 }
 
+#[cfg(feature = "onnx")]
 pub(crate) fn enter_run(id: &str) {
     RUN_ID.with(|cell| *cell.borrow_mut() = Some(id.to_string()));
 }
 
+#[cfg(feature = "onnx")]
 pub(crate) fn enter_stage(stage: &str) {
     STAGE.with(|cell| *cell.borrow_mut() = Some(stage.to_string()));
 }
 
+// Читаются форматтером dev-лога (format_record), он живёт во всех сборках.
 pub(crate) fn current_run_id() -> Option<String> {
     RUN_ID.with(|cell| cell.borrow().clone())
 }
@@ -166,6 +179,7 @@ pub(crate) fn current_stage() -> String {
     STAGE.with(|cell| cell.borrow().clone().unwrap_or_default())
 }
 
+#[cfg(feature = "onnx")]
 pub(crate) fn end_run() {
     RUN_ID.with(|cell| *cell.borrow_mut() = None);
     STAGE.with(|cell| *cell.borrow_mut() = None);
@@ -213,10 +227,12 @@ pub(crate) fn dev_logs_enabled() -> bool {
     STATE.get().is_some()
 }
 
+#[cfg(feature = "onnx")]
 pub(crate) fn dump_enabled() -> bool {
     filter::dump_mode().is_some()
 }
 
+#[cfg(feature = "onnx")]
 pub(crate) fn dump_full() -> bool {
     filter::dump_mode() == Some(true)
 }

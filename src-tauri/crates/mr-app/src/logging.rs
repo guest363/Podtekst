@@ -169,22 +169,28 @@ fn rotate_now() {
     WRITTEN.store(file_size(&log_path()), Ordering::Relaxed);
 }
 
+// Артефакты и метки стадий пишет только конвейер расшифровки, он живёт под onnx.
+#[cfg(feature = "onnx")]
 pub(crate) fn begin_run() -> String {
     dev::begin_run()
 }
 
+#[cfg(feature = "onnx")]
 pub(crate) fn enter_stage(stage: &str) {
     dev::enter_stage(stage);
 }
 
+#[cfg(feature = "onnx")]
 pub(crate) fn current_run_id() -> Option<String> {
     dev::current_run_id()
 }
 
+#[cfg(feature = "onnx")]
 pub(crate) fn current_stage() -> String {
     dev::current_stage()
 }
 
+#[cfg(feature = "onnx")]
 pub(crate) fn end_run() {
     dev::end_run();
 }
@@ -205,14 +211,17 @@ pub(crate) fn dev_logs_enabled() -> bool {
     dev::dev_logs_enabled()
 }
 
+#[cfg(feature = "onnx")]
 pub(crate) fn dump_enabled() -> bool {
     dev::dump_enabled()
 }
 
+#[cfg(feature = "onnx")]
 pub(crate) fn dump_full() -> bool {
     dev::dump_full()
 }
 
+#[cfg(feature = "onnx")]
 pub(crate) fn write_artifact_text(relative: &str, text: &str) -> bool {
     if !dev::dump_enabled() {
         return false;
@@ -220,6 +229,7 @@ pub(crate) fn write_artifact_text(relative: &str, text: &str) -> bool {
     dev::write_artifact(relative, text.as_bytes())
 }
 
+#[cfg(feature = "onnx")]
 pub(crate) fn write_artifact_json(relative: &str, value: &serde_json::Value) -> bool {
     if !dev::dump_enabled() {
         return false;
@@ -233,6 +243,7 @@ pub(crate) fn write_artifact_json(relative: &str, value: &serde_json::Value) -> 
     }
 }
 
+#[cfg(feature = "onnx")]
 pub(crate) fn write_artifact_f32(relative: &str, samples: &[f32]) -> bool {
     if !dev::dump_enabled() {
         return false;
@@ -244,6 +255,7 @@ pub(crate) fn write_artifact_f32(relative: &str, samples: &[f32]) -> bool {
     dev::write_artifact(relative, &bytes)
 }
 
+#[cfg(feature = "onnx")]
 pub(crate) fn append_artifact_jsonl(relative: &str, value: &serde_json::Value) -> bool {
     if !dev::dump_enabled() {
         return false;
@@ -257,10 +269,12 @@ pub(crate) fn append_artifact_jsonl(relative: &str, value: &serde_json::Value) -
     }
 }
 
+#[cfg(feature = "onnx")]
 pub(crate) fn write_manifest(value: &serde_json::Value) -> bool {
     dev::write_manifest(value)
 }
 
+#[cfg(feature = "onnx")]
 pub(crate) fn append_error(value: &serde_json::Value) {
     dev::append_error(value);
 }
@@ -284,6 +298,8 @@ fn text_mode() -> TextMode {
     }
 }
 
+// В production живёт только под text_preview (конвейер расшифровки, onnx), в тестах — напрямую.
+#[cfg(any(feature = "onnx", test))]
 fn preview_with(mode: TextMode, text: &str) -> String {
     match mode {
         TextMode::Off => String::new(),
@@ -301,6 +317,7 @@ fn preview_with(mode: TextMode, text: &str) -> String {
 }
 
 /// P12: полный текст — только при явном `MR_LOG_TEXT=full`.
+#[cfg(feature = "onnx")]
 pub(crate) fn text_preview(text: &str) -> String {
     preview_with(text_mode(), text)
 }

@@ -43,6 +43,17 @@ fn cli_validates_speaker_bounds_and_ctc_options() {
         "{err}"
     );
 
+    // Разбор флага не зависит от onnx: значения енума и значение по умолчанию.
+    let ctc_off =
+        Cli::try_parse_from(["podtekst", "--transcribe", "a.wav", "--ctc", "off"]).unwrap();
+    assert_eq!(ctc_off.ctc, CtcMode::Off);
+    let default_ctc = Cli::try_parse_from(["podtekst", "--transcribe", "a.wav"]).unwrap();
+    assert_eq!(default_ctc.ctc, CtcMode::Auto);
+}
+
+#[cfg(feature = "onnx")]
+#[test]
+fn cli_transcribe_options_and_ctc_mode() {
     assert!(CtcMode::Auto.allows(true) && !CtcMode::Auto.allows(false));
     assert!(!CtcMode::Off.allows(true) && CtcMode::On.allows(false));
 

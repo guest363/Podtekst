@@ -257,6 +257,9 @@ fn has_reranker_files(dir: &std::path::Path) -> bool {
     dir.join("model_int8.onnx").is_file() && dir.join("tokenizer.json").is_file()
 }
 
+// Каталог эмбеддера читают только индексация и поиск KB (onnx); логику
+// выбора каталога проверяют и тесты без onnx.
+#[cfg(feature = "onnx")]
 pub fn embedder_dir() -> Option<(std::path::PathBuf, bool)> {
     embedder_dir_with(
         &crate::config::app_data_dir(),
@@ -264,6 +267,7 @@ pub fn embedder_dir() -> Option<(std::path::PathBuf, bool)> {
     )
 }
 
+#[cfg(any(feature = "onnx", test))]
 pub(crate) fn embedder_dir_with(
     app_data: &std::path::Path,
     manifest: &mr_models::ModelsManifest,
@@ -291,6 +295,7 @@ pub(crate) fn embedder_dir_with(
     has_embedder_files(&dir).then_some((dir, false))
 }
 
+#[cfg(any(feature = "onnx", test))]
 fn has_embedder_files(dir: &std::path::Path) -> bool {
     let has_model = [
         "frida_int8.onnx",

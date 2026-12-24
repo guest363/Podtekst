@@ -246,24 +246,28 @@ fn restored_endpoints_roundtrip() {
     );
     assert_eq!((st, v["code"].as_str()), (413, Some("body_too_large")));
 
-    let (st, v) = srv.get("/api/transcribe/queue");
-    assert_eq!((st, v["running"].as_bool()), (200, Some(false)));
-    assert!(v["queue"].is_array());
-    assert_eq!(
-        srv.post("/api/transcribe/queue/remove", json!({"file": "nope.wav"}))
-            .1["ok"],
-        false
-    );
-    let (st, v) = srv.json(
-        "POST",
-        "/api/transcribe/queue/clear",
-        &[("Content-Type", "application/json")],
-        &[],
-    );
-    assert_eq!(
-        (st, v["ok"].as_bool(), v["cleared"].as_u64()),
-        (200, Some(true), Some(0))
-    );
+    // Маршруты очереди расшифровки существуют только в сборке с onnx.
+    #[cfg(feature = "onnx")]
+    {
+        let (st, v) = srv.get("/api/transcribe/queue");
+        assert_eq!((st, v["running"].as_bool()), (200, Some(false)));
+        assert!(v["queue"].is_array());
+        assert_eq!(
+            srv.post("/api/transcribe/queue/remove", json!({"file": "nope.wav"}))
+                .1["ok"],
+            false
+        );
+        let (st, v) = srv.json(
+            "POST",
+            "/api/transcribe/queue/clear",
+            &[("Content-Type", "application/json")],
+            &[],
+        );
+        assert_eq!(
+            (st, v["ok"].as_bool(), v["cleared"].as_u64()),
+            (200, Some(true), Some(0))
+        );
+    }
 
     let (st, v) = srv.get("/api/hotwords");
     assert_eq!(

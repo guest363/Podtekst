@@ -65,13 +65,34 @@ pub(crate) struct Cli {
     pub(crate) with_dev_logs: bool,
 }
 
+pub(crate) const MAX_SPEAKERS_LIMIT: usize = 32;
+
+/// Единая валидация границ числа спикеров для CLI и HTTP API (P1).
+pub(crate) fn validate_speaker_bounds(
+    min_speakers: usize,
+    max_speakers: usize,
+) -> Result<(), String> {
+    if min_speakers > MAX_SPEAKERS_LIMIT || max_speakers > MAX_SPEAKERS_LIMIT {
+        return Err(format!(
+            "Число спикеров не может превышать {MAX_SPEAKERS_LIMIT}"
+        ));
+    }
+    if min_speakers > 0 && max_speakers > 0 && min_speakers > max_speakers {
+        return Err(format!(
+            "--min-speakers ({min_speakers}) не может быть больше --max-speakers ({max_speakers})"
+        ));
+    }
+    Ok(())
+}
+
 impl Cli {
     pub(crate) fn validate_speakers(&self) -> Result<(), String> {
-        crate::transcribe::validate_speaker_bounds(self.min_speakers, self.max_speakers)
+        validate_speaker_bounds(self.min_speakers, self.max_speakers)
     }
 
     /// Опции конвейера собираются в одном месте: иначе новый флаг легко потерять
     /// между разбором командной строки и расшифровкой.
+    #[cfg(feature = "onnx")]
     pub(crate) fn transcribe_options(&self) -> crate::transcribe::TranscribeOptions {
         crate::transcribe::TranscribeOptions {
             speaker_left: self.speaker_l.clone(),
@@ -96,6 +117,7 @@ pub(crate) enum CtcMode {
 }
 
 impl CtcMode {
+    #[cfg(feature = "onnx")]
     pub(crate) fn allows(self, configured: bool) -> bool {
         match self {
             Self::Auto => configured,
@@ -106,3 +128,18 @@ impl CtcMode {
 }
 
 pub(crate) const DEFAULT_HTTP_PORT: u16 = 8765;
+
+#[cfg(test)]
+mod tests {
+    use super::{validate_speaker_bounds, MAX_SPEAKERS_LIMIT};
+
+    #[test]
+    fn validate_speaker_bounds_rejects_inverted_and_excessive_limits() {
+        assert!(validate_speaker_bounds(0, 0).is_ok());
+        assert!(validate_speaker_bounds(2, 5).is_ok());
+        assert!(validate_speaker_bounds(3, 3).is_ok());
+        assert!(validate_speaker_bounds(5, 2).is_err());
+        assert!(validate_speaker_bounds(MAX_SPEAKERS_LIMIT + 1, 0).is_err());
+        assert!(validate_speaker_bounds(0, MAX_SPEAKERS_LIMIT + 1).is_err());
+    }
+}

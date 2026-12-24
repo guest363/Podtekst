@@ -32,9 +32,11 @@ pub use catalog::{
 pub use gpu::{
     cancel as gpu_cancel, install as gpu_install, remove as gpu_remove, status_json as gpu_status,
 };
+#[cfg(feature = "onnx")]
+pub use job::cancel_for_transcription;
 pub use job::{
-    active_json, cancel, cancel_for_recording, cancel_for_transcription, generate, is_active,
-    status_fields, GenerateInput, StartOutcome,
+    active_json, cancel, cancel_for_recording, generate, is_active, status_fields, GenerateInput,
+    StartOutcome,
 };
 pub use view::{classify_view, get_view};
 
@@ -145,6 +147,7 @@ pub fn invalidate_model_cache() {
     MODEL_GEN.fetch_add(1, Ordering::SeqCst);
 }
 
+#[cfg(feature = "onnx")]
 pub(crate) fn rename_speaker_in_summary(
     parent: &std::path::Path,
     stem: &str,

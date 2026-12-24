@@ -36,7 +36,7 @@ use config::configured_record_mode;
 
 pub(crate) use boot::opener_url;
 pub use boot::run_cli;
-#[cfg(debug_assertions)]
+#[cfg(all(debug_assertions, feature = "onnx"))]
 #[doc(hidden)]
 pub use boot::set_transcribing_for_test;
 #[doc(hidden)]

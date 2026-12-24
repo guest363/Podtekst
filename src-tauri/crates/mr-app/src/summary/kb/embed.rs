@@ -9,6 +9,7 @@ use super::super::backend::fake_mode;
 use super::super::catalog::embedder_dir;
 use super::super::ApiError;
 use super::db::{read_meta, write_embedder_meta};
+#[cfg(feature = "onnx")]
 use super::scan::file_stamp;
 use super::sync::{KB_INDEX_DONE, KB_INDEX_TOTAL, KB_SYNC_LOCK};
 
