@@ -1,0 +1,64 @@
+{
+  "events": [
+    80,
+    84,
+    88
+  ],
+  "infos": [
+    {
+      "matched": true,
+      "matched_name": "голос 440",
+      "matched_pack_id": "pack-440",
+      "matched_pack_name": null,
+      "name": "голос 440",
+      "samples": [
+        {
+          "channel": null,
+          "dur": 4.0,
+          "end": 4.0,
+          "start": 0.0,
+          "text": "фрагмент речи первого голоса"
+        }
+      ],
+      "total_speech_sec": 4.0,
+      "utterances_count": 1
+    },
+    {
+      "matched": true,
+      "matched_name": "голос 880",
+      "matched_pack_id": "pack-880",
+      "matched_pack_name": null,
+      "name": "голос 880",
+      "samples": [
+        {
+          "channel": null,
+          "dur": 4.0,
+          "end": 10.0,
+          "start": 6.0,
+          "text": "фрагмент речи второго голоса"
+        }
+      ],
+      "total_speech_sec": 4.0,
+      "utterances_count": 1
+    }
+  ],
+  "utterances": [
+    {
+      "channel": null,
+      "diarized": true,
+      "end": 4.0,
+      "silhouette": 0.0,
+      "speaker": "голос 440",
+      "start": 0.0
+    },
+    {
+      "channel": null,
+      "diarized": true,
+      "end": 10.0,
+      "silhouette": 0.0,
+      "speaker": "голос 880",
+      "start": 6.0
+    }
+  ],
+  "voice_timeline": []
+}

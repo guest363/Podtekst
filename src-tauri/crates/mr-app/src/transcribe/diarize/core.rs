@@ -27,6 +27,23 @@ mod merge;
 use merge::{members_centroid, summarize_unit_members};
 pub(super) use merge::{merge_duplicate_clusters_post_assign, POST_ASSIGN_MERGE_SIM};
 
+/// Шов для характеристических тестов: под тестами ONNX-экстрактор заменяется
+/// детерминированным фейком без загрузки моделей.
+pub(crate) trait VoiceEmbedder {
+    fn embed(&mut self, samples_16k: &[f32]) -> Result<Option<Vec<f64>>, String>;
+    fn embed_batch(&mut self, chunks: &[&[f32]]) -> Result<Vec<Option<Vec<f64>>>, String>;
+}
+
+impl VoiceEmbedder for EmbeddingExtractor {
+    fn embed(&mut self, samples_16k: &[f32]) -> Result<Option<Vec<f64>>, String> {
+        EmbeddingExtractor::embed(self, samples_16k)
+    }
+
+    fn embed_batch(&mut self, chunks: &[&[f32]]) -> Result<Vec<Option<Vec<f64>>>, String> {
+        EmbeddingExtractor::embed_batch(self, chunks)
+    }
+}
+
 pub(super) fn short_name_allowed(candidate: &ClusterMatch) -> bool {
     candidate.matched
         && candidate.similarity >= SHORT_NAME_MIN_SIM
@@ -59,7 +76,7 @@ pub(crate) fn diarize_channel(
     channel_idx: Option<i32>,
     default_name: &str,
     prefix: &str,
-    extractor: &mut Option<EmbeddingExtractor>,
+    mut extractor: Option<&mut dyn VoiceEmbedder>,
     segmentation: Option<&Segmentation>,
     vad_probs: Option<&[f32]>,
     echo: Option<&EchoEvidence>,
@@ -99,7 +116,7 @@ pub(crate) fn diarize_channel(
     let mut quals = vec![1.0f64; n];
     let acoustic_units = {
         let _perf = crate::transcribe::perf::stage("diar_units");
-        acoustic_units::build(samples, utterances, extractor, support, echo, on_event)
+        acoustic_units::build(samples, utterances, &mut extractor, support, echo, on_event)
     };
     let anchors = acoustic_units.anchors;
     let mut units = acoustic_units.items;
@@ -907,7 +924,7 @@ pub(crate) fn diarize_channel(
             &promoted_utts,
             &mut |own, target, start, end| {
                 let (Some(ext), Some(own_emb), Some(target_emb)) = (
-                    extractor.as_mut(),
+                    extractor.as_deref_mut(),
                     centroids.get(own).copied(),
                     centroids.get(target).copied(),
                 ) else {

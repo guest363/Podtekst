@@ -64,6 +64,7 @@ fn echo_evidence(
 }
 
 mod assignment;
+mod core_pipeline;
 mod labels;
 mod profiles;
 mod promote;
