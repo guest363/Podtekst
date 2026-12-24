@@ -28,6 +28,15 @@ static INSTALL_SLOT: Mutex<()> = Mutex::new(());
 #[cfg(test)]
 pub(crate) static INSTALL_TEST_LOCK: Mutex<()> = Mutex::new(());
 
+/// Забытый лок проявился бы как случайный WouldBlock в параллельном прогоне;
+/// паника делает нарушение детерминированным и сразу называет виновника.
+#[cfg(test)]
+fn assert_install_test_lock_held() {
+    if INSTALL_TEST_LOCK.try_lock().is_ok() {
+        panic!("тест зовёт установку модели без INSTALL_TEST_LOCK");
+    }
+}
+
 /// Межпроцессный замок установки на файле: ОС снимает его сама при падении,
 /// поэтому второй экземпляр приложения не должен «восстанавливать» чужой staging.
 pub(crate) struct InstallLock {
@@ -49,6 +58,8 @@ fn lock_install(root: &Path) -> Option<InstallLock> {
 }
 
 fn begin_install(root: &Path) -> Result<(std::sync::MutexGuard<'static, ()>, InstallLock)> {
+    #[cfg(test)]
+    assert_install_test_lock_held();
     let slot = match INSTALL_SLOT.try_lock() {
         Ok(guard) => guard,
         Err(std::sync::TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
@@ -186,6 +197,8 @@ pub(crate) fn ensure_recovered(root: &Path) {
     let Some(_lock) = lock_install(root) else {
         return;
     };
+    #[cfg(test)]
+    assert_install_test_lock_held();
     let _slot = match INSTALL_SLOT.try_lock() {
         Ok(guard) => guard,
         Err(std::sync::TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
@@ -214,6 +227,8 @@ pub(crate) fn migrate_renamed(root: &Path, manifest: &ModelsManifest) {
     let Some(_install) = lock_install(root) else {
         return;
     };
+    #[cfg(test)]
+    assert_install_test_lock_held();
     let Ok(_slot) = INSTALL_SLOT.try_lock() else {
         return;
     };
@@ -491,7 +506,7 @@ mod tests {
 
     #[test]
     fn staging_is_removed_and_part_survives_crash_on_second_file() {
-        let tmp = testdir::new("recover-new");
+        let tmp = testdir::TempDir::new("recover-new");
         let root = models_dir(&tmp);
         let model = root.join("m");
         fs::create_dir_all(model.join(".tmp")).unwrap();
@@ -513,9 +528,9 @@ mod tests {
     #[test]
     fn ensure_recovered_memoizes_each_root_separately() {
         let _lock = INSTALL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let tmp1 = testdir::new("ensure-root1");
+        let tmp1 = testdir::TempDir::new("ensure-root1");
         let root1 = models_dir(&tmp1);
-        let tmp2 = testdir::new("ensure-root2");
+        let tmp2 = testdir::TempDir::new("ensure-root2");
         let root2 = models_dir(&tmp2);
         fs::create_dir_all(root1.join("m.new")).unwrap();
         fs::create_dir_all(root2.join("m.new")).unwrap();
@@ -537,7 +552,7 @@ mod tests {
 
     #[test]
     fn stale_parts_are_removed_and_fresh_kept() {
-        let tmp = testdir::new("recover-parts");
+        let tmp = testdir::TempDir::new("recover-parts");
         let root = models_dir(&tmp);
         let parts = root.join("m/.tmp");
         fs::create_dir_all(&parts).unwrap();
@@ -554,7 +569,6 @@ mod tests {
         recover_interrupted(&root).unwrap();
         assert!(!stale.exists(), "протухший .part удалён");
         assert!(fresh.is_file(), "свежий .part сохранён для докачки");
-        let _ = fs::remove_dir_all(&tmp);
     }
 
     #[cfg(unix)]
@@ -563,7 +577,7 @@ mod tests {
         use sha2::{Digest, Sha256};
         use std::io::{Read, Write};
 
-        let tmp = testdir::new("resume");
+        let tmp = testdir::TempDir::new("resume");
         let root = models_dir(&tmp);
         let model = root.join("m");
         fs::create_dir_all(model.join(".tmp")).unwrap();
@@ -616,12 +630,11 @@ mod tests {
         assert_eq!(fs::read(model.join(".tmp/a.onnx")).unwrap(), body);
         assert!(!model.join(".tmp/a.onnx.part").exists());
         assert!(server.join().unwrap().is_some(), "запрос Range");
-        let _ = fs::remove_dir_all(&tmp);
     }
 
     #[test]
     fn failed_publish_keeps_previous_version() {
-        let tmp = testdir::new("publish-fail");
+        let tmp = testdir::TempDir::new("publish-fail");
         let root = models_dir(&tmp);
         fs::create_dir_all(root.join("m")).unwrap();
         fs::write(root.join("m/a.onnx"), b"old").unwrap();
@@ -632,7 +645,7 @@ mod tests {
 
     #[test]
     fn newest_old_copy_is_restored_when_model_dir_is_gone() {
-        let tmp = testdir::new("recover-old");
+        let tmp = testdir::TempDir::new("recover-old");
         let root = models_dir(&tmp);
         for (pid, payload) in [(10, b"older".as_slice()), (20, b"newest".as_slice())] {
             let dir = root.join(format!("m.old-{pid}"));
@@ -652,7 +665,7 @@ mod tests {
 
     #[test]
     fn extra_old_copies_are_dropped_when_model_dir_exists() {
-        let tmp = testdir::new("recover-extra");
+        let tmp = testdir::TempDir::new("recover-extra");
         let root = models_dir(&tmp);
         fs::create_dir_all(root.join("m")).unwrap();
         fs::create_dir_all(root.join("m.old-1")).unwrap();
@@ -664,14 +677,14 @@ mod tests {
     #[test]
     fn unknown_model_errors() {
         let _lock = INSTALL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let tmp = testdir::new("nf");
+        let tmp = testdir::TempDir::new("nf");
         let r = download_or_update_model(&tmp, crate::bundled(), "no-such-model", &|_| {});
         assert!(matches!(r, Err(ModelsError::NotFound(_))));
     }
 
     #[test]
     fn verify_file_rejects_truncated_and_placeholder_sha() {
-        let tmp = testdir::new("verify");
+        let tmp = testdir::TempDir::new("verify");
         let path = tmp.join("a.onnx");
         fs::write(&path, b"12345678").unwrap();
         let valid_sha = sha256_of_file(&path).unwrap();
@@ -720,7 +733,7 @@ mod tests {
             format!("http://{}/a.onnx", primary.local_addr().unwrap()),
             format!("http://{}/a.onnx", mirror.local_addr().unwrap()),
         );
-        let tmp1 = testdir::new("cancel-pre");
+        let tmp1 = testdir::TempDir::new("cancel-pre");
         let err = download_or_update_model_cancellable(&tmp1, &manifest, "m", &|| true, &|_| {})
             .unwrap_err();
         assert!(matches!(err, ModelsError::Cancelled), "{err}");
@@ -750,7 +763,7 @@ mod tests {
             primary2_url,
             format!("http://{}/a.onnx", mirror2.local_addr().unwrap()),
         );
-        let tmp2 = testdir::new("cancel-mid");
+        let tmp2 = testdir::TempDir::new("cancel-mid");
         let aborted = AtomicBool::new(false);
         let err = download_or_update_model_cancellable(
             &tmp2,
@@ -773,7 +786,7 @@ mod tests {
     #[test]
     fn remove_model_deletes_dir_and_state() {
         let _lock = INSTALL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let tmp = testdir::new("remove");
+        let tmp = testdir::TempDir::new("remove");
         let root = models_dir(&tmp);
         fs::create_dir_all(root.join("sum-test")).unwrap();
         fs::write(root.join("sum-test").join("w.gguf"), b"weights").unwrap();
@@ -792,7 +805,7 @@ mod tests {
 
     #[test]
     fn recover_interrupted_errors_when_root_is_not_a_dir() {
-        let tmp = testdir::new("recover-err");
+        let tmp = testdir::TempDir::new("recover-err");
         recover_interrupted(&tmp.join("missing")).unwrap();
         let file = tmp.join("not-a-dir");
         fs::write(&file, b"x").unwrap();
@@ -801,7 +814,7 @@ mod tests {
 
     #[test]
     fn has_installed_files_ignores_tmp_only_dir() {
-        let tmp = testdir::new("has-installed");
+        let tmp = testdir::TempDir::new("has-installed");
         let model = tmp.join("m");
         assert!(!has_installed_files(&model));
         fs::create_dir_all(model.join(".tmp")).unwrap();

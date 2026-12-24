@@ -1,4 +1,6 @@
-use std::collections::{HashMap, HashSet};
+#[cfg(feature = "onnx")]
+use std::collections::HashMap;
+use std::collections::HashSet;
 use std::path::Path;
 
 use serde_json::{json, Value};
@@ -165,6 +167,7 @@ fn speaker_card_key(info: &Value) -> Option<String> {
         .map(str::to_lowercase)
 }
 
+#[cfg(feature = "onnx")]
 fn card_samples(info: &Value) -> Vec<Value> {
     if let Some(arr) = info.get("samples").and_then(Value::as_array) {
         if !arr.is_empty() {
@@ -177,6 +180,7 @@ fn card_samples(info: &Value) -> Vec<Value> {
     Vec::new()
 }
 
+#[cfg(feature = "onnx")]
 fn push_alias(aliases: &mut Vec<String>, candidate: Option<&str>) {
     let Some(name) = candidate.map(str::trim).filter(|s| !s.is_empty()) else {
         return;
@@ -186,6 +190,7 @@ fn push_alias(aliases: &mut Vec<String>, candidate: Option<&str>) {
     }
 }
 
+#[cfg(feature = "onnx")]
 fn merge_speaker_card(dst: &mut Value, src: &Value) {
     let mut merged_samples = card_samples(dst);
     let mut seen_texts: HashSet<String> = merged_samples
@@ -255,6 +260,7 @@ fn merge_speaker_card(dst: &mut Value, src: &Value) {
     }
 }
 
+#[cfg(feature = "onnx")]
 pub(crate) fn consolidate_speakers_info(speakers_info: &mut Vec<Value>, utterances: &[Value]) {
     let mut order: Vec<String> = Vec::new();
     let mut grouped: HashMap<String, (Value, Vec<String>)> = HashMap::new();
@@ -389,6 +395,7 @@ pub(crate) fn count_unique_speakers(data: &Value) -> usize {
         .unwrap_or(0)
 }
 
+#[cfg(feature = "onnx")]
 pub(super) fn rename_speaker_in_files(
     audio: &Path,
     new_name: &str,
@@ -535,4 +542,14 @@ pub(super) fn rename_speaker_in_files(
         "markdown": markdown,
         "rev": rev,
     }))
+}
+
+// Без onnx нет конвейера отчётов: .md и .txt после переименования не пересобрать.
+#[cfg(not(feature = "onnx"))]
+pub(super) fn rename_speaker_in_files(
+    _audio: &Path,
+    _new_name: &str,
+    _old_name: Option<&str>,
+) -> Option<serde_json::Value> {
+    None
 }

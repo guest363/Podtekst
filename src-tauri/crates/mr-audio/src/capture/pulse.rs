@@ -507,6 +507,9 @@ pub(super) fn with_context<T>(
             }
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
+        // Колбэк снимается до disconnect: собственный TERMINATED иначе
+        // ставит в состояние `failed`, и готовый снимок отбрасывается.
+        (lib.context_set_state_callback)(ctx, None, std::ptr::null_mut());
         (lib.context_disconnect)(ctx);
         (lib.context_unref)(ctx);
         (lib.mainloop_free)(mainloop);
@@ -630,5 +633,53 @@ impl PulseLib {
         if !handle.0.is_null() {
             unsafe { (self.simple_free)(handle.0) };
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Живой сервер PipeWire/Pulse: готовый снимок переживает разрыв контекста.
+    /// Регрессия 1.8.14 - собственный TERMINATED помечал снимок как сбой, выбор
+    /// микрофона падал в резервный каталог, автозапись не видела клиентов.
+    #[test]
+    fn live_server_snapshot_survives_teardown() {
+        // Без сервера (CI, контейнер) проверять нечего.
+        let Some(runtime) = std::env::var_os("XDG_RUNTIME_DIR") else {
+            return;
+        };
+        if !std::path::Path::new(&runtime).join("pulse/native").exists() {
+            return;
+        }
+        let lib = lib().expect("libpulse загружена");
+        let devices = lib.devices().expect("устройства живого сервера");
+        if let Some(default) = &devices.default_source {
+            assert!(
+                devices.sources.iter().any(|s| &s.name == default),
+                "источник по умолчанию обязан быть в списке"
+            );
+        }
+
+        // Чужой захват (свой pid детектор отфильтровывает); без утилиты часть пропускается.
+        // parecord - симлинк на pacat, поэтому ищем по application.name.
+        let raw = std::env::temp_dir().join(format!("mr-pulse-{}.raw", std::process::id()));
+        let Ok(mut recorder) = std::process::Command::new("parecord").arg(&raw).spawn() else {
+            return;
+        };
+        let mut seen = false;
+        for _ in 0..20 {
+            seen = super::super::active_audio_clients()
+                .iter()
+                .any(|c| c.app_name.as_deref() == Some("parecord"));
+            if seen {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        let _ = recorder.kill();
+        let _ = recorder.wait();
+        let _ = std::fs::remove_file(&raw);
+        assert!(seen, "чужой захват не попал в снимок активных клиентов");
     }
 }

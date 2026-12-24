@@ -186,7 +186,7 @@ mod tests {
             ("up-same", 2, "v2", false),
             ("up-older", 3, "v3", false),
         ] {
-            let dir = testdir::new(tag);
+            let dir = testdir::TempDir::new(tag);
             with_files(&dir);
             let s = status(&dir, &manifest(2), Some(record(Some(order), version, true)));
             assert_eq!(s.has_update, expect_update, "{tag}");
@@ -197,7 +197,7 @@ mod tests {
 
     #[test]
     fn lost_state_asks_for_reinstall_without_update() {
-        let tmp = testdir::new("state-lost");
+        let tmp = testdir::TempDir::new("state-lost");
         with_files(&tmp);
         let s = status(&tmp, &manifest(2), None);
         assert!(s.is_installed, "файлы на месте");
@@ -209,7 +209,7 @@ mod tests {
 
     #[test]
     fn record_with_other_sha_requires_reinstall() {
-        let tmp = testdir::new("reinstall");
+        let tmp = testdir::TempDir::new("reinstall");
         with_files(&tmp);
         let mut info = record(Some(1), "v1", true);
         info.files[0].sha256 = "b".repeat(64);
@@ -223,7 +223,7 @@ mod tests {
 
     #[test]
     fn legacy_record_without_files_is_trusted() {
-        let tmp = testdir::new("legacy-record");
+        let tmp = testdir::TempDir::new("legacy-record");
         with_files(&tmp);
         let s = status(&tmp, &manifest(1), Some(record(None, "v1", false)));
         assert!(
@@ -235,7 +235,7 @@ mod tests {
 
     #[test]
     fn legacy_record_without_order_falls_back_to_version() {
-        let legacy = testdir::new("legacy-up");
+        let legacy = testdir::TempDir::new("legacy-up");
         with_files(&legacy);
         let s = status(
             &legacy,
@@ -254,7 +254,7 @@ mod tests {
         let _lock = crate::install::INSTALL_TEST_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let tmp = testdir::new("size");
+        let tmp = testdir::TempDir::new("size");
         let dir = models_dir(&tmp).join("m");
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("w.onnx"), b"abc").unwrap();
@@ -268,7 +268,7 @@ mod tests {
         let _lock = crate::install::INSTALL_TEST_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let tmp = testdir::new("migrate-v4");
+        let tmp = testdir::TempDir::new("migrate-v4");
         let root = models_dir(&tmp);
         let mut spec = entry(2);
         spec.id = "asr-gigaam-v4-rnnt-int8".to_string();

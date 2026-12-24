@@ -50,7 +50,7 @@ pub fn shutdown_summary_for_test() {
 }
 
 #[doc(hidden)]
-#[cfg(debug_assertions)]
+#[cfg(all(debug_assertions, feature = "onnx"))]
 pub fn set_transcribing_for_test(running: bool) {
     crate::transcribe::events::set_running_for_test(running);
 }

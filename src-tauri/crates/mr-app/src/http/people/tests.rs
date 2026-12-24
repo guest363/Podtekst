@@ -3,6 +3,7 @@ use mr_packs as packs;
 use serde_json::json;
 
 use super::lists::{ensure_person_in_pack, resolve_target_pack};
+#[cfg(feature = "onnx")]
 use super::transcript_names::rename_speaker_in_files;
 use super::voiceprints::{
     prototypes_centroid, remove_prototype, store_voiceprint, PrototypeSample,
@@ -300,6 +301,7 @@ fn corrupt_or_foreign_voiceprints_block_save_without_wipe() {
         .contains("Старый Голос"));
 }
 
+#[cfg(feature = "onnx")]
 #[test]
 fn rename_updates_both_cards_and_skips_missing_source() {
     let env = crate::TempDataDir::new("rename");
@@ -358,6 +360,7 @@ fn rename_updates_both_cards_and_skips_missing_source() {
     );
 }
 
+#[cfg(feature = "onnx")]
 #[test]
 fn rename_merges_three_unrecognized_into_two_recognized() {
     let env = crate::TempDataDir::new("rename-3-to-2");

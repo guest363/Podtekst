@@ -578,6 +578,8 @@ fn cancel_active() {
     sidecar::kill_current();
 }
 
+// Отмену перед расшифровкой вызывает только очередь расшифровки (onnx).
+#[cfg(feature = "onnx")]
 pub fn cancel_for_transcription() {
     cancel_active();
 }

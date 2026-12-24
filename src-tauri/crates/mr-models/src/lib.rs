@@ -82,17 +82,40 @@ mod hex {
 
 #[cfg(test)]
 pub(crate) mod testdir {
-    use std::path::PathBuf;
+    use std::ops::Deref;
+    use std::path::{Path, PathBuf};
 
-    /// Уникальный каталог на процесс и тест: тесты идут параллельно.
-    pub fn new(tag: &str) -> PathBuf {
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        let dir =
-            std::env::temp_dir().join(format!("mr-models-{tag}-{}-{nanos}", std::process::id()));
-        let _ = std::fs::create_dir_all(&dir);
-        dir
+    /// Сторож каталога: в Drop удаляет его, чтобы тесты не копили мусор в /tmp.
+    pub struct TempDir {
+        path: PathBuf,
+    }
+
+    impl TempDir {
+        /// Уникальный каталог на процесс и тест: тесты идут параллельно.
+        pub fn new(tag: &str) -> Self {
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            let path = std::env::temp_dir()
+                .join(format!("mr-models-{tag}-{}-{nanos}", std::process::id()));
+            let _ = std::fs::create_dir_all(&path);
+            Self { path }
+        }
+    }
+
+    // Deref, а не AsRef: только он даёт автоматическое приведение &tmp к &Path.
+    impl Deref for TempDir {
+        type Target = Path;
+
+        fn deref(&self) -> &Path {
+            &self.path
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
     }
 }

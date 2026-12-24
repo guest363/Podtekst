@@ -14,6 +14,7 @@ mod text;
 mod turn_anchors;
 
 pub(crate) use core::diarize_channel;
+pub(crate) use core::VoiceEmbedder;
 pub(crate) use profiles::load_profiles;
 pub(crate) use reconcile::{
     dedupe_cross_channel_with_echo, merge_utterances, merge_verified_cards, reconcile_channels,

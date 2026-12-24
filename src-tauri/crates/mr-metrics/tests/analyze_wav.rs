@@ -14,16 +14,34 @@ fn tone(freq: f32, samples: usize) -> Vec<f32> {
         .collect()
 }
 
-fn temp_wav() -> PathBuf {
-    static SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let dir = std::env::temp_dir().join(format!("mr-metrics-test-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).expect("temp dir");
-    dir.join(format!("fixture-{seq}.wav"))
+/// Сторож каталога: в Drop удаляет его, чтобы тесты не копили мусор в /tmp.
+struct TempDir(std::path::PathBuf);
+
+impl TempDir {
+    fn new() -> Self {
+        static SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir =
+            std::env::temp_dir().join(format!("mr-metrics-test-{}-{seq}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        Self(dir)
+    }
 }
 
-fn fixture() -> (PathBuf, Vec<Turn>) {
-    let path = temp_wav();
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn temp_wav(tmp: &TempDir) -> PathBuf {
+    static SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    tmp.0.join(format!("fixture-{seq}.wav"))
+}
+
+fn fixture(tmp: &TempDir) -> (PathBuf, Vec<Turn>) {
+    let path = temp_wav(tmp);
     let rate = 16_000;
     let total = 11 * rate;
     let mut left = vec![0.0_f32; total];
@@ -65,7 +83,8 @@ fn run(turns: &[Turn], path: &Path) -> Metrics {
 
 #[test]
 fn metrics_from_synthetic_stereo_wav() {
-    let (path, turns) = fixture();
+    let tmp = TempDir::new();
+    let (path, turns) = fixture(&tmp);
     let metrics = run(&turns, &path);
 
     assert!(
@@ -94,13 +113,12 @@ fn metrics_from_synthetic_stereo_wav() {
         .warnings
         .iter()
         .any(|warning| warning == "narrow_band"));
-
-    let _ = std::fs::remove_file(&path);
 }
 
 #[test]
 fn clipping_marks_the_recording() {
-    let path = temp_wav();
+    let tmp = TempDir::new();
+    let path = temp_wav(&tmp);
     let total = 3 * 16_000;
     mr_audio::write_stereo_wav(&path, &vec![1.0_f32; total], &vec![-1.0_f32; total], 16_000)
         .expect("wav");
@@ -116,16 +134,15 @@ fn clipping_marks_the_recording() {
     assert_eq!(metrics.quality.clipping_ratio, Some(1.0));
     assert!(metrics.warnings.iter().any(|warning| warning == "clipping"));
     assert_ne!(metrics.quality.grade, Grade::Good);
-
-    let _ = std::fs::remove_file(&path);
 }
 
 #[test]
 fn worst_channel_sets_snr_not_the_cleanest_one() {
     let rate = 16_000;
     let total = 4 * rate;
-    let path_clean = temp_wav();
-    let path_noisy = temp_wav();
+    let tmp = TempDir::new();
+    let path_clean = temp_wav(&tmp);
+    let path_noisy = temp_wav(&tmp);
     let mut clean_left = vec![0.0_f32; total];
     let mut noisy_right = vec![0.0_f32; total];
     for index in 0..total {
@@ -168,13 +185,12 @@ fn worst_channel_sets_snr_not_the_cleanest_one() {
         noisy < clean - 6.0,
         "snr clean={clean} noisy={noisy}: шумный канал спрятался за чистым"
     );
-    let _ = std::fs::remove_file(&path_clean);
-    let _ = std::fs::remove_file(&path_noisy);
 }
 
 #[test]
 fn silent_second_channel_does_not_inflate_snr() {
-    let path = temp_wav();
+    let tmp = TempDir::new();
+    let path = temp_wav(&tmp);
     let rate = 16_000;
     let total = 3 * rate;
     let mut left = vec![0.0_f32; total];
@@ -204,15 +220,13 @@ fn silent_second_channel_does_not_inflate_snr() {
         .warnings
         .iter()
         .all(|warning| warning != "channel_balance"));
-
-    let _ = std::fs::remove_file(&path);
 }
 
 #[test]
 fn metrics_are_byte_identical_on_repeat() {
-    let (path, turns) = fixture();
+    let tmp = TempDir::new();
+    let (path, turns) = fixture(&tmp);
     let first = serde_json::to_vec(&run(&turns, &path)).expect("json");
     let second = serde_json::to_vec(&run(&turns, &path)).expect("json");
     assert_eq!(first, second, "тест-ретест разошёлся");
-    let _ = std::fs::remove_file(&path);
 }

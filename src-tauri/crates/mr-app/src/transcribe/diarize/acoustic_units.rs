@@ -1,8 +1,6 @@
-use mr_ml::onnx::embed::EmbeddingExtractor;
-
 use super::super::clean_speech::SpeechSupport;
 use super::super::experiment::{self, Anchors, Embedding};
-use super::{acoustic_windows, turn_anchors, AcoustUnit};
+use super::{acoustic_windows, turn_anchors, AcoustUnit, VoiceEmbedder};
 
 use crate::transcribe::echo::EchoEvidence;
 use crate::transcribe::Utterance;
@@ -142,7 +140,7 @@ fn duplicate_sources(prepared: &[PreparedUnit]) -> Vec<Option<usize>> {
 /// в одиночные вызовы.
 fn flush_batch(
     units: &mut Units,
-    extractor: &mut EmbeddingExtractor,
+    extractor: &mut dyn VoiceEmbedder,
     anchors_enabled: bool,
     prepared: &mut Vec<PreparedUnit>,
 ) {
@@ -213,7 +211,7 @@ fn flush_batch(
 pub(super) fn build(
     samples: &[f32],
     utterances: &[Utterance],
-    extractor: &mut Option<EmbeddingExtractor>,
+    extractor: &mut Option<&mut dyn VoiceEmbedder>,
     support: SpeechSupport<'_>,
     echo: Option<&EchoEvidence>,
     on_event: &dyn Fn(u8, &str),
@@ -222,7 +220,7 @@ pub(super) fn build(
         items: Vec::new(),
         anchors: Vec::new(),
     };
-    let Some(extractor) = extractor else {
+    let Some(extractor) = extractor.as_deref_mut() else {
         return units;
     };
     let anchors_enabled = experiment::current().anchors == Anchors::Turns;

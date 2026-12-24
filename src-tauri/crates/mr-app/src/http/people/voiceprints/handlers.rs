@@ -5,6 +5,7 @@ use super::super::transcript_names::{clear_matched_in_transcript, rename_speaker
 use super::store::{delete_voiceprint_files, voiceprint_files};
 use super::{store_voiceprint, PrototypeSample};
 use crate::config::resolve_in_save_dir;
+#[cfg(feature = "onnx")]
 use crate::config::save_dir;
 use crate::http::json_response;
 use crate::voiceprints::{l2_normalize, EMBEDDING_DIM};
@@ -57,6 +58,7 @@ pub(crate) fn handle_voiceprint_save(request: tiny_http::Request, body: serde_js
         return;
     }
 
+    #[allow(unused_mut)]
     let mut extracted_quality: Option<f64> = None;
     #[allow(unused_mut)]
     let mut extracted_f0: Option<f64> = None;

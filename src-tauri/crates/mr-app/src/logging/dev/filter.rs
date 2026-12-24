@@ -3,7 +3,10 @@ use log::{Level, LevelFilter};
 use super::format::{Format, PathMode};
 
 pub(super) const DEFAULT_RING: usize = 2048;
+// Лимиты артефактов запуска читает только begin_run/store_artifact (onnx).
+#[cfg(feature = "onnx")]
 pub(super) const DEFAULT_KEEP_RUNS: usize = 20;
+#[cfg(feature = "onnx")]
 pub(super) const DEFAULT_MAX_MB: u64 = 64;
 
 #[derive(Clone)]
@@ -101,6 +104,7 @@ pub(super) fn env_usize(key: &str, default: usize) -> usize {
         .unwrap_or(default)
 }
 
+#[cfg(feature = "onnx")]
 pub(super) fn env_u64(key: &str, default: u64) -> u64 {
     std::env::var(key)
         .ok()
@@ -117,6 +121,7 @@ fn path_mode() -> PathMode {
 
 /// Артефакты (полный текст встречи) пишутся только по явному `MR_DIAG_DUMP`
 /// (`run.sh --dev` выставляет `1`): незнакомая переменная — не согласие.
+#[cfg(feature = "onnx")]
 pub(super) fn dump_mode() -> Option<bool> {
     match std::env::var("MR_DIAG_DUMP").as_deref() {
         Ok("0") | Ok("off") => None,

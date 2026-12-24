@@ -1,0 +1,64 @@
+{
+  "events": [
+    80,
+    84,
+    88
+  ],
+  "infos": [
+    {
+      "matched": false,
+      "matched_name": null,
+      "matched_pack_id": null,
+      "matched_pack_name": null,
+      "name": "Собеседник 1",
+      "samples": [
+        {
+          "channel": null,
+          "dur": 4.0,
+          "end": 4.0,
+          "start": 0.0,
+          "text": "фрагмент речи первого голоса"
+        }
+      ],
+      "total_speech_sec": 4.0,
+      "utterances_count": 1
+    },
+    {
+      "matched": false,
+      "matched_name": null,
+      "matched_pack_id": null,
+      "matched_pack_name": null,
+      "name": "Собеседник 2",
+      "samples": [
+        {
+          "channel": null,
+          "dur": 4.0,
+          "end": 10.0,
+          "start": 6.0,
+          "text": "фрагмент речи второго голоса"
+        }
+      ],
+      "total_speech_sec": 4.0,
+      "utterances_count": 1
+    }
+  ],
+  "utterances": [
+    {
+      "channel": null,
+      "diarized": true,
+      "end": 4.0,
+      "silhouette": 0.0,
+      "speaker": "Собеседник 1",
+      "start": 0.0
+    },
+    {
+      "channel": null,
+      "diarized": true,
+      "end": 10.0,
+      "silhouette": 0.0,
+      "speaker": "Собеседник 2",
+      "start": 6.0
+    }
+  ],
+  "voice_timeline": []
+}

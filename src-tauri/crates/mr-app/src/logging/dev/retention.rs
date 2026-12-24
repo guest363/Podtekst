@@ -1,8 +1,15 @@
+#[cfg(feature = "onnx")]
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime};
+use std::time::SystemTime;
+// Длительности нужны только ротации run-каталогов (begin_run под onnx) и тестам retain_runs.
+#[cfg(any(feature = "onnx", test))]
+use std::time::Duration;
 
+// Бюджет запусков читает только begin_run (onnx).
+#[cfg(feature = "onnx")]
 pub(super) const RUNS_MAX_BYTES: u64 = 200 * 1024 * 1024;
+#[cfg(feature = "onnx")]
 pub(super) const RUNS_MAX_AGE: Duration = Duration::from_secs(14 * 24 * 60 * 60);
 pub(super) const MAX_DEV_LOGS: usize = 20;
 pub(super) const MAX_DEV_LOG_BYTES: u64 = 200 * 1024 * 1024;
@@ -18,6 +25,7 @@ pub(super) fn open_private(path: &Path) -> std::io::Result<std::fs::File> {
     options.open(path)
 }
 
+#[cfg(feature = "onnx")]
 pub(super) fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
@@ -33,6 +41,7 @@ pub(super) fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     file.write_all(bytes)
 }
 
+#[cfg(feature = "onnx")]
 pub(super) fn append_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
@@ -41,6 +50,7 @@ pub(super) fn append_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     file.write_all(bytes)
 }
 
+#[cfg(any(feature = "onnx", test))]
 fn dir_size(path: &Path) -> u64 {
     let mut total = 0;
     let Ok(entries) = std::fs::read_dir(path) else {
@@ -81,6 +91,7 @@ pub(super) fn retain_logs(dir: &Path, keep: usize, max_bytes: u64) {
     }
 }
 
+#[cfg(any(feature = "onnx", test))]
 pub(super) fn retain_runs(root: &Path, keep: usize, max_bytes: u64, max_age: Duration) {
     let mut dirs: Vec<(PathBuf, SystemTime, u64)> = std::fs::read_dir(root)
         .into_iter()

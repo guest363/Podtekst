@@ -1,0 +1,34 @@
+{
+  "events": [],
+  "infos": [
+    {
+      "matched": false,
+      "matched_name": null,
+      "matched_pack_id": null,
+      "matched_pack_name": null,
+      "name": "Собеседник",
+      "samples": [],
+      "total_speech_sec": 8.0,
+      "utterances_count": 2
+    }
+  ],
+  "utterances": [
+    {
+      "channel": null,
+      "diarized": true,
+      "end": 4.0,
+      "silhouette": 0.0,
+      "speaker": "Собеседник",
+      "start": 0.0
+    },
+    {
+      "channel": null,
+      "diarized": true,
+      "end": 10.0,
+      "silhouette": 0.0,
+      "speaker": "Собеседник",
+      "start": 6.0
+    }
+  ],
+  "voice_timeline": []
+}

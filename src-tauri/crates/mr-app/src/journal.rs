@@ -89,6 +89,8 @@ pub(crate) fn error(session: Option<&str>, stage: &str, code: &str, message: &st
     append_event(&journal_dir(), error_event(session, stage, code, message));
 }
 
+// Расшифровка (и её событие в журнале) существует только в сборке с onnx.
+#[cfg(feature = "onnx")]
 pub(crate) fn transcription_finish(
     file: &Path,
     status: &str,

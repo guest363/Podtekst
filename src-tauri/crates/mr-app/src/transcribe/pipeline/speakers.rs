@@ -6,6 +6,7 @@ use mr_ml::onnx::segmentation::{Segmentation, SegmentationModel};
 
 use super::super::diag::{stage_begin, stage_end};
 use super::super::diarize;
+use super::super::diarize::VoiceEmbedder;
 use super::super::echo::EchoEvidence;
 use super::super::experiment::{self, Embedding};
 use super::super::models::ModelSet;
@@ -195,7 +196,7 @@ pub(super) fn run(input: Input<'_>) -> (Vec<SpeakerInfo>, Vec<Utterance>, Vec<St
             ch_idx,
             label,
             prefix,
-            &mut models.embed,
+            models.embed.as_mut().map(|e| e as &mut dyn VoiceEmbedder),
             segmentation.as_ref(),
             channel_vad.get(ch).map(Vec::as_slice),
             ch_echo,
