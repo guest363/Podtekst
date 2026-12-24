@@ -4,6 +4,7 @@ use mr_summarize::artifact::SCHEMA;
 use rusqlite::params;
 use std::sync::atomic::Ordering;
 
+use super::ask::{initial_stage, select_chunks_in_budget};
 use super::embed::{decode_vec, encode_vec, F16_BLOB_MAGIC};
 use super::query::{dot_product, rrf_fuse};
 use super::search::search_inner;
@@ -217,4 +218,327 @@ fn schedule_embedding_backfill_is_single_flight() {
     schedule_embedding_backfill();
     assert!(EMBEDDING_SYNC.load(Ordering::SeqCst));
     EMBEDDING_SYNC.store(prev, Ordering::SeqCst);
+}
+
+fn kb_meeting_transcript(utterances: &[(&str, &str)]) -> String {
+    let items: Vec<serde_json::Value> = utterances
+        .iter()
+        .enumerate()
+        .map(|(i, (speaker, text))| {
+            serde_json::json!({
+                "start": (i * 10) as f64,
+                "end": (i * 10 + 8) as f64,
+                "speaker": speaker,
+                "text": text,
+            })
+        })
+        .collect();
+    serde_json::to_string(&serde_json::json!({
+        "meta": {"speakers": ["Спикер 1", "Спикер 2"]},
+        "utterances": items,
+    }))
+    .unwrap()
+}
+
+fn write_kb_archive(rec: &std::path::Path) {
+    let meetings = [
+        (
+            "m1",
+            [
+                ("Спикер 1", "Обсудили альфа-бюджет и смету альфа-этапа."),
+                ("Спикер 2", "Омега-риск закрыли отдельной задачей."),
+            ],
+            "Утвердили альфа-бюджет и смету этапа",
+        ),
+        (
+            "m2",
+            [
+                ("Спикер 1", "Бета-план поставки сдвинулся на неделю."),
+                ("Спикер 1", "Омега-заметка перенесена в бета-план."),
+            ],
+            "Согласовали бета-план поставки",
+        ),
+        (
+            "m3",
+            [
+                ("Спикер 2", "Гамма-инвентарь пересчитан и описан."),
+                ("Спикер 2", "Гамма-отчёт отправлен в архив."),
+            ],
+            "Сверили гамма-инвентарь склада",
+        ),
+    ];
+    for (stem, utterances, item_text) in meetings {
+        std::fs::write(
+            rec.join(format!("{stem}.transcript.json")),
+            kb_meeting_transcript(&utterances),
+        )
+        .unwrap();
+        std::fs::write(
+            rec.join(format!("{stem}.summary.json")),
+            sample_summary_json(item_text),
+        )
+        .unwrap();
+    }
+}
+
+fn search_call(query: &str, strategy: &str, speaker: Option<&str>, limit: usize) -> KbSearchInput {
+    KbSearchInput {
+        query: query.to_string(),
+        strategy: strategy.to_string(),
+        speaker: speaker.map(str::to_string),
+        date_from: None,
+        limit,
+    }
+}
+
+fn kb_chunk_key(r: &KbSearchResult) -> String {
+    format!(
+        "{}:{}:{}",
+        r.file.trim_end_matches(".wav"),
+        r.turn_start,
+        r.turn_end
+    )
+}
+
+fn assert_result_rows(stage: &str, results: &[KbSearchResult], keys: &[&str], scores: &[f32]) {
+    let actual_keys: Vec<String> = results.iter().map(kb_chunk_key).collect();
+    assert_eq!(actual_keys, keys, "{stage}: порядок результатов");
+    assert_eq!(results.len(), scores.len(), "{stage}: число результатов");
+    for (i, (r, expected)) in results.iter().zip(scores).enumerate() {
+        assert!(
+            (r.score - expected).abs() < 1e-3,
+            "{stage}: score[{i}] = {} != {expected}",
+            r.score
+        );
+        assert_eq!(r.rerank_score, None, "{stage}: rerank_score[{i}]");
+    }
+}
+
+#[test]
+fn search_on_three_meetings_pins_strategies_order_and_scores() {
+    let (mut env, rec) = crate::TempDataDir::new("kb-search-matrix").with_save_dir("rec");
+    env.set_var("MR_SUMMARY_FAKE_BACKEND", "1");
+    write_kb_archive(&rec);
+    let (meetings, chunks) = sync_index(false).expect("индексация фикстуры");
+    assert_eq!(meetings, 3);
+    assert_eq!(chunks, 6);
+
+    let bm25 = search_inner(&search_call("альфа", "bm25", None, 10), false).unwrap();
+    assert_eq!(bm25.strategy_used, "bm25");
+    assert!(bm25.vectors_ready);
+    assert_eq!(bm25.total_chunks, 6);
+    assert!(bm25.results.iter().all(|r| r.text.contains("альфа")));
+    assert_result_rows("bm25", &bm25.results, &["m1:0:1", "m1:0:0"], &[1.0, 0.761]);
+
+    let vector = search_inner(&search_call("бета", "vector", None, 10), false).unwrap();
+    assert_eq!(vector.strategy_used, "vector");
+    assert!(vector.vectors_ready);
+    assert_eq!(vector.total_chunks, 6);
+    assert_result_rows(
+        "vector",
+        &vector.results,
+        &["m1:0:1", "m2:0:1", "m1:0:0", "m2:0:0", "m3:0:0", "m3:0:1"],
+        &[0.596, 0.565, 0.525, 0.501, 0.496, 0.235],
+    );
+    for r in &vector.results {
+        assert_eq!(r.bm25_score, 0.0);
+        assert_eq!(r.vector_score, Some(r.score));
+    }
+
+    let hybrid = search_inner(&search_call("гамма", "hybrid", None, 10), false).unwrap();
+    assert_eq!(hybrid.strategy_used, "hybrid");
+    assert!(hybrid.vectors_ready);
+    assert_eq!(hybrid.total_chunks, 6);
+    assert_result_rows(
+        "hybrid",
+        &hybrid.results,
+        &["m3:0:1", "m3:0:0", "m1:0:0", "m1:0:1", "m2:0:0", "m2:0:1"],
+        &[1.0, 0.974, 0.640, 0.620, 0.610, 0.601],
+    );
+    for (r, vs) in hybrid
+        .results
+        .iter()
+        .zip([0.465, 0.313, 0.369, 0.267, 0.198, 0.195])
+    {
+        match r.vector_score {
+            Some(sim) => assert!((sim - vs).abs() < 1e-3, "vector_score = {sim}"),
+            None => panic!("hybrid: у результата нет vector_score"),
+        }
+    }
+
+    let filtered =
+        search_inner(&search_call("омега", "bm25", Some("спикер 2"), 10), false).unwrap();
+    assert_eq!(filtered.strategy_used, "bm25");
+    assert!(filtered
+        .results
+        .iter()
+        .all(|r| r.text.to_lowercase().contains("омега")));
+    assert_result_rows("фильтр спикера", &filtered.results, &["m1:0:1"], &[1.0]);
+
+    let empty = search_inner(&search_call("   ", "hybrid", None, 10), false).unwrap();
+    assert_eq!(empty.strategy_used, "hybrid");
+    assert!(empty.vectors_ready);
+    assert_eq!(empty.total_chunks, 6);
+    assert!(empty.results.is_empty());
+
+    let limited = search_inner(&search_call("омега", "bm25", None, 1), false).unwrap();
+    assert_result_rows("лимит", &limited.results, &["m2:0:1"], &[1.0]);
+}
+
+fn kb_stream_events(prepared: PreparedKbAsk) -> Vec<String> {
+    let mut events: Vec<String> = Vec::new();
+    stream_ask(prepared, |ev| {
+        match ev {
+            KbEvent::Stage { phase, pct, .. } => {
+                events.push(format!("stage:{phase}:{pct:?}"));
+            }
+            KbEvent::Meta {
+                strategy_used,
+                vectors_ready,
+                chunks,
+            } => {
+                let titles: Vec<String> = chunks.iter().map(|c| c.title.clone()).collect();
+                events.push(format!("meta:{strategy_used}:{vectors_ready}:{titles:?}"));
+            }
+            KbEvent::Delta(text) => events.push(format!("delta:{text}")),
+            KbEvent::Done { text, cited_chunks } => {
+                events.push(format!("done:{text}:{cited_chunks:?}"));
+            }
+            KbEvent::Error { code, error } => events.push(format!("error:{code}:{error}")),
+        }
+        true
+    });
+    events
+}
+
+fn kb_prepared(query: &str, strategy: &str, limit: usize) -> PreparedKbAsk {
+    let (cancel, guard) = crate::summary::qa::acquire_qa_slot(false).unwrap();
+    PreparedKbAsk {
+        query: query.to_string(),
+        strategy: strategy.to_string(),
+        speaker: None,
+        date_from: None,
+        limit,
+        model_path: std::path::PathBuf::new(),
+        model_sha: "fake-sha".to_string(),
+        threads: 2,
+        cancel,
+        _guard: guard,
+    }
+}
+
+#[test]
+fn stream_ask_on_fake_streams_stage_meta_and_cited_done() {
+    let (mut env, rec) = crate::TempDataDir::new("kb-ask-stream").with_save_dir("rec");
+    env.set_var("MR_SUMMARY_FAKE_BACKEND", "1");
+    write_kb_archive(&rec);
+    sync_index(false).expect("индексация фикстуры");
+
+    let events = kb_stream_events(kb_prepared("омега", "hybrid", 5));
+    assert_eq!(
+        events,
+        [
+            "stage:retrieve:None".to_string(),
+            "meta:hybrid:true:[\"m2\", \"m1\", \"m3\", \"m2\", \"m1\"]".to_string(),
+            "stage:load:None".to_string(),
+            "stage:prefill:Some(50)".to_string(),
+            "stage:prefill:Some(99)".to_string(),
+            "delta:По архиву встреч согласованы шаги [#1].\n".to_string(),
+            "delta:Опорные реплики: [#1]".to_string(),
+            "done:По архиву встреч согласованы шаги.:[1]".to_string(),
+        ]
+    );
+}
+
+#[test]
+fn stream_ask_empty_archive_sends_meta_and_stub_done() {
+    let (mut env, _rec) = crate::TempDataDir::new("kb-ask-empty").with_save_dir("rec");
+    env.set_var("MR_SUMMARY_FAKE_BACKEND", "1");
+
+    let events = kb_stream_events(kb_prepared("что покажет архив", "bm25", 5));
+    assert_eq!(
+        events,
+        [
+            "stage:retrieve:None".to_string(),
+            "meta:bm25:false:[]".to_string(),
+            "done:В архиве встреч не найдено релевантных фрагментов по этому запросу.:[]"
+                .to_string(),
+        ]
+    );
+}
+
+fn kb_chunk(id: i64, score: f32, rerank: Option<f32>, text_chars: usize) -> KbSearchResult {
+    KbSearchResult {
+        id,
+        file: format!("f{id}"),
+        title: format!("t{id}"),
+        date: String::new(),
+        turn_start: 0,
+        turn_end: 0,
+        time_start: 0.0,
+        time_end: 0.0,
+        matched_turn: 0,
+        matched_time: 0.0,
+        speakers: Vec::new(),
+        text: "x".repeat(text_chars),
+        bm25_score: score,
+        vector_score: None,
+        rerank_score: rerank,
+        score,
+    }
+}
+
+#[test]
+fn budget_selection_keeps_min_three_cuts_tail_and_breaks_on_budget() {
+    let tail = vec![
+        kb_chunk(1, 1.0, Some(0.9), 10),
+        kb_chunk(2, 1.0, Some(0.9), 10),
+        kb_chunk(3, 1.0, Some(0.9), 10),
+        kb_chunk(4, 0.5, Some(0.9), 10),
+        kb_chunk(5, 0.9, Some(0.4), 10),
+        kb_chunk(6, 0.9, Some(0.8), 10),
+    ];
+    let kept = select_chunks_in_budget(tail, 16_384);
+    let kept_ids: Vec<i64> = kept.iter().map(|r| r.id).collect();
+    assert_eq!(kept_ids, [1, 2, 3, 6]);
+
+    let first_three = vec![
+        kb_chunk(1, 1.0, Some(0.0), 10),
+        kb_chunk(2, 1.0, Some(0.1), 10),
+        kb_chunk(3, 1.0, None, 10),
+        kb_chunk(4, 1.0, Some(0.2), 10),
+    ];
+    let kept = select_chunks_in_budget(first_three, 16_384);
+    let kept_ids: Vec<i64> = kept.iter().map(|r| r.id).collect();
+    assert_eq!(kept_ids, [1, 2, 3]);
+
+    // 3620 даёт бюджет 4440: обрыв по бюджету наступает раньше минимума в три чанка.
+    let long = vec![
+        kb_chunk(1, 1.0, Some(0.9), 2000),
+        kb_chunk(2, 1.0, Some(0.9), 2000),
+        kb_chunk(3, 1.0, Some(0.9), 2000),
+    ];
+    let kept = select_chunks_in_budget(long, 3_620);
+    let kept_ids: Vec<i64> = kept.iter().map(|r| r.id).collect();
+    assert_eq!(kept_ids, [1, 2]);
+
+    assert!(select_chunks_in_budget(Vec::new(), 16_384).is_empty());
+}
+
+#[test]
+fn initial_stage_chooses_prefill_when_sidecar_loaded_else_load() {
+    match initial_stage(true) {
+        KbEvent::Stage { phase, pct, .. } => {
+            assert_eq!(phase, "prefill");
+            assert_eq!(pct, Some(5));
+        }
+        _ => panic!("ожидалось событие Stage"),
+    }
+    match initial_stage(false) {
+        KbEvent::Stage { phase, pct, .. } => {
+            assert_eq!(phase, "load");
+            assert_eq!(pct, None);
+        }
+        _ => panic!("ожидалось событие Stage"),
+    }
 }

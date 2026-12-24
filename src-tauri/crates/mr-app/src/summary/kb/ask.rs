@@ -1,6 +1,8 @@
+use std::path::PathBuf;
+
 use mr_summarize::qa::{build_kb_qa_prompt, extract_citations, strip_citation_markers, KbChunkRef};
 
-use super::super::backend::GenerateRequest;
+use super::super::backend::{CancelToken, GenerateRequest};
 use super::super::config;
 use super::super::ensure_enabled;
 use super::super::qa::{acquire_qa_slot, resolve_qa_model, QaBackend};
@@ -8,7 +10,7 @@ use super::super::sidecar;
 use super::super::stream;
 use super::super::ApiError;
 use super::search::search_inner;
-use super::{KbEvent, KbSearchInput, PreparedKbAsk};
+use super::{KbEvent, KbSearchInput, KbSearchResponse, KbSearchResult, PreparedKbAsk};
 
 pub fn prepare_ask(input: KbSearchInput, recording: bool) -> Result<PreparedKbAsk, ApiError> {
     ensure_enabled()?;
@@ -53,17 +55,7 @@ pub fn stream_ask(prepared: PreparedKbAsk, mut send: impl FnMut(KbEvent) -> bool
         return;
     }
 
-    // Не запускаем фоновую доиндексацию ONNX, пока слот генерации держит llama-server.
-    let search_res = match search_inner(
-        &KbSearchInput {
-            query: prepared.query.clone(),
-            strategy: prepared.strategy.clone(),
-            speaker: prepared.speaker.clone(),
-            date_from: prepared.date_from.clone(),
-            limit: prepared.limit,
-        },
-        false,
-    ) {
+    let search_res = match retrieve_chunks(&prepared) {
         Ok(res) => res,
         Err(err) => {
             let _ = send(KbEvent::Error {
@@ -83,15 +75,9 @@ pub fn stream_ask(prepared: PreparedKbAsk, mut send: impl FnMut(KbEvent) -> bool
     }
 
     if search_res.results.is_empty() {
-        let _ = send(KbEvent::Meta {
-            strategy_used: search_res.strategy_used.clone(),
-            vectors_ready: search_res.vectors_ready,
-            chunks: Vec::new(),
-        });
-        let _ = send(KbEvent::Done {
-            text: "В архиве встреч не найдено релевантных фрагментов по этому запросу.".to_string(),
-            cited_chunks: Vec::new(),
-        });
+        let (meta, done) = empty_archive_events(&search_res);
+        let _ = send(meta);
+        let _ = send(done);
         return;
     }
 
@@ -106,17 +92,77 @@ pub fn stream_ask(prepared: PreparedKbAsk, mut send: impl FnMut(KbEvent) -> bool
         }
     };
     let n_ctx = backend.effective_n_ctx(config::context_tokens());
+    let used_results = select_chunks_in_budget(search_res.results, n_ctx);
 
-    // Динамический отбор: берём до 24 фрагментов в пределах бюджета n_ctx,
-    // отсекая слабый хвост по оценке реранкера и относительному скору (минимум 3 оставляем).
+    if !send(KbEvent::Meta {
+        strategy_used: search_res.strategy_used.clone(),
+        vectors_ready: search_res.vectors_ready,
+        chunks: used_results.clone(),
+    }) {
+        prepared.cancel.cancel();
+        return;
+    }
+
+    let (system, prompt) = build_kb_prompt(&prepared.query, &used_results);
+    let sidecar_loaded =
+        sidecar::loaded_model_sha().as_deref() == Some(prepared.model_sha.as_str());
+    if !send(initial_stage(sidecar_loaded)) {
+        prepared.cancel.cancel();
+        return;
+    }
+
+    let req = build_generate_request(prepared.model_path, system, prompt, n_ctx, prepared.threads);
+    stream_generation(
+        &mut backend,
+        &req,
+        &prepared.cancel,
+        used_results.len(),
+        &mut send,
+    );
+}
+
+fn retrieve_chunks(prepared: &PreparedKbAsk) -> Result<KbSearchResponse, ApiError> {
+    // Не запускаем фоновую доиндексацию ONNX, пока слот генерации держит llama-server.
+    search_inner(
+        &KbSearchInput {
+            query: prepared.query.clone(),
+            strategy: prepared.strategy.clone(),
+            speaker: prepared.speaker.clone(),
+            date_from: prepared.date_from.clone(),
+            limit: prepared.limit,
+        },
+        false,
+    )
+}
+
+fn empty_archive_events(search_res: &KbSearchResponse) -> (KbEvent, KbEvent) {
+    (
+        KbEvent::Meta {
+            strategy_used: search_res.strategy_used.clone(),
+            vectors_ready: search_res.vectors_ready,
+            chunks: Vec::new(),
+        },
+        KbEvent::Done {
+            text: "В архиве встреч не найдено релевантных фрагментов по этому запросу.".to_string(),
+            cited_chunks: Vec::new(),
+        },
+    )
+}
+
+/// Динамический отбор: берём до 24 фрагментов в пределах бюджета n_ctx,
+/// отсекая слабый хвост по оценке реранкера и относительному скору (минимум 3 оставляем).
+pub(super) fn select_chunks_in_budget(
+    results: Vec<KbSearchResult>,
+    n_ctx: u32,
+) -> Vec<KbSearchResult> {
     let char_budget = (n_ctx.saturating_sub(1400) as usize)
         .saturating_mul(2)
         .max(4_000);
-    let best_score = search_res.results.first().map(|r| r.score).unwrap_or(0.0);
+    let best_score = results.first().map(|r| r.score).unwrap_or(0.0);
     let min_score = best_score * 0.55;
     let mut used_chars = 0usize;
-    let mut used_results = Vec::with_capacity(search_res.results.len());
-    for (idx, r) in search_res.results.into_iter().enumerate() {
+    let mut used_results = Vec::with_capacity(results.len());
+    for (idx, r) in results.into_iter().enumerate() {
         if idx >= 3 {
             let rr_ok = r.rerank_score.is_none_or(|rr| rr >= 0.45);
             if !rr_ok || r.score < min_score {
@@ -130,17 +176,11 @@ pub fn stream_ask(prepared: PreparedKbAsk, mut send: impl FnMut(KbEvent) -> bool
         used_chars += chunk_chars;
         used_results.push(r);
     }
+    used_results
+}
 
-    if !send(KbEvent::Meta {
-        strategy_used: search_res.strategy_used.clone(),
-        vectors_ready: search_res.vectors_ready,
-        chunks: used_results.clone(),
-    }) {
-        prepared.cancel.cancel();
-        return;
-    }
-
-    let refs: Vec<KbChunkRef> = used_results
+fn build_kb_prompt(query: &str, chunks: &[KbSearchResult]) -> (String, String) {
+    let refs: Vec<KbChunkRef> = chunks
         .iter()
         .enumerate()
         .map(|(i, r)| KbChunkRef {
@@ -152,11 +192,11 @@ pub fn stream_ask(prepared: PreparedKbAsk, mut send: impl FnMut(KbEvent) -> bool
             text: r.text.clone(),
         })
         .collect();
-    let (system, prompt) = build_kb_qa_prompt(&prepared.query, &refs);
+    build_kb_qa_prompt(query, &refs)
+}
 
-    let sidecar_loaded =
-        sidecar::loaded_model_sha().as_deref() == Some(prepared.model_sha.as_str());
-    let init_stage = if sidecar_loaded {
+pub(super) fn initial_stage(sidecar_loaded: bool) -> KbEvent {
+    if sidecar_loaded {
         KbEvent::Stage {
             phase: "prefill",
             pct: Some(5),
@@ -168,14 +208,18 @@ pub fn stream_ask(prepared: PreparedKbAsk, mut send: impl FnMut(KbEvent) -> bool
             pct: None,
             label: "Загружаю локальную модель…".to_string(),
         }
-    };
-    if !send(init_stage) {
-        prepared.cancel.cancel();
-        return;
     }
+}
 
-    let req = GenerateRequest {
-        model_path: prepared.model_path,
+fn build_generate_request(
+    model_path: PathBuf,
+    system: String,
+    prompt: String,
+    n_ctx: u32,
+    threads: u32,
+) -> GenerateRequest {
+    GenerateRequest {
+        model_path,
         system,
         prompt,
         max_tokens: 512,
@@ -185,11 +229,19 @@ pub fn stream_ask(prepared: PreparedKbAsk, mut send: impl FnMut(KbEvent) -> bool
         presence_penalty: Some(0.4),
         seed: 42,
         n_ctx,
-        threads: prepared.threads,
+        threads,
         stop: vec!["<|im_end|>".to_string(), "<end_of_turn>".to_string()],
         grammar: None,
-    };
+    }
+}
 
+fn stream_generation(
+    backend: &mut QaBackend,
+    req: &GenerateRequest,
+    cancel: &CancelToken,
+    total_chunks: usize,
+    send: &mut impl FnMut(KbEvent) -> bool,
+) {
     let mut on_event = |ev: stream::StreamEvent| match ev {
         stream::StreamEvent::Stage { pct, label } => send(KbEvent::Stage {
             phase: "prefill",
@@ -199,8 +251,8 @@ pub fn stream_ask(prepared: PreparedKbAsk, mut send: impl FnMut(KbEvent) -> bool
         stream::StreamEvent::Delta(text) => send(KbEvent::Delta(text)),
         stream::StreamEvent::Error { code, error } => send(KbEvent::Error { code, error }),
     };
-    if let Some(text) = stream::generate(&mut backend, &req, &prepared.cancel, &mut on_event) {
-        let cited_chunks: Vec<usize> = extract_citations(&text, used_results.len() + 1)
+    if let Some(text) = stream::generate(backend, req, cancel, &mut on_event) {
+        let cited_chunks: Vec<usize> = extract_citations(&text, total_chunks + 1)
             .into_iter()
             .filter(|&i| i >= 1)
             .collect();

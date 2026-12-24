@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 
 use mr_summarize::Transcript;
+use rusqlite::Connection;
 
 use super::super::backend::fake_mode;
 use super::super::pipeline::build_pair_scorer;
@@ -53,88 +54,146 @@ pub(super) fn search_inner(
     schedule_backfill: bool,
 ) -> Result<KbSearchResponse, ApiError> {
     if input.query.trim().is_empty() {
-        let conn = open_db().ok();
-        let total_chunks: i64 = conn
-            .as_ref()
-            .and_then(|c| {
-                c.query_row("SELECT COUNT(*) FROM chunks", [], |r| r.get(0))
-                    .ok()
-            })
-            .unwrap_or(0);
-        let vectors_count: i64 = conn
-            .as_ref()
-            .and_then(|c| {
-                c.query_row(
-                    "SELECT COUNT(*) FROM chunks WHERE embedding IS NOT NULL",
-                    [],
-                    |r| r.get(0),
-                )
+        return empty_query_response(input);
+    }
+    let mut env = SearchEnv::prepare(input, schedule_backfill)?;
+    let (speaker_filter, date_from) = normalized_filters(input);
+    let spk_ref = speaker_filter.as_deref();
+    let date_from_ref = date_from.as_deref();
+    let mut results = strategy_candidates(
+        &env.conn,
+        &input.query,
+        spk_ref,
+        date_from_ref,
+        env.total_chunks,
+        &mut env.strategy_used,
+    )?;
+    results.truncate(48);
+    rerank_results(&mut results, &input.query, &input.strategy);
+    let limit = input.limit.clamp(1, 30);
+    results = diversify_by_meeting(results, limit, 2);
+    refine_matched_turns(&mut results, &input.query, spk_ref);
+
+    Ok(KbSearchResponse {
+        strategy_used: env.strategy_used,
+        vectors_ready: env.vectors_ready,
+        total_chunks: env.total_chunks,
+        results,
+    })
+}
+
+fn empty_query_response(input: &KbSearchInput) -> Result<KbSearchResponse, ApiError> {
+    let conn = open_db().ok();
+    let total_chunks: i64 = conn
+        .as_ref()
+        .and_then(|c| {
+            c.query_row("SELECT COUNT(*) FROM chunks", [], |r| r.get(0))
                 .ok()
-            })
+        })
+        .unwrap_or(0);
+    let vectors_count: i64 = conn
+        .as_ref()
+        .and_then(|c| {
+            c.query_row(
+                "SELECT COUNT(*) FROM chunks WHERE embedding IS NOT NULL",
+                [],
+                |r| r.get(0),
+            )
+            .ok()
+        })
+        .unwrap_or(0);
+    let vectors_ready = vectors_count > 0 && KbEmbedder::is_available();
+    let strategy_used = match input.strategy.as_str() {
+        "vector" | "hybrid" if vectors_ready => input.strategy.as_str(),
+        _ => "bm25",
+    };
+    Ok(KbSearchResponse {
+        strategy_used: strategy_used.to_string(),
+        vectors_ready,
+        total_chunks: total_chunks.max(0) as usize,
+        results: Vec::new(),
+    })
+}
+
+struct SearchEnv {
+    conn: Connection,
+    total_chunks: usize,
+    vectors_ready: bool,
+    strategy_used: String,
+}
+
+impl SearchEnv {
+    fn prepare(input: &KbSearchInput, schedule_backfill: bool) -> Result<Self, ApiError> {
+        let mut conn = open_db()?;
+        let (_, total_chunks, changed) = sync_index_with_conn(&mut conn, false, false, false)?;
+        if schedule_backfill
+            && KbEmbedder::is_available()
+            && (changed || needs_embedding_backfill(&conn))
+        {
+            schedule_embedding_backfill();
+        }
+        let vectors_count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM chunks WHERE embedding IS NOT NULL",
+                [],
+                |r| r.get(0),
+            )
             .unwrap_or(0);
         let vectors_ready = vectors_count > 0 && KbEmbedder::is_available();
         let strategy_used = match input.strategy.as_str() {
-            "vector" | "hybrid" if vectors_ready => input.strategy.as_str(),
+            "bm25" => "bm25",
+            "vector" if vectors_ready => "vector",
+            "hybrid" if vectors_ready => "hybrid",
             _ => "bm25",
-        };
-        return Ok(KbSearchResponse {
-            strategy_used: strategy_used.to_string(),
+        }
+        .to_string();
+        Ok(Self {
+            conn,
+            total_chunks,
             vectors_ready,
-            total_chunks: total_chunks.max(0) as usize,
-            results: Vec::new(),
-        });
+            strategy_used,
+        })
     }
-    let mut conn = open_db()?;
-    let (_, total_chunks, changed) = sync_index_with_conn(&mut conn, false, false, false)?;
-    if schedule_backfill
-        && KbEmbedder::is_available()
-        && (changed || needs_embedding_backfill(&conn))
-    {
-        schedule_embedding_backfill();
-    }
-    let vectors_count: i64 = conn
-        .query_row(
-            "SELECT COUNT(*) FROM chunks WHERE embedding IS NOT NULL",
-            [],
-            |r| r.get(0),
-        )
-        .unwrap_or(0);
-    let vectors_ready = vectors_count > 0 && KbEmbedder::is_available();
-    let mut strategy_used = match input.strategy.as_str() {
-        "bm25" => "bm25",
-        "vector" if vectors_ready => "vector",
-        "hybrid" if vectors_ready => "hybrid",
-        _ => "bm25",
-    }
-    .to_string();
+}
 
+fn normalized_filters(input: &KbSearchInput) -> (Option<String>, Option<String>) {
     let speaker_filter = input
         .speaker
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_lowercase);
-    let spk_ref = speaker_filter.as_deref();
     let date_from_ref = input
         .date_from
         .as_deref()
         .map(str::trim)
-        .filter(|s| !s.is_empty());
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    (speaker_filter, date_from_ref)
+}
 
-    let mut results = match strategy_used.as_str() {
-        "vector" => match embed_query(&input.query) {
-            Some(qv) => query_vector(&conn, &qv, spk_ref, date_from_ref)?,
+fn strategy_candidates(
+    conn: &Connection,
+    query: &str,
+    spk_ref: Option<&str>,
+    date_from_ref: Option<&str>,
+    total_chunks: usize,
+    strategy_used: &mut String,
+) -> Result<Vec<KbSearchResult>, ApiError> {
+    let results = match strategy_used.as_str() {
+        "vector" => match embed_query(query) {
+            Some(qv) => query_vector(conn, &qv, spk_ref, date_from_ref)?,
             None => {
-                strategy_used = "bm25".to_string();
-                query_bm25(&conn, &input.query, spk_ref, date_from_ref, total_chunks)?
+                *strategy_used = "bm25".to_string();
+                query_bm25(conn, query, spk_ref, date_from_ref, total_chunks)?
             }
         },
         "hybrid" => {
-            let bm25_res = query_bm25(&conn, &input.query, spk_ref, date_from_ref, total_chunks)?;
-            let vec_res = match embed_query(&input.query) {
-                Some(qv) => query_vector(&conn, &qv, spk_ref, date_from_ref)?,
+            let bm25_res = query_bm25(conn, query, spk_ref, date_from_ref, total_chunks)?;
+            let vec_res = match embed_query(query) {
+                Some(qv) => query_vector(conn, &qv, spk_ref, date_from_ref)?,
                 None => {
-                    strategy_used = "bm25".to_string();
+                    *strategy_used = "bm25".to_string();
                     Vec::new()
                 }
             };
@@ -166,17 +225,17 @@ pub(super) fn search_inner(
                 combined
             }
         }
-        _ => query_bm25(&conn, &input.query, spk_ref, date_from_ref, total_chunks)?,
+        _ => query_bm25(conn, query, spk_ref, date_from_ref, total_chunks)?,
     };
-    results.truncate(48);
+    Ok(results)
+}
 
-    if input.strategy != "bm25" && fake_mode().is_none() && !results.is_empty() {
+fn rerank_results(results: &mut [KbSearchResult], query: &str, requested_strategy: &str) {
+    if requested_strategy != "bm25" && fake_mode().is_none() && !results.is_empty() {
         let mut scorer = build_pair_scorer("sidecar");
         if scorer.is_neural() {
-            let pairs: Vec<(&str, &str)> = results
-                .iter()
-                .map(|r| (input.query.as_str(), r.text.as_str()))
-                .collect();
+            let pairs: Vec<(&str, &str)> =
+                results.iter().map(|r| (query, r.text.as_str())).collect();
             if let Ok(scores) = scorer.score_pairs(&pairs) {
                 if scores.len() == results.len() {
                     let min_s = scores.iter().copied().fold(f32::INFINITY, f32::min);
@@ -196,17 +255,6 @@ pub(super) fn search_inner(
             }
         }
     }
-
-    let limit = input.limit.clamp(1, 30);
-    results = diversify_by_meeting(results, limit, 2);
-    refine_matched_turns(&mut results, &input.query, spk_ref);
-
-    Ok(KbSearchResponse {
-        strategy_used,
-        vectors_ready,
-        total_chunks,
-        results,
-    })
 }
 
 /// Уточняет конкретную реплику внутри диалогового окна (`turn_start..=turn_end`),
