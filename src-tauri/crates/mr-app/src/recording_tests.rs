@@ -3,6 +3,7 @@ use super::*;
 use std::time::Duration;
 
 use super::finalize::{finalize_tracks, recover_after_finalize_failure};
+use crate::tests::TempDataDir;
 
 #[test]
 fn unique_media_path_covers_free_suffixes_extensionless_and_fallback() {
@@ -109,4 +110,168 @@ fn finalize_read_error_preserves_raw_files_and_recovers_immediately() {
     let broken_dir = dir.join("broken_only");
     std::fs::create_dir_all(broken_dir.join(".broken.mic.f32")).unwrap();
     assert_eq!(recover_interrupted(&broken_dir, Duration::ZERO), 0);
+}
+
+fn sorted_names(dir: &Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().to_string())
+        .collect();
+    names.sort();
+    names
+}
+
+#[test]
+fn stop_without_capture_renames_wav_by_interval_and_resets_state() {
+    let (_env, save) = TempDataDir::new("rec-stop").with_save_dir("Recordings");
+    let started = now_secs().saturating_sub(100);
+    let wav = save.join(recording_name(started, None));
+    mr_audio::write_mono_wav(&wav, &[0.25, -0.25], 16000).unwrap();
+    let bytes_before = std::fs::read(&wav).unwrap();
+    let mut st = RecordingState {
+        is_recording: true,
+        start_time: started,
+        current_file: Some(wav.to_string_lossy().to_string()),
+        mode: "mix".to_string(),
+        session_id: Some("sess-1".to_string()),
+        ..RecordingState::default()
+    };
+
+    let s = stop_recording_inner(&mut st, false);
+
+    assert_eq!(s["ok"].as_bool(), Some(true));
+    assert_eq!(s["is_video"].as_bool(), Some(false));
+    assert_eq!(s["mic_missing"].as_bool(), Some(false));
+    let elapsed = s["elapsed_sec"].as_u64().unwrap();
+    assert!(elapsed >= 100, "elapsed_sec={elapsed}");
+    let final_name = recording_name(started, Some(started + elapsed));
+    assert_eq!(s["filename"].as_str(), Some(final_name.as_str()));
+    let final_path = save.join(&final_name);
+    assert_eq!(
+        s["file"].as_str(),
+        Some(final_path.to_string_lossy().as_ref())
+    );
+    let mut keys: Vec<&str> = s.as_object().unwrap().keys().map(String::as_str).collect();
+    keys.sort_unstable();
+    assert_eq!(
+        keys,
+        [
+            "elapsed_sec",
+            "file",
+            "filename",
+            "is_video",
+            "mic_missing",
+            "ok"
+        ],
+        "без захвата в ответе нет пиков тишины"
+    );
+    assert!(!st.is_recording);
+    assert_eq!(st.session_id, None);
+    assert_eq!(
+        st.current_file.as_deref(),
+        Some(final_path.to_string_lossy().as_ref())
+    );
+    assert!(!wav.exists(), "стартовый файл переименован");
+    assert_eq!(std::fs::read(&final_path).unwrap(), bytes_before);
+}
+
+#[test]
+fn stop_with_active_checkpoint_keeps_wav_readable() {
+    let (_env, save) = TempDataDir::new("rec-stop-checkpoint").with_save_dir("Recordings");
+    let started = now_secs().saturating_sub(60);
+    let wav = save.join(recording_name(started, None));
+    let mic_raw = save.join(".checkpoint-source.mic.f32");
+    let checkpoint = super::checkpoint::WavCheckpoint::start(&wav, mic_raw, None, true).unwrap();
+    let mut st = RecordingState {
+        is_recording: true,
+        start_time: started,
+        current_file: Some(wav.to_string_lossy().to_string()),
+        mode: "mix".to_string(),
+        checkpoint: Some(checkpoint),
+        session_id: Some("sess-2".to_string()),
+        ..RecordingState::default()
+    };
+
+    let s = stop_recording_inner(&mut st, true);
+
+    assert_eq!(s["ok"].as_bool(), Some(true));
+    let elapsed = s["elapsed_sec"].as_u64().unwrap();
+    let final_path = save.join(recording_name(started, Some(started + elapsed)));
+    let reader = hound::WavReader::open(&final_path).unwrap();
+    assert_eq!(reader.spec().sample_rate, 16000);
+    assert_eq!(reader.spec().channels, 1);
+}
+
+#[test]
+fn stop_without_active_recording_is_rejected() {
+    let (_env, _) = TempDataDir::new("rec-stop-idle").with_save_dir("Recordings");
+    let mut st = RecordingState::default();
+
+    let s = stop_recording_inner(&mut st, false);
+
+    assert_eq!(s["ok"].as_bool(), Some(false));
+    assert_eq!(s["error"].as_str(), Some("Запись не активна"));
+    assert!(!st.is_recording);
+    assert_eq!(st.session_id, None);
+    assert_eq!(st.current_file, None);
+}
+
+#[test]
+fn fake_second_start_is_rejected_and_keeps_first_recording() {
+    let (mut env, save) = TempDataDir::new("rec-double-start").with_save_dir("Recordings");
+    env.set_var("MR_FAKE_CAPTURE", "1");
+    let mut st = RecordingState::default();
+
+    let first = start_recording_inner(&mut st, "mix", false);
+
+    assert_eq!(first["ok"].as_bool(), Some(true));
+    assert!(st.is_recording);
+    assert_eq!(st.mode, "mix");
+    let file = st.current_file.clone().unwrap();
+    assert_eq!(first["file"].as_str(), Some(file.as_str()));
+    assert!(first["filename"].as_str().is_some());
+    let bytes = std::fs::read(&file).unwrap();
+    let entries_before = sorted_names(&save);
+    let (session_before, started_before, mode_before) =
+        (st.session_id.clone(), st.start_time, st.mode.clone());
+
+    let second = start_recording_inner(&mut st, "mix", false);
+
+    assert_eq!(second["ok"].as_bool(), Some(false));
+    assert_eq!(second["error"].as_str(), Some("Запись уже идёт"));
+    assert!(st.is_recording);
+    assert_eq!(st.session_id, session_before);
+    assert_eq!(st.current_file.as_deref(), Some(file.as_str()));
+    assert_eq!(st.start_time, started_before);
+    assert_eq!(st.mode, mode_before);
+    assert!(st.warnings.is_empty());
+    assert_eq!(sorted_names(&save), entries_before);
+    assert_eq!(std::fs::read(&file).unwrap(), bytes);
+}
+
+#[test]
+fn fake_start_into_unusable_save_dir_still_reports_ok() {
+    let mut env = TempDataDir::new("rec-broken-save");
+    let blocker = env.path().join("blocker");
+    std::fs::write(&blocker, b"").unwrap();
+    std::fs::write(
+        env.path().join("config.json"),
+        serde_json::to_vec(&serde_json::json!({"save_dir": blocker})).unwrap(),
+    )
+    .unwrap();
+    env.set_var("MR_FAKE_CAPTURE", "1");
+    let mut st = RecordingState::default();
+
+    let r = start_recording_inner(&mut st, "mix", false);
+
+    assert_eq!(
+        r["ok"].as_bool(),
+        Some(true),
+        "фейк-старт не проверяет запись файла"
+    );
+    assert!(st.is_recording);
+    assert_eq!(st.mode, "mix");
+    let reported = r["file"].as_str().unwrap();
+    assert!(!Path::new(reported).exists(), "файл записи не создан");
+    assert!(blocker.is_file() && blocker.metadata().unwrap().len() == 0);
 }
