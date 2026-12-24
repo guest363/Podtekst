@@ -28,6 +28,15 @@ static INSTALL_SLOT: Mutex<()> = Mutex::new(());
 #[cfg(test)]
 pub(crate) static INSTALL_TEST_LOCK: Mutex<()> = Mutex::new(());
 
+/// Забытый лок проявился бы как случайный WouldBlock в параллельном прогоне;
+/// паника делает нарушение детерминированным и сразу называет виновника.
+#[cfg(test)]
+fn assert_install_test_lock_held() {
+    if INSTALL_TEST_LOCK.try_lock().is_ok() {
+        panic!("тест зовёт установку модели без INSTALL_TEST_LOCK");
+    }
+}
+
 /// Межпроцессный замок установки на файле: ОС снимает его сама при падении,
 /// поэтому второй экземпляр приложения не должен «восстанавливать» чужой staging.
 pub(crate) struct InstallLock {
@@ -49,6 +58,8 @@ fn lock_install(root: &Path) -> Option<InstallLock> {
 }
 
 fn begin_install(root: &Path) -> Result<(std::sync::MutexGuard<'static, ()>, InstallLock)> {
+    #[cfg(test)]
+    assert_install_test_lock_held();
     let slot = match INSTALL_SLOT.try_lock() {
         Ok(guard) => guard,
         Err(std::sync::TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
@@ -186,6 +197,8 @@ pub(crate) fn ensure_recovered(root: &Path) {
     let Some(_lock) = lock_install(root) else {
         return;
     };
+    #[cfg(test)]
+    assert_install_test_lock_held();
     let _slot = match INSTALL_SLOT.try_lock() {
         Ok(guard) => guard,
         Err(std::sync::TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
@@ -214,6 +227,8 @@ pub(crate) fn migrate_renamed(root: &Path, manifest: &ModelsManifest) {
     let Some(_install) = lock_install(root) else {
         return;
     };
+    #[cfg(test)]
+    assert_install_test_lock_held();
     let Ok(_slot) = INSTALL_SLOT.try_lock() else {
         return;
     };

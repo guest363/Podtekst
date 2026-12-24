@@ -365,6 +365,11 @@ mod tests {
 
     #[test]
     fn embedder_kind_validates_and_reports_status() {
+        // get_models_status доходит до глобального слота установки: без лока
+        // встреча с параллельным тестом даёт случайный WouldBlock.
+        let _lock = crate::install::INSTALL_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let mut emb = entry();
         emb.id = "kb-frida-int8".to_string();
         emb.kind = "embedder".to_string();
