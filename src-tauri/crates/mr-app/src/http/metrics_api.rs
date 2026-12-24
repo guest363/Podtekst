@@ -253,6 +253,26 @@ fn cache() -> &'static Mutex<LruCache<String, Metrics>> {
     })
 }
 
+pub(super) fn dispatch(
+    request: tiny_http::Request,
+    method: &tiny_http::Method,
+    path: &str,
+    query: &str,
+) {
+    match (method, path) {
+        (tiny_http::Method::Get, "/api/transcript/metrics") => {
+            serve_metrics(request, query);
+        }
+        (tiny_http::Method::Delete, "/api/metrics/baseline") => {
+            serve_reset_baseline(request);
+        }
+        _ => {
+            let resp = tiny_http::Response::from_string("Not Found").with_status_code(404);
+            let _ = request.respond(resp);
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

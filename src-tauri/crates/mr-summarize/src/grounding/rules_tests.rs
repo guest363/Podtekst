@@ -1,5 +1,7 @@
 use super::*;
 
+use crate::text::Utterance;
+
 fn numbers_supported(item: &str, source: &str) -> bool {
     numbers_supported_with_speakers(item, source, &[])
 }

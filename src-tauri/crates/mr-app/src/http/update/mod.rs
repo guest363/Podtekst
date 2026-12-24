@@ -35,8 +35,11 @@ use std::time::{Duration, Instant};
 use serde_json::{json, Value};
 
 use super::json_response;
+use super::{query_param, read_body_to_json};
+use crate::recording::RecordingState;
 use crate::version::version_is_newer;
 use source::fetch_latest;
+use std::sync::Arc;
 
 const CACHE_TTL: Duration = Duration::from_secs(3600);
 
@@ -306,6 +309,45 @@ pub(crate) fn available_for_status() -> bool {
 #[cfg(feature = "tauri-ui")]
 pub(crate) fn set_app(app: tauri::AppHandle) {
     self_update::set_app(app);
+}
+
+pub(super) fn dispatch(
+    mut request: tiny_http::Request,
+    method: &tiny_http::Method,
+    path: &str,
+    query: &str,
+    state: &Arc<Mutex<RecordingState>>,
+) {
+    match (method, path) {
+        (tiny_http::Method::Get, "/api/update/state") => {
+            handle_update_state(request);
+        }
+        (tiny_http::Method::Get, "/api/update/check") => {
+            handle_update_check(request, query_param(query, "force").as_deref() == Some("1"));
+        }
+        (tiny_http::Method::Post, "/api/update/apply") => {
+            let busy = {
+                let st = crate::recording::effective_state(state);
+                st.is_recording || crate::recording::is_lifecycle_in_flight()
+            };
+            #[cfg(feature = "onnx")]
+            let busy = busy || crate::transcribe::is_transcribe_running();
+            // Старый UI мог прислать тело: вычитываем, чтобы соединение не зависло.
+            let _ = read_body_to_json(&mut request);
+            handle_update_apply(request, busy);
+        }
+        (tiny_http::Method::Post, "/api/update/skip") => {
+            let body = read_body_to_json(&mut request);
+            handle_update_skip(request, &body);
+        }
+        (tiny_http::Method::Get, "/api/update/progress") => {
+            handle_update_progress(request);
+        }
+        _ => {
+            let resp = tiny_http::Response::from_string("Not Found").with_status_code(404);
+            let _ = request.respond(resp);
+        }
+    }
 }
 
 #[cfg(test)]
