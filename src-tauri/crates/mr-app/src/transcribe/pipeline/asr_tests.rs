@@ -1,13 +1,16 @@
 use std::borrow::Cow;
+use std::cell::RefCell;
+
+use crate::TranscribeOptions;
 
 use mr_ml::dictionary::Dictionary;
 
 use super::far_field::{
     is_gigaam_quiet_latin_hallucination, needs_far_field_rescue, substantive_word_count,
 };
-use super::finish::apply_dictionary;
-use super::run::{parse_bool_flag, whisper_hotword_prompt};
-use super::segment::normalize_asr_chunk;
+use super::finish::{apply_dictionary, normalize_and_log_loop, report_progress, ChannelSink};
+use super::run::{parse_bool_flag, rnnt_infer_error, whisper_hotword_prompt, whisper_infer_error};
+use super::segment::{normalize_asr_chunk, SegmentPrep};
 
 #[test]
 fn dictionary_is_skipped_after_ctc_and_applied_otherwise() {
@@ -144,4 +147,82 @@ fn bool_flag_parses_valid_tokens_and_rejects_unknown() {
     for raw in ["", "  ", "yes", "no", "2", "maybe"] {
         assert_eq!(parse_bool_flag(raw), None, "{raw}");
     }
+}
+
+#[test]
+fn normalize_stage_collapses_text_and_flags_loop() {
+    let raw = [0.0f32; 8];
+    let prep = SegmentPrep {
+        seg_index: 4,
+        ch: 1,
+        label: "спикер",
+        a: 1.0,
+        b: 2.0,
+        raw_chunk: &raw,
+        chunk_buf: Cow::Borrowed(&raw),
+        rms_raw: 0.01,
+        rms: 0.01,
+        vad_speech_sec: 0.0,
+        mel: None,
+        mel_frames: 0,
+        gigaam_is_v4: true,
+        blank_penalty: 0.0,
+    };
+    let (text, looped) = normalize_and_log_loop(&prep, "  раз   два   три ".to_string());
+    assert_eq!(text, "раз два три");
+    assert!(!looped);
+    let (text, looped) = normalize_and_log_loop(&prep, "а а а а а а а а а а".to_string());
+    assert_eq!(text, "а а а а а а а а а а");
+    assert!(looped);
+    let (text, looped) = normalize_and_log_loop(&prep, "   ".to_string());
+    assert!(text.is_empty());
+    assert!(!looped);
+}
+
+#[test]
+fn progress_counts_done_segments_and_emits_event() {
+    let events = RefCell::new(Vec::<(u8, String)>::new());
+    let on_event = |pct: u8, message: &str| events.borrow_mut().push((pct, message.to_string()));
+    let mut seg_index = 0usize;
+    let mut done_segs = 0usize;
+    let mut ctc_used_any = false;
+    let mut dictionary_utts = 0usize;
+    let mut dictionary_words = 0usize;
+    let opts = TranscribeOptions::default();
+    let dictionary = Dictionary::new(&[]);
+    let mut sink = ChannelSink {
+        utts: vec![],
+        opts: &opts,
+        dictionary: &dictionary,
+        use_gigaam: true,
+        total_segs: 2,
+        seg_index: &mut seg_index,
+        done_segs: &mut done_segs,
+        ctc_used_any: &mut ctc_used_any,
+        dictionary_utts: &mut dictionary_utts,
+        dictionary_words: &mut dictionary_words,
+        on_event: &on_event,
+    };
+    let (tokens, blank_ratio) = report_progress(&mut sink, None);
+    assert_eq!(tokens, 0);
+    assert_eq!(blank_ratio, 0.0);
+    assert_eq!(*sink.done_segs, 1);
+    assert_eq!(
+        *events.borrow(),
+        vec![(47, "Реплик распознано: 1 из 2".to_string())]
+    );
+    report_progress(&mut sink, None);
+    assert_eq!(
+        *events.borrow(),
+        vec![
+            (47, "Реплик распознано: 1 из 2".to_string()),
+            (80, "Реплик распознано: 2 из 2".to_string()),
+        ]
+    );
+}
+
+#[test]
+fn infer_error_messages_prefix_model_names() {
+    assert_eq!(rnnt_infer_error(5, 128, "сбой"), "GigaAM: сбой");
+    assert_eq!(whisper_infer_error(6, 256, "сбой"), "Whisper: сбой");
 }

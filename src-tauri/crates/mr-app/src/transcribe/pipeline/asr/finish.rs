@@ -10,30 +10,56 @@ use super::far_field::{
     is_gigaam_quiet_latin_hallucination, needs_far_field_rescue, rescue_far_field_segment,
 };
 use super::segment::SegmentPrep;
-#[allow(clippy::too_many_arguments)]
+
+pub(super) struct ChannelSink<'a> {
+    pub(super) utts: Vec<Utterance>,
+    pub(super) opts: &'a TranscribeOptions,
+    pub(super) dictionary: &'a Dictionary,
+    pub(super) use_gigaam: bool,
+    pub(super) total_segs: usize,
+    pub(super) seg_index: &'a mut usize,
+    pub(super) done_segs: &'a mut usize,
+    pub(super) ctc_used_any: &'a mut bool,
+    pub(super) dictionary_utts: &'a mut usize,
+    pub(super) dictionary_words: &'a mut usize,
+    pub(super) on_event: &'a dyn Fn(u8, &str),
+}
+
+pub(super) struct SegmentModels<'a> {
+    pub(super) gigaam: Option<&'a mut GigaAM>,
+    pub(super) ctc: Option<&'a mut GigaCTC>,
+}
+
+struct SegmentText {
+    final_text: String,
+    looped: bool,
+}
+
 pub(super) fn finish_segment(
+    sink: &mut ChannelSink<'_>,
     prep: &SegmentPrep<'_>,
     text: String,
     infer_ms: u64,
     decode_stats: Option<DecodeStats>,
-    mut precomputed_ctc: Option<Result<TimedCtcHypothesis, String>>,
-    gigaam_model: Option<&mut GigaAM>,
-    mut ctc_model: Option<&mut GigaCTC>,
-    use_gigaam: bool,
-    opts: &TranscribeOptions,
-    dictionary: &Dictionary,
-    total_segs: usize,
-    done_segs: &mut usize,
-    ctc_used_any: &mut bool,
-    dictionary_utts: &mut usize,
-    dictionary_words: &mut usize,
-    utts: &mut Vec<Utterance>,
-    on_event: &dyn Fn(u8, &str),
+    precomputed_ctc: Option<Result<TimedCtcHypothesis, String>>,
+    models: SegmentModels<'_>,
 ) {
+    let (text, looped) = normalize_and_log_loop(prep, text);
+    let mut seg = SegmentText {
+        final_text: text,
+        looped,
+    };
+    let (tokens, blank_ratio) = report_progress(sink, decode_stats);
+    let mut ctc = rescue_or_second_pass_ctc(sink, prep, precomputed_ctc, models, &mut seg);
+    filter_and_apply_dictionary(sink, prep, &mut seg, &mut ctc);
+    record_segment_utterance(sink, prep, seg, ctc, infer_ms, tokens, blank_ratio);
+}
+
+pub(super) fn normalize_and_log_loop(prep: &SegmentPrep<'_>, text: String) -> (String, bool) {
     let seg_index = prep.seg_index;
     let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
     let metrics = asr_loop_metrics(&text);
-    let mut looped = metrics_look_like_loop(metrics);
+    let looped = metrics_look_like_loop(metrics);
     if looped {
         log::warn!(
             target: "asr",
@@ -61,6 +87,13 @@ pub(super) fn finish_segment(
             "ev=asr.empty"
         );
     }
+    (text, looped)
+}
+
+pub(super) fn report_progress(
+    sink: &mut ChannelSink<'_>,
+    decode_stats: Option<DecodeStats>,
+) -> (usize, f64) {
     let (tokens, blank_ratio) = decode_stats
         .map(|stats| {
             (
@@ -73,34 +106,43 @@ pub(super) fn finish_segment(
             )
         })
         .unwrap_or((0, 0.0));
-    *done_segs += 1;
-    let done = *done_segs;
-    let pct = (15.0 + 65.0 * done as f64 / total_segs.max(1) as f64) as u8;
+    *sink.done_segs += 1;
+    let done = *sink.done_segs;
+    let pct = (15.0 + 65.0 * done as f64 / sink.total_segs.max(1) as f64) as u8;
     // Второй проход CTC идёт внутри того же счётчика сегментов,
     // поэтому прогресс его уже учитывает без отдельных стадий.
-    on_event(
+    (sink.on_event)(
         pct.min(80),
-        &format!("Реплик распознано: {done} из {total_segs}"),
+        &format!("Реплик распознано: {done} из {}", sink.total_segs),
     );
+    (tokens, blank_ratio)
+}
+
+fn rescue_or_second_pass_ctc(
+    sink: &mut ChannelSink<'_>,
+    prep: &SegmentPrep<'_>,
+    mut precomputed_ctc: Option<Result<TimedCtcHypothesis, String>>,
+    mut models: SegmentModels<'_>,
+    seg: &mut SegmentText,
+) -> CtcOutcome {
     let mut ctc = CtcOutcome::default();
-    let mut final_text = text;
-    let rescued_ctc = if use_gigaam
+    let rescued_ctc = if sink.use_gigaam
         && needs_far_field_rescue(
             prep.gigaam_is_v4,
             prep.rms_raw,
             prep.b - prep.a,
             prep.vad_speech_sec,
-            &final_text,
-            looped,
+            &seg.final_text,
+            seg.looped,
         ) {
         rescue_far_field_segment(
             prep,
-            &mut final_text,
-            &mut looped,
+            &mut seg.final_text,
+            &mut seg.looped,
             &mut precomputed_ctc,
-            gigaam_model,
-            ctc_model.as_deref_mut(),
-            opts,
+            models.gigaam,
+            models.ctc.as_deref_mut(),
+            sink.opts,
         )
     } else {
         None
@@ -108,67 +150,87 @@ pub(super) fn finish_segment(
 
     if let Some(outcome) = rescued_ctc {
         ctc = outcome;
-        *ctc_used_any |= ctc.used;
+        *sink.ctc_used_any |= ctc.used;
         drop(precomputed_ctc);
-    } else if !final_text.is_empty() && !looped {
+    } else if !seg.final_text.is_empty() && !seg.looped {
         // Зацикленный вывод жадного декодера на шуме — не речь.
-        if use_gigaam && opts.ctc_enabled {
+        if sink.use_gigaam && sink.opts.ctc_enabled {
             let ctc_result = match precomputed_ctc {
                 Some(res) => Some(res),
-                None => ctc_model.map(|model| {
+                None => models.ctc.map(|model| {
                     let _perf_ctc = perf::stage("asr_ctc");
                     run_ctc_mel(
                         model,
                         prep.mel.as_deref().unwrap_or(&[]),
                         prep.chunk_buf.as_ref(),
                         prep.gigaam_is_v4,
-                        &opts.hotwords,
+                        &sink.opts.hotwords,
                     )
                 }),
             };
             ctc = apply_ctc_result(
                 ctc_result,
-                &mut final_text,
+                &mut seg.final_text,
                 prep.a,
-                seg_index,
-                &opts.hotwords,
+                prep.seg_index,
+                &sink.opts.hotwords,
             );
-            *ctc_used_any |= ctc.used;
+            *sink.ctc_used_any |= ctc.used;
         }
     } else {
         drop(precomputed_ctc);
     }
+    ctc
+}
 
-    if !final_text.is_empty() && !looped {
+fn filter_and_apply_dictionary(
+    sink: &mut ChannelSink<'_>,
+    prep: &SegmentPrep<'_>,
+    seg: &mut SegmentText,
+    ctc: &mut CtcOutcome,
+) {
+    if !seg.final_text.is_empty() && !seg.looped {
         if is_gigaam_quiet_latin_hallucination(
             prep.gigaam_is_v4,
-            &opts.language,
+            &sink.opts.language,
             prep.rms_raw,
             ctc.used,
             ctc.conf_min,
-            &final_text,
+            &seg.final_text,
         ) {
             log::debug!(
                 target: "asr",
-                i = seg_index,
+                i = prep.seg_index,
                 reason = "quiet_latin_hallucination";
                 "ev=asr.empty"
             );
-            final_text.clear();
+            seg.final_text.clear();
             ctc.words.clear();
         }
-        if !final_text.is_empty() {
-            let replaced = apply_dictionary(dictionary, ctc.used, &mut final_text);
+        if !seg.final_text.is_empty() {
+            let replaced = apply_dictionary(sink.dictionary, ctc.used, &mut seg.final_text);
             if replaced > 0 {
-                *dictionary_utts += 1;
-                *dictionary_words += replaced;
+                *sink.dictionary_utts += 1;
+                *sink.dictionary_words += replaced;
             }
         }
     }
+}
+
+fn record_segment_utterance(
+    sink: &mut ChannelSink<'_>,
+    prep: &SegmentPrep<'_>,
+    seg: SegmentText,
+    ctc: CtcOutcome,
+    infer_ms: u64,
+    tokens: usize,
+    blank_ratio: f64,
+) {
+    let SegmentText { final_text, looped } = seg;
     // Калибровка диаризации: эмбеддинги шума без текста создают ложные кластеры дикторов.
     let words_count = final_text.split_whitespace().count();
     if !final_text.trim().is_empty() && !looped {
-        utts.push(Utterance {
+        sink.utts.push(Utterance {
             start: (prep.a * 100.0).round() / 100.0,
             end: (prep.b * 100.0).round() / 100.0,
             speaker: prep.label.to_string(),
@@ -181,26 +243,27 @@ pub(super) fn finish_segment(
         });
         log::debug!(
             target: "asr",
-            i = seg_index,
+            i = prep.seg_index,
             ch = prep.ch as i64,
             dur_ms = infer_ms,
             tokens = tokens,
             blank_ratio = blank_ratio,
-            chars = utts.last().map(|u| u.text.chars().count()).unwrap_or(0),
+            chars = sink.utts.last().map(|u| u.text.chars().count()).unwrap_or(0),
             words = words_count,
-            text_preview = utts
+            text_preview = sink
+                .utts
                 .last()
                 .map(|u| crate::logging::text_preview(&u.text))
                 .unwrap_or_default(),
             loop = looped;
             "ev=asr.seg.done"
         );
-        if let Some(utterance) = utts.last() {
+        if let Some(utterance) = sink.utts.last() {
             if cfg!(debug_assertions) && crate::logging::dump_enabled() {
                 crate::logging::append_artifact_jsonl(
                     "asr/segments.jsonl",
                     &serde_json::json!({
-                        "i": seg_index,
+                        "i": prep.seg_index,
                         "ch": prep.ch as i32,
                         "start_sec": utterance.start,
                         "end_sec": utterance.end,
@@ -222,7 +285,7 @@ pub(super) fn finish_segment(
             }
             log::trace!(
                 target: "asr",
-                i = seg_index,
+                i = prep.seg_index,
                 text = crate::logging::text_preview(&utterance.text);
                 "ev=asr.text"
             );
@@ -230,7 +293,7 @@ pub(super) fn finish_segment(
     } else {
         log::debug!(
             target: "asr",
-            i = seg_index,
+            i = prep.seg_index,
             ch = prep.ch as i64,
             dur_ms = infer_ms,
             tokens = tokens,

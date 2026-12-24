@@ -3,6 +3,7 @@ use mr_ml::onnx::rnnt::GigaAM;
 use mr_ml::onnx::whisper::Whisper;
 
 mod ctc;
+mod engines;
 mod far_field;
 mod finish;
 mod run;
