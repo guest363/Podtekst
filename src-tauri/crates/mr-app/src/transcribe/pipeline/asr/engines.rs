@@ -244,6 +244,7 @@ pub(super) fn transcribe_channel_whisper(
             } else {
                 first
             };
+            let text = clean_whisper_text(&text);
             let infer_ms = (cur_enc.enc_ms + dec_ms).round() as u64;
             finish_segment(
                 sink,
@@ -269,4 +270,85 @@ pub(super) fn transcribe_channel_whisper(
         }
     }
     Ok(())
+}
+
+const WHISPER_EXACT_HALLUCINATIONS: &[&str] = &[
+    "продолжение следует",
+    "субтитры создавал dimatorzok",
+    "субтитры сделал dimatorzok",
+    "субтитры подготовил",
+    "редактор субтитров",
+    "спасибо за просмотр",
+    "подписывайтесь на канал",
+    "ставьте лайки",
+    "thanks for watching",
+    "thank you for watching",
+    "please subscribe",
+    "subtitles by",
+    "amara.org",
+];
+
+fn normalize_whisper_phrase(text: &str) -> String {
+    text.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
+        .replace('ё', "е")
+        .trim_matches(|c: char| !c.is_alphanumeric())
+        .to_string()
+}
+
+fn split_sentences(text: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut start = 0usize;
+    for (idx, ch) in text.char_indices() {
+        if matches!(ch, '.' | '!' | '?' | '…') {
+            let end = idx + ch.len_utf8();
+            let part = text[start..end].trim();
+            if !part.is_empty() {
+                out.push(part);
+            }
+            start = end;
+        }
+    }
+    let tail = text[start..].trim();
+    if !tail.is_empty() {
+        out.push(tail);
+    }
+    out
+}
+
+pub(super) fn clean_whisper_text(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let sentences = split_sentences(trimmed);
+    let mut collapsed = Vec::with_capacity(sentences.len());
+    let mut i = 0usize;
+    while i < sentences.len() {
+        let key = normalize_whisper_phrase(sentences[i]);
+        let mut j = i + 1;
+        while !key.is_empty()
+            && j < sentences.len()
+            && normalize_whisper_phrase(sentences[j]) == key
+        {
+            j += 1;
+        }
+        let run = j - i;
+        let words = key.split_whitespace().count();
+        // Схлопываем явные повторы предложений Whisper, не трогая короткое двойное «Да. Да.».
+        if run >= 3 && (words >= 2 || run >= 4) {
+            collapsed.push(sentences[i]);
+        } else {
+            collapsed.extend_from_slice(&sentences[i..j]);
+        }
+        i = j;
+    }
+    let joined = collapsed.join(" ");
+    let whole = normalize_whisper_phrase(&joined);
+    if WHISPER_EXACT_HALLUCINATIONS.contains(&whole.as_str()) {
+        return String::new();
+    }
+    joined
 }

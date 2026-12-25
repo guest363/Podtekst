@@ -13,15 +13,56 @@ pub struct Variant {
     pub hotwords: Vec<String>,
     pub ctc_enabled: bool,
     pub ctc_mode: &'static str,
+    pub engine_override: Option<&'static str>,
     pub env: Vec<(String, String)>,
 }
 
 impl Variant {
     pub fn parse(spec: &str, vocabulary: &[String]) -> Result<Self, String> {
-        let (name, hotwords, ctc_enabled, ctc_mode, env) = match spec {
-            "off" => ("off", Vec::new(), true, "auto", Vec::new()),
-            "on" => ("on", vocabulary.to_vec(), true, "auto", Vec::new()),
-            "ctc-off" => ("ctc-off", vocabulary.to_vec(), false, "off", Vec::new()),
+        let (name, hotwords, ctc_enabled, ctc_mode, engine_override, env) = match spec {
+            "off" => ("off", Vec::new(), true, "auto", None, Vec::new()),
+            "on" => ("on", vocabulary.to_vec(), true, "auto", None, Vec::new()),
+            "ctc-off" => (
+                "ctc-off",
+                vocabulary.to_vec(),
+                false,
+                "off",
+                None,
+                Vec::new(),
+            ),
+            "whisper-noprompt" => (
+                "whisper-noprompt",
+                Vec::new(),
+                false,
+                "off",
+                Some("whisper"),
+                vec![
+                    ("MR_HOTWORD_BENCH".to_string(), "1".to_string()),
+                    ("MR_WHISPER_RUEN_PROMPT".to_string(), "0".to_string()),
+                ],
+            ),
+            "whisper-ruen" => (
+                "whisper-ruen",
+                Vec::new(),
+                false,
+                "off",
+                Some("whisper"),
+                vec![
+                    ("MR_HOTWORD_BENCH".to_string(), "1".to_string()),
+                    ("MR_WHISPER_RUEN_PROMPT".to_string(), "1".to_string()),
+                ],
+            ),
+            "whisper-on" => (
+                "whisper-on",
+                vocabulary.to_vec(),
+                false,
+                "off",
+                Some("whisper"),
+                vec![
+                    ("MR_HOTWORD_BENCH".to_string(), "1".to_string()),
+                    ("MR_WHISPER_RUEN_PROMPT".to_string(), "1".to_string()),
+                ],
+            ),
             _ if spec.starts_with("on-b") => {
                 let raw = &spec["on-b".len()..];
                 let bonus: f32 = raw
@@ -34,6 +75,7 @@ impl Variant {
                     vocabulary.to_vec(),
                     true,
                     "auto",
+                    None,
                     vec![
                         ("MR_HOTWORD_BENCH".to_string(), "1".to_string()),
                         ("MR_HOTWORD_BONUS".to_string(), format!("{bonus}")),
@@ -52,6 +94,7 @@ impl Variant {
                     vocabulary.to_vec(),
                     true,
                     "auto",
+                    None,
                     vec![
                         ("MR_HOTWORD_BENCH".to_string(), "1".to_string()),
                         ("MR_HOTWORD_CONFIDENCE".to_string(), format!("{confidence}")),
@@ -65,6 +108,7 @@ impl Variant {
             hotwords,
             ctc_enabled,
             ctc_mode,
+            engine_override,
             env,
         })
     }
@@ -261,11 +305,13 @@ fn run_record(record: &Record, options: &RecordOptions<'_>) -> ClipResult {
         } else {
             record.language.clone()
         },
-        engine: normalize_engine(if record.engine.is_empty() {
-            options.engine
-        } else {
-            &record.engine
-        }),
+        engine: normalize_engine(options.variant.engine_override.unwrap_or(
+            if record.engine.is_empty() {
+                options.engine
+            } else {
+                &record.engine
+            },
+        )),
         duration: record.duration,
         reference: String::new(),
         hypothesis: String::new(),
@@ -438,6 +484,20 @@ mod tests {
         assert_eq!(
             Variant::parse("on-c0.4", &vocabulary).unwrap().env[1].1,
             "0.4"
+        );
+        assert_eq!(
+            Variant::parse("whisper-noprompt", &vocabulary)
+                .unwrap()
+                .engine_override,
+            Some("whisper")
+        );
+        assert!(Variant::parse("whisper-ruen", &vocabulary)
+            .unwrap()
+            .hotwords
+            .is_empty());
+        assert_eq!(
+            Variant::parse("whisper-on", &vocabulary).unwrap().hotwords,
+            vocabulary
         );
         assert!(Variant::parse("on-b11", &vocabulary).is_err());
         assert!(Variant::parse("on-c2", &vocabulary).is_err());

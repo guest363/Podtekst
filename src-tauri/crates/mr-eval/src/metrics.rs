@@ -81,12 +81,19 @@ pub struct Vocabulary {
     canonical: Vec<String>,
     phrases: Vec<Vec<String>>,
     counted: Vec<(Vec<String>, String)>,
+    canonical_counted: Vec<(Vec<String>, String)>,
 }
 
 impl Vocabulary {
     pub fn new(vocabulary: &[String]) -> Self {
         let canonical = canonical_terms(vocabulary);
         let aliases = alias_map(vocabulary);
+        let canonical_counted = sort_counted(
+            canonical
+                .iter()
+                .map(|term| (phrase_tokens(term), term.clone()))
+                .collect(),
+        );
         let counted = sort_counted(
             canonical
                 .iter()
@@ -106,6 +113,7 @@ impl Vocabulary {
             canonical,
             phrases,
             counted,
+            canonical_counted,
         }
     }
 
@@ -118,12 +126,24 @@ impl Vocabulary {
     }
 
     pub fn count_terms(&self, tokens: &[String]) -> BTreeMap<String, usize> {
+        self.count_with(tokens, &self.counted)
+    }
+
+    pub fn count_canonical_terms(&self, tokens: &[String]) -> BTreeMap<String, usize> {
+        self.count_with(tokens, &self.canonical_counted)
+    }
+
+    fn count_with(
+        &self,
+        tokens: &[String],
+        phrases: &[(Vec<String>, String)],
+    ) -> BTreeMap<String, usize> {
         let mut counts: BTreeMap<String, usize> = self
             .canonical
             .iter()
             .map(|term| (term.clone(), 0))
             .collect();
-        for (_, _, key) in matches_with_keys(tokens, &self.counted) {
+        for (_, _, key) in matches_with_keys(tokens, phrases) {
             *counts.entry(key).or_default() += 1;
         }
         counts
@@ -304,9 +324,17 @@ pub struct ClipMetrics {
     pub wer_outside: Option<f64>,
     pub ref_words_outside: usize,
     pub wer_errors_outside: usize,
+    pub latin_expected: usize,
+    pub latin_preserved: usize,
+    pub epi: Option<f64>,
     pub ctc_used: Option<bool>,
     pub exit_code: i32,
     pub error: String,
+}
+
+fn is_latin_term(term: &str) -> bool {
+    term.chars()
+        .any(|character| character.is_ascii_alphabetic())
 }
 
 fn rate(numerator: usize, denominator: usize) -> Option<f64> {
@@ -379,6 +407,16 @@ pub fn clip_metrics_with_vocab(
         .sum();
     let expected_total: usize = expected.values().sum();
     let observed_total: usize = observed.values().sum();
+    let observed_canonical = vocab.count_canonical_terms(&hypothesis);
+    let mut latin_expected = 0usize;
+    let mut latin_preserved = 0usize;
+    for (term, &exp_count) in &expected {
+        if is_latin_term(term) {
+            latin_expected += exp_count;
+            let got = observed_canonical.get(term).copied().unwrap_or(0);
+            latin_preserved += exp_count.min(got);
+        }
+    }
     let raw = wer(&reference, &hypothesis);
     let termnorm = wer(
         &vocab.replace_phrases(&reference, TERM_TOKEN),
@@ -415,6 +453,9 @@ pub fn clip_metrics_with_vocab(
         wer_outside: outside.rate(),
         ref_words_outside: outside.ref_words,
         wer_errors_outside: outside.errors,
+        latin_expected,
+        latin_preserved,
+        epi: rate(latin_preserved, latin_expected),
         ctc_used: result.ctc_used,
         exit_code: result.exit_code,
         error: result.error.clone(),
@@ -446,6 +487,9 @@ pub struct Summary {
     pub ref_words_outside: usize,
     pub wer_errors_outside: usize,
     pub wer_outside: Option<f64>,
+    pub latin_expected: usize,
+    pub latin_preserved: usize,
+    pub epi: Option<f64>,
     pub ctc_used_rate: Option<f64>,
 }
 
@@ -470,6 +514,8 @@ fn aggregate(rows: &[&ClipMetrics], variant: &str, group: &str) -> Summary {
         summary.wer_errors_termnorm += row.wer_errors_termnorm;
         summary.ref_words_outside += row.ref_words_outside;
         summary.wer_errors_outside += row.wer_errors_outside;
+        summary.latin_expected += row.latin_expected;
+        summary.latin_preserved += row.latin_preserved;
     }
     summary.term_recall = rate(summary.term_tp, summary.term_expected);
     summary.term_precision = rate(summary.term_tp, summary.term_tp + summary.term_fp);
@@ -479,6 +525,7 @@ fn aggregate(rows: &[&ClipMetrics], variant: &str, group: &str) -> Summary {
     summary.wer = rate(summary.wer_errors, summary.ref_words);
     summary.wer_termnorm = rate(summary.wer_errors_termnorm, summary.ref_words_termnorm);
     summary.wer_outside = rate(summary.wer_errors_outside, summary.ref_words_outside);
+    summary.epi = rate(summary.latin_preserved, summary.latin_expected);
     let ctc: Vec<bool> = rows.iter().filter_map(|row| row.ctc_used).collect();
     summary.ctc_used_rate = rate(ctc.iter().filter(|used| **used).count(), ctc.len());
     summary
@@ -631,5 +678,46 @@ mod tests {
             }
         );
         assert_eq!(wer(&reference, &reference).rate(), Some(0.0));
+    }
+
+    #[test]
+    fn epi_rewards_latin_and_excludes_cyrillic_translit_aliases() {
+        let vocabulary = vec![
+            "гитхаб => GitHub".to_string(),
+            "юзер флоу => User Flow".to_string(),
+            "альфа".to_string(),
+        ];
+        let translit = clip_metrics(
+            &result(
+                "term",
+                "GitHub и альфа",
+                "гитхаб и альфа",
+                &["GitHub", "альфа"],
+            ),
+            &vocabulary,
+        )
+        .unwrap();
+        assert_eq!(translit.term_recall, Some(1.0));
+        assert_eq!(translit.latin_expected, 1);
+        assert_eq!(translit.latin_preserved, 0);
+        assert_eq!(translit.epi, Some(0.0));
+
+        let preserved = clip_metrics(
+            &result(
+                "term",
+                "GitHub и User Flow",
+                "GitHub и юзер флоу",
+                &["GitHub", "User Flow"],
+            ),
+            &vocabulary,
+        )
+        .unwrap();
+        assert_eq!(preserved.latin_expected, 2);
+        assert_eq!(preserved.latin_preserved, 1);
+        assert_eq!(preserved.epi, Some(0.5));
+
+        let cyrillic_only =
+            clip_metrics(&result("term", "альфа", "альфа", &["альфа"]), &vocabulary).unwrap();
+        assert_eq!(cyrillic_only.epi, None);
     }
 }

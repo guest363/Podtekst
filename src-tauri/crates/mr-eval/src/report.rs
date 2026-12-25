@@ -63,9 +63,13 @@ fn metrics_fields(row: &ClipMetrics) -> Vec<String> {
         opt(row.wer_termnorm),
         row.ref_words_termnorm.to_string(),
         row.wer_errors_termnorm.to_string(),
-        opt(row.wer_outside),
+        row.wer_outside
+            .map_or_else(String::new, |value| format!("{value:.6}")),
         row.ref_words_outside.to_string(),
         row.wer_errors_outside.to_string(),
+        row.latin_expected.to_string(),
+        row.latin_preserved.to_string(),
+        opt(row.epi),
         row.ctc_used
             .map_or_else(String::new, |used| used.to_string()),
         row.exit_code.to_string(),
@@ -98,6 +102,9 @@ fn summary_fields(row: &Summary) -> Vec<String> {
         row.ref_words_outside.to_string(),
         row.wer_errors_outside.to_string(),
         opt(row.wer_outside),
+        row.latin_expected.to_string(),
+        row.latin_preserved.to_string(),
+        opt(row.epi),
         opt(row.ctc_used_rate),
     ]
 }
@@ -124,21 +131,22 @@ fn render_report(summary: &[Summary], failures: usize, records: usize) -> String
     let _ = writeln!(output);
     let _ = writeln!(
         output,
-        "| Вариант | Группа | Файлов | Recall | Precision | FI | FI/1k | WER | WER term-norm | WER вне терминов | CTC |"
+        "| Вариант | Группа | Файлов | Recall | Precision | EPI | FI | FI/1k | WER | WER term-norm | WER вне терминов | CTC |"
     );
     let _ = writeln!(
         output,
-        "|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|"
+        "|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|"
     );
     for row in summary {
         let _ = writeln!(
             output,
-            "| {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} |",
+            "| {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} |",
             row.variant,
             row.group,
             row.files,
             percent(row.term_recall),
             percent(row.term_precision),
+            percent(row.epi),
             row.false_insertions,
             number(row.false_insertions_per_1k),
             percent(row.wer),
@@ -161,11 +169,15 @@ fn render_report(summary: &[Summary], failures: usize, records: usize) -> String
             let _ = writeln!(output);
             let _ = writeln!(
                 output,
-                "| Вариант | Recall, п.п. | FI | WER, п.п. | WER вне терминов, п.п. |"
+                "| Вариант | Recall, п.п. | EPI, п.п. | FI | WER, п.п. | WER вне терминов, п.п. |"
             );
-            let _ = writeln!(output, "|---|---:|---:|---:|---:|");
+            let _ = writeln!(output, "|---|---:|---:|---:|---:|---:|");
             for row in deltas {
                 let recall = match (row.term_recall, baseline.term_recall) {
+                    (Some(left), Some(right)) => format!("{:+.2}", (left - right) * 100.0),
+                    _ => "n/a".to_string(),
+                };
+                let epi = match (row.epi, baseline.epi) {
                     (Some(left), Some(right)) => format!("{:+.2}", (left - right) * 100.0),
                     _ => "n/a".to_string(),
                 };
@@ -179,9 +191,10 @@ fn render_report(summary: &[Summary], failures: usize, records: usize) -> String
                 };
                 let _ = writeln!(
                     output,
-                    "| {} | {} | {:+} | {} | {} |",
+                    "| {} | {} | {} | {:+} | {} | {} |",
                     row.variant,
                     recall,
+                    epi,
                     row.false_insertions as i64 - baseline.false_insertions as i64,
                     wer,
                     outside
@@ -268,10 +281,14 @@ fn score_inner(
                     continue;
                 }
             }
-            if result.variant == "off" {
+            let expects_empty_hotwords = matches!(
+                result.variant.as_str(),
+                "off" | "whisper-noprompt" | "whisper-ruen"
+            );
+            if expects_empty_hotwords {
                 if !vocabulary_key(&result.hotwords_applied).is_empty() {
                     failures.push(ClipResult {
-                        error: "off variant applied hotwords".to_string(),
+                        error: format!("{} variant applied hotwords", result.variant),
                         ..result
                     });
                     continue;
@@ -325,11 +342,11 @@ fn score_inner(
 }
 
 fn metrics_header() -> &'static str {
-    "variant,group,file_id,language,engine,duration,ref_words,wer_errors,wer,hyp_words,term_expected,term_observed,term_tp,term_fp,term_fn,term_recall,term_precision,clip_hit,false_insertions,false_insertions_per_1k,wer_termnorm,ref_words_termnorm,wer_errors_termnorm,wer_outside,ref_words_outside,wer_errors_outside,ctc_used,exit_code,error"
+    "variant,group,file_id,language,engine,duration,ref_words,wer_errors,wer,hyp_words,term_expected,term_observed,term_tp,term_fp,term_fn,term_recall,term_precision,clip_hit,false_insertions,false_insertions_per_1k,wer_termnorm,ref_words_termnorm,wer_errors_termnorm,wer_outside,ref_words_outside,wer_errors_outside,latin_expected,latin_preserved,epi,ctc_used,exit_code,error"
 }
 
 fn summary_header() -> &'static str {
-    "variant,group,files,term_expected,term_observed,term_tp,term_fp,term_fn,term_recall,term_precision,clip_hit_rate,false_insertions,false_insertions_per_1k,hyp_words,ref_words,wer_errors,wer,ref_words_termnorm,wer_errors_termnorm,wer_termnorm,ref_words_outside,wer_errors_outside,wer_outside,ctc_used_rate"
+    "variant,group,files,term_expected,term_observed,term_tp,term_fp,term_fn,term_recall,term_precision,clip_hit_rate,false_insertions,false_insertions_per_1k,hyp_words,ref_words,wer_errors,wer,ref_words_termnorm,wer_errors_termnorm,wer_termnorm,ref_words_outside,wer_errors_outside,wer_outside,latin_expected,latin_preserved,epi,ctc_used_rate"
 }
 
 fn failures_header() -> &'static str {

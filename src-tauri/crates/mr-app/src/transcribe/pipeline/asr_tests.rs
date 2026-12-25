@@ -5,11 +5,15 @@ use crate::TranscribeOptions;
 
 use mr_ml::dictionary::Dictionary;
 
+use super::engines::clean_whisper_text;
 use super::far_field::{
     is_gigaam_quiet_latin_hallucination, needs_far_field_rescue, substantive_word_count,
 };
 use super::finish::{apply_dictionary, normalize_and_log_loop, report_progress, ChannelSink};
-use super::run::{parse_bool_flag, rnnt_infer_error, whisper_hotword_prompt, whisper_infer_error};
+use super::run::{
+    parse_bool_flag, rnnt_infer_error, whisper_hotword_prompt, whisper_infer_error,
+    whisper_prompt_for,
+};
 use super::segment::{normalize_asr_chunk, SegmentPrep};
 
 #[test]
@@ -44,6 +48,37 @@ fn whisper_hotword_prompt_keeps_canonical_terms_once() {
     ]);
     assert_eq!(prompt.as_deref(), Some("ГПК РФ, СК РФ."));
     assert_eq!(whisper_hotword_prompt(&[]), None);
+}
+
+#[test]
+fn whisper_prompt_for_adds_ruen_hint_only_for_ru_and_auto() {
+    let ru_default = whisper_prompt_for(&[], "ru", true).unwrap();
+    assert!(ru_default.contains("GitHub"));
+    assert!(whisper_prompt_for(&[], "auto", true).is_some());
+    assert_eq!(whisper_prompt_for(&[], "en", true), None);
+    assert_eq!(whisper_prompt_for(&[], "ru", false), None);
+
+    let with_terms = whisper_prompt_for(&["FastAPI".to_string()], "ru", true).unwrap();
+    assert!(with_terms.contains("GitHub") && with_terms.ends_with("FastAPI."));
+}
+
+#[test]
+fn clean_whisper_text_collapses_repeats_and_drops_exact_hallucinations() {
+    assert_eq!(clean_whisper_text("Продолжение следует..."), "");
+    assert_eq!(clean_whisper_text("Спасибо за просмотр!"), "");
+    assert_eq!(
+        clean_whisper_text("В конце видео скажем спасибо за просмотр и закроем задачу."),
+        "В конце видео скажем спасибо за просмотр и закроем задачу."
+    );
+    assert_eq!(
+        clean_whisper_text("Обновим конфиг. Обновим конфиг. Обновим конфиг."),
+        "Обновим конфиг."
+    );
+    assert_eq!(
+        clean_whisper_text("Спасибо за просмотр. Спасибо за просмотр. Спасибо за просмотр."),
+        ""
+    );
+    assert_eq!(clean_whisper_text("Да. Да."), "Да. Да.");
 }
 
 #[test]
