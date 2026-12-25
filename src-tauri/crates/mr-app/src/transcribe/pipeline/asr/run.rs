@@ -63,7 +63,13 @@ pub fn run(
     let ctc_available = use_gigaam && opts.ctc_enabled && models.ctc.is_some();
     let dictionary = Dictionary::new(&opts.hotwords);
     let whisper_prompt = (!use_gigaam)
-        .then(|| whisper_hotword_prompt(&opts.hotwords))
+        .then(|| {
+            whisper_prompt_for(
+                &opts.hotwords,
+                &opts.language,
+                whisper_ruen_prompt_enabled(),
+            )
+        })
         .flatten();
     let mut dictionary_utts = 0usize;
     let mut dictionary_words = 0usize;
@@ -157,6 +163,35 @@ pub(super) fn whisper_infer_error(seg_index: usize, mel_frames: usize, error: &s
     );
     format!("Whisper: {error}")
 }
+const WHISPER_RUEN_PROMPT: &str =
+    "Русская речь с английскими терминами (API, GitHub, CI/CD, Docker, Pull Request, backend, frontend).";
+
+fn whisper_ruen_prompt_enabled() -> bool {
+    if std::env::var("MR_HOTWORD_BENCH").as_deref() == Ok("1") {
+        if let Ok(spec) = std::env::var("MR_WHISPER_RUEN_PROMPT") {
+            if let Some(flag) = parse_bool_flag(&spec) {
+                return flag;
+            }
+        }
+    }
+    true
+}
+
+pub(super) fn whisper_prompt_for(
+    hotwords: &[String],
+    language: &str,
+    ruen_enabled: bool,
+) -> Option<String> {
+    let hot = whisper_hotword_prompt(hotwords);
+    let lang = language.trim().to_ascii_lowercase();
+    let use_ruen = ruen_enabled && (lang.is_empty() || lang == "ru" || lang == "auto");
+    match (use_ruen, hot) {
+        (true, Some(terms)) => Some(format!("{WHISPER_RUEN_PROMPT} {terms}")),
+        (true, None) => Some(WHISPER_RUEN_PROMPT.to_string()),
+        (false, terms) => terms,
+    }
+}
+
 pub(super) fn whisper_hotword_prompt(hotwords: &[String]) -> Option<String> {
     let mut terms = Vec::new();
     for entry in mr_ml::hotwords::parse_hotwords(hotwords) {
