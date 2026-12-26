@@ -3,10 +3,6 @@
   body {
     padding: 6px 12px 24px;
   }
-  .layout {
-    grid-template-columns: 1fr;
-    gap: 14px;
-  }
   .page {
     gap: 12px;
   }
@@ -90,10 +86,6 @@
     padding: 16px 14px;
     border-radius: var(--radius-card);
     gap: 10px;
-  }
-  .people-chips {
-    grid-template-columns: minmax(0, 1fr);
-    width: 100%;
   }
   .seg-bar {
     flex-direction: column;

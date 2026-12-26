@@ -293,12 +293,6 @@ pub fn agglomerative_gap(
         }
     }
     if let Some((gap, k)) = best.filter(|(gap, _)| *gap >= MIN_AUTO_K_GAP) {
-        // Замер на AMI (real10, 120 с): два близких мужских голоса дают разрыв на
-        // k-1 при слиянии 0.605 — выше границы «один голос» (CORE_LINKAGE_THRESHOLD),
-        // хотя следующий (более далёкий) разрыв маскирует этот. Если порог того же
-        // голоса запрещает ровно одно следующее слияние — берём разбиение на
-        // кластер мельче. Больше одного кластера не добавляем: иначе шумная
-        // дендрограмма снова раздувает число спикеров (там же: EN2002b 4→9).
         log::debug!(
             target: "cluster",
             k = k,
@@ -336,7 +330,10 @@ pub fn agglomerative_gap(
 }
 
 fn threshold_partition_wins(gap_k: usize, threshold_k: usize, max_k: usize) -> bool {
-    gap_k >= 2 && threshold_k > gap_k && threshold_k - gap_k <= MAX_THRESHOLD_EXTRA && gap_k < max_k
+    gap_k >= 2
+        && threshold_k > gap_k
+        && threshold_k - gap_k <= MAX_THRESHOLD_EXTRA
+        && threshold_k <= max_k
 }
 
 fn link_blocked(labels: &[usize], cannot_link: &[(usize, usize)], a: usize, b: usize) -> bool {
@@ -719,6 +716,8 @@ mod tests {
             unique_labels(&agglomerative_gap(&embs, &[1.0; 6], &[], 0.52, 1, 2)),
             2
         );
+        assert!(!threshold_partition_wins(2, 4, 3));
+        assert!(threshold_partition_wins(2, 4, 4));
     }
 
     #[test]

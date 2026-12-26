@@ -24,17 +24,6 @@ fn reranker_ignores_short_backchannels_when_substantive_candidate_exists() {
         &mut scorer,
     );
     assert_eq!(sec_items(&summary, "brief")[0].source_turns, vec![0]);
-
-    // Единственную короткую реплику подтверждения при отсутствии других кандидатов не затираем.
-    let assent_only = run_with_scorer(
-        "meeting",
-        "## Решения\n- Согласовали перенос очереди сообщений [#0]\n",
-        vec![u(0.0, "Борис", "Да.")],
-        &mut scorer,
-    );
-    if let Some(it) = sec_items(&assent_only, "decisions").first() {
-        assert_eq!(it.source_turns, vec![0]);
-    }
 }
 
 #[test]

@@ -50,9 +50,10 @@ pub(crate) fn status_json() -> serde_json::Value {
         match guard.as_ref() {
             Some(d) if d.error.is_none() => (
                 true,
-                (d.done * 95)
+                d.done
+                    .saturating_mul(95)
                     .checked_div(d.total)
-                    .map(|v| v as u8)
+                    .map(|v| v.min(95) as u8)
                     .unwrap_or(0),
                 serde_json::Value::Null,
             ),

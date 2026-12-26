@@ -23,8 +23,18 @@ if [ ! -t 1 ] && [ "$IS_CLI" = 0 ]; then
     exec >>"$LOG" 2>&1
 fi
 
+ZENITY_PID=""
+stop_progress() {
+    if [ -n "$ZENITY_PID" ]; then
+        kill "$ZENITY_PID" 2>/dev/null || true
+        wait "$ZENITY_PID" 2>/dev/null || true
+        ZENITY_PID=""
+    fi
+}
+
 on_error() {
     local code=$?
+    stop_progress
     echo "Ошибка запуска, код $code. Лог: $LOG" >&2
     if command -v notify-send >/dev/null 2>&1; then
         notify-send -a "Подтекст" -i "$SCRIPT_DIR/icon.png" "Приложение не запустилось" \
@@ -39,19 +49,25 @@ WANT_WEB=0
 WANT_DEV=0
 WANT_CLI=0
 for a in "$@"; do
-    if [ "$a" = "--build" ] || [ "$a" = "--rebuild" ]; then
-        WANT_BUILD=1
-    elif [ "$a" = "--dev" ]; then
-        WANT_DEV=1
-    elif [ "$a" = "--transcribe" ]; then
-        WANT_CLI=1
-        CLEAN_ARGS+=("$a")
-    elif [ "$a" = "--web" ] || [ "$a" = "--browser" ]; then
-        WANT_WEB=1
-        CLEAN_ARGS+=("$a")
-    else
-        CLEAN_ARGS+=("$a")
-    fi
+    case "$a" in
+        --build|--rebuild)
+            WANT_BUILD=1
+            ;;
+        --dev)
+            WANT_DEV=1
+            ;;
+        --transcribe|--transcribe=*|--engine=*|--help|-h|--version|-V|--diagnostics)
+            WANT_CLI=1
+            CLEAN_ARGS+=("$a")
+            ;;
+        --web|--browser)
+            WANT_WEB=1
+            CLEAN_ARGS+=("$a")
+            ;;
+        *)
+            CLEAN_ARGS+=("$a")
+            ;;
+    esac
 done
 
 if [ "$WANT_WEB" = 1 ]; then
@@ -111,15 +127,6 @@ elif [ "$WANT_WEB" = 0 ] && [ "$WANT_CLI" = 0 ] && ! grep -aq "$UI_MARKER" "$BIN
 fi
 
 # 3. Если требуется сборка (фронта или Rust), явно и красиво информируем пользователя!
-ZENITY_PID=""
-stop_progress() {
-    if [ -n "$ZENITY_PID" ]; then
-        kill "$ZENITY_PID" 2>/dev/null || true
-        wait "$ZENITY_PID" 2>/dev/null || true
-        ZENITY_PID=""
-    fi
-}
-
 if [ "$NEEDS_FRONT_BUILD" = 1 ] || [ "$NEEDS_RUST_BUILD" = 1 ]; then
     if command -v notify-send >/dev/null 2>&1; then
         notify-send -a "Подтекст" -i "$SCRIPT_DIR/icon.png" "Подтекст" \

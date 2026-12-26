@@ -211,9 +211,10 @@ def pin_rows(pins, offline, rows, cache):
         source, version, url = package.get("source"), package.get("version"), package.get("url")
         if not (os_name and arch and source and version):
             continue
-        if (os_name, arch) in seen:
+        provides = tuple(sorted(package.get("provides") or ()))
+        if (os_name, arch, provides) in seen:
             continue
-        seen.add((os_name, arch))
+        seen.add((os_name, arch, provides))
         page = PIN_PAGES.get(source, ("—", ""))[0]
         if offline:
             status, upstream_value = "офлайн", "—"
@@ -234,9 +235,10 @@ def pin_rows(pins, offline, rows, cache):
                     status = "актуально"
                 else:
                     status = "нет на апстриме"
+        label = ", ".join(provides) if provides and "ffmpeg" not in provides else "ffmpeg"
         rows.append(
             {
-                "component": f"ffmpeg {os_name}/{arch}",
+                "component": f"{label} {os_name}/{arch}",
                 "current": version,
                 "upstream": upstream_value,
                 "status": status,

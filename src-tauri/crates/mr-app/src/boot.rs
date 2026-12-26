@@ -264,6 +264,28 @@ pub fn run_cli() {
         }
     }
 
+    // Файловый lock как первый рубеж single-instance: второй процесс не должен
+    // перезаписывать IPC-токен или занимать порт до проверки владельца.
+    let lock_path = app_data_dir().join("podtekst.lock");
+    let _ = std::fs::create_dir_all(app_data_dir());
+    let lock_file = std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .open(&lock_path);
+    let _lock = match lock_file.and_then(|f| {
+        use fs2::FileExt;
+        f.try_lock_exclusive()
+            .map(|_| f)
+            .map_err(std::io::Error::other)
+    }) {
+        Ok(f) => f,
+        Err(e) => {
+            crate::note!("Подтекст уже запущен (lock podtekst.lock): {e}");
+            exit_now(1);
+        }
+    };
+
     let ipc_listener = TcpListener::bind(format!("127.0.0.1:{IPC_PORT}"));
     match ipc_listener {
         Ok(l) => {
@@ -288,27 +310,6 @@ pub fn run_cli() {
             println!("Порт IPC {IPC_PORT} занят посторонним процессом — запускаюсь без IPC.");
         }
     }
-
-    // Файловый lock как второй рубеж single-instance
-    let lock_path = app_data_dir().join("podtekst.lock");
-    let _ = std::fs::create_dir_all(app_data_dir());
-    let lock_file = std::fs::OpenOptions::new()
-        .create(true)
-        .write(true)
-        .truncate(false)
-        .open(&lock_path);
-    let _lock = match lock_file.and_then(|f| {
-        use fs2::FileExt;
-        f.try_lock_exclusive()
-            .map(|_| f)
-            .map_err(std::io::Error::other)
-    }) {
-        Ok(f) => f,
-        Err(e) => {
-            crate::note!("Подтекст уже запущен (lock podtekst.lock): {e}");
-            exit_now(1);
-        }
-    };
     // Ротацию app.log делает только владелец: клиент `--toggle` её не трогает.
     logging::claim_owner();
     cleanup_stale_files();

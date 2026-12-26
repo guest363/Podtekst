@@ -79,8 +79,8 @@ pub fn parse_hotwords(raw: &[String]) -> Vec<HotwordEntry> {
         if let Some((a, b)) = r.split_once("=>") {
             let from: Vec<String> = normalize_term(a)
                 .split(' ')
-                .filter(|w| !w.is_empty())
                 .map(normalize_word)
+                .filter(|w| !w.is_empty())
                 .collect();
             let to_display = b.trim().to_string();
             let boost = normalize_term(b);

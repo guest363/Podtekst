@@ -577,7 +577,13 @@ fn keep_raw_video(video_path: &Path, audio_path: &Path) -> Option<PathBuf> {
         .map(|ext| ext.to_string_lossy().to_string())
         .unwrap_or_else(|| "mp4".to_string());
     let dest = crate::recording::unique_media_path(dir, &format!("{stem}.screen.{ext}"));
-    std::fs::rename(video_path, &dest).ok()?;
+    if std::fs::rename(video_path, &dest).is_err() {
+        if std::fs::copy(video_path, &dest).is_err() {
+            let _ = std::fs::remove_file(&dest);
+            return None;
+        }
+        let _ = std::fs::remove_file(video_path);
+    }
     crate::media_registry::mark_owned(&dest);
     Some(dest)
 }

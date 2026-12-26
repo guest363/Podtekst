@@ -47,8 +47,8 @@ pub struct QaPlan {
 }
 
 /// Оценочный лимит символов контекста встречи для Q&A:
-/// ограничиваем ~6000 символами (~2–2.5K токенов), чтобы prefill был быстрым
-/// даже на длинных встречах (через BM25 + реранкер вместо скармливания 15K токенов).
+/// ограничиваем `QA_TARGET_CONTEXT_CHARS` (12 000 символов), чтобы prefill оставался
+/// быстрым на длинных встречах (через BM25 + реранкер).
 pub fn max_context_chars(n_ctx: u32) -> usize {
     let usable_tokens = n_ctx.saturating_sub(3_584).max(2_048) as usize;
     usable_tokens.saturating_mul(2).min(QA_TARGET_CONTEXT_CHARS)

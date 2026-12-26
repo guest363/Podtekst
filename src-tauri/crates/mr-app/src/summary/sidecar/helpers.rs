@@ -251,7 +251,7 @@ pub(super) fn sanitize_output(text: &str) -> String {
     let text = match text.rsplit_once("</think>") {
         Some((_, body)) => body,
         None if text.contains("<think>") => return String::new(),
-        None => text.trim_start().strip_prefix(" thinking").unwrap_or(text),
+        None => text.strip_prefix(" thinking").unwrap_or(text),
     };
     text.replace("<|im_start|>", "")
         .replace("<|im_end|>", "")

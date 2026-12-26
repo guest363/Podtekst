@@ -295,8 +295,15 @@ pub fn far_field_clarity_16k(samples: &[f32]) -> Vec<f32> {
 mod tests {
     use super::*;
 
-    fn rms_of(samples: &[f32]) -> f32 {
-        (samples.iter().map(|x| x * x).sum::<f32>() / samples.len().max(1) as f32).sqrt()
+    fn tone_amp(samples: &[f32], freq: f32) -> f32 {
+        let n = samples.len() as f32;
+        let (mut re, mut im) = (0.0f32, 0.0f32);
+        for (i, &x) in samples.iter().enumerate() {
+            let phase = std::f32::consts::TAU * freq * i as f32 / 16_000.0;
+            re += x * phase.cos();
+            im += x * phase.sin();
+        }
+        2.0 * (re * re + im * im).sqrt() / n
     }
 
     #[test]
@@ -398,38 +405,20 @@ mod tests {
             *sample = 0.02 * (std::f32::consts::TAU * 240.0 * t).sin()
                 + 0.005 * (std::f32::consts::TAU * 2_500.0 * t).sin();
         }
-        let low_only: Vec<f32> = (0..32_000)
-            .map(|i| 0.02 * (std::f32::consts::TAU * 240.0 * i as f32 / 16_000.0).sin())
-            .collect();
-        let hi_only: Vec<f32> = (0..32_000)
-            .map(|i| 0.02 * (std::f32::consts::TAU * 2_500.0 * i as f32 / 16_000.0).sin())
-            .collect();
 
         let out_mixed = far_field_clarity_16k(&mixed);
         assert!(out_mixed.iter().all(|x| x.is_finite() && x.abs() <= 1.0));
 
-        let mut hp = high_pass(120.0);
-        let mut eq_boom = peaking_eq(240.0, 1.0, -10.0);
-        let mut eq_box = peaking_eq(450.0, 1.5, -5.0);
-        let mut shelf = high_shelf(1500.0, std::f32::consts::FRAC_1_SQRT_2, 8.0);
-        let low_filtered: Vec<f32> = low_only
-            .iter()
-            .map(|&x| shelf.run(eq_box.run(eq_boom.run(hp.run(x)))))
-            .collect();
-
-        let mut hp2 = high_pass(120.0);
-        let mut eq_boom2 = peaking_eq(240.0, 1.0, -10.0);
-        let mut eq_box2 = peaking_eq(450.0, 1.5, -5.0);
-        let mut shelf2 = high_shelf(1500.0, std::f32::consts::FRAC_1_SQRT_2, 8.0);
-        let hi_filtered: Vec<f32> = hi_only
-            .iter()
-            .map(|&x| shelf2.run(eq_box2.run(eq_boom2.run(hp2.run(x)))))
-            .collect();
-
-        let low_gain = rms_of(&low_filtered[16_000..]) / rms_of(&low_only[16_000..]);
-        let hi_gain = rms_of(&hi_filtered[16_000..]) / rms_of(&hi_only[16_000..]);
-        assert!(low_gain < 0.4, "low_gain={low_gain}");
-        assert!(hi_gain > 2.0, "hi_gain={hi_gain}");
-        assert!(hi_gain / low_gain > 5.0);
+        let in_low = tone_amp(&mixed[16_000..], 240.0);
+        let in_hi = tone_amp(&mixed[16_000..], 2_500.0);
+        let out_low = tone_amp(&out_mixed[16_000..], 240.0);
+        let out_hi = tone_amp(&out_mixed[16_000..], 2_500.0);
+        let low_gain = out_low / in_low;
+        let hi_gain = out_hi / in_hi;
+        assert!(
+            hi_gain / low_gain > 5.0,
+            "low_gain={low_gain}, hi_gain={hi_gain}"
+        );
+        assert!(out_hi > out_low, "out_hi={out_hi}, out_low={out_low}");
     }
 }

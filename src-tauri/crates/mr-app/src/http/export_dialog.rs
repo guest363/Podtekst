@@ -138,15 +138,11 @@ pub(super) fn handle_save_dialog(mut request: tiny_http::Request, query: &str) {
     }
 
     match pick_save_path(&name, extension.as_deref()) {
-        Some(mut path) => {
-            if let Some(extension) = extension.as_deref() {
-                if path
-                    .extension()
-                    .is_none_or(|existing| !existing.eq_ignore_ascii_case(extension))
-                {
-                    path.set_extension(extension);
-                }
-            }
+        Some(path) => {
+            let path = match extension.as_deref() {
+                Some(extension) => ensure_extension(path, extension),
+                None => path,
+            };
             if let Err(e) = std::fs::write(&path, &body) {
                 json_response(
                     request,
@@ -167,9 +163,39 @@ pub(super) fn handle_save_dialog(mut request: tiny_http::Request, query: &str) {
     }
 }
 
+fn ensure_extension(path: PathBuf, extension: &str) -> PathBuf {
+    if path
+        .extension()
+        .is_some_and(|existing| existing.eq_ignore_ascii_case(extension))
+    {
+        return path;
+    }
+    let mut os = path.into_os_string();
+    os.push(".");
+    os.push(extension);
+    PathBuf::from(os)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{dialog_filter, extension_of};
+    use super::{dialog_filter, ensure_extension, extension_of};
+    use std::path::PathBuf;
+
+    #[test]
+    fn ensure_extension_appends_without_replacing_dotted_stem() {
+        assert_eq!(
+            ensure_extension(PathBuf::from("meeting.v2"), "md"),
+            PathBuf::from("meeting.v2.md")
+        );
+        assert_eq!(
+            ensure_extension(PathBuf::from("meeting"), "md"),
+            PathBuf::from("meeting.md")
+        );
+        assert_eq!(
+            ensure_extension(PathBuf::from("meeting.MD"), "md"),
+            PathBuf::from("meeting.MD")
+        );
+    }
 
     #[test]
     fn export_extension_and_filter_are_normalized() {

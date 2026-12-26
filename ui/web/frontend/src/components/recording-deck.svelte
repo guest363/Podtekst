@@ -52,8 +52,6 @@ type StatusResponse = {
 
 let isRecording = $state(false)
 let screenSupported = $state(false)
-// /api/status отдаёт std::env::consts::OS: на macOS это "macos", но часть
-// старых проверок в UI использует "darwin" — поддерживаем оба значения.
 let systemAudioPermission = $state(true)
 let timerText = $state('00:00:00')
 let micName = $state('Определение…')

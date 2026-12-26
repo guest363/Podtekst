@@ -114,6 +114,7 @@ fn sanitize_strips_thinking_and_tokens_without_touching_body() {
             "## Brief\n- We are thinking about the launch.\n",
             "## Brief\n- We are thinking about the launch.",
         ),
+        (" thinking## Кратко\nok", "## Кратко\nok"),
         ("<think>internal reasoning cut off by max_tokens", ""),
     ] {
         assert_eq!(sanitize_output(input), expected);

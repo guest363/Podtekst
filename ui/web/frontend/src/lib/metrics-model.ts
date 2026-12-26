@@ -13,8 +13,6 @@ export type MetricsGroup = {
   name: string
   share: number
   turns: number
-  turnWeighted: number
-  turnWeight: number
   maxMonologue: number | null
   interruptions: number
   suffered: number
@@ -30,8 +28,6 @@ export const groupSpeakers = (speakers: SpeakerMetrics[]): MetricsGroup[] => {
       name: speaker.name,
       share: 0,
       turns: 0,
-      turnWeighted: 0,
-      turnWeight: 0,
       maxMonologue: null,
       interruptions: 0,
       suffered: 0,
@@ -40,10 +36,6 @@ export const groupSpeakers = (speakers: SpeakerMetrics[]): MetricsGroup[] => {
     }
     group.share += speaker.share
     group.turns += speaker.turns
-    if (speaker.turn_sec_median !== null) {
-      group.turnWeighted += speaker.turn_sec_median * speaker.turns
-      group.turnWeight += speaker.turns
-    }
     if (speaker.monologue_max_sec !== null) {
       group.maxMonologue = Math.max(group.maxMonologue ?? 0, speaker.monologue_max_sec)
     }

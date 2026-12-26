@@ -538,6 +538,8 @@ export const addHotword = async (term: string): Promise<boolean> => {
       const d = await readJsonSafe<HotwordsResponse>(await fetch('/api/hotwords'))
       if (Array.isArray(d.hotwords))
         cur = d.hotwords.filter((x): x is string => typeof x === 'string')
+      if (Array.isArray(d.active_presets))
+        settings.activeHotwordPresets = parseStringList(d.active_presets)
       if (typeof d.ctc_enabled === 'boolean') settings.ctcEnabled = d.ctc_enabled
       settings.hotwordsLoaded = true
     } catch {}
@@ -550,7 +552,7 @@ export const addHotword = async (term: string): Promise<boolean> => {
     toast('Словарь полон (500). Удалите лишнее в «Настройки» → «Компоненты».', 'error')
     return false
   }
-  return saveHotwords([...cur, t], settings.ctcEnabled)
+  return saveHotwords([...cur, t], settings.ctcEnabled, settings.activeHotwordPresets)
 }
 
 export const togglePack = async (p: Voicepack): Promise<void> => {

@@ -96,14 +96,20 @@ pub(super) fn input_channels(device: AudioDeviceId) -> u32 {
     if status != 0 || got < 8 {
         return 0;
     }
+    let valid_bytes = (got as usize).min(storage.len() * 8);
     let bytes = storage.as_ptr() as *const u8;
     // SAFETY: mNumberBuffers — первые 4 байта AudioBufferList, далее идут
     // AudioBuffer с шагом 16 байт (mNumberChannels, mDataByteSize, mData).
+    // valid_bytes >= 8 гарантирует, что mNumberBuffers в пределах буфера.
     let buffers = unsafe { *(bytes as *const u32) };
     let mut channels = 0u32;
     for i in 0..buffers.min(64) as usize {
-        // SAFETY: в пределах выделенного storage; mNumberChannels по смещению 8.
-        channels += unsafe { *(bytes.add(8 + i * 16) as *const u32) };
+        let offset = 8 + i * 16;
+        if offset + 4 > valid_bytes {
+            break;
+        }
+        // SAFETY: offset + 4 <= valid_bytes <= storage.len() * 8; mNumberChannels по смещению 8.
+        channels = channels.saturating_add(unsafe { *(bytes.add(offset) as *const u32) });
     }
     channels
 }
@@ -247,8 +253,9 @@ pub(super) fn resolve_system_device(device: Option<&str>) -> Result<AudioDeviceI
         }
     }
     devices()
-        .default_system
-        .and_then(|s| s.parse::<u32>().ok())
+        .system
+        .into_iter()
+        .find_map(|d| d.id.parse::<u32>().ok())
         .ok_or_else(|| {
             AudioError::NoDevice(
                 "системный звук на macOS не найден: установите BlackHole 2ch и \

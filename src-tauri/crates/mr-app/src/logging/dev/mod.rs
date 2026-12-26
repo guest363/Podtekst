@@ -109,20 +109,24 @@ pub(crate) fn init_if_enabled() {
                 return;
             }
         };
-        let _ = RING.set(ring.clone());
-        let _ = STATE.set(State {
-            sender: sender.clone(),
-            writer: Mutex::new(Some(writer)),
-        });
-        let logger = DevLogger::new(sender, filter.clone(), config, ring, dropped);
-        log::set_max_level(filter.max());
+        let logger = DevLogger::new(
+            sender.clone(),
+            filter.clone(),
+            config,
+            ring.clone(),
+            dropped,
+        );
         if let Err(error) = log::set_boxed_logger(Box::new(logger)) {
             eprintln!("dev-логи: logger уже установлен: {error}");
-            if let Some(state) = STATE.get() {
-                let _ = state.sender.send(Msg::Shutdown);
-            }
+            let _ = sender.send(Msg::Shutdown);
             return;
         }
+        log::set_max_level(filter.max());
+        let _ = RING.set(ring);
+        let _ = STATE.set(State {
+            sender,
+            writer: Mutex::new(Some(writer)),
+        });
         log::info!(
             target: "run",
             marker = MARKER,

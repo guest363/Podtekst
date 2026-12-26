@@ -93,7 +93,6 @@ pub fn install_autostart(exec_path: &str) -> Result<()> {
     #[cfg(target_os = "windows")]
     {
         // Ярлык .lnk требует COM; установщик создаёт его сам.
-        // Здесь фиксируем намерение текстовым маркером рядом с бинарником.
         let _ = exec_path;
         Err(DesktopError::Unsupported(
             "на Windows автозапуск создаёт установщик (NSIS/WiX) или вручную: shell:startup"

@@ -414,9 +414,5 @@ pub(crate) fn run_http_server(state: Arc<Mutex<RecordingState>>, port: u16) -> b
     true
 }
 
-// Полные реализации подключаются за cargo-фичей `tauri-ui` (Tauri v2 плагины).
-// Здесь — кроссплатформенные файловые реализации, достаточные для прод-использования
-// без WebView: одиночный экземпляр через TCP-сокет, автозапуск через .desktop/LaunchAgent.
-
 #[cfg(test)]
 mod tests;

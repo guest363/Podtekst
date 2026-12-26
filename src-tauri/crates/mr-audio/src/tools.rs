@@ -349,7 +349,7 @@ mod tests {
 
     #[test]
     fn resolve_prefers_extra_bin_dir_then_path() {
-        // OnceLock процесса глобален, поэтому оба случая — в одном тесте:
+        // EXTRA_BIN_DIR общий для процесса, поэтому оба случая — в одном тесте:
         // сначала фолбэк на PATH, затем приоритет зарегистрированной папки.
         assert_eq!(ffmpeg_path(), PathBuf::from("ffmpeg"));
 

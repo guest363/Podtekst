@@ -80,7 +80,6 @@ print("TRIPLE=" + shlex.quote(target["triple"]))
 print("URL=" + shlex.quote(target["url"]))
 print("SHA256=" + shlex.quote(target["sha256"]))
 print("ASSET=" + shlex.quote(target["asset"]))
-print("EXPECTED_BYTES=" + str(int(target["installed_bytes"])))
 print("LAUNCHER=" + shlex.quote(manifest.get("launcher", "llama-server")))
 print("PRUNE=(" + " ".join(shlex.quote(p) for p in target["prune"]) + ")")
 print("LICENSE_FILES=(" + " ".join(shlex.quote(p) for p in target.get("license_files", [])) + ")")
@@ -136,7 +135,6 @@ root = sys.argv[2]
 with zipfile.ZipFile(sys.argv[1]) as archive:
     # zip-slip и симлинки: распаковываем только обычные файлы внутри root.
     for info in archive.infolist():
-        target = PurePosixPath(root, info.filename)
         if PurePosixPath(info.filename).is_absolute() or ".." in PurePosixPath(info.filename).parts:
             raise SystemExit(f"недопустимый путь в архиве: {info.filename}")
         mode = info.external_attr >> 16
@@ -168,13 +166,13 @@ for dirpath, _dirnames, filenames in os.walk(root):
     exit 1
 }
 
-rm -rf "${DEST:?}"
 case "$DEST" in
     /|"$HOME"|"$HOME/")
         echo "Отказ: DEST=$DEST указывает на корень или домашний каталог" >&2
         exit 1
         ;;
 esac
+rm -rf "${DEST:?}"
 mkdir -p "$DEST"
 
 echo "→ Оставляю только runtime-файлы"
