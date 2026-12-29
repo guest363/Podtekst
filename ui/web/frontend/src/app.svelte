@@ -13,8 +13,8 @@ import Toasts from './components/toasts.svelte'
 import TranscriptPage from './components/transcript-page.svelte'
 import UpdateModal from './components/update-modal.svelte'
 import type { OkResponse } from './lib/api'
-import { isCoreModel, readJsonSafe, remainingMb } from './lib/api'
-import { errText, readLocal } from './lib/guards.ts'
+import { readJsonSafe } from './lib/api'
+import { errText } from './lib/guards.ts'
 import { loadPeople, peopleState } from './lib/people.svelte.ts'
 import { loadQueue, queueState } from './lib/queue.svelte.ts'
 import { loadRecordings, recordings } from './lib/recordings.svelte.ts'
@@ -36,16 +36,16 @@ import { loadSupportInfo } from './lib/support.svelte.ts'
 import { loadSystem, runChecks, system } from './lib/system.svelte.ts'
 import { toast } from './lib/toast.svelte.ts'
 import {
-  downloadAllCoreModels,
+  coreModelsProgress,
   downloadingCore,
-  engine,
   openTranscriptFile,
+  pauseCoreDownloads,
+  resumeOrStartCoreDownloads,
   syncEngineFromStatus,
 } from './lib/transcript.svelte.ts'
 import { initRouting, on, openTranscript, selectTab, ui } from './lib/ui.svelte.ts'
 import { checkUpdate, dismissUpdate, openUpdateModal, update } from './lib/update.svelte.ts'
 
-let introSeen = $state(typeof window !== 'undefined' && Boolean(readLocal('mr_intro_seen')))
 let startingFromPrompt = $state(false)
 
 type RecordStartResponse = OkResponse & {
@@ -57,6 +57,9 @@ const startRecordingFromPrompt = async (): Promise<void> => {
   if (startingFromPrompt) return
   startingFromPrompt = true
   try {
+    if (anyCoreDownloading || downloadingCore.active) {
+      await pauseCoreDownloads('recording')
+    }
     const r = await fetch('/api/record/start', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -127,10 +130,38 @@ $effect(() => {
   }
 })
 
-const coreModels = $derived(settings.models.filter(isCoreModel))
-const coreInstalled = $derived(coreModels.length > 0 && coreModels.every((m) => m.is_installed))
-const anyCoreDownloading = $derived(coreModels.some((m) => engine.downloading[m.id] !== undefined))
-const coreLeftMb = $derived(coreModels.reduce((s, m) => s + remainingMb(m), 0))
+const coreProgress = $derived(coreModelsProgress())
+const coreModels = $derived(coreProgress.models)
+const coreDoneCount = $derived(coreProgress.doneCount)
+const coreTotalCount = $derived(coreProgress.totalCount)
+const coreInstalled = $derived(coreProgress.installed)
+const anyCoreDownloading = $derived(coreProgress.anyDownloading)
+const coreLeftMb = $derived(coreProgress.leftMb)
+const corePct = $derived(coreProgress.pct)
+const coreActive = $derived(anyCoreDownloading || downloadingCore.active)
+
+$effect(() => {
+  if (
+    settings.models.length > 0 &&
+    coreModels.length > 0 &&
+    !coreInstalled &&
+    !downloadingCore.autoAttempted &&
+    (system.snapshot !== null || system.error !== '')
+  ) {
+    downloadingCore.autoAttempted = true
+    if (system.snapshot?.recording?.active === true) {
+      downloadingCore.pausedForRecording = true
+    } else if (
+      typeof system.snapshot?.disk?.free_bytes === 'number' &&
+      system.snapshot.disk.free_bytes < 1024 * 1024 * 1024
+    ) {
+      downloadingCore.failed = true
+      downloadingCore.error = 'Недостаточно места на диске (нужно от 1 ГБ).'
+    } else if (!downloadingCore.pausedByUser) {
+      void resumeOrStartCoreDownloads({ auto: true })
+    }
+  }
+})
 const statusTone = $derived(
   system.error || system.unacknowledged > 0 || system.summary?.status === 'error'
     ? 'error'
@@ -168,13 +199,6 @@ const TAB_TITLES: Record<string, string> = {
   templates: 'Шаблоны',
   models: 'Модели ИИ',
   system: 'Диагностика',
-}
-
-const dismissIntroBanner = (): void => {
-  introSeen = true
-  try {
-    localStorage.setItem('mr_intro_seen', '1')
-  } catch {}
 }
 
 onMount(() => {
@@ -338,7 +362,16 @@ onMount(() => {
           </svg>
           <span class="sidebar-btn-label">Модели ИИ</span>
           {#if coreModels.length > 0 && !coreInstalled}
-            <span class="sidebar-dot-warn" title="Не все базовые модели скачаны" aria-hidden="true"></span>
+            <span
+              class="sidebar-count"
+              title={anyCoreDownloading || downloadingCore.active
+                ? `Загрузка базовых моделей: ${corePct}%`
+                : 'Не все базовые модели скачаны'}
+            >
+              {anyCoreDownloading || downloadingCore.active
+                ? `${corePct}%`
+                : `${coreDoneCount}/${coreTotalCount}`}
+            </span>
           {/if}
         </button>
       </nav>
@@ -460,57 +493,119 @@ onMount(() => {
 
         {#if ui.activeTab === 'studio'}
           <div class="studio-view">
-            {#if !introSeen && coreModels.length > 0 && !coreInstalled}
+            {#if coreModels.length > 0 && !coreInstalled}
               <section class="card core-setup-banner" aria-label="Базовые модели распознавания">
                 <div class="card-header">
-                  <span class="card-title">Нужны базовые модели для расшифровки (~{coreLeftMb} МБ)</span>
-                  {#if !(anyCoreDownloading || downloadingCore.active)}
-                    <button
-                      type="button"
-                      class="icon-btn"
-                      aria-label="Скрыть предложение загрузки"
-                      onclick={dismissIntroBanner}
-                    >
-                      ✕
-                    </button>
-                  {/if}
+                  <span class="card-title">
+                    {#if downloadingCore.pausedForRecording}
+                      Загрузка моделей на паузе (идёт запись)
+                    {:else if coreActive}
+                      Подготовка моделей ИИ · {corePct}%
+                    {:else if downloadingCore.failed}
+                      Не удалось скачать базовые модели
+                    {:else if downloadingCore.pausedByUser}
+                      Загрузка моделей приостановлена
+                    {:else}
+                      Нужны базовые модели (~{coreLeftMb} МБ)
+                    {/if}
+                  </span>
                 </div>
                 <div class="help-text">
-                  Записывать встречи можно уже сейчас — локальные модели распознавания загрузятся в фоне.
+                  {#if downloadingCore.pausedForRecording}
+                    Продолжится автоматически после остановки записи.
+                  {:else if coreActive}
+                    Записывать встречи можно уже сейчас — при старте записи загрузка встанет на паузу.
+                  {:else if downloadingCore.failed}
+                    {downloadingCore.error || 'Проверьте соединение и повторите загрузку.'}
+                  {:else if downloadingCore.pausedByUser}
+                    Записывать встречи можно уже сейчас — для расшифровки нужны модели (~{coreLeftMb} МБ).
+                  {:else}
+                    Записывать встречи можно уже сейчас — локальные модели нужны для расшифровки.
+                  {/if}
                 </div>
-                {#if anyCoreDownloading || downloadingCore.active}
-                  <div class="core-setup-progress">
-                    {#each coreModels as m (m.id)}
-                      {const pct = $derived(engine.downloading[m.id])}
-                      {#if pct !== undefined}
-                        <div class="core-setup-row">
-                          <span>{m.title}</span>
-                          <span>{pct}%</span>
-                        </div>
-                        <div class="vu-track progress-track" role="progressbar" aria-valuenow={pct}>
-                          <div class="vu-bar" style={`width: ${pct}%`}></div>
-                        </div>
-                      {/if}
-                    {/each}
+                {#if coreActive || downloadingCore.pausedForRecording || corePct > 0}
+                  <div
+                    class="vu-track progress-track"
+                    role="progressbar"
+                    aria-valuenow={corePct}
+                    aria-valuemin="0"
+                    aria-valuemax="100"
+                    aria-label="Загрузка базовых моделей"
+                  >
+                    <div class="vu-bar" style={`width: ${corePct}%`}></div>
                   </div>
-                {:else}
-                  <div class="row-start">
+                {/if}
+                <div class="row-start">
+                  {#if downloadingCore.pausedForRecording}
+                    <button
+                      type="button"
+                      class="btn-secondary btn-sm"
+                      onclick={() => selectTab('models')}
+                    >
+                      Модели ИИ
+                    </button>
+                  {:else if coreActive}
+                    <button
+                      type="button"
+                      class="btn-secondary btn-sm"
+                      onclick={() => void pauseCoreDownloads('user')}
+                    >
+                      Пауза
+                    </button>
+                    <button
+                      type="button"
+                      class="btn-secondary btn-sm"
+                      onclick={() => selectTab('models')}
+                    >
+                      Модели ИИ
+                    </button>
+                  {:else if downloadingCore.failed}
                     <button
                       type="button"
                       class="btn-primary btn-sm"
-                      onclick={() => void downloadAllCoreModels()}
+                      onclick={() => void resumeOrStartCoreDownloads()}
+                    >
+                      Повторить
+                    </button>
+                    <button
+                      type="button"
+                      class="btn-secondary btn-sm"
+                      onclick={() => selectTab('models')}
+                    >
+                      Модели ИИ
+                    </button>
+                  {:else if downloadingCore.pausedByUser}
+                    <button
+                      type="button"
+                      class="btn-primary btn-sm"
+                      onclick={() => void resumeOrStartCoreDownloads()}
+                    >
+                      Продолжить
+                    </button>
+                    <button
+                      type="button"
+                      class="btn-secondary btn-sm"
+                      onclick={() => selectTab('models')}
+                    >
+                      Модели ИИ
+                    </button>
+                  {:else}
+                    <button
+                      type="button"
+                      class="btn-primary btn-sm"
+                      onclick={() => void resumeOrStartCoreDownloads()}
                     >
                       Скачать (~{coreLeftMb} МБ)
                     </button>
                     <button
                       type="button"
                       class="btn-secondary btn-sm"
-                      onclick={dismissIntroBanner}
+                      onclick={() => selectTab('models')}
                     >
-                      Позже
+                      Модели ИИ
                     </button>
-                  </div>
-                {/if}
+                  {/if}
+                </div>
               </section>
             {/if}
             <RecordingDeck />
@@ -574,17 +669,6 @@ onMount(() => {
 <style>
   .core-setup-banner {
     border-color: var(--border-card);
-  }
-  .core-setup-progress {
-    display: flex;
-    flex-direction: column;
-    gap: 6px;
-  }
-  .core-setup-row {
-    display: flex;
-    justify-content: space-between;
-    font-size: 12px;
-    color: var(--text-primary);
   }
   .status-pill {
     display: inline-flex;
@@ -694,14 +778,6 @@ onMount(() => {
     border: 1px solid var(--border-soft);
     border-radius: var(--radius-pill);
     padding: 0 6px;
-  }
-  .sidebar-dot-warn {
-    margin-left: auto;
-    width: 7px;
-    height: 7px;
-    border-radius: 50%;
-    background: var(--accent-amber);
-    flex-shrink: 0;
   }
   .sidebar-footer {
     margin-top: auto;

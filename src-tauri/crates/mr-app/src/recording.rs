@@ -144,6 +144,19 @@ pub(crate) fn maybe_autotranscribe(file: &str) {
         if !crate::config::configured_auto_transcribe() || !Path::new(file).is_file() {
             return;
         }
+        let manifest = mr_models::load_bundled_manifest();
+        let models = mr_models::get_models_status(&crate::config::app_data_dir(), &manifest);
+        let has_vad = models
+            .iter()
+            .any(|m| m.id == "vad-silero-v6" && m.is_installed);
+        let has_asr = models.iter().any(|m| {
+            let id = m.id.to_ascii_lowercase();
+            m.is_installed && !id.contains("ctc") && (id.contains("gigaam") || id.contains("whisper"))
+        });
+        if !has_vad || !has_asr {
+            log::info!(target: "transcribe", has_vad, has_asr; "ev=autotranscribe.skip_missing_models");
+            return;
+        }
         let opts = crate::transcribe::TranscribeOptions {
             speaker_left: "Я".to_string(),
             speaker_right: "Собеседник".to_string(),

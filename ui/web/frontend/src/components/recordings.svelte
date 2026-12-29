@@ -32,7 +32,7 @@ import {
 import { settings } from '../lib/settings.svelte.ts'
 import { sameRecording } from '../lib/summary.svelte.ts'
 import { toast } from '../lib/toast.svelte.ts'
-import { engine, startTranscription } from '../lib/transcript.svelte.ts'
+import { coreModelsProgress, engine, startTranscription } from '../lib/transcript.svelte.ts'
 import { on, openTranscript, selectTab } from '../lib/ui.svelte.ts'
 import DatePickerPopover from './date-picker-popover.svelte'
 import SlimPlayer from './slim-player.svelte'
@@ -82,6 +82,10 @@ let visibleLimit = $state(PAGE_SIZE)
 let sentinelEl = $state<HTMLDivElement | null>(null)
 
 const items = $derived(recordings.items)
+const coreMissing = $derived.by(() => {
+  const p = coreModelsProgress()
+  return p.totalCount > 0 && !p.installed
+})
 const unparsedItems = $derived(
   items.filter(
     (r) => !r.has_transcript && r.path !== engine.file && !isQueued(r.path) && !isActive(r.path),
@@ -525,6 +529,8 @@ const saveRename = async (rec: RecordingItem): Promise<void> => {
                     <span class="rec-state-queued"
                         >В очереди (#{getPosition(rec.path)})</span
                     >
+                {:else if coreMissing}
+                    <span class="rec-state-queued">Ждёт моделей</span>
                 {:else}
                     {rec.is_video ? "Видео" : "Аудио"}
                 {/if}

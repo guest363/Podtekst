@@ -263,7 +263,7 @@ pub(crate) fn extract_utterance_embedding(
         .embed
         .as_mut()
         .ok_or_else(|| {
-            "Нет модели голосовых отпечатков. Скачайте её во вкладке «Компоненты»".to_string()
+            "Нет модели голосовых отпечатков. Скачайте её в разделе «Модели ИИ»".to_string()
         })?
         .embed(&clean_samples)?;
     let emb = emb.ok_or_else(|| "Голос не извлечь: тишина или шум".to_string())?;
@@ -283,7 +283,7 @@ pub(crate) fn extract_utterance_embedding(
 
 pub(super) fn load_vad() -> Result<SileroVad, String> {
     let vad_path = find_model_file("vad-silero-v6", ".onnx").ok_or_else(|| {
-        "Модель Silero VAD не скачана. Откройте «Настройки» → «Модели ИИ» и нажмите «Скачать»."
+        "Модель Silero VAD не скачана. Откройте «Модели ИИ» и нажмите «Скачать»."
             .to_string()
     })?;
     SileroVad::load(&vad_path).map_err(|error| {

@@ -13,11 +13,15 @@ import { cancelSummary, sameRecording, summaryState } from '../lib/summary.svelt
 import { createSnippetQueue, type SelectedEvidence } from '../lib/summary-evidence.ts'
 import { copyText, toast, toastConfirm } from '../lib/toast.svelte.ts'
 import {
+  coreModelsProgress,
+  downloadingCore,
   emptyHint,
   engine,
   ensureTranscriptMetrics,
   openTranscriptFile,
+  pauseCoreDownloads,
   reloadTranscriptMetrics,
+  resumeOrStartCoreDownloads,
   startTranscription,
   transcript,
 } from '../lib/transcript.svelte.ts'
@@ -242,6 +246,9 @@ const backToSummaryFromEvidence = (): void => {
 
 let thisRunning = $derived(engine.running && engine.file === ui.currentTranscriptPath)
 let otherRunning = $derived(engine.running && engine.file !== ui.currentTranscriptPath)
+const coreProgress = $derived(coreModelsProgress())
+const coreMissing = $derived(coreProgress.totalCount > 0 && !coreProgress.installed)
+const coreDownloading = $derived(coreProgress.anyDownloading || downloadingCore.active)
 
 $effect(() => {
   if (ui.transcriptOpen && ui.currentTranscriptPath) {
@@ -833,17 +840,36 @@ const onWindowKey = (e: KeyboardEvent): void => {
         <div class="help-text">{emptyHint()}</div>
       {/if}
       <div class="row-start">
-        <button
-          class="btn-primary"
-          disabled={isQueued(ui.currentTranscriptPath)}
-          onclick={requestTranscription}
-        >
-          {isQueued(ui.currentTranscriptPath)
-            ? 'В очереди'
-            : otherRunning
-              ? 'Поставить в очередь'
-              : 'Запустить расшифровку'}
-        </button>
+        {#if !otherRunning && coreMissing}
+          {#if coreDownloading}
+            <button class="btn-primary" disabled>
+              Загрузка моделей {coreProgress.pct}%…
+            </button>
+            <button class="btn-secondary" onclick={() => void pauseCoreDownloads('user')}>
+              Пауза
+            </button>
+          {:else}
+            <button
+              class="btn-primary"
+              onclick={() =>
+                void resumeOrStartCoreDownloads({ transcribeFile: ui.currentTranscriptPath })}
+            >
+              Скачать модели (~{coreProgress.leftMb} МБ) и расшифровать
+            </button>
+          {/if}
+        {:else}
+          <button
+            class="btn-primary"
+            disabled={isQueued(ui.currentTranscriptPath)}
+            onclick={requestTranscription}
+          >
+            {isQueued(ui.currentTranscriptPath)
+              ? 'В очереди'
+              : otherRunning
+                ? 'Поставить в очередь'
+                : 'Запустить расшифровку'}
+          </button>
+        {/if}
       </div>
     </div>
   {:else}

@@ -95,7 +95,7 @@ impl AsrEngine {
             Self::Gigaam => "GigaAM",
             Self::Whisper => "Whisper",
         };
-        format!("Модель {name} не скачана: «Настройки» → «Модели ИИ».")
+        format!("Модель {name} не скачана: «Модели ИИ».")
     }
 }
 
@@ -130,7 +130,7 @@ pub(super) fn pick_asr_engine(
 ) -> Result<AsrEngine, String> {
     if !has_gigaam && !has_whisper {
         return Err(
-            "Нет модели распознавания речи. Скачайте GigaAM или Whisper: «Настройки» → «Модели ИИ»."
+            "Нет модели распознавания речи. Скачайте GigaAM или Whisper: «Модели ИИ»."
                 .to_string(),
         );
     }
@@ -159,7 +159,7 @@ pub(super) fn pick_asr_engine(
                 // GigaAM — русская модель: молча распознавать ею английское
                 // аудио значит выдать мусор без единой ошибки в UI.
                 Err(
-                    "Для нерусского языка нужна модель Whisper: «Настройки» → «Модели ИИ»."
+                    "Для нерусского языка нужна модель Whisper: «Модели ИИ»."
                         .to_string(),
                 )
             }

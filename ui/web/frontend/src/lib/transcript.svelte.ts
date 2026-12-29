@@ -15,8 +15,9 @@ import {
   isHttpStatus,
   isVideoPath,
   readJsonSafe,
+  remainingMb,
 } from './api'
-import { errText, isAbortError, isTimeoutError } from './guards.ts'
+import { errText, isAbortError, isTimeoutError, readLocal } from './guards.ts'
 import { loadPeople } from './people.svelte.ts'
 import { loadQueue, type QueueItem, queueState } from './queue.svelte.ts'
 import { settings } from './settings.svelte.ts'
@@ -396,7 +397,7 @@ export const emptyHint = (): string => {
     ? 'Расшифровка ещё не выполнялась. Звук из видео извлекается автоматически.'
     : 'Расшифровка ещё не выполнялась.'
   if (missingCore.length > 0) {
-    return `${base} Для работы нужны модели: «Настройки» → «Компоненты».`
+    return `${base} Для работы нужны модели: «Модели ИИ».`
   }
   return `${base} Нажмите «Запустить расшифровку».`
 }
@@ -532,10 +533,18 @@ const handleEngineEvent = (e: MessageEvent): void => {
     downloadOutcome[modelId] = evt.ok === true
     delete engine.downloading[modelId]
     emit('models-changed')
-    const title = settings.models.find((m) => m.id === modelId)?.title || modelId
+    const model = settings.models.find((m) => m.id === modelId)
+    const title = model?.title || modelId
+    const quietPause =
+      cancelled && downloadingCore.pausedForRecording && model !== undefined && isCoreModel(model)
     if (evt.ok) toast(`Модель «${title}» готова`)
-    else if (cancelled) toast('Скачивание отменено')
-    else toast(`Ошибка модели: ${evt.error || ''}`, 'error')
+    else if (cancelled && !quietPause) toast('Скачивание отменено')
+    else if (!cancelled) {
+      if (model && isCoreModel(model)) {
+        downloadingCore.error = String(evt.error || '')
+      }
+      toast(`Ошибка модели: ${evt.error || ''}`, 'error')
+    }
     closeStreamIfIdle()
     downloadWaiters.get(modelId)?.(evt.ok === true)
   } else if (evt.type === 'stats') {
@@ -659,12 +668,121 @@ export const syncEngineFromStatus = (
   }
 }
 
-type DownloadingCoreState = { active: boolean; queued: string[] }
+type DownloadingCoreState = {
+  active: boolean
+  queued: string[]
+  pausedByUser: boolean
+  pausedForRecording: boolean
+  failed: boolean
+  error: string
+  autoAttempted: boolean
+  pendingTranscribeFile: string
+}
+
+const CORE_DL_PAUSED_KEY = 'mr_core_dl_paused'
 
 export const downloadingCore: DownloadingCoreState = $state({
   active: false,
   queued: [],
+  pausedByUser: typeof window !== 'undefined' && readLocal(CORE_DL_PAUSED_KEY) === '1',
+  pausedForRecording: false,
+  failed: false,
+  error: '',
+  autoAttempted: false,
+  pendingTranscribeFile: '',
 })
+
+export const coreModelsProgress = (): {
+  models: ModelInfo[]
+  doneCount: number
+  totalCount: number
+  installed: boolean
+  anyDownloading: boolean
+  leftMb: number
+  pct: number
+} => {
+  const models = settings.models.filter(isCoreModel)
+  const totalCount = models.length
+  const doneCount = models.filter((m) => m.is_installed).length
+  const installed = totalCount > 0 && doneCount === totalCount
+  const anyDownloading = models.some((m) => engine.downloading[m.id] !== undefined)
+  const leftMb = models.reduce((s, m) => s + remainingMb(m), 0)
+  let totalBytes = 0
+  let doneBytes = 0
+  let hasWeightedBytes = false
+  for (const m of models) {
+    const size = m.total_size_bytes || 0
+    if (size > 0) {
+      hasWeightedBytes = true
+      totalBytes += size
+      if (m.is_installed) {
+        doneBytes += size
+      } else {
+        const dlPct = engine.downloading[m.id]
+        const disk = Math.min(size, Math.max(0, m.on_disk_bytes || 0))
+        doneBytes += dlPct !== undefined ? Math.max(disk, (size * dlPct) / 100) : disk
+      }
+    }
+  }
+  let pct = 0
+  if (installed) {
+    pct = 100
+  } else if (hasWeightedBytes && totalBytes > 0) {
+    pct = Math.min(99, Math.round((doneBytes / totalBytes) * 100))
+  } else if (totalCount > 0) {
+    let sum = 0
+    for (const m of models) {
+      if (m.is_installed) sum += 100
+      else if (engine.downloading[m.id] !== undefined) sum += engine.downloading[m.id]
+    }
+    pct = Math.min(99, Math.round(sum / totalCount))
+  }
+  return { models, doneCount, totalCount, installed, anyDownloading, leftMb, pct }
+}
+
+const activeCoreIds = (): string[] =>
+  Object.keys(engine.downloading).filter((id) => {
+    const model = settings.models.find((m) => m.id === id)
+    return model ? isCoreModel(model) : downloadingCore.queued.includes(id)
+  })
+
+export const pauseCoreDownloads = async (reason: 'user' | 'recording'): Promise<void> => {
+  if (reason === 'user') {
+    downloadingCore.pausedByUser = true
+    try {
+      localStorage.setItem(CORE_DL_PAUSED_KEY, '1')
+    } catch {}
+  } else {
+    downloadingCore.pausedForRecording = true
+  }
+  const ids = activeCoreIds()
+  await Promise.all(ids.map((id) => cancelModelDownload(id)))
+  // Ждём освобождения серверного guard до старта записи, иначе бэкенд вернёт 409/гонку.
+  const deadline = Date.now() + 2500
+  while (Date.now() < deadline && (downloadingCore.active || activeCoreIds().length > 0)) {
+    await new Promise<void>((resolve) => setTimeout(resolve, 100))
+  }
+}
+
+export const resumeOrStartCoreDownloads = async (opts?: {
+  auto?: boolean
+  transcribeFile?: string
+}): Promise<void> => {
+  if (opts?.auto && (downloadingCore.pausedByUser || downloadingCore.active)) return
+  if (!opts?.auto) {
+    downloadingCore.pausedByUser = false
+    try {
+      localStorage.removeItem(CORE_DL_PAUSED_KEY)
+    } catch {}
+  }
+  downloadingCore.pausedForRecording = false
+  downloadingCore.failed = false
+  downloadingCore.error = ''
+  if (opts?.transcribeFile) {
+    downloadingCore.pendingTranscribeFile = opts.transcribeFile
+  }
+  await downloadAllCoreModels()
+}
 
 export const downloadModel = async (m: ModelInfo): Promise<boolean> => {
   delete downloadOutcome[m.id]
@@ -758,10 +876,20 @@ export const downloadModel = async (m: ModelInfo): Promise<boolean> => {
 }
 
 export const downloadAllCoreModels = async (): Promise<void> => {
-  const core = settings.models.filter((m) => isCoreModel(m) && !m.is_installed)
-  if (core.length === 0) return
+  if (downloadingCore.active) return
+  const allCore = settings.models.filter(isCoreModel)
+  const core = allCore.filter((m) => !m.is_installed)
+  if (core.length === 0) {
+    if (allCore.length > 0 && downloadingCore.pendingTranscribeFile) {
+      const file = downloadingCore.pendingTranscribeFile
+      downloadingCore.pendingTranscribeFile = ''
+      void startTranscription(file)
+    }
+    return
+  }
   downloadingCore.active = true
   downloadingCore.queued = core.map((m) => m.id)
+  let completedAll = true
   try {
     for (const m of core) {
       const fresh = settings.models.find((x) => x.id === m.id)
@@ -771,10 +899,27 @@ export const downloadAllCoreModels = async (): Promise<void> => {
       }
       const ok = await downloadModel(m)
       downloadingCore.queued = downloadingCore.queued.filter((id) => id !== m.id)
-      if (!ok && wasDownloadCancelled(m.id)) break
+      if (!ok) {
+        completedAll = false
+        if (!wasDownloadCancelled(m.id)) {
+          downloadingCore.failed = true
+        }
+        break
+      }
     }
   } finally {
     downloadingCore.active = false
     downloadingCore.queued = []
+  }
+  if (
+    completedAll &&
+    !downloadingCore.failed &&
+    !downloadingCore.pausedByUser &&
+    !downloadingCore.pausedForRecording &&
+    downloadingCore.pendingTranscribeFile
+  ) {
+    const file = downloadingCore.pendingTranscribeFile
+    downloadingCore.pendingTranscribeFile = ''
+    void startTranscription(file)
   }
 }

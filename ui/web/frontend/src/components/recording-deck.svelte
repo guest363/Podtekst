@@ -17,7 +17,14 @@ import {
 import { sameRecording } from '../lib/summary.svelte.ts'
 import { runChecks, system } from '../lib/system.svelte.ts'
 import { toast } from '../lib/toast.svelte.ts'
-import { engine, syncEngineFromStatus } from '../lib/transcript.svelte.ts'
+import {
+  coreModelsProgress,
+  downloadingCore,
+  engine,
+  pauseCoreDownloads,
+  resumeOrStartCoreDownloads,
+  syncEngineFromStatus,
+} from '../lib/transcript.svelte.ts'
 import { emit, openTranscript, selectTab } from '../lib/ui.svelte.ts'
 
 type RecordStartResponse = OkResponse & {
@@ -71,6 +78,10 @@ let busyAria = $derived(engine.running ? 'Прогресс расшифровк�
 let busyFile = $derived(
   engine.running ? engine.file : engine.summaryRunning ? engine.summaryFile : '',
 )
+const coreProgress = $derived(coreModelsProgress())
+const coreMissing = $derived(coreProgress.totalCount > 0 && !coreProgress.installed)
+const corePct = $derived(coreProgress.pct)
+const anyCoreDownloading = $derived(coreProgress.anyDownloading)
 
 const openBusyRecording = (file: string): void => {
   const match = recordings.items.find((r) => sameRecording(r.path, file))
@@ -134,6 +145,9 @@ const toggleRecord = async (): Promise<void> => {
   lastToggleTime = now
   try {
     if (!isRecording) {
+      if (anyCoreDownloading || downloadingCore.active) {
+        await pauseCoreDownloads('recording')
+      }
       const wantScreen = screenRecorder.enabled && screenSupported
       const r = await fetch('/api/record/start', {
         method: 'POST',
@@ -170,6 +184,15 @@ const toggleRecord = async (): Promise<void> => {
       setRecordingState(false)
       screenRecorder.active = false
       emit('recordings-changed')
+      if (
+        coreMissing &&
+        (downloadingCore.pausedForRecording ||
+          (settings.autoTranscribe && !downloadingCore.pausedByUser))
+      ) {
+        void resumeOrStartCoreDownloads({
+          transcribeFile: settings.autoTranscribe && d.file ? d.file : undefined,
+        })
+      }
 
       if (d.ok) {
         if (d.is_video) {
@@ -231,6 +254,9 @@ const pollLevels = async (): Promise<void> => {
       setRecordingState(false)
       screenRecorder.active = false
       emit('recordings-changed')
+      if (downloadingCore.pausedForRecording && coreMissing) {
+        void resumeOrStartCoreDownloads()
+      }
     }
     if (d.device) {
       micName = d.device.mic_name || 'Недоступен'
@@ -308,6 +334,8 @@ onMount(() => {
               onclick={() => openBusyRecording(engine.summaryFile)}
               title="Перейти к расшифровке"
             >{baseName(engine.summaryFile)}</button>{/if}
+          {:else if anyCoreDownloading || downloadingCore.active}
+            Скачивание ИИ: {corePct}%
           {:else if Object.keys(engine.downloading).length > 0}
             {const activeId = $derived(Object.keys(engine.downloading)[0])}
             {const activePct = $derived(engine.downloading[activeId])}
@@ -402,12 +430,26 @@ onMount(() => {
 
         <button
           type="button"
-          class="clean-chip {settings.autoTranscribe ? 'ok' : ''}"
+          class="clean-chip {coreMissing && !(anyCoreDownloading || downloadingCore.active)
+            ? 'warn'
+            : settings.autoTranscribe && !coreMissing
+              ? 'ok'
+              : ''}"
           aria-pressed={settings.autoTranscribe}
           onclick={() => void setAutoTranscribe(!settings.autoTranscribe)}
-          title="Расшифровывать автоматически после остановки записи"
+          title={coreMissing
+            ? 'После загрузки базовых моделей записи будут расшифровываться автоматически'
+            : 'Расшифровывать автоматически после остановки записи'}
         >
-          <span>Авторасшифровка: {settings.autoTranscribe ? 'Вкл' : 'Выкл'}</span>
+          <span>
+            {#if coreMissing && (anyCoreDownloading || downloadingCore.active)}
+              Авторасшифровка: качаю {corePct}%
+            {:else if coreMissing}
+              Авторасшифровка: нужны модели
+            {:else}
+              Авторасшифровка: {settings.autoTranscribe ? 'Вкл' : 'Выкл'}
+            {/if}
+          </span>
         </button>
 
         {#if settings.autoDetectSupported}
