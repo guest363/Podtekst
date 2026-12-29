@@ -283,8 +283,7 @@ pub(crate) fn extract_utterance_embedding(
 
 pub(super) fn load_vad() -> Result<SileroVad, String> {
     let vad_path = find_model_file("vad-silero-v6", ".onnx").ok_or_else(|| {
-        "Модель Silero VAD не скачана. Откройте «Модели ИИ» и нажмите «Скачать»."
-            .to_string()
+        "Модель Silero VAD не скачана. Откройте «Модели ИИ» и нажмите «Скачать».".to_string()
     })?;
     SileroVad::load(&vad_path).map_err(|error| {
         log::error!(

@@ -130,8 +130,7 @@ pub(super) fn pick_asr_engine(
 ) -> Result<AsrEngine, String> {
     if !has_gigaam && !has_whisper {
         return Err(
-            "Нет модели распознавания речи. Скачайте GigaAM или Whisper: «Модели ИИ»."
-                .to_string(),
+            "Нет модели распознавания речи. Скачайте GigaAM или Whisper: «Модели ИИ».".to_string(),
         );
     }
     let engine = engine.trim().to_ascii_lowercase();
@@ -158,10 +157,7 @@ pub(super) fn pick_asr_engine(
             } else {
                 // GigaAM — русская модель: молча распознавать ею английское
                 // аудио значит выдать мусор без единой ошибки в UI.
-                Err(
-                    "Для нерусского языка нужна модель Whisper: «Модели ИИ»."
-                        .to_string(),
-                )
+                Err("Для нерусского языка нужна модель Whisper: «Модели ИИ».".to_string())
             }
         }
         other => Err(format!(

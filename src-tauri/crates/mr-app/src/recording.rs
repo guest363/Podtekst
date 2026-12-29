@@ -151,7 +151,9 @@ pub(crate) fn maybe_autotranscribe(file: &str) {
             .any(|m| m.id == "vad-silero-v6" && m.is_installed);
         let has_asr = models.iter().any(|m| {
             let id = m.id.to_ascii_lowercase();
-            m.is_installed && !id.contains("ctc") && (id.contains("gigaam") || id.contains("whisper"))
+            m.is_installed
+                && !id.contains("ctc")
+                && (id.contains("gigaam") || id.contains("whisper"))
         });
         if !has_vad || !has_asr {
             log::info!(target: "transcribe", has_vad, has_asr; "ev=autotranscribe.skip_missing_models");
