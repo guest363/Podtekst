@@ -131,7 +131,7 @@ jobs:
       # crates/mr-app, а не в <корень>/src-tauri.
       - name: Build Tauri bundle
         id: tauri
-        uses: tauri-apps/tauri-action@1deb371b0cd8bd54025b384f1cd735e725c4060f # v1
+        uses: tauri-apps/tauri-action@2bdb93444bec41549fade7826d20ae1631b599eb # v1
         env:
           MACOSX_DEPLOYMENT_TARGET: "13.4"
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
@@ -453,7 +453,7 @@ jobs:
       - name: Release notes present
         run: test -s ".github/release-notes/${{ needs.meta.outputs.tag }}.md"
       - name: Release
-        uses: softprops/action-gh-release@76df9a0d4636bcedaa4271df5a97749b18adabf5 # v3
+        uses: softprops/action-gh-release@b8fc24e13ab96efed5a0dd7ec0e96411a26065e3 # v3
         with:
           name: Подтекст ${{ needs.meta.outputs.tag }}
           tag_name: ${{ needs.meta.outputs.tag }}
