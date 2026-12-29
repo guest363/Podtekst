@@ -447,19 +447,19 @@ const onInputKey = (e: KeyboardEvent, btn: HTMLButtonElement | null): void => {
       <div class="empty-note">Спикеры появятся после расшифровки</div>
     {:else}
       {#each speakers as spk (spk.key)}
-        {@const matchedName = spk.matched_name || ''}
-        {@const displayName = spk.matched_name || spk.name || 'Спикер'}
-        {@const cardVal = getCardValue(spk.key, matchedName)}
-        {@const expanded = isCardExpanded(spk)}
-        {@const isSaving = savingKey === spk.key}
-        {@const packChanged = cardPack[spk.key] !== undefined && cardPack[spk.key] !== (spk.matched_pack_id || '')}
-        {@const canSave = !isSaving && cardVal.trim().length > 0 && (!spk.matched || cardVal.trim() !== matchedName.trim() || packChanged)}
-        {@const meta = [
+        {const matchedName = $derived(spk.matched_name || '')}
+        {const displayName = $derived(spk.matched_name || spk.name || 'Спикер')}
+        {const cardVal = $derived(getCardValue(spk.key, matchedName))}
+        {const expanded = $derived(isCardExpanded(spk))}
+        {const isSaving = $derived(savingKey === spk.key)}
+        {const packChanged = $derived(cardPack[spk.key] !== undefined && cardPack[spk.key] !== (spk.matched_pack_id || ''))}
+        {const canSave = $derived(!isSaving && cardVal.trim().length > 0 && (!spk.matched || cardVal.trim() !== matchedName.trim() || packChanged))}
+        {const meta = $derived([
           spk.utterances_count ? `реплик: ${spk.utterances_count}` : '',
           expanded && spk.matched_pack_name ? spk.matched_pack_name : '',
-        ].filter(Boolean).join(' • ')}
-        {@const share = speechShare(spk, displayName)}
-        {@const sharePct = share === null ? null : sharePercent(share)}
+        ].filter(Boolean).join(' • '))}
+        {const share = $derived(speechShare(spk, displayName))}
+        {const sharePct = $derived(share === null ? null : sharePercent(share))}
         <div
           class="speaker-card {spk.matched ? 'matched' : ''}"
           style={`--spk: ${speakerColor(displayName)}`}
@@ -508,8 +508,8 @@ const onInputKey = (e: KeyboardEvent, btn: HTMLButtonElement | null): void => {
           {/if}
 
           {#if expanded}
-            {@const samples = [...spk.samples].sort((a, b) => a.start - b.start)}
-            {@const visibleCandidates = getVisibleCandidates(spk, displayName)}
+            {const samples = $derived([...spk.samples].sort((a, b) => a.start - b.start))}
+            {const visibleCandidates = $derived(getVisibleCandidates(spk, displayName))}
             {#if visibleCandidates.length > 0}
               {#if !spk.matched}
                 <div class="assign-label">Похожие голоса:</div>
@@ -695,7 +695,7 @@ const onInputKey = (e: KeyboardEvent, btn: HTMLButtonElement | null): void => {
       {#if otherSpeakersInMeeting.length > 0}
         <div class="speaker-select-section-title">Спикеры встречи</div>
         {#each otherSpeakersInMeeting as s (s.key)}
-          {@const sName = s.matched_name || s.name || 'Спикер'}
+          {const sName = $derived(s.matched_name || s.name || 'Спикер')}
           <button
             type="button"
             class="speaker-select-item"

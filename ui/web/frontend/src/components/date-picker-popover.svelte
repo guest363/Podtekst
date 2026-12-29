@@ -179,11 +179,11 @@ onMount(() => {
   <div class="calendar-grid">
     {#each daysGrid as cell}
       {#if cell}
-        {@const isStart = isSameDay(cell, selStart)}
-        {@const isEnd = isSameDay(cell, selEnd)}
-        {@const inMid = isInRange(cell)}
-        {@const isToday = isSameDay(cell, today)}
-        {@const hasRec = hasRecordings ? hasRecordings(cell) : false}
+        {const isStart = $derived(isSameDay(cell, selStart))}
+        {const isEnd = $derived(isSameDay(cell, selEnd))}
+        {const inMid = $derived(isInRange(cell))}
+        {const isToday = $derived(isSameDay(cell, today))}
+        {const hasRec = $derived(hasRecordings ? hasRecordings(cell) : false)}
         <button
           type="button"
           class="calendar-day-btn {isStart ? 'range-start' : ''} {isEnd ? 'range-end' : ''} {inMid ? 'range-mid' : ''} {isToday ? 'is-today' : ''}"

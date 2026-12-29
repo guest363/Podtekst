@@ -309,8 +309,8 @@ onMount(() => {
               title="Перейти к расшифровке"
             >{baseName(engine.summaryFile)}</button>{/if}
           {:else if Object.keys(engine.downloading).length > 0}
-            {@const activeId = Object.keys(engine.downloading)[0]}
-            {@const activePct = engine.downloading[activeId]}
+            {const activeId = $derived(Object.keys(engine.downloading)[0])}
+            {const activePct = $derived(engine.downloading[activeId])}
             Скачивание ИИ: {activePct}%
           {:else}
             Готов к записи

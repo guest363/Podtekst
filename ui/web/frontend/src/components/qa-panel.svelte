@@ -252,8 +252,8 @@ const onKeydown = (e: KeyboardEvent): void => {
       </div>
     {:else}
       {#each qaState.items as item (item.id)}
-        {@const visibleText = displayAnswer(item.answer)}
-        {@const canCopy = !item.streaming && Boolean(visibleText)}
+        {const visibleText = $derived(displayAnswer(item.answer))}
+        {const canCopy = $derived(!item.streaming && Boolean(visibleText))}
         <div class="qa-turn">
           <div class="qa-q">{item.question}</div>
           <div class="qa-a">
@@ -301,10 +301,10 @@ const onKeydown = (e: KeyboardEvent): void => {
             {#if item.citations.length > 0}
               <div class="qa-citations">
                 {#each item.citations as turnIdx (turnIdx)}
-                  {@const key = `qa-${item.id}:${turnIdx}`}
-                  {@const isActive = activeEvidenceKey === key}
-                  {@const isPlaying = playingEvidenceKey === key}
-                  {@const speaker = citationSpeaker(turnIdx)}
+                  {const key = $derived(`qa-${item.id}:${turnIdx}`)}
+                  {const isActive = $derived(activeEvidenceKey === key)}
+                  {const isPlaying = $derived(playingEvidenceKey === key)}
+                  {const speaker = $derived(citationSpeaker(turnIdx))}
                   <div class="qa-cite-chip {isActive ? 'is-active' : ''} {isPlaying ? 'is-playing' : ''}">
                     <button
                       type="button"

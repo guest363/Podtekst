@@ -567,7 +567,7 @@ const removePerson = async (personName: string, packId: string): Promise<void> =
           Все ({peopleState.list.length})
         </button>
         {#each peopleState.packs as pk (pk.id)}
-          {@const count = peopleState.list.filter((p) => (p.pack_id || 'default') === pk.id).length}
+          {const count = $derived(peopleState.list.filter((p) => (p.pack_id || 'default') === pk.id).length)}
           <button
             type="button"
             class="rec-cal-btn {peopleState.selectedPackFilter === pk.id ? 'active' : ''}"
@@ -606,15 +606,15 @@ const removePerson = async (personName: string, packId: string): Promise<void> =
               </div>
             {/if}
             {#each group.people as p (personKey(p))}
-              {@const key = personKey(p)}
-              {@const isExpanded = editingKey === key}
-              {@const hasVoice = hasVoiceprint(p.name)}
-              {@const count = voiceprintCount(p.name) || 0}
-              {@const detailMatches = isExpanded && peopleState.voiceDetailName === p.name}
-              {@const durSec = detailMatches && totalVoiceSec > 0 ? totalVoiceSec : voiceprintDuration(p.name)}
-              {@const isMixed = detailMatches && peopleState.voiceDetail?.consistency?.status === 'mixed'}
-              {@const isRowPlaying = playingPersonKey === key}
-              {@const isRowLoading = quickPlayLoadingKey === key}
+              {const key = $derived(personKey(p))}
+              {const isExpanded = $derived(editingKey === key)}
+              {const hasVoice = $derived(hasVoiceprint(p.name))}
+              {const count = $derived(voiceprintCount(p.name) || 0)}
+              {const detailMatches = $derived(isExpanded && peopleState.voiceDetailName === p.name)}
+              {const durSec = $derived(detailMatches && totalVoiceSec > 0 ? totalVoiceSec : voiceprintDuration(p.name))}
+              {const isMixed = $derived(detailMatches && peopleState.voiceDetail?.consistency?.status === 'mixed')}
+              {const isRowPlaying = $derived(playingPersonKey === key)}
+              {const isRowLoading = $derived(quickPlayLoadingKey === key)}
               <div class="people-entry {isExpanded ? 'expanded' : ''}">
                 <div class="rec-item rec-card people-row {isExpanded ? 'expanded' : ''}">
                   <button
@@ -716,12 +716,12 @@ const removePerson = async (personName: string, packId: string): Promise<void> =
                         {:else}
                           <div class="voice-grid">
                             {#each peopleState.voiceDetail.prototypes || [] as proto, i (proto.id || i)}
-                              {@const pid = String(proto.id || '')}
-                              {@const isSamplePlaying = playingProto === pid}
-                              {@const targetName = p.name}
-                              {@const targetPack = peopleState.voiceDetail?.pack_id}
-                              {@const showSim = isMixed && typeof proto.similarity === 'number'}
-                              {@const subMeta = [fmtVoiceDate(proto.created_at), !proto.has_snippet ? 'без аудио' : ''].filter(Boolean).join(' · ')}
+                              {const pid = $derived(String(proto.id || ''))}
+                              {const isSamplePlaying = $derived(playingProto === pid)}
+                              {const targetName = $derived(p.name)}
+                              {const targetPack = $derived(peopleState.voiceDetail?.pack_id)}
+                              {const showSim = $derived(isMixed && typeof proto.similarity === 'number')}
+                              {const subMeta = $derived([fmtVoiceDate(proto.created_at), !proto.has_snippet ? 'без аудио' : ''].filter(Boolean).join(' · '))}
                               <div class="voice-card {proto.suspect ? 'suspect' : ''} {isSamplePlaying ? 'playing' : ''}">
                                 <div class="voice-card-left">
                                   {#if proto.has_snippet && pid}
