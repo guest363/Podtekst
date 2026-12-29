@@ -204,8 +204,7 @@ const onWindowKey = (e: KeyboardEvent): void => {
 
 {#if visible}
   <section
-    class="summary-block"
-    class:is-suggest={summaryState.phase === 'suggest' || summaryState.phase === 'loading'}
+    class={["summary-block", { "is-suggest": summaryState.phase === 'suggest' || summaryState.phase === 'loading' }]}
     aria-label="Итоги встречи"
     aria-busy={summaryState.generating}
     bind:this={panelEl}

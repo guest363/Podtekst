@@ -1,22 +1,27 @@
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
-import nodeModule, { createRequire } from 'node:module'
+import nodeModule from 'node:module'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { compile, compileModule } from 'svelte/compiler'
 import { render } from 'svelte/server'
+import { transformWithOxc } from 'vite'
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..')
-const ts = createRequire(import.meta.url)('typescript')
 
 const transpileTs = (filePath) =>
-  ts.transpileModule(readFileSync(filePath, 'utf8'), {
-    compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 },
-    fileName: filePath,
-  }).outputText
+  nodeModule.stripTypeScriptTypes(readFileSync(filePath, 'utf8'), {
+    mode: 'strip',
+    sourceUrl: filePath,
+  })
+
+const { code: summaryUiCode } = await transformWithOxc(
+  readFileSync(join(root, 'src/lib/summary-ui.ts'), 'utf8'),
+  'summary-ui.ts',
+)
 
 const { summaryErrorText, summaryItemConfidenceNote, summaryLowMemoryText } = await import(
-  `data:text/javascript;base64,${Buffer.from(transpileTs(join(root, 'src/lib/summary-ui.ts'))).toString('base64')}`
+  `data:text/javascript;base64,${Buffer.from(summaryUiCode).toString('base64')}`
 )
 
 const DEFAULT_RAM =

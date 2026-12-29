@@ -1,17 +1,12 @@
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
-import { createRequire } from 'node:module'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { transformWithOxc } from 'vite'
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..')
 const source = readFileSync(join(root, 'src/lib/markdown.ts'), 'utf8')
-const require = createRequire(import.meta.url)
-const ts = require('typescript')
-const { outputText } = ts.transpileModule(source, {
-  compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 },
-  fileName: 'markdown.ts',
-})
+const { code: outputText } = await transformWithOxc(source, 'markdown.ts')
 const moduleUrl = `data:text/javascript;base64,${Buffer.from(outputText).toString('base64')}`
 const { inline, renderMarkdown } = await import(moduleUrl)
 

@@ -262,10 +262,10 @@ if (!system.snapshot) void loadSystem()
   subtitle: string,
   m: ModelInfo | null,
 )}
-  {@const isActive = summaryProfile === target}
-  {@const pct = m ? engine.downloading[m.id] : undefined}
-  {@const sizeText = m?.total_size_bytes ? fmtBytes(m.total_size_bytes) : '—'}
-  {@const badge = pct !== undefined
+  {const isActive = $derived(summaryProfile === target)}
+  {const pct = $derived(m ? engine.downloading[m.id] : undefined)}
+  {const sizeText = $derived(m?.total_size_bytes ? fmtBytes(m.total_size_bytes) : '—')}
+  {const badge = $derived(pct !== undefined
     ? statusBadge('info', `Скачивание ${pct}%`)
     : m?.is_installed
       ? m.needs_reinstall
@@ -277,8 +277,8 @@ if (!system.snapshot) void loadSystem()
             : statusBadge('info', 'Установлена')
       : isActive
         ? statusBadge('warn', 'Не скачана')
-        : statusBadge('info', 'Не скачана')}
-  <div class="profile-card" class:active={isActive}>
+        : statusBadge('info', 'Не скачана'))}
+  <div class={["profile-card", { active: isActive }]}>
     <div>
       <div class="row-between">
         <span class="section-title">{label}</span>
@@ -337,10 +337,10 @@ if (!system.snapshot) void loadSystem()
 {/snippet}
 
 {#snippet modelRow(m: ModelInfo)}
-  {@const sizeMb = remainingMb(m)}
-  {@const pct = engine.downloading[m.id]}
-  {@const tag = roleTag(m)}
-  {@const badge = pct !== undefined
+  {const sizeMb = $derived(remainingMb(m))}
+  {const pct = $derived(engine.downloading[m.id])}
+  {const tag = $derived(roleTag(m))}
+  {const badge = $derived(pct !== undefined
     ? statusBadge('info', `Скачивание ${pct}%`)
     : m.is_installed
       ? m.needs_reinstall
@@ -348,7 +348,7 @@ if (!system.snapshot) void loadSystem()
         : m.has_update
           ? statusBadge('warn', `Обновление до v${m.version}`)
           : statusBadge('ok', `Готов · v${m.installed_version ?? m.version}`)
-      : statusBadge('info', `${sizeMb} МБ`)}
+      : statusBadge('info', `${sizeMb} МБ`))}
   <div class="item-row">
     <div class="item-main">
       <div class="item-title-line">
@@ -414,7 +414,7 @@ if (!system.snapshot) void loadSystem()
     </div>
 
     {#if visibleModels.length > 0}
-      <div class="profiles-grid" class:two-cols={!summaryVisible}>
+      <div class={["profiles-grid", { "two-cols": !summaryVisible }]}>
         <div class="profile-card">
           <div>
             <div class="row-between">

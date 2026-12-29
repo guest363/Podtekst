@@ -1,19 +1,14 @@
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
-import { createRequire } from 'node:module'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { transformWithOxc } from 'vite'
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..')
-const require = createRequire(import.meta.url)
-const ts = require('typescript')
 
 const importTs = async (relPath) => {
   const source = readFileSync(join(root, relPath), 'utf8')
-  const { outputText } = ts.transpileModule(source, {
-    compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 },
-    fileName: relPath,
-  })
+  const { code: outputText } = await transformWithOxc(source, relPath)
   const moduleUrl = `data:text/javascript;base64,${Buffer.from(outputText).toString('base64')}`
   return import(moduleUrl)
 }

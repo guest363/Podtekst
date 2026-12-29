@@ -126,7 +126,7 @@ const statusText = $derived(
       </div>
     </div>
 
-    <p class="metrics-quality-line" class:is-bad={!good}>
+    <p class={["metrics-quality-line", { "is-bad": !good }]}>
       Качество записи:
       <InfoTip text={metricsTips.quality} />
       {gradeText(metrics)}

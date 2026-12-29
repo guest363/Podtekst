@@ -265,8 +265,7 @@ onMount(() => {
         <div class="sidebar-group-label">Работа</div>
         <button
           type="button"
-          class="sidebar-btn"
-          class:active={ui.activeTab === 'studio'}
+          class={["sidebar-btn", { active: ui.activeTab === 'studio' }]}
           onclick={() => selectTab('studio')}
         >
           <svg class="nav-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
@@ -283,8 +282,7 @@ onMount(() => {
         <div class="sidebar-group-label spaced">База знаний</div>
         <button
           type="button"
-          class="sidebar-btn"
-          class:active={ui.activeTab === 'kb'}
+          class={["sidebar-btn", { active: ui.activeTab === 'kb' }]}
           onclick={() => selectTab('kb')}
         >
           <svg class="nav-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -296,8 +294,7 @@ onMount(() => {
 
         <button
           type="button"
-          class="sidebar-btn"
-          class:active={ui.activeTab === 'people'}
+          class={["sidebar-btn", { active: ui.activeTab === 'people' }]}
           onclick={() => selectTab('people')}
         >
           <svg class="nav-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
@@ -312,8 +309,7 @@ onMount(() => {
 
         <button
           type="button"
-          class="sidebar-btn"
-          class:active={ui.activeTab === 'dict'}
+          class={["sidebar-btn", { active: ui.activeTab === 'dict' }]}
           onclick={() => selectTab('dict')}
         >
           <svg class="nav-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -332,8 +328,7 @@ onMount(() => {
         <div class="sidebar-group-label spaced">Система</div>
         <button
           type="button"
-          class="sidebar-btn"
-          class:active={ui.activeTab === 'models'}
+          class={["sidebar-btn", { active: ui.activeTab === 'models' }]}
           onclick={() => selectTab('models')}
         >
           <svg class="nav-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -486,7 +481,7 @@ onMount(() => {
                 {#if anyCoreDownloading || downloadingCore.active}
                   <div class="core-setup-progress">
                     {#each coreModels as m (m.id)}
-                      {@const pct = engine.downloading[m.id]}
+                      {const pct = $derived(engine.downloading[m.id])}
                       {#if pct !== undefined}
                         <div class="core-setup-row">
                           <span>{m.title}</span>
@@ -548,8 +543,7 @@ onMount(() => {
       <nav class="mobile-bottom-nav" aria-label="Мобильная навигация">
         <button
           type="button"
-          class="mobile-tab-btn"
-          class:active={ui.activeTab === 'studio'}
+          class={["mobile-tab-btn", { active: ui.activeTab === 'studio' }]}
           onclick={() => selectTab('studio')}
         >
           <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
@@ -562,8 +556,7 @@ onMount(() => {
 
         <button
           type="button"
-          class="mobile-tab-btn"
-          class:active={ui.activeTab === 'models' || ui.activeTab === 'system'}
+          class={["mobile-tab-btn", { active: ui.activeTab === 'models' || ui.activeTab === 'system' }]}
           onclick={() => selectTab('models')}
         >
           <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">

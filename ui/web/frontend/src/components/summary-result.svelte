@@ -165,12 +165,12 @@ const turnsByKey = $derived.by(() => {
         <h3 class="summary-heading" tabindex="-1">{section.title}</h3>
         <ul class="summary-items">
           {#each section.items as item, i (i)}
-            {@const itemKey = `${section.id}:${i}`}
-            {@const turns = turnsByKey.get(itemKey) ?? []}
-            {@const isActive = activeEvidenceKey === itemKey}
-            {@const isPlaying = playingEvidenceKey === itemKey}
-            {@const isLowConfidence = item.confidence === 'low'}
-            {@const confidenceNote = summaryItemConfidenceNote(item)}
+            {const itemKey = $derived(`${section.id}:${i}`)}
+            {const turns = $derived(turnsByKey.get(itemKey) ?? [])}
+            {const isActive = $derived(activeEvidenceKey === itemKey)}
+            {const isPlaying = $derived(playingEvidenceKey === itemKey)}
+            {const isLowConfidence = $derived(item.confidence === 'low')}
+            {const confidenceNote = $derived(summaryItemConfidenceNote(item))}
             <li
               class="summary-item {turns.length > 0 ? 'has-evidence' : ''} {isLowConfidence ? 'is-low-confidence' : ''} {isActive ? 'is-active' : ''} {isPlaying ? 'is-playing' : ''}"
               data-confidence={item.confidence ?? undefined}

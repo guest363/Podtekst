@@ -8,9 +8,9 @@ copyright-уведомления пакетов - в upstream-репозитор
 
 ## Сводка
 
-* Всего пакетов: 686
+* Всего пакетов: 688
 * `MIT OR Apache-2.0` - 316
-* `MIT` - 144
+* `MIT` - 146
 * `Apache-2.0 OR MIT` - 64
 * `MIT/Apache-2.0` - 27
 * `Zlib OR Apache-2.0 OR MIT` - 22
@@ -208,13 +208,13 @@ copyright-уведомления пакетов - в upstream-репозитор
 | `field-offset` | 0.3.6 | MIT OR Apache-2.0 | https://github.com/Diggsey/rust-field-offset |
 | `filetime` | 0.2.29 | MIT/Apache-2.0 | https://github.com/alexcrichton/filetime |
 | `find-msvc-tools` | 0.1.15 | MIT OR Apache-2.0 | https://github.com/rust-lang/cc-rs |
-| `flate2` | 1.1.10 | MIT OR Apache-2.0 | https://github.com/rust-lang/flate2-rs |
+| `flate2` | 1.1.11 | MIT OR Apache-2.0 | https://github.com/rust-lang/flate2-rs |
 | `fnv` | 1.0.7 | Apache-2.0 / MIT | https://github.com/servo/rust-fnv |
 | `foldhash` | 0.2.0 | Zlib | https://github.com/orlp/foldhash |
 | `foreign-types` | 0.5.0 | MIT/Apache-2.0 | https://github.com/sfackler/foreign-types |
 | `foreign-types-macros` | 0.2.4 | MIT/Apache-2.0 | https://github.com/sfackler/foreign-types |
 | `foreign-types-shared` | 0.3.1 | MIT/Apache-2.0 | https://github.com/sfackler/foreign-types |
-| `form_urlencoded` | 1.2.2 | MIT OR Apache-2.0 | https://github.com/servo/rust-url |
+| `form_urlencoded` | 1.2.3 | MIT OR Apache-2.0 | https://github.com/servo/rust-url |
 | `fs2` | 0.4.3 | MIT/Apache-2.0 | https://github.com/danburkert/fs2-rs |
 | `funty` | 2.0.0 | MIT | https://github.com/myrrlyn/funty |
 | `futures-channel` | 0.3.34 | MIT OR Apache-2.0 | https://github.com/rust-lang/futures-rs |
@@ -314,7 +314,7 @@ copyright-уведомления пакетов - в upstream-репозитор
 | `lazy_static` | 1.5.1 | MIT OR Apache-2.0 | https://github.com/rust-lang-nursery/lazy-static.rs |
 | `libappindicator` | 0.9.0 | Apache-2.0 OR MIT | registry+https://github.com/rust-lang/crates.io-index |
 | `libappindicator-sys` | 0.9.0 | Apache-2.0 OR MIT | registry+https://github.com/rust-lang/crates.io-index |
-| `libc` | 0.2.191 | MIT OR Apache-2.0 | https://github.com/rust-lang/libc |
+| `libc` | 0.2.192 | MIT OR Apache-2.0 | https://github.com/rust-lang/libc |
 | `libloading` | 0.7.4 | ISC | https://github.com/nagisa/rust_libloading/ |
 | `libm` | 0.2.16 | MIT | https://github.com/rust-lang/compiler-builtins |
 | `libredox` | 0.1.25 | MIT | https://gitlab.redox-os.org/redox-os/libredox.git |
@@ -325,7 +325,7 @@ copyright-уведомления пакетов - в upstream-репозитор
 | `log` | 0.4.35 | MIT OR Apache-2.0 | https://github.com/rust-lang/log |
 | `lru` | 0.19.2 | MIT | https://github.com/jeromefroe/lru-rs.git |
 | `lzma-rust2` | 0.15.8 | Apache-2.0 | https://github.com/hasenbanck/lzma-rust2/ |
-| `lzma-rust2` | 0.26.1 | Apache-2.0 | https://github.com/hasenbanck/lzma-rust2/ |
+| `lzma-rust2` | 0.27.0 | Apache-2.0 | https://github.com/hasenbanck/lzma-rust2/ |
 | `markup5ever` | 0.39.0 | MIT OR Apache-2.0 | https://github.com/servo/html5ever |
 | `matrixmultiply` | 0.3.11 | MIT/Apache-2.0 | https://github.com/bluss/matrixmultiply/ |
 | `mem_dbg` | 0.4.4 | Apache-2.0 OR MIT | https://github.com/zommiommy/mem_dbg-rs |
@@ -392,7 +392,7 @@ copyright-уведомления пакетов - в upstream-репозитор
 | `parking_lot` | 0.12.5 | MIT OR Apache-2.0 | https://github.com/Amanieu/parking_lot |
 | `parking_lot_core` | 0.9.12 | MIT OR Apache-2.0 | https://github.com/Amanieu/parking_lot |
 | `partition` | 0.1.2 | MIT OR Apache-2.0 | https://github.com/llogiq/partition |
-| `pathfinding` | 4.17.0 | Apache-2.0/MIT | https://github.com/evenfurther/pathfinding |
+| `pathfinding` | 4.18.0 | Apache-2.0/MIT | https://github.com/evenfurther/pathfinding |
 | `percent-encoding` | 2.3.2 | MIT OR Apache-2.0 | https://github.com/servo/rust-url/ |
 | `phf` | 0.13.1 | MIT | https://github.com/rust-phf/rust-phf |
 | `phf_codegen` | 0.13.1 | MIT | https://github.com/rust-phf/rust-phf |
@@ -557,9 +557,9 @@ copyright-уведомления пакетов - в upstream-репозитор
 | `tempfile` | 3.27.0 | MIT OR Apache-2.0 | https://github.com/Stebalien/tempfile |
 | `tendril` | 0.5.1 | MIT OR Apache-2.0 | https://github.com/servo/html5ever |
 | `thiserror` | 1.0.69 | MIT OR Apache-2.0 | https://github.com/dtolnay/thiserror |
-| `thiserror` | 2.0.21 | MIT OR Apache-2.0 | https://github.com/dtolnay/thiserror |
+| `thiserror` | 2.0.24 | MIT OR Apache-2.0 | https://github.com/dtolnay/thiserror |
 | `thiserror-impl` | 1.0.69 | MIT OR Apache-2.0 | https://github.com/dtolnay/thiserror |
-| `thiserror-impl` | 2.0.21 | MIT OR Apache-2.0 | https://github.com/dtolnay/thiserror |
+| `thiserror-impl` | 2.0.24 | MIT OR Apache-2.0 | https://github.com/dtolnay/thiserror |
 | `tikv-jemalloc-sys` | 0.5.4+5.3.0-patched | MIT/Apache-2.0 | https://github.com/tikv/jemallocator |
 | `tikv-jemallocator` | 0.5.4 | MIT/Apache-2.0 | https://github.com/tikv/jemallocator |
 | `time` | 0.3.55 | MIT OR Apache-2.0 | https://github.com/time-rs/time |
@@ -612,7 +612,7 @@ copyright-уведомления пакетов - в upstream-репозитор
 | `utf8-zero` | 0.8.1 | MIT OR Apache-2.0 | https://github.com/algesten/utf8-zero |
 | `utf8_iter` | 1.0.4 | Apache-2.0 OR MIT | https://github.com/hsivonen/utf8_iter |
 | `utf8parse` | 0.2.2 | Apache-2.0 OR MIT | https://github.com/alacritty/vte |
-| `uuid` | 1.29.3 | Apache-2.0 OR MIT | https://github.com/uuid-rs/uuid |
+| `uuid` | 1.30.0 | Apache-2.0 OR MIT | https://github.com/uuid-rs/uuid |
 | `vcpkg` | 0.2.15 | MIT/Apache-2.0 | https://github.com/mcgoo/vcpkg-rs |
 | `version-compare` | 0.2.1 | MIT | https://gitlab.com/timvisee/version-compare |
 | `version_check` | 0.9.5 | MIT/Apache-2.0 | https://github.com/SergioBenitez/version_check |
@@ -711,9 +711,9 @@ copyright-уведомления пакетов - в upstream-репозитор
 | `yoke` | 0.8.4 | Unicode-3.0 | https://github.com/unicode-org/icu4x |
 | `yoke-derive` | 0.8.4 | Unicode-3.0 | https://github.com/unicode-org/icu4x |
 | `zbus` | 5.19.0 | MIT | https://github.com/z-galaxy/zbus/ |
-| `zbus` | 6.6.0 | MIT | https://github.com/z-galaxy/zbus/ |
+| `zbus` | 6.8.0 | MIT | https://github.com/z-galaxy/zbus/ |
 | `zbus_macros` | 5.19.0 | MIT | https://github.com/z-galaxy/zbus/ |
-| `zbus_macros` | 6.6.0 | MIT | https://github.com/z-galaxy/zbus/ |
+| `zbus_macros` | 6.9.0 | MIT | https://github.com/z-galaxy/zbus/ |
 | `zbus_names` | 4.3.5 | MIT | https://github.com/z-galaxy/zbus/ |
 | `zbus_utils` | 6.2.0 | MIT | https://github.com/z-galaxy/zbus/ |
 | `zcheapstr` | 1.4.0 | MIT | https://github.com/z-galaxy/zcheapstr/ |
@@ -726,11 +726,13 @@ copyright-уведомления пакетов - в upstream-репозитор
 | `zerotrie` | 0.2.5 | Unicode-3.0 | https://github.com/unicode-org/icu4x |
 | `zerovec` | 0.11.9 | Unicode-3.0 | https://github.com/unicode-org/icu4x |
 | `zerovec-derive` | 0.11.7 | Unicode-3.0 | https://github.com/unicode-org/icu4x |
-| `zip` | 9.9.0 | MIT | https://github.com/zip-rs/zip2 |
+| `zip` | 9.10.1 | MIT | https://github.com/zip-rs/zip2 |
 | `zlib-rs` | 0.6.8 | Zlib | https://github.com/trifectatechfoundation/zlib-rs |
 | `zmij` | 1.0.23 | MIT | https://github.com/dtolnay/zmij |
+| `zocket` | 0.2.2 | MIT | https://github.com/z-galaxy/zocket |
 | `zopfli` | 0.8.4 | Apache-2.0 | https://github.com/zopfli-rs/zopfli |
-| `zruntime` | 0.2.2 | MIT | https://github.com/z-galaxy/zruntime |
+| `zoter` | 0.3.0 | MIT | https://github.com/z-galaxy/zoter |
+| `zruntime` | 0.2.5 | MIT | https://github.com/z-galaxy/zruntime |
 | `zvariant` | 5.15.1 | MIT | https://github.com/z-galaxy/zbus/ |
 | `zvariant_derive` | 5.15.1 | MIT | https://github.com/z-galaxy/zbus/ |
 | `zvariant_utils` | 4.2.0 | MIT | https://github.com/z-galaxy/zbus/ |

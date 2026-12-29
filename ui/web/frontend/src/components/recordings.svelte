@@ -430,14 +430,13 @@ const saveRename = async (rec: RecordingItem): Promise<void> => {
 </script>
 
 {#snippet recRow(rec: RecordingItem)}
-    {@const dt = formatRecDate(rec.date, rec.name)}
-    {@const isBusy =
-        isQueued(rec.path) ||
+    {const dt = $derived(formatRecDate(rec.date, rec.name))}
+    {const isBusy = $derived(isQueued(rec.path) ||
         (engine.running && engine.file === rec.path) ||
         isActive(rec.path) ||
-        (engine.summaryRunning && sameRecording(engine.summaryFile, rec.path))}
-    {@const isRecPlaying = activeRec?.path === rec.path && isPlaying}
-    {@const hit = search.trim() ? contentMatches.get(rec.path) : undefined}
+        (engine.summaryRunning && sameRecording(engine.summaryFile, rec.path)))}
+    {const isRecPlaying = $derived(activeRec?.path === rec.path && isPlaying)}
+    {const hit = $derived(search.trim() ? contentMatches.get(rec.path) : undefined)}
     <div class="rec-item rec-card">
         {#if renaming !== rec.path}
             <button
@@ -1033,7 +1032,7 @@ const saveRename = async (rec: RecordingItem): Promise<void> => {
 {/if}
 
 {#if activeRec}
-    {@const dt = formatRecDate(activeRec.date, activeRec.name)}
+    {const dt = $derived(formatRecDate(activeRec.date, activeRec.name))}
     <div
         class="bottom-player-bar"
         role="region"

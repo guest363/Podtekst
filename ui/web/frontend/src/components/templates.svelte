@@ -609,7 +609,7 @@ onMount(() => {
 })
 </script>
 
-<div class="tpl-workspace" class:tpl-dragging={draggingIdx !== null}>
+<div class={["tpl-workspace", { "tpl-dragging": draggingIdx !== null }]}>
   <aside class="catalog-col" aria-label="Каталог шаблонов">
     <div class="catalog-head">
       <h1 class="catalog-title">Шаблоны</h1>
@@ -631,8 +631,7 @@ onMount(() => {
       {#each presets as item (item.id)}
         <button
           type="button"
-          class="cat-item"
-          class:selected={selectedPreset?.id === item.id}
+          class={["cat-item", { selected: selectedPreset?.id === item.id }]}
           aria-current={selectedPreset?.id === item.id ? 'true' : undefined}
           onclick={() => void pickTemplate(item)}
         >
@@ -653,13 +652,12 @@ onMount(() => {
 
   <section class="editor-surface" aria-label="Настройка шаблона">
     {#if draft}
-      {@const editable = draft.editable}
-      {@const secIdx = Math.min(activeSecIdx, Math.max(0, draft.sections.length - 1))}
-      {@const sec = draft.sections[secIdx]}
-      {@const labelInvalid = editable && Boolean(touchedFields.label && validationErrors.label)}
-      {@const secTitleKey = sec ? `sec:${sec.id}` : ''}
-      {@const secTitleInvalid =
-        editable && Boolean(sec && (touchedFields[secTitleKey] || saveStatus === 'error') && validationErrors.sectionTitles[sec.id])}
+      {const editable = $derived(draft.editable)}
+      {const secIdx = $derived(Math.min(activeSecIdx, Math.max(0, draft.sections.length - 1)))}
+      {const sec = $derived(draft.sections[secIdx])}
+      {const labelInvalid = $derived(editable && Boolean(touchedFields.label && validationErrors.label))}
+      {const secTitleKey = $derived(sec ? `sec:${sec.id}` : '')}
+      {const secTitleInvalid = $derived(editable && Boolean(sec && (touchedFields[secTitleKey] || saveStatus === 'error') && validationErrors.sectionTitles[sec.id]))}
 
       <header class="tpl-header">
         <div class="tpl-header-meta">
@@ -781,8 +779,7 @@ onMount(() => {
           {#each PROTO_MODES as mode (mode.value)}
             <button
               type="button"
-              class="seg-item"
-              class:active={draft.protocolMode === mode.value}
+              class={["seg-item", { active: draft.protocolMode === mode.value }]}
               aria-pressed={draft.protocolMode === mode.value}
               disabled={!editable}
               onclick={() => setProtocolMode(mode.value)}
@@ -818,9 +815,7 @@ onMount(() => {
           <div class="sec-nav-list">
             {#each draft.sections as item, idx (item.id)}
               <div
-                class="sec-nav-item"
-                class:active={idx === secIdx}
-                class:dragging={idx === draggingIdx}
+                class={["sec-nav-item", { active: idx === secIdx, dragging: idx === draggingIdx }]}
               >
                 {#if editable}
                   <button
@@ -975,8 +970,7 @@ onMount(() => {
                 {#each CHECK_MODES as mode (mode.value)}
                   <button
                     type="button"
-                    class="seg-item"
-                    class:active={sec.role === mode.value}
+                    class={["seg-item", { active: sec.role === mode.value }]}
                     aria-pressed={sec.role === mode.value}
                     disabled={!editable}
                     onclick={() => setSectionRole(mode.value)}

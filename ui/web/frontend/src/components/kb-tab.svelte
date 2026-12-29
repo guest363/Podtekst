@@ -162,7 +162,7 @@ const entryMeta = (entry: KbHistoryEntry): string => {
 {#snippet chunkList(entry: KbHistoryEntry)}
   <div class="kb-chunk-list">
     {#each entry.results as chunk, i (chunk.id)}
-      {@const idx = i + 1}
+      {const idx = $derived(i + 1)}
       <div class="kb-chunk">
         <div class="kb-chunk-top">
           <div class="kb-chunk-title-row">
@@ -405,7 +405,7 @@ const entryMeta = (entry: KbHistoryEntry): string => {
       </div>
     {:else}
       {#each kbState.entries as entry (entry.id)}
-        {@const visibleAnswer = displayAnswer(entry.answer)}
+        {const visibleAnswer = $derived(displayAnswer(entry.answer))}
         <article class="kb-entry {entry.collapsed ? 'is-collapsed' : ''}">
           <button
             type="button"
@@ -470,7 +470,7 @@ const entryMeta = (entry: KbHistoryEntry): string => {
                   {#if entry.citedChunks.length > 0}
                     <div class="kb-cites" aria-label="Источники ответа">
                       {#each entry.citedChunks as idx (idx)}
-                        {@const chunk = entry.results[idx - 1]}
+                        {const chunk = $derived(entry.results[idx - 1])}
                         {#if chunk}
                           <button
                             type="button"

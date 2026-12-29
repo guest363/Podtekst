@@ -144,8 +144,7 @@ const formatTerm = (term: string): string => term.replace(' => ', ' → ')
       type="button"
       role="tab"
       aria-selected={activeTab === 'mine'}
-      class="seg-item"
-      class:active={activeTab === 'mine'}
+      class={["seg-item", { active: activeTab === 'mine' }]}
       onclick={() => (activeTab = 'mine')}
     >
       Мой словарь ({settings.hotwords.length})
@@ -154,8 +153,7 @@ const formatTerm = (term: string): string => term.replace(' => ', ' → ')
       type="button"
       role="tab"
       aria-selected={activeTab === 'presets'}
-      class="seg-item"
-      class:active={activeTab === 'presets'}
+      class={["seg-item", { active: activeTab === 'presets' }]}
       onclick={() => (activeTab = 'presets')}
     >
       Готовые пресеты ({settings.activeHotwordPresets.length} вкл.)
@@ -212,7 +210,7 @@ const formatTerm = (term: string): string => term.replace(' => ', ' → ')
     </div>
 
     {#if termInput.trim() && !isExactMatch}
-      {@const preview = termInput.trim().replace(/\s*(=>|->|=)\s*/, ' → ')}
+      {const preview = $derived(termInput.trim().replace(/\s*(=>|->|=)\s*/, ' → '))}
       <div class="dict-add-bar">
         Нажмите <strong>Enter</strong>, чтобы добавить «{preview}»
       </div>
@@ -221,24 +219,21 @@ const formatTerm = (term: string): string => term.replace(' => ', ' → ')
     <div class="pill-filters" role="group" aria-label="Фильтр по типу">
       <button
         type="button"
-        class="filter-pill"
-        class:active={typeFilter === 'all'}
+        class={["filter-pill", { active: typeFilter === 'all' }]}
         onclick={() => (typeFilter = 'all')}
       >
         Все <span class="pill-num">{counts.all}</span>
       </button>
       <button
         type="button"
-        class="filter-pill"
-        class:active={typeFilter === 'word'}
+        class={["filter-pill", { active: typeFilter === 'word' }]}
         onclick={() => (typeFilter = 'word')}
       >
         <span class="dot-blue" aria-hidden="true"></span>На слух <span class="pill-num">{counts.words}</span>
       </button>
       <button
         type="button"
-        class="filter-pill"
-        class:active={typeFilter === 'sub'}
+        class={["filter-pill", { active: typeFilter === 'sub' }]}
         onclick={() => (typeFilter = 'sub')}
       >
         <span class="dot-amber" aria-hidden="true"></span>Замены <span class="pill-num">{counts.subs}</span>
@@ -265,7 +260,7 @@ const formatTerm = (term: string): string => term.replace(' => ', ' → ')
         </div>
         <div class="subs-grid" role="list" aria-label="Автозамены">
           {#each filteredSubs as t (t)}
-            {@const [src, dst] = t.split(' => ')}
+            {const [src, dst] = $derived(t.split(' => '))}
             <div class="sub-card" role="listitem">
               <div class="sub-pair">
                 <span class="sub-from">{src}</span>
@@ -312,11 +307,11 @@ const formatTerm = (term: string): string => term.replace(' => ', ' → ')
     </p>
     <div class="presets-grid">
       {#each settings.hotwordPresets as preset (preset.id)}
-        {@const on = settings.activeHotwordPresets.includes(preset.id)}
-        {@const expanded = expandedPresets.includes(preset.id)}
-        {@const visibleTerms = expanded ? preset.terms : preset.terms.slice(0, 8)}
-        {@const rest = preset.terms.length - visibleTerms.length}
-        <div class="preset-card" class:on>
+        {const on = $derived(settings.activeHotwordPresets.includes(preset.id))}
+        {const expanded = $derived(expandedPresets.includes(preset.id))}
+        {const visibleTerms = $derived(expanded ? preset.terms : preset.terms.slice(0, 8))}
+        {const rest = $derived(preset.terms.length - visibleTerms.length)}
+        <div class={["preset-card", { on }]}>
           <div class="preset-card-top">
             <div>
               <div class="preset-name">
@@ -330,8 +325,7 @@ const formatTerm = (term: string): string => term.replace(' => ', ' → ')
               role="switch"
               aria-checked={on}
               aria-label="Включить пресет {preset.name}"
-              class="switch"
-              class:on
+              class={["switch", { on }]}
               disabled={saving}
               onclick={() => void onTogglePreset(preset.id)}
             ></button>
