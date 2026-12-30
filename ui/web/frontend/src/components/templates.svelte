@@ -1091,7 +1091,7 @@ onMount(() => {
     display: flex;
     flex-direction: column;
     gap: 10px;
-    background: #fcfdff;
+    background: var(--bg-inset);
   }
   .catalog-head {
     display: flex;
@@ -1230,7 +1230,7 @@ onMount(() => {
     font: inherit;
     font-size: 13px;
     color: var(--text-primary);
-    background: #fff;
+    background: var(--bg-elevated);
     border: 1px solid var(--border-card);
     border-radius: var(--radius-inner);
     padding: 7px 10px;
@@ -1368,7 +1368,7 @@ onMount(() => {
     height: 28px;
     border: 1px solid var(--border-card);
     border-radius: var(--radius-sm);
-    background: #fff;
+    background: var(--bg-elevated);
     color: var(--text-muted);
     cursor: pointer;
     display: inline-flex;
@@ -1525,7 +1525,7 @@ onMount(() => {
     width: 34px;
     height: 20px;
     border-radius: 999px;
-    background: #cbd5e1;
+    background: var(--switch-off-bg);
     position: relative;
     flex-shrink: 0;
     transition: background 140ms ease;
@@ -1538,7 +1538,7 @@ onMount(() => {
     width: 14px;
     height: 14px;
     border-radius: 50%;
-    background: #fff;
+    background: var(--bg-elevated);
     box-shadow: 0 1px 2px rgba(15, 30, 51, 0.25);
     transition: transform 140ms ease;
   }
@@ -1571,7 +1571,7 @@ onMount(() => {
     padding: 20px 22px;
     max-width: 640px;
     width: calc(100vw - 32px);
-    background: #fff;
+    background: var(--bg-elevated);
     color: var(--text-primary);
     box-shadow: var(--shadow-modal);
   }

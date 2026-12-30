@@ -450,7 +450,7 @@ const removePerson = async (personName: string, packId: string): Promise<void> =
                 <button
                   type="button"
                   class="speaker-select-item"
-                  style={targetPackId === pk.id ? 'background: #f1f5f9; font-weight: 600;' : ''}
+                  style={targetPackId === pk.id ? 'background: var(--bg-inset); font-weight: 600;' : ''}
                   onclick={() => selectPack(pk.id)}
                 >
                   <span class="speaker-select-item-left">
@@ -589,7 +589,18 @@ const removePerson = async (personName: string, packId: string): Promise<void> =
       </div>
     {:else if filtered.length === 0}
       <div class="empty-note">
-        {peopleState.list.length ? 'Ничего не найдено' : 'Участников пока нет. Добавьте первого кнопкой выше.'}
+        <span class="empty-icon" aria-hidden="true">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <circle cx="12" cy="7" r="4" />
+            <path d="M5.5 21a6.5 6.5 0 0 1 13 0" />
+          </svg>
+        </span>
+        <span class="empty-title">
+          {peopleState.list.length ? 'Ничего не найдено' : 'Участников пока нет'}
+        </span>
+        {#if !peopleState.list.length}
+          <span class="empty-sub">Добавьте первого участника кнопкой выше.</span>
+        {/if}
       </div>
     {:else}
       <div class="people-list">
@@ -1138,7 +1149,7 @@ const removePerson = async (personName: string, packId: string): Promise<void> =
     background: var(--bg-inset);
   }
   .voice-card.playing {
-    background: #eff5ff;
+    background: var(--accent-blue-soft);
   }
   .voice-card.suspect {
     background: var(--accent-amber-bg);
@@ -1188,11 +1199,11 @@ const removePerson = async (personName: string, packId: string): Promise<void> =
     transition: transform 160ms var(--ease-spring), background 160ms var(--ease-spring), color 160ms var(--ease-spring);
   }
   .voice-btn.play {
-    background: #e8effc;
+    background: var(--accent-blue-soft);
     color: var(--accent-blue);
   }
   .voice-btn.play:hover {
-    background: #d8e5fb;
+    background: var(--accent-blue-soft-hover);
     transform: scale(1.08);
   }
   .voice-btn.play:active {

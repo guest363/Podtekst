@@ -263,7 +263,7 @@
   border-radius: 50%;
   flex-shrink: 0;
   border: 1px solid var(--border-card);
-  background: #fff;
+  background: var(--bg-elevated);
   color: var(--text-primary);
   cursor: pointer;
   display: inline-flex;
@@ -289,7 +289,7 @@
   height: 6px;
   min-width: 0;
   border-radius: var(--radius-pill);
-  background: #e2e8f0;
+  background: var(--border-card);
   cursor: pointer;
   position: relative;
 }
@@ -317,7 +317,7 @@
   bottom: 0;
   left: 0;
   right: 0;
-  background: rgba(255, 255, 255, 0.97);
+  background: var(--bg-bar);
   backdrop-filter: blur(12px);
   -webkit-backdrop-filter: blur(12px);
   border-top: 1px solid var(--border-card);
@@ -452,7 +452,7 @@ body:has(.bottom-player-bar) {
 }
 .rec-cal-btn.active {
   border-color: var(--accent-blue);
-  background: #eff4fc;
+  background: var(--accent-blue-soft);
   color: var(--accent-blue);
 }
 .rec-seg-clear-btn {
@@ -538,7 +538,7 @@ body:has(.bottom-player-bar) {
   padding: 0;
 }
 .btn-link:hover {
-  color: #1d459f;
+  color: var(--accent-blue-hover);
 }
 
 @media (max-width: 680px) {

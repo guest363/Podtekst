@@ -26,7 +26,7 @@
   border-radius: 50%;
   flex-shrink: 0;
   border: 1px solid var(--border-card);
-  background: #fff;
+  background: var(--bg-elevated);
   color: var(--text-primary);
   font-size: 15px;
   cursor: pointer;
@@ -117,14 +117,14 @@
 .md-body code {
   font-family: var(--font-mono);
   font-size: 11.5px;
-  background: #f1f4f8;
+  background: var(--code-bg);
   border-radius: 4px;
   padding: 1px 4px;
 }
 .md-body pre {
   margin: 6px 0 8px;
   padding: 8px 10px;
-  background: #f1f4f8;
+  background: var(--code-bg);
   border-radius: 6px;
   overflow-x: auto;
 }
@@ -149,10 +149,34 @@
   margin: 10px 0;
 }
 .empty-note {
-  font-size: 12.5px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  font-size: 13px;
   color: var(--text-faint);
   text-align: center;
-  padding: 12px;
+  padding: 20px 16px;
+}
+.empty-icon {
+  width: 36px;
+  height: 36px;
+  border-radius: 50%;
+  background: var(--bg-inset);
+  border: 1px solid var(--border-soft);
+  color: var(--text-faint);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+.empty-title {
+  font-size: 13.5px;
+  font-weight: 700;
+  color: var(--text-primary);
+}
+.empty-cta {
+  margin-top: 4px;
 }
 .row-start {
   display: flex;
@@ -201,8 +225,8 @@
   opacity: 0.72;
 }
 .seg-item.active {
-  background: #16233a;
-  color: #fff;
+  background: var(--surface-primary);
+  color: var(--surface-primary-text);
 }
 .seg-item:not(.active):not(:disabled):hover {
   color: var(--text-primary);
@@ -232,9 +256,9 @@
   transition: all 180ms var(--ease-spring);
 }
 .btn-secondary {
-  background: #fff;
+  background: var(--bg-elevated);
   border: 1px solid var(--border-card);
-  color: #1e293b;
+  color: var(--btn-secondary-text);
   padding: 7px 14px;
   border-radius: var(--radius-pill);
   font-size: 12.5px;
@@ -247,7 +271,7 @@
 }
 .btn-secondary:hover {
   background: var(--bg-inset);
-  border-color: #cbd5e1;
+  border-color: var(--border-strong);
 }
 .btn-secondary:active {
   transform: scale(0.97);
@@ -258,9 +282,9 @@
   transform: none;
 }
 .btn-primary {
-  background: #16233a;
-  border: 1px solid #0f172a;
-  color: #fff;
+  background: var(--surface-primary);
+  border: 1px solid var(--surface-primary-border);
+  color: var(--surface-primary-text);
   text-decoration: none;
   padding: 7px 16px;
   border-radius: var(--radius-pill);
@@ -273,7 +297,7 @@
   white-space: nowrap;
 }
 .btn-primary:hover {
-  background: #0b1526;
+  background: var(--surface-primary-hover);
   transform: translateY(-1px);
 }
 .btn-primary:active {
@@ -300,7 +324,7 @@
   font-variant-numeric: tabular-nums;
   padding: 3px 9px;
   border-radius: var(--radius-pill);
-  background: #fff;
+  background: var(--bg-elevated);
   border: 1px solid currentColor;
   color: var(--text-muted);
 }
@@ -314,6 +338,8 @@
 }
 .status-badge.ok {
   color: var(--accent-ok);
+  border-color: var(--accent-ok-border);
+  background: var(--accent-ok-bg);
 }
 .status-badge.warn {
   color: var(--accent-amber);
@@ -349,7 +375,7 @@
   width: 36px;
   height: 21px;
   border-radius: 999px;
-  background: #c3cedb;
+  background: var(--switch-off-bg);
   transition: background 180ms var(--ease-spring);
 }
 .setting-switch::after {
@@ -360,7 +386,7 @@
   width: 15px;
   height: 15px;
   border-radius: 50%;
-  background: #fff;
+  background: var(--bg-elevated);
   box-shadow: 0 1px 3px rgba(15, 30, 51, 0.25);
   transition: transform 180ms var(--ease-spring);
 }
@@ -392,7 +418,7 @@
   font-size: 13.5px;
   font-family: inherit;
   outline: none;
-  background: #fff;
+  background: var(--bg-elevated);
   width: 100%;
   color: var(--text-primary);
   transition:
@@ -423,11 +449,11 @@
   background: transparent;
 }
 ::-webkit-scrollbar-thumb {
-  background: rgba(15, 30, 51, 0.16);
+  background: var(--scrollbar-thumb);
   border-radius: var(--radius-pill);
 }
 ::-webkit-scrollbar-thumb:hover {
-  background: rgba(15, 30, 51, 0.32);
+  background: var(--scrollbar-thumb-hover);
 }
 ::-webkit-scrollbar-corner {
   background: transparent;
@@ -436,7 +462,7 @@
 @supports not selector(::-webkit-scrollbar) {
   * {
     scrollbar-width: thin;
-    scrollbar-color: rgba(15, 30, 51, 0.18) transparent;
+    scrollbar-color: var(--scrollbar-thumb) transparent;
   }
 }
 

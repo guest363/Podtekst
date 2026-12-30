@@ -758,7 +758,7 @@ if (!system.snapshot) void loadSystem()
     padding: 9px 14px;
     border: 1px solid var(--border-card);
     border-radius: var(--radius-inner);
-    background: #fff;
+    background: var(--bg-elevated);
     font-size: 12.5px;
     color: var(--text-muted);
   }
@@ -794,7 +794,7 @@ if (!system.snapshot) void loadSystem()
     border: 1px solid var(--border-card);
     border-radius: var(--radius-inner);
     padding: 12px 14px;
-    background: #fff;
+    background: var(--bg-elevated);
     display: flex;
     flex-direction: column;
     justify-content: space-between;
@@ -850,7 +850,7 @@ if (!system.snapshot) void loadSystem()
     flex-direction: column;
     border: 1px solid var(--border-card);
     border-radius: var(--radius-inner);
-    background: #fff;
+    background: var(--bg-elevated);
     overflow: hidden;
   }
   .models-pane :global(.item-row) {
@@ -886,7 +886,7 @@ if (!system.snapshot) void loadSystem()
     border-radius: var(--radius-pill);
     border: 1px solid var(--border-card);
     color: var(--text-muted);
-    background: #fff;
+    background: var(--bg-elevated);
     white-space: nowrap;
   }
   .models-pane :global(.tag-pill.req) {

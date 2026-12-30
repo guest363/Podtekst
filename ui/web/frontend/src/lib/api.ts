@@ -707,21 +707,7 @@ export const displayRecTitle = (rawName: string): string => {
   return stem
 }
 
-// Сбалансированная палитра спикеров (WCAG AA > 4.5:1 к белому фону).
-const SPEAKER_PALETTE = [
-  '#1e40af',
-  '#0f766e',
-  '#6b21a8',
-  '#9a3412',
-  '#374151',
-  '#047857',
-  '#92400e',
-  '#9d174d',
-  '#3730a3',
-  '#115e59',
-  '#7c2d12',
-  '#4c1d95',
-]
+const SPEAKER_PALETTE_SIZE = 12
 
 const speakerIndex = (name: string): number => {
   // FNV-1a: стабильно раскладывает имена по палитре без частых совпадений.
@@ -730,11 +716,11 @@ const speakerIndex = (name: string): number => {
     h ^= ch.charCodeAt(0)
     h = Math.imul(h, 16777619)
   }
-  return (h >>> 0) % SPEAKER_PALETTE.length
+  return (h >>> 0) % SPEAKER_PALETTE_SIZE
 }
 
 export const speakerColor = (name: string): string => {
-  return SPEAKER_PALETTE[speakerIndex(name)]
+  return `var(--spk-${speakerIndex(name)})`
 }
 
 export const pluralSpeakers = (n: number): string => {

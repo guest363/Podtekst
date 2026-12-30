@@ -498,7 +498,7 @@ const downloadReranker = async (): Promise<void> => {
   }
   .summary-inline-settings {
     border-top: 1px solid var(--border-card);
-    background: #fff;
+    background: var(--bg-elevated);
     padding: 12px 14px;
     display: flex;
     flex-direction: column;

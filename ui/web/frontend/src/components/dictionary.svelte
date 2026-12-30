@@ -487,7 +487,7 @@ const formatTerm = (term: string): string => term.replace(' => ', ' → ')
   }
   .filter-pill {
     border: 1px solid var(--border-card);
-    background: #fff;
+    background: var(--bg-elevated);
     color: var(--text-muted);
     font-size: 12px;
     font-weight: 600;
@@ -555,7 +555,7 @@ const formatTerm = (term: string): string => term.replace(' => ', ' → ')
     justify-content: space-between;
     gap: 8px;
     padding: 6px 8px 6px 11px;
-    background: #fff;
+    background: var(--bg-elevated);
     border: 1px solid var(--border-card);
     border-radius: var(--radius-inner);
     font-size: 12.5px;
@@ -602,7 +602,7 @@ const formatTerm = (term: string): string => term.replace(' => ', ' → ')
     align-items: center;
     gap: 6px;
     padding: 4px 7px 4px 11px;
-    background: #fff;
+    background: var(--bg-elevated);
     border: 1px solid var(--border-card);
     border-radius: var(--radius-pill);
     font-size: 12.5px;
@@ -638,7 +638,7 @@ const formatTerm = (term: string): string => term.replace(' => ', ' → ')
   .dict-del:hover {
     opacity: 1;
     color: var(--accent-rec);
-    background: #fee2e2;
+    background: var(--accent-rec-soft-hover);
   }
   .presets-grid {
     display: grid;
@@ -649,15 +649,15 @@ const formatTerm = (term: string): string => term.replace(' => ', ' → ')
     border: 1px solid var(--border-card);
     border-radius: var(--radius-inner);
     padding: 13px 14px;
-    background: #fff;
+    background: var(--bg-elevated);
     display: flex;
     flex-direction: column;
     gap: 9px;
     transition: border-color 140ms ease;
   }
   .preset-card.on {
-    border-color: #9fd8c0;
-    background: #fbfefc;
+    border-color: var(--accent-ok-border);
+    background: var(--accent-ok-soft);
   }
   .preset-card-top {
     display: flex;
@@ -697,7 +697,7 @@ const formatTerm = (term: string): string => term.replace(' => ', ' → ')
     font-size: 11px;
     font-weight: 600;
     color: var(--accent-blue);
-    background: #f0f4ff;
+    background: var(--accent-blue-soft);
     border: 1px solid #dbe4fe;
     padding: 1px 8px;
     border-radius: var(--radius-pill);
@@ -711,7 +711,7 @@ const formatTerm = (term: string): string => term.replace(' => ', ' → ')
     width: 34px;
     height: 20px;
     border-radius: var(--radius-pill);
-    background: #cbd5e1;
+    background: var(--switch-off-bg);
     border: none;
     cursor: pointer;
     flex-shrink: 0;
@@ -725,7 +725,7 @@ const formatTerm = (term: string): string => term.replace(' => ', ' → ')
     width: 16px;
     height: 16px;
     border-radius: 50%;
-    background: #fff;
+    background: var(--bg-elevated);
     box-shadow: 0 1px 2px rgba(0, 0, 0, 0.18);
     transition: transform 160ms var(--ease-spring);
   }

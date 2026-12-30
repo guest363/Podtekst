@@ -565,7 +565,7 @@ const entryMeta = (entry: KbHistoryEntry): string => {
   }
 
   .kb-input-wrap:focus-within {
-    background: #fff;
+    background: var(--bg-elevated);
     border-color: var(--accent-blue);
     box-shadow: 0 0 0 3px rgba(36, 86, 198, 0.1);
   }
@@ -629,7 +629,7 @@ const entryMeta = (entry: KbHistoryEntry): string => {
   }
 
   .kb-btn-stop:hover {
-    background: #fff5f5;
+    background: var(--accent-rec-bg);
   }
 
   .kb-btn-ghost {
@@ -682,13 +682,13 @@ const entryMeta = (entry: KbHistoryEntry): string => {
   }
 
   .kb-ai-toggle.is-active {
-    background: #edf3ff;
-    border-color: #d5e2fc;
+    background: var(--accent-blue-soft);
+    border-color: var(--accent-blue-border);
     color: var(--accent-blue);
   }
 
   .kb-ai-toggle.is-active:hover {
-    background: #e3ecff;
+    background: var(--accent-blue-soft-hover);
     border-color: var(--accent-blue);
   }
 
@@ -743,7 +743,7 @@ const entryMeta = (entry: KbHistoryEntry): string => {
   }
 
   .kb-speaker-popover .speaker-select-item.is-selected {
-    background: #eef3fe;
+    background: var(--accent-blue-soft);
     color: var(--accent-blue);
     font-weight: 500;
   }
@@ -822,7 +822,7 @@ const entryMeta = (entry: KbHistoryEntry): string => {
   }
 
   .kb-entry-head:hover {
-    background: #f1f5f9;
+    background: var(--bg-inset);
   }
 
   .kb-entry.is-collapsed .kb-entry-head {
@@ -872,7 +872,7 @@ const entryMeta = (entry: KbHistoryEntry): string => {
   .kb-error {
     font-size: 12.5px;
     color: var(--accent-rec);
-    background: #fff5f5;
+    background: var(--accent-rec-bg);
     border: 1px solid #f7d4d4;
     border-radius: var(--radius-inner);
     padding: 8px 10px;
@@ -1011,8 +1011,8 @@ const entryMeta = (entry: KbHistoryEntry): string => {
     font: inherit;
     font-size: 11.5px;
     color: var(--accent-blue);
-    background: #eef3fe;
-    border: 1px solid #d5e2fc;
+    background: var(--accent-blue-soft);
+    border: 1px solid var(--accent-blue-border);
     border-radius: var(--radius-pill);
     padding: 2px 9px;
     cursor: pointer;
@@ -1095,7 +1095,7 @@ const entryMeta = (entry: KbHistoryEntry): string => {
     font-size: 11.5px;
     font-variant-numeric: tabular-nums;
     color: var(--accent-blue);
-    background: #eef3fe;
+    background: var(--accent-blue-soft);
     border-radius: var(--radius-sm);
     padding: 1px 6px;
   }
@@ -1106,7 +1106,7 @@ const entryMeta = (entry: KbHistoryEntry): string => {
     font-weight: 500;
     color: var(--accent-blue);
     background: transparent;
-    border: 1px solid #d5e2fc;
+    border: 1px solid var(--accent-blue-border);
     border-radius: var(--radius-pill);
     padding: 3px 10px;
     cursor: pointer;
@@ -1114,7 +1114,7 @@ const entryMeta = (entry: KbHistoryEntry): string => {
   }
 
   .kb-open-btn:hover {
-    background: #eef3fe;
+    background: var(--accent-blue-soft);
     border-color: var(--accent-blue);
   }
 
@@ -1127,7 +1127,7 @@ const entryMeta = (entry: KbHistoryEntry): string => {
   }
 
   .kb-mark {
-    background: #fef08a;
+    background: var(--mark-bg);
     color: var(--text-primary);
     border-radius: 2px;
     padding: 0 2px;

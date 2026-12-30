@@ -175,6 +175,7 @@ const retryShort = async (): Promise<void> => {
 <style>
   .summary-progress, .summary-confirm {
     display: flex; flex-direction: column; gap: 8px;
+    min-width: 0; max-width: 100%; box-sizing: border-box; overflow-wrap: anywhere;
     background: var(--bg-inset);
     border: 1px solid var(--border-soft);
     border-radius: var(--radius-inner); padding: 12px 14px;
@@ -189,23 +190,34 @@ const retryShort = async (): Promise<void> => {
   .summary-confirm-title:focus-visible { outline: 2px solid var(--accent-blue); outline-offset: 2px; }
   .summary-error, .summary-blocked {
     display: flex; flex-direction: column; gap: 8px;
+    min-width: 0; max-width: 100%; box-sizing: border-box; overflow-wrap: anywhere;
     padding: 10px 12px;
     border-radius: var(--radius-inner);
     font-size: 12px; line-height: 1.45;
   }
   .summary-error {
-    background: #fdf2f2;
-    border: 1px solid #f0caca;
+    background: var(--accent-rec-bg);
+    border: 1px solid var(--accent-rec-border);
     color: var(--accent-rec);
   }
   .summary-error-text {
     color: var(--accent-rec);
-    word-break: break-word;
+    overflow-wrap: anywhere;
   }
   .summary-blocked {
     background: var(--accent-amber-bg);
-    border: 1px solid #e8d6a8;
+    border: 1px solid var(--accent-amber-border);
     color: var(--accent-amber);
+  }
+  .summary-error :global(.btn-primary),
+  .summary-blocked :global(.btn-primary) {
+    background: var(--bg-elevated);
+    border-color: currentColor;
+    color: inherit;
+  }
+  .summary-error :global(.btn-primary:hover),
+  .summary-blocked :global(.btn-primary:hover) {
+    background: var(--bg-inset);
   }
   .summary-loading { display: flex; flex-direction: column; gap: 8px; padding: 4px 0; }
   .summary-indeterminate .vu-bar {

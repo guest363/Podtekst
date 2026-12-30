@@ -34,6 +34,7 @@ import {
 import { loadSummaryPresets, summaryState } from './lib/summary.svelte.ts'
 import { loadSupportInfo } from './lib/support.svelte.ts'
 import { loadSystem, runChecks, system } from './lib/system.svelte.ts'
+import { themeState, toggleTheme } from './lib/theme.svelte.ts'
 import { toast } from './lib/toast.svelte.ts'
 import {
   coreModelsProgress,
@@ -47,6 +48,18 @@ import { initRouting, on, openTranscript, selectTab, ui } from './lib/ui.svelte.
 import { checkUpdate, dismissUpdate, openUpdateModal, update } from './lib/update.svelte.ts'
 
 let startingFromPrompt = $state(false)
+
+const SIDEBAR_COLLAPSED_KEY = 'mr_sidebar_collapsed_v1'
+let sidebarCollapsed = $state(
+  typeof localStorage !== 'undefined' && localStorage.getItem(SIDEBAR_COLLAPSED_KEY) === 'true',
+)
+
+const toggleSidebar = (): void => {
+  sidebarCollapsed = !sidebarCollapsed
+  try {
+    localStorage.setItem(SIDEBAR_COLLAPSED_KEY, String(sidebarCollapsed))
+  } catch {}
+}
 
 type RecordStartResponse = OkResponse & {
   mic_muted?: boolean
@@ -266,7 +279,10 @@ onMount(() => {
 {:else}
 <div class="app-shell">
     <!-- Десктопный сайдбар: строгий левый фрейм, скрыт на мобильных -->
-    <aside class="shell-sidebar" aria-label="Разделы приложения">
+    <aside
+      class={["shell-sidebar", { collapsed: sidebarCollapsed }]}
+      aria-label="Разделы приложения"
+    >
       <div class="sidebar-brand">
         <img src="/favicon.svg" class="app-brand-logo" alt="" width="22" height="22" />
         <span class="app-title-text">Подтекст</span>
@@ -283,6 +299,22 @@ onMount(() => {
           {/if}
           <span>{update.current ? `v${update.current}` : '…'}</span>
         </button>
+        <button
+          type="button"
+          class="sidebar-collapse-btn"
+          title={sidebarCollapsed ? 'Развернуть меню' : 'Свернуть меню'}
+          aria-label={sidebarCollapsed ? 'Развернуть боковое меню' : 'Свернуть боковое меню'}
+          aria-expanded={!sidebarCollapsed}
+          onclick={toggleSidebar}
+        >
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            {#if sidebarCollapsed}
+              <polyline points="9 18 15 12 9 6" />
+            {:else}
+              <polyline points="15 18 9 12 15 6" />
+            {/if}
+          </svg>
+        </button>
       </div>
 
       <nav class="sidebar-nav" aria-label="Основная навигация">
@@ -290,9 +322,10 @@ onMount(() => {
         <button
           type="button"
           class={["sidebar-btn", { active: ui.activeTab === 'studio' }]}
+          title="Запись"
           onclick={() => selectTab('studio')}
         >
-          <svg class="nav-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+          <svg class="nav-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z" />
             <path d="M19 10v2a7 7 0 0 1-14 0v-2" />
             <line x1="12" y1="19" x2="12" y2="22" />
@@ -307,6 +340,7 @@ onMount(() => {
         <button
           type="button"
           class={["sidebar-btn", { active: ui.activeTab === 'kb' }]}
+          title="Поиск"
           onclick={() => selectTab('kb')}
         >
           <svg class="nav-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -319,9 +353,10 @@ onMount(() => {
         <button
           type="button"
           class={["sidebar-btn", { active: ui.activeTab === 'people' }]}
+          title="Участники"
           onclick={() => selectTab('people')}
         >
-          <svg class="nav-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
+          <svg class="nav-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <circle cx="12" cy="7" r="4" />
             <path d="M5.5 21a6.5 6.5 0 0 1 13 0" />
           </svg>
@@ -334,6 +369,7 @@ onMount(() => {
         <button
           type="button"
           class={["sidebar-btn", { active: ui.activeTab === 'dict' }]}
+          title="Словарь"
           onclick={() => selectTab('dict')}
         >
           <svg class="nav-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -353,6 +389,7 @@ onMount(() => {
         <button
           type="button"
           class={["sidebar-btn", { active: ui.activeTab === 'models' }]}
+          title="Модели ИИ"
           onclick={() => selectTab('models')}
         >
           <svg class="nav-icon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -380,12 +417,13 @@ onMount(() => {
         <button
           type="button"
           class="support-sidebar-btn"
+          title="Поддержать проект"
           onclick={() => (ui.donateOpen = true)}
         >
-          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <path d="M19 14c1.49-1.46 3-3.21 3-5.5A5.5 5.5 0 0 0 16.5 3c-1.76 0-3 .5-4.5 2-1.5-1.5-2.74-2-4.5-2A5.5 5.5 0 0 0 2 8.5c0 2.3 1.5 4.05 3 5.5l7 7Z" />
           </svg>
-          <span>Поддержать проект</span>
+          <span class="sidebar-btn-label">Поддержать проект</span>
         </button>
 
         <div class="sidebar-footer-row">
@@ -398,6 +436,23 @@ onMount(() => {
           >
             <span class="status-dot {statusTone}" aria-hidden="true"></span>
             <span class="status-pill-text">{statusLabel}</span>
+          </button>
+          <button
+            type="button"
+            class="icon-btn theme-toggle-btn"
+            title={themeState.resolved === 'dark' ? 'Включить светлую тему' : 'Включить тёмную тему'}
+            aria-label={themeState.resolved === 'dark' ? 'Переключить на светлую тему' : 'Переключить на тёмную тему'}
+            aria-pressed={themeState.resolved === 'dark'}
+            onclick={toggleTheme}
+          >
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              {#if themeState.resolved === 'dark'}
+                <circle cx="12" cy="12" r="4" />
+                <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41" />
+              {:else}
+                <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z" />
+              {/if}
+            </svg>
           </button>
         </div>
       </div>
@@ -412,6 +467,23 @@ onMount(() => {
           <span class="app-title-text">{TAB_TITLES[ui.activeTab] || 'Подтекст'}</span>
         </div>
         <div class="header-right">
+          <button
+            type="button"
+            class="icon-btn theme-toggle-btn"
+            title={themeState.resolved === 'dark' ? 'Включить светлую тему' : 'Включить тёмную тему'}
+            aria-label={themeState.resolved === 'dark' ? 'Переключить на светлую тему' : 'Переключить на тёмную тему'}
+            aria-pressed={themeState.resolved === 'dark'}
+            onclick={toggleTheme}
+          >
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              {#if themeState.resolved === 'dark'}
+                <circle cx="12" cy="12" r="4" />
+                <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41" />
+              {:else}
+                <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z" />
+              {/if}
+            </svg>
+          </button>
           <button
             type="button"
             class="status-pill mobile-status-btn"
@@ -677,7 +749,7 @@ onMount(() => {
     padding: 6px 11px;
     border: 1px solid var(--border-card);
     border-radius: var(--radius-pill);
-    background: #fff;
+    background: var(--bg-elevated);
     color: var(--text-muted);
     font: inherit;
     font-size: 11.5px;
@@ -688,7 +760,7 @@ onMount(() => {
   }
   .status-pill:hover {
     background: var(--bg-inset);
-    border-color: #cbd5e1;
+    border-color: var(--border-strong);
   }
   .status-pill:focus-visible {
     outline: 2px solid var(--accent-blue);
@@ -698,7 +770,7 @@ onMount(() => {
     width: 7px;
     height: 7px;
     border-radius: 50%;
-    background: #94a3b8;
+    background: var(--dot-idle);
     flex-shrink: 0;
   }
   .status-dot.ok { background: var(--accent-ok); }
@@ -752,8 +824,31 @@ onMount(() => {
     color: var(--text-primary);
   }
   .sidebar-btn.active {
-    background: #edf3ff;
+    background: var(--accent-blue-tint);
     color: var(--accent-blue);
+  }
+  .sidebar-collapse-btn {
+    width: 24px;
+    height: 24px;
+    border: 1px solid transparent;
+    border-radius: var(--radius-sm);
+    background: transparent;
+    color: var(--text-faint);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+    flex-shrink: 0;
+    transition: background 140ms ease, color 140ms ease;
+  }
+  .sidebar-collapse-btn:hover {
+    background: var(--bg-inset);
+    color: var(--text-primary);
+  }
+  .theme-toggle-btn {
+    width: 30px;
+    height: 30px;
+    flex-shrink: 0;
   }
   .sidebar-btn.active .nav-icon {
     color: inherit;
@@ -883,15 +978,57 @@ onMount(() => {
       overflow: hidden;
     }
     .shell-sidebar {
-      width: 200px;
+      width: 212px;
       flex-shrink: 0;
       display: flex;
       flex-direction: column;
       gap: 14px;
       height: 100%;
-      padding: 4px 16px 8px 0;
+      padding: 4px 14px 8px 0;
       border-right: 1px solid var(--border-soft);
       box-sizing: border-box;
+      transition: width 180ms var(--ease-spring), padding 180ms var(--ease-spring);
+    }
+    .shell-sidebar.collapsed {
+      width: 60px;
+      padding: 4px 10px 8px 0;
+      align-items: center;
+    }
+    .shell-sidebar.collapsed .sidebar-brand {
+      flex-direction: column;
+      gap: 8px;
+      padding: 4px 0 12px;
+    }
+    .shell-sidebar.collapsed .app-title-text,
+    .shell-sidebar.collapsed .sidebar-version-btn,
+    .shell-sidebar.collapsed .sidebar-group-label,
+    .shell-sidebar.collapsed .sidebar-btn-label,
+    .shell-sidebar.collapsed .sidebar-count,
+    .shell-sidebar.collapsed .status-pill-text {
+      display: none;
+    }
+    .shell-sidebar.collapsed .sidebar-nav,
+    .shell-sidebar.collapsed .sidebar-footer {
+      align-items: center;
+      width: 100%;
+    }
+    .shell-sidebar.collapsed .sidebar-btn,
+    .shell-sidebar.collapsed .support-sidebar-btn {
+      width: 38px;
+      height: 38px;
+      padding: 0;
+      justify-content: center;
+    }
+    .shell-sidebar.collapsed .sidebar-footer-row {
+      flex-direction: column;
+      gap: 8px;
+    }
+    .shell-sidebar.collapsed .sidebar-status {
+      width: 30px;
+      height: 30px;
+      padding: 0;
+      justify-content: center;
+      flex: none;
     }
     .shell-workspace {
       flex: 1 1 auto;
@@ -955,7 +1092,7 @@ onMount(() => {
     border-color: transparent;
   }
   .update-card {
-    border-color: #9fd8c0;
+    border-color: var(--accent-ok-border);
   }
 
   /* На десктопе мобильная шапка и мобильный таббар СТРОГО скрыты */
@@ -1011,7 +1148,7 @@ onMount(() => {
       right: 0;
       height: calc(56px + env(safe-area-inset-bottom, 0px));
       z-index: 40;
-      background: rgba(255, 255, 255, 0.94);
+      background: var(--bg-bar);
       backdrop-filter: blur(12px);
       border-top: 1px solid var(--border-card);
       align-items: flex-start;

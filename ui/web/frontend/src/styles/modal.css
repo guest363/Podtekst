@@ -10,7 +10,7 @@ body:has(.modal-overlay.open) {
   position: fixed;
   inset: 0;
   z-index: 80;
-  background: rgba(15, 30, 51, 0.55);
+  background: var(--overlay-modal-bg);
   backdrop-filter: blur(6px);
   align-items: flex-start;
   justify-content: center;
@@ -30,8 +30,9 @@ body:has(.modal-overlay.open) {
   }
 }
 .modal-box {
-  background: #fff;
+  background: var(--bg-elevated);
   border-radius: var(--radius-card);
+  border: 1px solid var(--border-card);
   padding: 22px;
   max-width: 520px;
   width: 100%;
@@ -78,7 +79,7 @@ body:has(.modal-overlay.open) {
   position: fixed;
   inset: 0;
   z-index: 45;
-  background: rgba(15, 30, 51, 0.45);
+  background: var(--overlay-bg);
   backdrop-filter: blur(4px);
   animation: fadeIn 200ms var(--ease-spring);
 }
@@ -92,9 +93,9 @@ body:has(.modal-overlay.open) {
   width: clamp(480px, 48vw, 760px);
   max-width: 100vw;
   height: 100dvh;
-  background: #fff;
+  background: var(--bg-elevated);
   border-left: 1px solid var(--border-soft);
-  box-shadow: -16px 0 48px rgba(15, 30, 51, 0.16);
+  box-shadow: var(--shadow-drawer);
   display: flex;
   flex-direction: column;
   animation: drawer-in 240ms var(--ease-spring);
@@ -150,7 +151,7 @@ body:has(.modal-overlay.open) {
   gap: 10px;
   padding: 12px 20px;
   border-top: 1px solid var(--border-soft);
-  background: var(--bg-page);
+  background: var(--bg-inset);
   flex-shrink: 0;
 }
 

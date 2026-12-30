@@ -65,7 +65,7 @@
   width: 7px;
   height: 7px;
   border-radius: 50%;
-  background: #94a3b8;
+  background: var(--dot-idle);
   flex-shrink: 0;
 }
 .status-dot.active {
@@ -110,8 +110,8 @@
   white-space: nowrap;
 }
 .clean-chip.active {
-  background: rgba(37, 99, 235, 0.09);
-  border-color: rgba(37, 99, 235, 0.35);
+  background: var(--accent-blue-soft);
+  border-color: var(--accent-blue-border);
   color: var(--accent-blue);
 }
 .clean-chip:disabled {
@@ -122,7 +122,7 @@
   cursor: default;
 }
 .clean-chip:hover:not(:disabled) {
-  background: #fff;
+  background: var(--bg-elevated);
   border-color: var(--border-card);
   color: var(--text-primary);
 }
@@ -132,13 +132,13 @@
   color: var(--text-muted);
 }
 .clean-chip.warn {
-  border-color: #f59e0b;
-  color: #b45309;
-  background: #fffbeb;
+  border-color: var(--accent-warn-border);
+  color: var(--accent-warn-text);
+  background: var(--accent-warn-bg);
 }
 .clean-chip.ok {
   background: var(--accent-ok-bg);
-  border-color: rgba(14, 122, 85, 0.28);
+  border-color: var(--accent-ok-border);
   color: var(--accent-ok);
 }
 .mic-name-text {
@@ -171,7 +171,7 @@ button.deck-transcribe {
   transition: background 140ms ease;
 }
 .deck-transcribe.clickable:hover {
-  background: rgba(37, 99, 235, 0.04);
+  background: var(--accent-blue-soft);
 }
 .deck-transcribe-meta {
   display: flex;
@@ -181,7 +181,7 @@ button.deck-transcribe {
 }
 .progress-track {
   height: 8px;
-  background: #e2e8f0;
+  background: var(--border-card);
   border-radius: var(--radius-pill);
   overflow: hidden;
 }
@@ -229,25 +229,23 @@ button.deck-transcribe {
 }
 .w-bar {
   width: 3px;
-  height: 6px;
-  background: #cbd5e1;
+  height: 3px;
+  background: var(--wave-idle);
   border-radius: 999px;
   transition:
-    height 120ms ease,
-    background 120ms ease;
+    height 90ms ease-out,
+    background 140ms ease;
   flex-shrink: 0;
 }
 .w-bar.active {
   background: var(--accent-blue);
-  animation: wave-bounce 1s infinite ease-in-out;
 }
-@keyframes wave-bounce {
-  0%,
-  100% {
-    height: 6px;
-  }
-  50% {
-    height: 32px;
+.w-bar.sys.active {
+  background: var(--accent-ok);
+}
+@media (prefers-reduced-motion: reduce) {
+  .w-bar {
+    transition: none;
   }
 }
 
@@ -306,8 +304,8 @@ button.deck-transcribe {
   height: 40px;
   padding: 0 22px;
   border-radius: var(--radius-pill);
-  background: var(--accent-rec);
-  color: #fff;
+  background: var(--rec-btn-bg);
+  color: var(--rec-btn-text);
   border: none;
   font-size: 13.5px;
   font-weight: 700;
@@ -317,7 +315,7 @@ button.deck-transcribe {
   align-items: center;
   justify-content: center;
   gap: 8px;
-  box-shadow: 0 3px 12px rgba(220, 38, 38, 0.25);
+  box-shadow: 0 3px 12px rgba(220, 38, 38, 0.18);
   transition: all 160ms ease;
   white-space: nowrap;
   flex-shrink: 0;
@@ -339,18 +337,18 @@ button.deck-transcribe {
   background: currentColor;
 }
 .btn-action-round:hover {
-  background: var(--accent-rec-hover);
+  background: var(--rec-btn-hover);
   transform: translateY(-1px);
 }
 .btn-action-round:active {
   transform: scale(0.98);
 }
 .btn-action-round.recording {
-  background: #0f172a;
+  background: var(--rec-btn-rec-bg);
   box-shadow: 0 3px 12px rgba(15, 23, 42, 0.2);
 }
 .btn-action-round.recording:hover {
-  background: #1e293b;
+  background: var(--rec-btn-rec-hover);
 }
 
 @media (max-width: 620px) {

@@ -519,7 +519,7 @@ $effect(() => {
     font-size: 10.5px;
     font-weight: 600;
     color: var(--text-muted);
-    background: #fff;
+    background: var(--bg-elevated);
     border: 1px solid var(--border-card);
     border-radius: var(--radius-pill);
     padding: 1px 7px;
@@ -528,7 +528,7 @@ $effect(() => {
   .side-status-pill.ok {
     color: var(--accent-ok);
     background: var(--accent-ok-bg);
-    border-color: #9fd8c0;
+    border-color: var(--accent-ok-border);
   }
   .side-meta-list {
     display: flex;
@@ -568,7 +568,7 @@ $effect(() => {
     font-size: 11px;
     font-family: var(--font-mono);
     outline: none;
-    background: #fff;
+    background: var(--bg-elevated);
     width: 100%;
     color: var(--text-primary);
     box-sizing: border-box;
@@ -618,7 +618,7 @@ $effect(() => {
     flex-direction: column;
     gap: 8px;
     min-width: 0;
-    background: #fff;
+    background: var(--bg-elevated);
   }
   .main-header {
     display: flex;
@@ -656,7 +656,7 @@ $effect(() => {
   .version-pill {
     flex: 0 0 auto;
     border: 1px solid var(--border-card);
-    background: #fff;
+    background: var(--bg-elevated);
     color: var(--text-muted);
     font-family: var(--font-mono);
     font-size: 11px;
@@ -690,7 +690,7 @@ $effect(() => {
     padding-right: 6px;
   }
   .note-card {
-    background: #fff;
+    background: var(--bg-elevated);
     border: 1px solid var(--border-card);
     border-radius: var(--radius-inner);
     padding: 7px 10px;
@@ -721,7 +721,7 @@ $effect(() => {
   .badge-ok {
     background: var(--accent-ok-bg);
     color: var(--accent-ok);
-    border: 1px solid #9fd8c0;
+    border: 1px solid var(--accent-ok-border);
   }
   .badge-warn {
     background: var(--accent-amber-bg);
@@ -734,7 +734,7 @@ $effect(() => {
     border: 1px solid var(--border-card);
   }
   .badge-blue {
-    background: #edf3fc;
+    background: var(--accent-blue-soft);
     color: var(--accent-blue);
     border: 1px solid #b8d0f8;
   }

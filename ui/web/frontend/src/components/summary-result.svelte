@@ -314,7 +314,7 @@ const turnsByKey = $derived.by(() => {
     min-width: 0;
   }
   .summary-preset-chip:hover {
-    background: #fff;
+    background: var(--bg-elevated);
     border-color: #cbd5e1;
     color: var(--accent-blue);
   }
@@ -332,7 +332,7 @@ const turnsByKey = $derived.by(() => {
     border: 1px solid var(--border-card);
     border-radius: var(--radius-pill);
     padding: 1px 7px;
-    background: #fff;
+    background: var(--bg-elevated);
     white-space: nowrap;
   }
   .summary-badge.warn,
@@ -458,7 +458,7 @@ const turnsByKey = $derived.by(() => {
   .summary-item.is-low-confidence {
     border-left: 2px solid #e2c26b;
     border-radius: 0 6px 6px 0;
-    background: #faf6e9;
+    background: var(--bg-soft-warm);
     transition: background 140ms ease, border-color 140ms ease;
   }
   .summary-item.is-low-confidence:not(.has-evidence) {
@@ -468,17 +468,17 @@ const turnsByKey = $derived.by(() => {
     background: rgba(36, 86, 198, 0.045);
   }
   .summary-item.has-evidence.is-low-confidence:not(.is-active):not(.is-playing):hover {
-    background: #f5efdd;
+    background: var(--bg-soft-warm-hover);
   }
   /* Пониженная уверенность всегда уступает активному и воспроизводимому состоянию. */
   .summary-item.is-active,
   .summary-item.is-low-confidence.is-active {
-    background: #f4f7fe;
+    background: var(--evidence-bg);
     border-left-color: var(--accent-blue);
   }
   .summary-item.is-playing,
   .summary-item.is-low-confidence.is-playing {
-    background: #eef4ff;
+    background: var(--evidence-active-bg);
     border-left-color: var(--accent-blue);
   }
   .summary-bullet {
@@ -535,7 +535,7 @@ const turnsByKey = $derived.by(() => {
     padding: 0;
     border: 0;
     border-radius: 50%;
-    background: #e8effc;
+    background: var(--accent-blue-soft);
     color: var(--accent-blue);
     display: inline-flex;
     align-items: center;
@@ -544,7 +544,7 @@ const turnsByKey = $derived.by(() => {
     transition: background 140ms ease, color 140ms ease;
   }
   .summary-play-btn:hover {
-    background: #d8e5fc;
+    background: var(--accent-blue-soft-hover);
   }
   .summary-play-btn.is-playing {
     background: var(--accent-blue);
@@ -562,7 +562,7 @@ const turnsByKey = $derived.by(() => {
     margin-left: 6px;
     padding: 0 5px;
     border-radius: 4px;
-    background: #f5ebd1;
+    background: var(--bg-soft-warm-border);
     color: #7c5812;
     font-size: 11px;
     line-height: 1.5;

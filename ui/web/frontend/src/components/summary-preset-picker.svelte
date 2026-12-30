@@ -155,7 +155,7 @@ const onKey = (e: KeyboardEvent): void => {
     display: flex;
     flex-direction: column;
     gap: 8px;
-    background: #fff;
+    background: var(--bg-elevated);
     border: 1px solid var(--border-card);
     border-radius: var(--radius-card);
     box-shadow: 0 12px 36px rgba(15, 30, 51, 0.18);
@@ -244,8 +244,8 @@ const onKey = (e: KeyboardEvent): void => {
   }
   .summary-picker-badge.rec {
     color: var(--accent-ok);
-    background: rgba(14, 122, 85, 0.08);
-    border-color: rgba(14, 122, 85, 0.25);
+    background: var(--accent-ok-bg);
+    border-color: var(--accent-ok-border);
   }
   .summary-picker-badge.current {
     color: var(--accent-blue);
@@ -259,7 +259,7 @@ const onKey = (e: KeyboardEvent): void => {
   }
   .summary-picker-badge.custom {
     color: var(--accent-blue);
-    background: #edf3ff;
+    background: var(--accent-blue-soft);
     border-color: rgba(36, 86, 198, 0.28);
   }
   .summary-picker-badge.method {
