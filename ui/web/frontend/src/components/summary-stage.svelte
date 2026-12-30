@@ -194,8 +194,8 @@ const retryShort = async (): Promise<void> => {
     font-size: 12px; line-height: 1.45;
   }
   .summary-error {
-    background: #fdf2f2;
-    border: 1px solid #f0caca;
+    background: var(--accent-rec-bg);
+    border: 1px solid var(--accent-rec-border);
     color: var(--accent-rec);
   }
   .summary-error-text {

@@ -754,7 +754,7 @@ const onKeydown = (e: KeyboardEvent): void => {
     color: var(--accent-rec);
   }
   .qa-btn-stop:hover {
-    background: #fef2f2;
+    background: var(--accent-rec-bg);
     border-color: var(--accent-rec-hover);
     color: var(--accent-rec-hover);
   }

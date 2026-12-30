@@ -11,8 +11,8 @@
   width: min(440px, calc(100vw - 32px));
 }
 .toast {
-  background: #16233a;
-  color: #f1f5f9;
+  background: var(--toast-bg);
+  color: var(--toast-text);
   border-radius: 12px;
   padding: 11px 14px;
   font-size: 13px;
@@ -24,7 +24,7 @@
   animation: riseIn 250ms var(--ease-spring);
 }
 .toast.error {
-  background: #5f1a1a;
+  background: var(--toast-error-bg);
 }
 .toast .toast-msg {
   flex: 1;

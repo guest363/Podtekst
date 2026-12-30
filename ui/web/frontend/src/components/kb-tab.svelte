@@ -629,7 +629,7 @@ const entryMeta = (entry: KbHistoryEntry): string => {
   }
 
   .kb-btn-stop:hover {
-    background: #fff5f5;
+    background: var(--accent-rec-bg);
   }
 
   .kb-btn-ghost {
@@ -872,7 +872,7 @@ const entryMeta = (entry: KbHistoryEntry): string => {
   .kb-error {
     font-size: 12.5px;
     color: var(--accent-rec);
-    background: #fff5f5;
+    background: var(--accent-rec-bg);
     border: 1px solid #f7d4d4;
     border-radius: var(--radius-inner);
     padding: 8px 10px;

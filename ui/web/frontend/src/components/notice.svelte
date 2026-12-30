@@ -31,13 +31,13 @@ let resolvedRole = $derived(role ?? (tone === 'error' ? 'alert' : 'status'))
     line-height: 1.45;
   }
   .ui-notice.warn {
-    border-color: #e8d6a8;
+    border-color: var(--accent-amber-border);
     background: var(--accent-amber-bg);
     color: var(--accent-amber);
   }
   .ui-notice.error {
-    border-color: #f0caca;
-    background: #fdf2f2;
+    border-color: var(--accent-rec-border);
+    background: var(--accent-rec-bg);
     color: var(--accent-rec);
   }
 </style>

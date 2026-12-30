@@ -913,28 +913,48 @@ const saveRename = async (rec: RecordingItem): Promise<void> => {
         {/if}
         {#if items.length === 0}
             <div class="empty-note">
-                Записей пока нет
+                <span class="empty-icon" aria-hidden="true">
+                    <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                        <path d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z" />
+                        <path d="M19 10v2a7 7 0 0 1-14 0v-2" />
+                        <line x1="12" y1="19" x2="12" y2="22" />
+                    </svg>
+                </span>
+                <span class="empty-title">Записей пока нет</span>
                 <span class="empty-sub">
-                    Перетащите файл записи сюда или нажмите «Выбрать файлы»
+                    Перетащите файл записи сюда или выберите его вручную
                     (MP3, WAV, MP4, MKV, MOV).
                 </span>
+                <button
+                    type="button"
+                    class="btn-primary btn-sm empty-cta"
+                    onclick={() => uploadInput?.click()}
+                >
+                    Выбрать файлы
+                </button>
             </div>
         {:else if mainFiltered.length === 0}
             <div class="empty-note">
+                <span class="empty-icon" aria-hidden="true">
+                    <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                        <circle cx="11" cy="11" r="7" />
+                        <line x1="21" y1="21" x2="16.65" y2="16.65" />
+                    </svg>
+                </span>
                 {#if search.trim() !== ""}
-                    Ничего не найдено
+                    <span class="empty-title">Ничего не найдено</span>
+                    <span class="empty-sub">Попробуйте другой запрос или спросите ИИ по базе знаний.</span>
                 {:else if unparsedOnly}
-                    Записей без расшифровки нет
+                    <span class="empty-title">Записей без расшифровки нет</span>
                 {:else}
-                    За выбранный период записей нет
-                    <span class="empty-sub">
-                        <button
-                            type="button"
-                            class="btn-link"
-                            onclick={clearMainRange}
-                            >Показать все ({items.length})</button
-                        >
-                    </span>
+                    <span class="empty-title">За выбранный период записей нет</span>
+                    <button
+                        type="button"
+                        class="btn-secondary btn-sm empty-cta"
+                        onclick={clearMainRange}
+                    >
+                        Показать все ({items.length})
+                    </button>
                 {/if}
             </div>
         {:else}
@@ -1138,14 +1158,14 @@ const saveRename = async (rec: RecordingItem): Promise<void> => {
         padding: 1px 6px;
         border: none;
         border-radius: 5px;
-        background: #eff6ff;
+        background: var(--accent-blue-soft);
         color: var(--accent-blue);
         font-family: var(--font-mono);
         font-size: 11px;
         cursor: pointer;
     }
     .rec-snippet-time:hover {
-        background: #dbeafe;
+        background: var(--evidence-active-bg);
     }
     .rec-snippet-badge {
         flex-shrink: 0;
@@ -1167,7 +1187,7 @@ const saveRename = async (rec: RecordingItem): Promise<void> => {
         min-width: 0;
     }
     .rec-snippet-mark {
-        background: #dbeafe;
+        background: var(--evidence-active-bg);
         color: var(--text-primary);
         border-radius: 3px;
         padding: 0 2px;
@@ -1255,7 +1275,7 @@ const saveRename = async (rec: RecordingItem): Promise<void> => {
         transition: border-color 140ms ease, background 140ms ease;
     }
     .kb-bridge-btn:hover {
-        background: #eef3fe;
+        background: var(--accent-blue-soft);
         border-color: var(--accent-blue);
     }
 </style>

@@ -50,8 +50,8 @@ let summaryOpen = $state(
   storedSummaryOpen === null ? !initialPanelDrawer : storedSummaryOpen === 'true',
 )
 
-let exportOpen = $state(false)
-let exportTrigger = $state<HTMLButtonElement | null>(null)
+let moreOpen = $state(false)
+let moreTrigger = $state<HTMLButtonElement | null>(null)
 let summaryBtn = $state<HTMLButtonElement | null>(null)
 let summaryPanelEl = $state<HTMLElement | null>(null)
 let narrow = $state(false)
@@ -396,16 +396,16 @@ const buildFullTranscriptMarkdown = (): string => {
   return lines.join('\n').trim()
 }
 
-const closeExport = (refocus = false): void => {
-  exportOpen = false
-  if (refocus) exportTrigger?.focus()
+const closeMore = (refocus = false): void => {
+  moreOpen = false
+  if (refocus) moreTrigger?.focus()
 }
 
-const onExportFocusOut = (event: FocusEvent): void => {
+const onMoreFocusOut = (event: FocusEvent): void => {
   const next = event.relatedTarget instanceof Node ? event.relatedTarget : null
   if (next && event.currentTarget instanceof HTMLElement && event.currentTarget.contains(next))
     return
-  exportOpen = false
+  moreOpen = false
 }
 
 const copyAll = async (): Promise<void> => {
@@ -485,8 +485,8 @@ const goBack = (): void => {
 $effect(() => pushEscapeLayer(goBack))
 
 $effect(() => {
-  if (!exportOpen) return
-  return pushEscapeLayer(() => closeExport(true))
+  if (!moreOpen) return
+  return pushEscapeLayer(() => closeMore(true))
 })
 
 $effect(() => {
@@ -652,50 +652,67 @@ const onWindowKey = (e: KeyboardEvent): void => {
           </span>
         </button>
 
-        {#if transcript.extractVisible}
-          <button class="btn-secondary btn-sm desktop-only-btn" onclick={() => void extractMp3(ui.currentTranscriptPath)}>
-            Извлечь MP3
-          </button>
-        {/if}
-
-        <div
-          class="export-menu"
-          onfocusout={onExportFocusOut}
-        >
+        <div class="export-menu" onfocusout={onMoreFocusOut}>
           <button
-            bind:this={exportTrigger}
+            bind:this={moreTrigger}
             type="button"
-            class="btn-secondary btn-sm export-trigger"
-            aria-expanded={exportOpen}
-            aria-controls="transcript-export-menu"
-            onclick={() => (exportOpen = !exportOpen)}
+            class="btn-secondary btn-sm more-menu-trigger"
+            aria-label="Дополнительные действия"
+            aria-expanded={moreOpen}
+            aria-controls="transcript-more-menu"
+            title="Копировать, экспорт и другие действия"
+            onclick={() => (moreOpen = !moreOpen)}
           >
-            Экспорт
-            <span class="export-chevron {exportOpen ? 'open' : ''}" aria-hidden="true">
-              <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">
-                <polyline points="6 9 12 15 18 9"></polyline>
-              </svg>
-            </span>
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <circle cx="12" cy="12" r="1"></circle>
+              <circle cx="19" cy="12" r="1"></circle>
+              <circle cx="5" cy="12" r="1"></circle>
+            </svg>
           </button>
-          {#if exportOpen}
+          {#if moreOpen}
             <button
               type="button"
               class="speaker-popover-backdrop"
-              aria-label="Закрыть меню экспорта"
-              onclick={() => closeExport()}
+              aria-label="Закрыть меню действий"
+              onclick={() => closeMore()}
             ></button>
             <div
-              id="transcript-export-menu"
+              id="transcript-more-menu"
               class="speaker-select-popover export-popover"
               role="group"
-              aria-label="Экспорт расшифровки"
+              aria-label="Дополнительные действия"
             >
+              <button
+                type="button"
+                class="speaker-select-item"
+                onclick={() => {
+                  closeMore()
+                  void copyAll()
+                }}
+              >
+                <span class="speaker-select-item-left"><span class="speaker-select-item-name">Копировать текст</span></span>
+                <span class="speaker-select-item-sub">MD</span>
+              </button>
+              {#if transcript.extractVisible}
+                <button
+                  type="button"
+                  class="speaker-select-item"
+                  onclick={() => {
+                    closeMore()
+                    void extractMp3(ui.currentTranscriptPath)
+                  }}
+                >
+                  <span class="speaker-select-item-left"><span class="speaker-select-item-name">Извлечь MP3</span></span>
+                  <span class="speaker-select-item-sub">Аудио</span>
+                </button>
+              {/if}
+              <div class="speaker-select-section-title">Экспорт</div>
               <button
                 type="button"
                 class="speaker-select-item"
                 disabled={!transcript.utterances.length}
                 onclick={() => {
-                  closeExport()
+                  closeMore()
                   void exportDocx(baseName(ui.currentTranscriptPath), transcript.utterances, transcriptMeta)
                 }}
               >
@@ -707,7 +724,7 @@ const onWindowKey = (e: KeyboardEvent): void => {
                 class="speaker-select-item"
                 disabled={!transcript.utterances.length}
                 onclick={() => {
-                  closeExport()
+                  closeMore()
                   void exportSubtitles(baseName(ui.currentTranscriptPath), transcript.utterances, 'srt')
                 }}
               >
@@ -719,7 +736,7 @@ const onWindowKey = (e: KeyboardEvent): void => {
                 class="speaker-select-item"
                 disabled={!transcript.utterances.length}
                 onclick={() => {
-                  closeExport()
+                  closeMore()
                   void exportSubtitles(baseName(ui.currentTranscriptPath), transcript.utterances, 'vtt')
                 }}
               >
@@ -730,7 +747,7 @@ const onWindowKey = (e: KeyboardEvent): void => {
                 type="button"
                 class="speaker-select-item"
                 onclick={() => {
-                  closeExport()
+                  closeMore()
                   printTranscript()
                 }}
               >
@@ -740,9 +757,6 @@ const onWindowKey = (e: KeyboardEvent): void => {
             </div>
           {/if}
         </div>
-        <button class="btn-secondary btn-sm" onclick={() => void copyAll()} title="Скопировать весь текст расшифровки">
-          Копировать текст
-        </button>
       </div>
     </div>
 
@@ -1032,19 +1046,11 @@ const onWindowKey = (e: KeyboardEvent): void => {
     position: relative;
     display: inline-flex;
   }
-  .export-trigger {
-    display: inline-flex;
-    align-items: center;
-    gap: 6px;
-  }
-  .export-chevron {
-    display: inline-flex;
-    align-items: center;
-    color: var(--text-faint);
-    transition: transform 160ms var(--ease-spring);
-  }
-  .export-chevron.open {
-    transform: rotate(180deg);
+  .more-menu-trigger {
+    width: 32px;
+    height: 30px;
+    padding: 0;
+    justify-content: center;
   }
   .export-popover {
     position: absolute;

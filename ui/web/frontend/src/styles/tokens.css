@@ -1,28 +1,123 @@
 :root {
   --bg-canvas: #ffffff;
   --bg-card: #ffffff;
+  --bg-elevated: #ffffff;
   --bg-inset: #f8fafc;
+  --bg-bar: rgba(255, 255, 255, 0.97);
   --border-card: #e2e8f0;
   --border-soft: #f1f5f9;
+  --border-strong: #cbd5e1;
   --deck-bg: #ffffff;
   --text-primary: #0f1e33;
   --text-muted: #4b5d75;
   --text-faint: #64748b;
+  --btn-secondary-text: #1e293b;
+  --surface-primary: #16233a;
+  --surface-primary-hover: #0b1526;
+  --surface-primary-border: #0f172a;
+  --surface-primary-text: #ffffff;
   --accent-rec: #d42b2b;
   --accent-rec-hover: #b42323;
+  --accent-rec-bg: #fdf2f2;
+  --accent-rec-border: #f0caca;
   --accent-ok: #0e7a55;
   --accent-ok-bg: #e9f6f0;
   --accent-blue: #2456c6;
+  --accent-blue-hover: #1d459f;
+  --accent-blue-soft: #eff4fc;
+  --accent-blue-tint: #edf3ff;
+  --accent-blue-border: rgba(37, 99, 235, 0.35);
   --accent-amber: #8a5a00;
   --accent-amber-bg: #faf3e3;
+  --accent-amber-border: #e8d6a8;
+  --accent-warn-border: #f59e0b;
+  --accent-warn-text: #b45309;
+  --accent-warn-bg: #fffbeb;
+  --code-bg: #f1f4f8;
+  --toast-bg: #16233a;
+  --toast-text: #f1f5f9;
+  --toast-error-bg: #5f1a1a;
+  --switch-off-bg: #c3cedb;
+  --rec-btn-rec-bg: #0f172a;
+  --rec-btn-rec-hover: #1e293b;
+  --wave-idle: #cbd5e1;
+  --dot-idle: #94a3b8;
+  --hover-subtle: rgba(15, 30, 51, 0.04);
+  --overlay-bg: rgba(15, 30, 51, 0.45);
+  --overlay-modal-bg: rgba(15, 30, 51, 0.55);
+  --highlight-bg: #fff8d6;
+  --evidence-bg: #f5f8ff;
+  --evidence-active-bg: #eaf1fe;
+  --scrollbar-thumb: rgba(15, 30, 51, 0.16);
+  --scrollbar-thumb-hover: rgba(15, 30, 51, 0.32);
   --radius-card: 14px;
   --radius-inner: 8px;
   --radius-sm: 6px;
   --radius-pill: 999px;
   --shadow-modal: 0 20px 48px -12px rgba(15, 30, 51, 0.2);
+  --shadow-drawer: -16px 0 48px rgba(15, 30, 51, 0.16);
+  --shadow-popover: 0 12px 36px rgba(15, 30, 51, 0.18);
   --ease-spring: cubic-bezier(0.32, 0.72, 0, 1);
   --font-sans: system-ui, -apple-system, 'Segoe UI', sans-serif;
   --font-mono: ui-monospace, 'SF Mono', 'Cascadia Mono', monospace;
+}
+
+:root[data-theme='dark'] {
+  color-scheme: dark;
+  --bg-canvas: #0c1220;
+  --bg-card: #11192a;
+  --bg-elevated: #172136;
+  --bg-inset: #19243b;
+  --bg-bar: rgba(17, 25, 42, 0.94);
+  --border-card: #24324d;
+  --border-soft: #1b2740;
+  --border-strong: #334566;
+  --deck-bg: #0f1727;
+  --text-primary: #eef2f8;
+  --text-muted: #9eb0c9;
+  --text-faint: #7c90ad;
+  --btn-secondary-text: #dce6f5;
+  --surface-primary: #e2e8f0;
+  --surface-primary-hover: #ffffff;
+  --surface-primary-border: #cbd5e1;
+  --surface-primary-text: #0f172a;
+  --accent-rec: #ef4444;
+  --accent-rec-hover: #dc2626;
+  --accent-rec-bg: rgba(239, 68, 68, 0.12);
+  --accent-rec-border: rgba(239, 68, 68, 0.35);
+  --accent-ok: #34d399;
+  --accent-ok-bg: rgba(16, 185, 129, 0.14);
+  --accent-blue: #60a5fa;
+  --accent-blue-hover: #93c5fd;
+  --accent-blue-soft: rgba(96, 165, 250, 0.14);
+  --accent-blue-tint: rgba(96, 165, 250, 0.14);
+  --accent-blue-border: rgba(96, 165, 250, 0.35);
+  --accent-amber: #fbbf24;
+  --accent-amber-bg: rgba(245, 158, 11, 0.14);
+  --accent-amber-border: rgba(245, 158, 11, 0.35);
+  --accent-warn-border: #f59e0b;
+  --accent-warn-text: #fcd34d;
+  --accent-warn-bg: rgba(245, 158, 11, 0.12);
+  --code-bg: #1e293b;
+  --toast-bg: #1e293b;
+  --toast-text: #f1f5f9;
+  --toast-error-bg: #7f1d1d;
+  --switch-off-bg: #334155;
+  --rec-btn-rec-bg: #1e293b;
+  --rec-btn-rec-hover: #334566;
+  --wave-idle: #334566;
+  --dot-idle: #64748b;
+  --hover-subtle: rgba(148, 163, 184, 0.08);
+  --overlay-bg: rgba(2, 6, 23, 0.65);
+  --overlay-modal-bg: rgba(2, 6, 23, 0.72);
+  --highlight-bg: rgba(245, 158, 11, 0.22);
+  --evidence-bg: rgba(96, 165, 250, 0.1);
+  --evidence-active-bg: rgba(96, 165, 250, 0.18);
+  --scrollbar-thumb: rgba(148, 163, 184, 0.25);
+  --scrollbar-thumb-hover: rgba(148, 163, 184, 0.45);
+  --shadow-modal: 0 20px 48px -12px rgba(0, 0, 0, 0.55);
+  --shadow-drawer: -16px 0 48px rgba(0, 0, 0, 0.45);
+  --shadow-popover: 0 12px 36px rgba(0, 0, 0, 0.5);
 }
 
 * {
@@ -35,9 +130,13 @@
   display: none !important;
 }
 
-:focus,
-:focus-visible {
+:focus {
   outline: none;
+}
+
+:focus-visible {
+  outline: 2px solid var(--accent-blue);
+  outline-offset: 2px;
 }
 
 body {

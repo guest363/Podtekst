@@ -444,7 +444,16 @@ const onInputKey = (e: KeyboardEvent, btn: HTMLButtonElement | null): void => {
   <div class="pane-title">Спикеры</div>
   <div class="speakers-deck">
     {#if speakers.length === 0}
-      <div class="empty-note">Спикеры появятся после расшифровки</div>
+      <div class="empty-note">
+        <span class="empty-icon" aria-hidden="true">
+          <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2" />
+            <circle cx="9" cy="7" r="4" />
+          </svg>
+        </span>
+        <span class="empty-title">Спикеров пока нет</span>
+        <span class="empty-sub">Они появятся после расшифровки записи.</span>
+      </div>
     {:else}
       {#each speakers as spk (spk.key)}
         {const matchedName = $derived(spk.matched_name || '')}

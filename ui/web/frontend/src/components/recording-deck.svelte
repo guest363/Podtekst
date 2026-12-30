@@ -111,10 +111,28 @@ const probeMic = async (): Promise<void> => {
 }
 
 const WAVE_BARS_COUNT = 44
-const waveDelays = Array.from({ length: WAVE_BARS_COUNT }, (_, i) => {
-  const distFromCenter = Math.abs(i - (WAVE_BARS_COUNT - 1) / 2)
-  return (distFromCenter * 0.04).toFixed(2)
-})
+let waveLevels = $state<number[]>(Array.from({ length: WAVE_BARS_COUNT }, () => 0))
+
+const updateWaveLevels = (mic: number, sys: number, active: boolean): void => {
+  if (!active) {
+    waveLevels = waveLevels.map(() => 0)
+    return
+  }
+  const half = WAVE_BARS_COUNT / 2
+  const next = new Array<number>(WAVE_BARS_COUNT)
+  const useSplit = hasSystemAudio()
+  for (let i = 0; i < WAVE_BARS_COUNT; i++) {
+    const isSysHalf = useSplit && i >= half
+    const src = isSysHalf ? sys : mic
+    const pos = isSysHalf ? (i - half) / (half - 1) : i / (half - 1)
+    const centerWeight = 1 - Math.abs(pos - 0.5) * 0.9
+    const shaped = Math.min(1, src * 1.65) * centerWeight
+    const prev = waveLevels[i] ?? 0
+    // Быстрая атака и мягкий спад для спокойного индикатора без дёрганья.
+    next[i] = shaped > prev ? shaped : prev * 0.72 + shaped * 0.28
+  }
+  waveLevels = next
+}
 
 let startTime = 0
 let timerInterval: ReturnType<typeof setInterval> | null = null
@@ -134,6 +152,7 @@ const setRecordingState = (rec: boolean, initialElapsed = 0): void => {
   } else {
     if (timerInterval) clearInterval(timerInterval)
     timerText = '00:00:00'
+    updateWaveLevels(0, 0, false)
   }
 }
 
@@ -226,6 +245,7 @@ const pollLevels = async (): Promise<void> => {
     // tail_level_01 уже RMS с запасом ×3; приводим к 0…1.
     micRms = Math.min(1, (d.mic_level || 0) / 3)
     sysRms = Math.min(1, (d.sys_level || 0) / 3)
+    updateWaveLevels(micRms, sysRms, !!d.recording)
 
     // Движок един на всё приложение: опрос — запасной канал правды о нём
     // (расшифровку могли запустить авто-режимом, CLI или IPC мимо UI).
@@ -520,10 +540,12 @@ onMount(() => {
     {/if}
 
     <div class="deck-wave" aria-hidden="true">
-      {#each waveDelays as delay}
+      {#each waveLevels as level, i}
+        {const isSysBar = $derived(hasSystemAudio() && i >= WAVE_BARS_COUNT / 2)}
+        {const barPx = $derived(isRecording ? Math.round(4 + level * 28) : 2)}
         <div
-          class="w-bar {isRecording ? 'active' : ''}"
-          style={`animation-delay: ${delay}s;`}
+          class="w-bar {isRecording ? 'active' : ''} {isSysBar ? 'sys' : ''}"
+          style={`height: ${barPx}px;`}
         ></div>
       {/each}
     </div>
