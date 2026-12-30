@@ -105,6 +105,29 @@ jobs:
       - name: Add macOS arm64 Rust target
         if: matrix.target_key == 'macos-arm64'
         run: rustup target add aarch64-apple-darwin
+      - name: Select Xcode 26+ SDK (macOS)
+        if: matrix.target_key == 'macos-arm64'
+        shell: bash
+        run: |
+          # apple-metal 0.10+ требует macOS 26 SDK; на macos-15-intel по умолчанию Xcode 16.
+          sdk="$(xcrun --sdk macosx --show-sdk-version)"
+          if [ "${sdk%%.*}" -lt 26 ]; then
+            xcode="$(python3 -c '
+          import glob, re
+          def ver(p):
+              m = re.search(r"Xcode_(\d+)(?:\.(\d+))?(?:\.(\d+))?\.app$", p)
+              return tuple(int(x or 0) for x in m.groups()) if m else (0, 0, 0)
+          apps = sorted((p for p in glob.glob("/Applications/Xcode_*.app") if ver(p)[0] >= 26), key=ver)
+          print(apps[-1] if apps else "")
+          ')"
+            if [ -z "$xcode" ]; then
+              echo "::error::Xcode 26+ не найден (текущий SDK: $sdk)"
+              exit 1
+            fi
+            sudo xcode-select -s "$xcode/Contents/Developer"
+            xcrun --sdk macosx --show-sdk-version
+            xcodebuild -version
+          fi
       # Теги читают кэш main; сохранение только на main не забивает лимит 10 GiB.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
