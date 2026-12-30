@@ -138,7 +138,7 @@
 }
 .clean-chip.ok {
   background: var(--accent-ok-bg);
-  border-color: rgba(14, 122, 85, 0.28);
+  border-color: var(--accent-ok-border);
   color: var(--accent-ok);
 }
 .mic-name-text {

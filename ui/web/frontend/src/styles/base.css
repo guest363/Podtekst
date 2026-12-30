@@ -338,6 +338,8 @@
 }
 .status-badge.ok {
   color: var(--accent-ok);
+  border-color: var(--accent-ok-border);
+  background: var(--accent-ok-bg);
 }
 .status-badge.warn {
   color: var(--accent-amber);

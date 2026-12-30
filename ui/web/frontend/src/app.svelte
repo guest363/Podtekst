@@ -1092,7 +1092,7 @@ onMount(() => {
     border-color: transparent;
   }
   .update-card {
-    border-color: #9fd8c0;
+    border-color: var(--accent-ok-border);
   }
 
   /* На десктопе мобильная шапка и мобильный таббар СТРОГО скрыты */

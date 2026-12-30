@@ -244,8 +244,8 @@ const onKey = (e: KeyboardEvent): void => {
   }
   .summary-picker-badge.rec {
     color: var(--accent-ok);
-    background: rgba(14, 122, 85, 0.08);
-    border-color: rgba(14, 122, 85, 0.25);
+    background: var(--accent-ok-bg);
+    border-color: var(--accent-ok-border);
   }
   .summary-picker-badge.current {
     color: var(--accent-blue);

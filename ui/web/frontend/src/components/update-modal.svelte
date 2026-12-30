@@ -528,7 +528,7 @@ $effect(() => {
   .side-status-pill.ok {
     color: var(--accent-ok);
     background: var(--accent-ok-bg);
-    border-color: #9fd8c0;
+    border-color: var(--accent-ok-border);
   }
   .side-meta-list {
     display: flex;
@@ -721,7 +721,7 @@ $effect(() => {
   .badge-ok {
     background: var(--accent-ok-bg);
     color: var(--accent-ok);
-    border: 1px solid #9fd8c0;
+    border: 1px solid var(--accent-ok-border);
   }
   .badge-warn {
     background: var(--accent-amber-bg);

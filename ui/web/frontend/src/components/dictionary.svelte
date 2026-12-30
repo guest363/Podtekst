@@ -656,7 +656,7 @@ const formatTerm = (term: string): string => term.replace(' => ', ' → ')
     transition: border-color 140ms ease;
   }
   .preset-card.on {
-    border-color: #9fd8c0;
+    border-color: var(--accent-ok-border);
     background: var(--accent-ok-soft);
   }
   .preset-card-top {
