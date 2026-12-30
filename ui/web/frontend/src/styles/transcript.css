@@ -293,6 +293,7 @@ body:has(.transcript-page) {
   opacity: 1;
   pointer-events: auto;
   padding-left: 20px;
+  padding-right: 4px;
 }
 
 .transcript-grid.sidebar-open.summary-open .transcript-summary-wrap {

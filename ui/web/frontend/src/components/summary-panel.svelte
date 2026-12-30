@@ -295,27 +295,23 @@ const onWindowKey = (e: KeyboardEvent): void => {
     position: relative;
     overflow: hidden;
     padding: 14px 16px 16px;
-    border-color: rgba(15, 30, 51, 0.08);
+    border-color: var(--border-card);
     border-radius: var(--radius-card);
-    background:
-      radial-gradient(120% 150% at 0% 0%, rgba(36, 86, 198, 0.055), transparent 46%),
-      linear-gradient(180deg, #ffffff 0%, #fbfcfe 100%);
-    box-shadow:
-      0 1px 2px rgba(15, 30, 51, 0.04),
-      0 24px 60px -48px rgba(15, 30, 51, 0.35);
+    background: var(--bg-card);
+    box-shadow: 0 1px 2px rgba(15, 30, 51, 0.04);
   }
   .summary-block.is-suggest::after {
     content: "";
     position: absolute;
     inset: 0;
     border-radius: inherit;
-    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.9);
     pointer-events: none;
   }
   .summary-block.is-suggest > * { position: relative; z-index: 1; }
   .summary-body {
     display: flex; flex-direction: column; gap: 12px;
-    max-height: min(38vh, 420px); overflow-y: auto; padding-right: 2px; min-height: 0;
+    max-height: min(38vh, 420px); overflow-y: auto; overflow-x: hidden;
+    padding-right: 4px; min-height: 0; min-width: 0; box-sizing: border-box;
   }
   .summary-body > :global(.summary-result) { max-width: 78ch; }
   .sr-only {

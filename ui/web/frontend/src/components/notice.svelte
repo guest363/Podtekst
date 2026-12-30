@@ -22,6 +22,10 @@ let resolvedRole = $derived(role ?? (tone === 'error' ? 'alert' : 'status'))
     justify-content: space-between;
     gap: 8px;
     flex-wrap: wrap;
+    min-width: 0;
+    max-width: 100%;
+    box-sizing: border-box;
+    overflow-wrap: anywhere;
     padding: 8px 12px;
     border: 1px solid var(--border-soft);
     border-radius: var(--radius-inner);
