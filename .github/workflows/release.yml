@@ -76,8 +76,9 @@ jobs:
           - os: ubuntu-24.04
             target_key: linux-x86_64
             args: "--features tauri-ui --bundles appimage --config tauri.summary.conf.json"
-          - os: macos-26
-            # pyke не поставляет x86_64 ONNX Runtime, поэтому macOS — arm64.
+          - os: macos-15-intel
+            # pyke не поставляет x86_64 ONNX Runtime, поэтому собираем arm64.
+            # Intel-раннер обходит 15-минутные отмены очереди пула macOS arm64.
             # app нужен для updater-архива .app.tar.gz: с одним dmg его не создают.
             target_key: macos-arm64
             args: "--features tauri-ui --target aarch64-apple-darwin --bundles app,dmg --config tauri.summary.conf.json"
@@ -101,6 +102,9 @@ jobs:
         with:
           toolchain: "1.99" # закреплён rust-toolchain.toml; MSRV по lock-файлу — 1.92 (ort)
           components: clippy
+      - name: Add macOS arm64 Rust target
+        if: matrix.target_key == 'macos-arm64'
+        run: rustup target add aarch64-apple-darwin
       # Теги читают кэш main; сохранение только на main не забивает лимит 10 GiB.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
@@ -112,7 +116,12 @@ jobs:
           node-version: 22
       - name: Fetch and prune llama.cpp runtime
         shell: bash
-        run: ../.github/scripts/fetch_summary_runtime.sh --target ${{ matrix.target_key }}
+        run: |
+          extra=()
+          if [ "${{ matrix.target_key }}" = "macos-arm64" ] && [ "$(uname -m)" != "arm64" ]; then
+            extra+=(--allow-cross)
+          fi
+          ../.github/scripts/fetch_summary_runtime.sh --target ${{ matrix.target_key }} "${extra[@]}"
       # Linux-тесты и clippy идут в ci.yml; macOS — здесь, чтобы не просить второй
       # arm64-раннер; Windows-джобы в CI нет.
       - name: Rust unit tests (host)
@@ -123,10 +132,19 @@ jobs:
         run: cargo metadata --locked --format-version 1 > /dev/null
       - name: Tests (macOS)
         if: matrix.target_key == 'macos-arm64'
-        run: cargo test --workspace --locked
+        shell: bash
+        run: |
+          if [ "$(uname -m)" = "arm64" ]; then
+            cargo test --workspace --locked
+          else
+            # На Intel-раннере pyke не даёт x86_64 ORT: гоняем нативные тесты без onnx.
+            cargo test --workspace --no-default-features --locked
+          fi
       - name: Clippy (macOS, zero warnings)
         if: matrix.target_key == 'macos-arm64'
-        run: cargo clippy -p mr-audio -p mr-app --all-targets --locked -- -D warnings
+        env:
+          MACOSX_DEPLOYMENT_TARGET: "13.4"
+        run: cargo clippy -p mr-audio -p mr-app --target aarch64-apple-darwin --all-targets --locked -- -D warnings
       # projectPath: нестандартная раскладка — tauri.conf.json лежит в
       # crates/mr-app, а не в <корень>/src-tauri.
       - name: Build Tauri bundle
@@ -168,7 +186,7 @@ jobs:
             exit 1
           fi
           ls -la bundle-pkg/
-      # Один macOS-раннер для сборки и смоука: второй macos-26 часто отменяется очередью GitHub.
+      # Один macOS-раннер для сборки и смоука: второй часто отменяется очередью GitHub.
       - name: Smoke .app from dmg
         if: matrix.target_key == 'macos-arm64'
         shell: bash
@@ -203,10 +221,16 @@ jobs:
           runtime="$appdir/Podtekst.app/Contents/Resources/runtime/aarch64-apple-darwin"
           test -x "$runtime/llama-server" || {
             echo "::error::в .app нет runtime/llama-server"; exit 1; }
+          for bin in "$exe" "$runtime/llama-server"; do
+            archs="$(lipo -archs "$bin")"
+            case " $archs " in
+              *" arm64 "*) ;;
+              *) echo "::error::$bin не содержит arm64 (lipo -archs: $archs)"; exit 1 ;;
+            esac
+          done
           if [ -n "$(find "$appdir/Podtekst.app" -name '*.gguf' -print -quit)" ]; then
             echo "::error::в .app попали веса модели"; exit 1
           fi
-          DYLD_LIBRARY_PATH="$runtime" "$runtime/llama-server" --version
           for file in "$runtime"/*.dylib "$runtime/llama-server"; do
             case "$(otool -L "$file" 2>&1)" in
               *"not found"*) echo "::error::otool не нашёл зависимости $file"; exit 1 ;;
@@ -216,13 +240,18 @@ jobs:
           codesign --verify --deep --strict "$appdir/Podtekst.app" \
             && echo "codesign: valid" || echo "codesign: unsigned/ad-hoc"
           du -sk "$runtime"
-          python3 .github/scripts/smoke_http.py \
-            --exe "$exe" \
-            --expected-version "$VERSION" \
-            --expected-os macos \
-            --expected-arch arm64 \
-            --static-dir ui/web/static \
-            --expect-summary-runtime bundled
+          if [ "$(uname -m)" = "arm64" ]; then
+            DYLD_LIBRARY_PATH="$runtime" "$runtime/llama-server" --version
+            python3 .github/scripts/smoke_http.py \
+              --exe "$exe" \
+              --expected-version "$VERSION" \
+              --expected-os macos \
+              --expected-arch arm64 \
+              --static-dir ui/web/static \
+              --expect-summary-runtime bundled
+          else
+            echo "smoke: x86_64-хост, запуск arm64-бинарников пропущен"
+          fi
       - name: Check bundled runtime in AppImage
         if: matrix.target_key == 'linux-x86_64'
         shell: bash

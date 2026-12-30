@@ -71,6 +71,11 @@ if [ "$TARGET" != "$HOST" ] && [ "$ALLOW_CROSS" != 1 ]; then
     exit 1
 fi
 
+CAN_NORMALIZE=0
+if [ "$TARGET" = "$HOST" ] || { [ "$TARGET" = "macos-arm64" ] && [ "$(uname -s)" = "Darwin" ]; }; then
+    CAN_NORMALIZE=1
+fi
+
 # shellcheck disable=SC2046
 eval "$("$PY" -c '
 import json, shlex, sys
@@ -188,7 +193,7 @@ for pattern in "${PRUNE[@]}" "${LICENSE_FILES[@]}"; do
         fi
         printf '%s\n' "$real" >> "$SEEN_FILE"
         name="$(basename "$file")"
-        if [ "$TARGET" = "$HOST" ]; then
+        if [ "$CAN_NORMALIZE" = 1 ]; then
             # fs::copy в Tauri разыменовывает symlink; кладём содержимое
             # сразу под именем, которое ищет динамический загрузчик.
             case "$name" in
@@ -288,6 +293,18 @@ if [ "$TARGET" = "$HOST" ]; then
             esac
         done
     fi
+elif [ "$TARGET" = "macos-arm64" ] && [ "$(uname -s)" = "Darwin" ] && command -v otool >/dev/null 2>&1; then
+    for file in "$DEST"/*.dylib "$DEST/$LAUNCHER"; do
+        [ -f "$file" ] || continue
+        OTOOL_OUT="$(otool -L "$file" 2>&1 || true)"
+        case "$OTOOL_OUT" in
+            *"not found"*)
+                echo "otool: не найдены зависимости $file" >&2
+                exit 1
+                ;;
+        esac
+    done
+    echo "→ Кросс-цель macos-arm64 на Darwin: otool -L проверен, запуск пропущен"
 else
     echo "→ Кросс-цель: запуск и ldd/otool не проверяются"
 fi
