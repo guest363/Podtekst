@@ -281,8 +281,11 @@ const onWindowKey = (e: KeyboardEvent): void => {
   :global(.transcript-summary-wrap) .summary-block.is-suggest {
     background: transparent;
     border: none;
+    border-radius: 0;
     padding: 0;
     box-shadow: none;
+    overflow-y: auto;
+    overflow-x: visible;
   }
   :global(.transcript-summary-wrap) .summary-block.is-suggest::after {
     display: none;
@@ -311,7 +314,7 @@ const onWindowKey = (e: KeyboardEvent): void => {
   .summary-body {
     display: flex; flex-direction: column; gap: 12px;
     max-height: min(38vh, 420px); overflow-y: auto; overflow-x: hidden;
-    padding-right: 4px; min-height: 0; min-width: 0; box-sizing: border-box;
+    padding: 1px 4px 1px 1px; min-height: 0; min-width: 0; box-sizing: border-box;
   }
   .summary-body > :global(.summary-result) { max-width: 78ch; }
   .sr-only {
