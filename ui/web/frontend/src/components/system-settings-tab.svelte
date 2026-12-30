@@ -461,7 +461,7 @@ const crashKind = (): string => {
     padding: 3px 9px;
     border: 1px solid var(--border-card);
     border-radius: var(--radius-sm);
-    background: #fff;
+    background: var(--bg-elevated);
     color: var(--text-muted);
     cursor: pointer;
     transition: all 0.15s ease;

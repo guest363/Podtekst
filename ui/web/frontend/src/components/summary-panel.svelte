@@ -265,7 +265,7 @@ const onWindowKey = (e: KeyboardEvent): void => {
 <style>
   .summary-block {
     display: flex; flex-direction: column; gap: 8px; flex-shrink: 0;
-    background: #fff; border: 1px solid var(--border-card);
+    background: var(--bg-elevated); border: 1px solid var(--border-card);
     border-radius: var(--radius-inner); padding: 10px 12px; min-width: 0;
   }
   :global(.transcript-summary-wrap) .summary-block {

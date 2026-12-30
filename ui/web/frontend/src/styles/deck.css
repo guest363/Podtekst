@@ -171,7 +171,7 @@ button.deck-transcribe {
   transition: background 140ms ease;
 }
 .deck-transcribe.clickable:hover {
-  background: rgba(37, 99, 235, 0.04);
+  background: var(--accent-blue-soft);
 }
 .deck-transcribe-meta {
   display: flex;

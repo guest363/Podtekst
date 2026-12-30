@@ -204,7 +204,7 @@ const retryShort = async (): Promise<void> => {
   }
   .summary-blocked {
     background: var(--accent-amber-bg);
-    border: 1px solid #e8d6a8;
+    border: 1px solid var(--accent-amber-border);
     color: var(--accent-amber);
   }
   .summary-loading { display: flex; flex-direction: column; gap: 8px; padding: 4px 0; }

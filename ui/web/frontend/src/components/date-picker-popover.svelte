@@ -230,7 +230,7 @@ onMount(() => {
     right: 0;
     z-index: 50;
     width: 260px;
-    background: #ffffff;
+    background: var(--bg-elevated);
     border: 1px solid var(--border-card);
     border-radius: var(--radius-inner);
     box-shadow: 0 10px 30px -6px rgba(15, 30, 51, 0.16);
@@ -317,7 +317,7 @@ onMount(() => {
 
   /* Сегодня без грубых рамок: деликатная мягкая подсветка без рамок и обводок */
   .calendar-day-btn.is-today:not(.range-start):not(.range-end):not(.range-mid) {
-    background: #edf3fd;
+    background: var(--accent-blue-soft);
   }
   .calendar-day-btn.is-today:not(.range-start):not(.range-end):not(.range-mid) .day-num {
     font-weight: 800;
@@ -339,7 +339,7 @@ onMount(() => {
 
   /* Середина диапазона */
   .calendar-day-btn.range-mid {
-    background: #edf3fd !important;
+    background: var(--accent-blue-soft) !important;
     border-radius: 4px;
   }
   .calendar-day-btn.range-mid .day-num {
@@ -360,7 +360,7 @@ onMount(() => {
   }
   .calendar-day-btn.range-start .day-dot,
   .calendar-day-btn.range-end .day-dot {
-    background: #ffffff !important;
+    background: var(--bg-elevated) !important;
     opacity: 1;
   }
   .calendar-day-btn.range-mid .day-dot {

@@ -1046,7 +1046,7 @@ $effect(() => {
     border-bottom: 1px dotted #b08d2e;
   }
   :global(.w.low:hover) {
-    background: #faf6e9;
+    background: var(--bg-soft-warm);
   }
   .doc-header-right {
     display: inline-flex;
@@ -1144,7 +1144,7 @@ $effect(() => {
     font-weight: 600;
     border: 1px solid var(--border-soft);
     border-radius: var(--radius-pill);
-    background: rgba(255, 255, 255, 0.92);
+    background: var(--bg-bar);
     color: var(--text-muted);
     cursor: pointer;
     line-height: 1.3;
@@ -1158,7 +1158,7 @@ $effect(() => {
     transition: color 140ms ease;
   }
   .utt-detach-btn:hover {
-    background: #fff;
+    background: var(--bg-elevated);
     color: var(--accent-blue);
     border-color: rgba(36, 86, 198, 0.3);
     box-shadow: 0 2px 8px rgba(36, 86, 198, 0.12);
@@ -1181,7 +1181,7 @@ $effect(() => {
     transition: color 140ms ease, background 140ms ease;
   }
   .utt-edit-btn:hover {
-    background: #edece8;
+    background: var(--bg-neutral-hover);
     color: #444;
     outline: none;
   }
@@ -1197,8 +1197,8 @@ $effect(() => {
     gap: 10px;
     padding: 5px 6px 5px 12px;
     min-height: 36px;
-    background: #f5f8ff;
-    border: 1px solid #d5e2fc;
+    background: var(--evidence-bg);
+    border: 1px solid var(--accent-blue-border);
     border-radius: 9px;
     flex-shrink: 0;
     flex-wrap: nowrap;
@@ -1243,8 +1243,8 @@ $effect(() => {
   .evidence-back-btn {
     gap: 4px;
     padding: 0 9px;
-    border: 1px solid #d5e2fc;
-    background: #ffffff;
+    border: 1px solid var(--accent-blue-border);
+    background: var(--bg-elevated);
     color: var(--accent-blue);
     flex-shrink: 0;
   }
@@ -1253,8 +1253,8 @@ $effect(() => {
     align-items: center;
     height: 26px;
     box-sizing: border-box;
-    background: #ffffff;
-    border: 1px solid #d5e2fc;
+    background: var(--bg-elevated);
+    border: 1px solid var(--accent-blue-border);
     border-radius: 6px;
     overflow: hidden;
   }
@@ -1271,7 +1271,7 @@ $effect(() => {
     cursor: pointer;
   }
   .evidence-step-btn:hover {
-    background: #eef4ff;
+    background: var(--evidence-active-bg);
   }
   .evidence-step-pos {
     height: 100%;
@@ -1292,7 +1292,7 @@ $effect(() => {
     gap: 6px;
     padding: 0 10px;
     border: 1px solid #cfdefc;
-    background: #e8effc;
+    background: var(--accent-blue-soft);
     color: var(--accent-blue);
   }
   .evidence-play-btn.is-playing {
@@ -1303,8 +1303,8 @@ $effect(() => {
   .evidence-clear-btn {
     width: 26px;
     padding: 0;
-    border: 1px solid #d5e2fc;
-    background: #ffffff;
+    border: 1px solid var(--accent-blue-border);
+    background: var(--bg-elevated);
     color: var(--text-muted);
   }
   .evidence-clear-btn:hover {

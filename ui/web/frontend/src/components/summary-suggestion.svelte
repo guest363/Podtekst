@@ -222,7 +222,7 @@ const shortSource = $derived(
     min-width: 0;
   }
   .summary-preset-chip:hover {
-    background: #fff;
+    background: var(--bg-elevated);
     border-color: #cbd5e1;
     color: var(--accent-blue);
   }

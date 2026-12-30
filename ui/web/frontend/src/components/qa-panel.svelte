@@ -634,12 +634,12 @@ const onKeydown = (e: KeyboardEvent): void => {
   }
   .qa-cite-chip:hover {
     border-color: #c7d6f5;
-    background: #f5f8ff;
+    background: var(--evidence-bg);
   }
   .qa-cite-chip.is-active,
   .qa-cite-chip.is-playing {
     border-color: var(--accent-blue);
-    background: #eef3fe;
+    background: var(--evidence-active-bg);
   }
   .qa-cite-link {
     display: inline-flex;
@@ -674,7 +674,7 @@ const onKeydown = (e: KeyboardEvent): void => {
     padding: 0;
     border: 0;
     border-radius: 50%;
-    background: #e8effc;
+    background: var(--accent-blue-soft);
     color: var(--accent-blue);
     display: inline-flex;
     align-items: center;
@@ -683,7 +683,7 @@ const onKeydown = (e: KeyboardEvent): void => {
     transition: background 140ms ease, color 140ms ease;
   }
   .qa-play-btn:hover {
-    background: #d8e5fc;
+    background: var(--accent-blue-soft-hover);
   }
   .qa-play-btn.is-playing {
     background: var(--accent-blue);
@@ -750,7 +750,7 @@ const onKeydown = (e: KeyboardEvent): void => {
   .qa-btn-stop {
     border: 1px solid var(--accent-rec);
     border-radius: var(--radius-pill);
-    background: #fff;
+    background: var(--bg-elevated);
     color: var(--accent-rec);
   }
   .qa-btn-stop:hover {

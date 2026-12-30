@@ -558,7 +558,7 @@ body:has(.transcript-page) {
     background 180ms var(--ease-spring);
 }
 .sample-play:hover {
-  background: #d8e5fb;
+  background: var(--accent-blue-soft-hover);
   transform: scale(1.08);
 }
 .sample-play.playing {

@@ -450,7 +450,7 @@ const removePerson = async (personName: string, packId: string): Promise<void> =
                 <button
                   type="button"
                   class="speaker-select-item"
-                  style={targetPackId === pk.id ? 'background: #f1f5f9; font-weight: 600;' : ''}
+                  style={targetPackId === pk.id ? 'background: var(--bg-inset); font-weight: 600;' : ''}
                   onclick={() => selectPack(pk.id)}
                 >
                   <span class="speaker-select-item-left">
@@ -1149,7 +1149,7 @@ const removePerson = async (personName: string, packId: string): Promise<void> =
     background: var(--bg-inset);
   }
   .voice-card.playing {
-    background: #eff5ff;
+    background: var(--accent-blue-soft);
   }
   .voice-card.suspect {
     background: var(--accent-amber-bg);
@@ -1199,11 +1199,11 @@ const removePerson = async (personName: string, packId: string): Promise<void> =
     transition: transform 160ms var(--ease-spring), background 160ms var(--ease-spring), color 160ms var(--ease-spring);
   }
   .voice-btn.play {
-    background: #e8effc;
+    background: var(--accent-blue-soft);
     color: var(--accent-blue);
   }
   .voice-btn.play:hover {
-    background: #d8e5fb;
+    background: var(--accent-blue-soft-hover);
     transform: scale(1.08);
   }
   .voice-btn.play:active {

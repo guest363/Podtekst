@@ -140,7 +140,7 @@ $effect(() => {
     padding: 9px 11px;
     border: 1px solid var(--border-card);
     border-radius: 10px;
-    background: #fff;
+    background: var(--bg-elevated);
     box-shadow: 0 10px 30px rgba(15, 30, 51, 0.16);
     font-size: 12px;
     font-weight: 400;
